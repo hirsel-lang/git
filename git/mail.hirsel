@@ -15,7 +15,8 @@ pub type MailRequest {
     action: MailAction,
     verify: bool,
     who: Signature,
-    quiet: bool,
+    // Print less, or not less. While resuming, it holds for the first mail only.
+    quiet: Option[bool],
     signoff: bool,
     // How to read the mails. Only a new series asks.
     reading: MailReading,
@@ -31,7 +32,32 @@ pub type MailRequest {
     redate: bool,
     // Whether each commit has its author date as its committer date too.
     follow_author: bool,
+    // Whether to ask about each patch. A series does not remember this.
+    interactive: bool,
+    // Whether the mails are commits a rebase replays. Only a new series asks. Its folder stays
+    // for the rebase to read.
+    rebasing: bool,
 }
+
+/// A patch that waits for the user's word. A resumed one is what the index holds.
+pub type MailQuestion {
+    message: String,
+    resumed: bool,
+}
+
+/// `UseMail` has the message to commit, and `UseEveryMail` also asks nothing from there on.
+pub type MailAnswer = UseMail(String) | UseEveryMail(String) | PassMail
+
+// How the caller answers a question. It first shows what the series said so far.
+type MailAsk = scoped fn(
+    mut repo: Repository,
+    question: MailQuestion,
+    mut told: List[MailNote],
+    mut progress: String,
+) -> Result[MailAnswer, String] waits
+
+// The patch of a commit, as a rebase applies it.
+type MailPatch = scoped fn(mut repo: Repository, id: object.Id) -> Result[Bytes, String] waits
 
 /// How Git sums up a patch's whitespace errors.
 pub type FaultTotal: key = Unsummed | Counted | Refusing | Applying
@@ -179,6 +205,7 @@ fn mail_step(
     request: CommitRequest,
     expected: Position,
     resume: bool,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
     mut trip: MailTrip,
 ) -> Result[MailStep, String] waits {
     let actor = commit_line(request.committer)?
@@ -313,19 +340,7 @@ fn mail_step(
                 }
                 snapshot = None
             }
-            let result = stage_commit(
-                mut repo,
-                at,
-                request,
-                actor,
-                "am",
-                [],
-                snapshot,
-                None,
-                scoped fn(_: Bytes) -> Result[Option[String], String] waits {
-                    Ok(None)
-                },
-            )?
+            let result = stage_commit(mut repo, at, request, actor, "am", [], snapshot, None, sign)?
             let Committed(take id) = take result else {
                 return Ok(StepUnchanged)
             }
@@ -615,15 +630,19 @@ fn start_mail(
     if options != "" {
         string.push(mut options, "\n")
     }
-    for (
-        name,
-        value,
-    ) in [
-        ("applying", ""),
+    for (name, value) in [
+        (
+            if request.rebasing {
+                "rebasing"
+            } else {
+                "applying"
+            },
+            "",
+        ),
         ("apply-opt", options),
         ("keep", keep_code(request.reading.keep)),
         ("messageid", flag_code(request.reading.message_id)),
-        ("quiet", flag_code(request.quiet)),
+        ("quiet", flag_code(option.unwrap_or(request.quiet, false))),
         (
             "quoted-cr",
             match request.reading.quoted_cr {
@@ -642,7 +661,7 @@ fn start_mail(
             },
         ),
         ("sign", flag_code(request.signoff)),
-        ("threeway", flag_code(request.three_way)),
+        ("threeway", flag_code(request.three_way || request.rebasing)),
         ("utf8", flag_code(request.reading.utf8)),
     ] {
         mail_save(state, name, value)?
@@ -656,7 +675,9 @@ fn start_mail(
         mail_save(state, "rerere-autoupdate", word)?
     }
     let tip = tip_name(expected)
-    if tip == "" {
+    if request.rebasing {
+        // The rebase has noted where it began.
+    } else if tip == "" {
         match host.remove(repo.head, "ORIG_HEAD") {
             Ok(()) | Error(NotFound) => (),
             _ => return Error("cannot remove ORIG_HEAD"),
@@ -708,6 +729,9 @@ fn mail_fitting(words: List[String]) -> Result[MailFitting, String] {
         } else if let Some(rule) = string.strip_prefix(word, "--exclude=") {
             list.push(mut fitting.paths.rules, (false, raw_bytes(rule)))
         } else {
+            if word == "--no-include" || word == "--no-exclude" {
+                return Error("unknown option `\(string.slice(word, 2, string.byte_len(word)))'")
+            }
             let _ = choose_fit(mut fitting.choice, word)?
         }
     }
@@ -721,7 +745,10 @@ fn fitting_word(word: String) -> bool {
         }
     }
     let mut unused = fit_choice()
-    word == "--reject" || word == "--no-reject" || choose_fit(mut unused, word) != Ok(false)
+    list.contains(["--no-include", "--no-exclude"], word)
+        || word == "--reject"
+        || word == "--no-reject"
+        || choose_fit(mut unused, word) != Ok(false)
 }
 
 fn series_options(state: Dir) -> Result[SeriesState, String] waits {
@@ -855,43 +882,18 @@ fn clean_rebase_step_files(repo: Repository, state: Dir) -> Result[(), String] w
 
 fn rebase_mail_letter(
     mut repo: Repository,
+    name: String,
     raw: Bytes,
     signoff: bool,
     who: Signature,
+    patch_of: MailPatch,
 ) -> Result[(Option[object.Id], Letter), String] waits {
     let Some(orig) = mail_original_commit(repo.format, raw) else {
-        let mut reading = mail_reading()
-        reading.keep = KeepSubject
-        let mut item = mail_letter(raw, reading, true)?
-        if signoff {
-            item.message = signed_off(item.message, who)
-        }
-        return Ok((None, take item))
+        return Error("could not parse .git/rebase-apply/\(name)")
     }
     let from = details_of(mut repo, orig)?
-    let (name, email, date) = person_fields(from.author)?
-    // Extract patch from the mail file itself (starts at first diff/---).
-    let mut at = 0u64
-    let mut in_head = true
-    let mut patch_at = list.len(raw)
-    if list.starts_with(raw, b"From ") {
-        at = mail_line(raw, 0).1
-    }
-    while at < list.len(raw) {
-        let (line, next) = mail_line(raw, at)
-        if in_head {
-            if list.is_empty(line) {
-                in_head = false
-            }
-            at = next
-            continue
-        }
-        if starts_patch(list.slice(raw, at, next)) {
-            patch_at = at
-            break
-        }
-        at = next
-    }
+    let (author, email, date) = person_fields(from.author)?
+    let patch = patch_of(mut repo, orig)?
     let mut message = clone(from.message)
     if signoff {
         message = signed_off(message, who)
@@ -916,13 +918,13 @@ fn rebase_mail_letter(
     Ok((
         Some(take orig),
         Letter(
-            name: take name,
+            name: take author,
             email: take email,
             date: take worded_date,
             subject: take subject,
             text: "",
             message: take message,
-            patch: clone(list.slice(raw, patch_at, list.len(raw))),
+            patch: take patch,
             warnings: [],
         ),
     ))
@@ -935,11 +937,10 @@ fn load_stopped_letter(
 ) -> Result[Letter, String] waits {
     let mut item = mail_letter(raw, reading, false)?
     if let Some(script) = mail_raw_text(state, "author-script")? {
-        let author = read_author(script)?
-        let (name, email, date) = person_fields(author)?
-        item.name = take name
-        item.email = take email
-        item.date = "@\(date)"
+        let words = author_words(script)?
+        item.name = clone(words[0])
+        item.email = clone(words[1])
+        item.date = clone(words[2])
     }
     if let Some(take msg) = mail_raw_text(state, "final-commit")? {
         item.message = take msg
@@ -1057,21 +1058,26 @@ fn run_mail(
     mut repo: Repository,
     d: Dir,
     request: MailRequest,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+    ask: MailAsk,
+    patch_of: MailPatch,
     mut told: List[MailNote],
     mut progress: String,
     mut keep_state: bool,
 ) -> Result[MailReport, String] waits {
     let mut expected = head_position(mut repo)?
-    let mut quiet = request.quiet
     let mut reading = clone(request.reading)
     settle_reading(repo, mut reading)?
     let mut signoff = request.signoff
     let mut rebasing = false
+    let mut asking = request.interactive
     let mut resume = false
     let mut skipping = false
     let mut record = false
     let mut dirty: List[String] = []
     if let StartMail(mails) = view request.action {
+        rebasing = request.rebasing
+        keep_state = rebasing
         dirty = dirty_paths(mut repo, expected)?
         let many = start_mail(mut repo, mails.count, request, expected, !list.is_empty(dirty))?
         if many == 0 {
@@ -1137,6 +1143,10 @@ fn run_mail(
                 if !list.is_empty(dirty) {
                     return stained(mut repo, take dirty)
                 }
+                match host.remove(state, "dirtyindex") {
+                    Ok(()) | Error(NotFound) => (),
+                    _ => return Error("cannot write mail state dirtyindex"),
+                }
             }
             if never_began(state) || option.is_none(text(state, "final-commit")?) {
                 return Error("cannot resume: .git/rebase-apply/final-commit does not exist.")
@@ -1159,13 +1169,16 @@ fn run_mail(
     if next == 0 {
         return Error("invalid am state")
     }
-    // When resuming an existing series, the saved `quiet` file governs output, not CLI `-q`.
-    if let StartMail(_) = view request.action {
-        if let Some(value) = text(state, "quiet")? {
-            quiet = quiet || string.trim_ascii(value) == "t"
-        }
-    } else if let Some(value) = text(state, "quiet")? {
-        quiet = string.trim_ascii(value) == "t"
+    // The saved choice holds for the whole series. One given while resuming holds for that mail only.
+    let still = if let Some(value) = text(state, "quiet")? {
+        string.trim_ascii(value) == "t"
+    } else {
+        false
+    }
+    let resumed = if skipping {
+        0
+    } else {
+        next
     }
     let merging = if let Some(value) = text(state, "threeway")? {
         string.trim_ascii(value) == "t"
@@ -1194,6 +1207,11 @@ fn run_mail(
         save_position(state, expected)?
     }
     while next <= last {
+        let quiet = if next == resumed {
+            option.unwrap_or(request.quiet, still)
+        } else {
+            still
+        }
         let mut raw: Bytes = []
         read_whole(state, mut raw, mail_file(next)) ?=> |why| read_error(why, mail_file(next))
         let mut orig_commit: Option[object.Id] = None
@@ -1211,7 +1229,10 @@ fn run_mail(
             }
             take stopped
         } else if rebasing {
-            let (orig, take letter) = rebase_mail_letter(mut repo, raw, signoff, request.who)?
+            let (
+                orig,
+                take letter,
+            ) = rebase_mail_letter(mut repo, mail_file(next), raw, signoff, request.who, patch_of)?
             orig_commit = orig
             take letter
         } else {
@@ -1226,6 +1247,37 @@ fn run_mail(
         }
         if !resume {
             save_letter(state, item, rebasing)?
+            if rebasing {
+                if let Some(orig) = orig_commit {
+                    let hex = object.hex(orig)
+                    write_hooked_ref(mut repo, "REBASE_HEAD", hex)?
+                    mail_save(state, "original-commit", "\(hex)\n")?
+                }
+            }
+            if asking {
+                match ask(
+                    mut repo,
+                    MailQuestion(message: clone(item.message), resumed: false),
+                    mut told,
+                    mut progress,
+                )? {
+                    UseMail(take message) => {
+                        item.message = take message
+                    },
+                    UseEveryMail(take message) => {
+                        item.message = take message
+                        asking = false
+                    },
+                    PassMail => {
+                        if rebasing {
+                            clean_rebase_step_files(repo, state)?
+                        }
+                        next += 1
+                        mail_save(state, "next", "\(next)\n")?
+                        continue
+                    },
+                }
+            }
             if request.verify && starts_hooks(repo, "apply mail", ["applypatch-msg"])? {
                 let site = option.unwrap(clone(repo.hook_site))
                 let place = hook_place(repo)
@@ -1241,13 +1293,6 @@ fn run_mail(
                     return Error("cannot read Git rebase-apply/final-commit")
                 }
                 item.message = take changed
-            }
-            if rebasing {
-                if let Some(orig) = orig_commit {
-                    let hex = object.hex(orig)
-                    write_hooked_ref(mut repo, "REBASE_HEAD", hex)?
-                    mail_save(state, "original-commit", "\(hex)\n")?
-                }
             }
         }
         let title = letter_title(item)
@@ -1277,6 +1322,56 @@ fn run_mail(
         if request.redate {
             item.date = ""
         }
+        let mut allow_empty = !resume
+        if resume {
+            if !list.is_empty(unmerged_paths(staged(mut repo)?)?) {
+                return Ok(MailUnmerged)
+            }
+            if list.is_empty(dirty_paths(mut repo, expected)?) {
+                if !empty || !record {
+                    return Ok(MailUnchanged(empty: empty))
+                }
+                string.push(mut progress, "No changes - recorded it as an empty commit.\n")
+                allow_empty = true
+            }
+            if asking {
+                if late_signoff {
+                    mail_save(state, "final-commit", item.message)?
+                }
+                match ask(
+                    mut repo,
+                    MailQuestion(message: clone(item.message), resumed: true),
+                    mut told,
+                    mut progress,
+                )? {
+                    UseMail(take message) => {
+                        item.message = take message
+                    },
+                    UseEveryMail(take message) => {
+                        item.message = take message
+                        asking = false
+                    },
+                    PassMail => {
+                        clean_rebase_step_files(repo, state)?
+                        next += 1
+                        mail_save(state, "next", "\(next)\n")?
+                        resume = false
+                        late_signoff = false
+                        // What the user staged for this patch is still there.
+                        dirty = dirty_paths(mut repo, expected)?
+                        if !list.is_empty(dirty) {
+                            mail_save(state, "dirtyindex", "t\n")?
+                            return stained(mut repo, take dirty)
+                        }
+                        continue
+                    },
+                }
+            }
+            // Fails before the commit, so the user can try again. As in Git, the series' own choice
+            // to stage resolutions does not count here.
+            let rules = configured_rerere(repo)?
+            mail_rerere(mut repo, d, rules, mut told)?
+        }
         let author = mail_author(item, request.who, repo.now)?
         let mut committer = clone(request.who)
         if request.follow_author {
@@ -1288,7 +1383,7 @@ fn run_mail(
             committer.zone = clone(zone)
             committer.undated = None
         }
-        let mut wanted = CommitRequest(
+        let wanted = CommitRequest(
             author: take author,
             committer: take committer,
             message: clone(item.message),
@@ -1296,28 +1391,12 @@ fn run_mail(
             source: Given,
             edited: false,
             contents: Staged,
-            allow_empty: !resume,
+            allow_empty,
             allow_empty_message: true,
             pending: NoOperation,
             amend: None,
             verify: request.verify,
         )
-        if resume {
-            if !list.is_empty(unmerged_paths(staged(mut repo)?)?) {
-                return Ok(MailUnmerged)
-            }
-            if list.is_empty(dirty_paths(mut repo, expected)?) {
-                if !empty || !record {
-                    return Ok(MailUnchanged(empty: empty))
-                }
-                string.push(mut progress, "No changes - recorded it as an empty commit.\n")
-                wanted.allow_empty = true
-            }
-            // Fails before the commit, so the user can try again. As in Git, the series' own choice
-            // to stage resolutions does not count here.
-            let rules = configured_rerere(repo)?
-            mail_rerere(mut repo, d, rules, mut told)?
-        }
         let mut trip = MailTrip(
             merging,
             quiet,
@@ -1351,7 +1430,7 @@ fn run_mail(
             trip.base_fit = chosen_fit(repo, choice, Ignore)?
         }
         let born = option.is_some(expected.tip)
-        let step = mail_step(repo, d, item, wanted, expected, resume, mut trip)?
+        let step = mail_step(repo, d, item, wanted, expected, resume, sign, mut trip)?
         if trip.tried {
             list.push(mut told, Said(clone(progress)))
             progress = ""
@@ -1410,15 +1489,24 @@ fn run_mail(
     Ok(MailDone)
 }
 
-/// `told` comes before why the series stopped, and `progress` after it.
+/// `sign` signs a commit, or gives nothing for one that stays unsigned. `ask` hears about each patch
+/// of an interactive series. `told` comes before why the series stopped, and `progress` after it.
 pub fn apply_mail(
     base: Repository,
     d: Dir,
     request: MailRequest,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+    ask: scoped fn(
+        mut repo: Repository,
+        question: MailQuestion,
+        mut told: List[MailNote],
+        mut progress: String,
+    ) -> Result[MailAnswer, String] waits,
+    patch_of: scoped fn(mut repo: Repository, id: object.Id) -> Result[Bytes, String] waits,
     mut told: List[MailNote],
     mut progress: String,
 ) -> Result[MailReport, String] waits {
-    let report = work_mail(base, d, request, mut told, mut progress)
+    let report = work_mail(base, d, request, sign, ask, patch_of, mut told, mut progress)
     if result.is_err(report) && !holds_series(base) {
         if let StartMail(_) = view request.action {
             forget_start(base)
@@ -1431,6 +1519,9 @@ fn work_mail(
     base: Repository,
     d: Dir,
     request: MailRequest,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+    ask: MailAsk,
+    patch_of: MailPatch,
     mut told: List[MailNote],
     mut progress: String,
 ) -> Result[MailReport, String] waits {
@@ -1441,7 +1532,17 @@ fn work_mail(
     }
     logs_as(mut repo, request.who, "am", "am")
     let mut keep_state = false
-    let report = run_mail(mut repo, d, request, mut told, mut progress, mut keep_state)?
+    let report = run_mail(
+        mut repo,
+        d,
+        request,
+        sign,
+        ask,
+        patch_of,
+        mut told,
+        mut progress,
+        mut keep_state,
+    )?
     match view report {
         MailDone | MailLeft => if !keep_state {
             match std.dir.remove_all(repo.head, "rebase-apply") {
