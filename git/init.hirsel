@@ -1,0 +1,224 @@
+pub fn initialize(
+    location: Dir,
+    bare: bool,
+    format: object.Format,
+    branch: String,
+) -> Result[Repository, String] waits {
+    check_first_branch(branch)?
+    let dir = if bare {
+        location
+    } else {
+        host.mkdir(location, ".git") ?=> |_| "cannot create .git"
+        host.open_dir(location, ".git") ?=> |_| "cannot open .git"
+    }
+    initialize_at(dir, bare, format, branch, !bare)
+}
+
+/// Refuses a name that the first branch of a repository cannot have.
+pub fn check_first_branch(branch: String) -> Result[(), String] {
+    if !valid_ref("refs/heads/\(branch)") || string.starts_with(branch, "-") || branch == "HEAD" {
+        return Error("invalid initial branch name: '\(branch)'")
+    }
+    Ok(())
+}
+
+/// Makes `dir` itself the Git directory. `bare` says whether it has no worktree.
+pub fn initialize_at(
+    dir: Dir,
+    bare: bool,
+    format: object.Format,
+    branch: String,
+    logs: bool,
+) -> Result[Repository, String] waits {
+    check_first_branch(branch)?
+    for file in ["HEAD", "config", "objects", "refs"] {
+        let Error(NotFound) = host.stat(dir, file) else {
+            return Error("cannot initialize over existing Git data")
+        }
+    }
+    set_up(
+        dir,
+        dir,
+        Setup(
+            bare,
+            asked: Some(clone(format)),
+            format: clone(format),
+            branch: clone(branch),
+            logs,
+            worktree: None,
+        ),
+    )?
+    Ok(open(dir, dir, Verified)?)
+}
+
+/// What a Git directory is to say about itself.
+pub type Setup {
+    bare: bool,
+    // The object format that was asked for by name. A directory that has another is refused.
+    asked: Option[object.Format],
+    // The object format of a directory that has none yet.
+    format: object.Format,
+    // The branch of a directory without a HEAD.
+    branch: String,
+    // Whether to turn on `core.logAllRefUpdates` in a config that says nothing of it.
+    logs: bool,
+    // The new `core.worktree`.
+    worktree: Option[String],
+}
+
+pub const CONFIG_HELD: String = "could not set 'core.repositoryformatversion' to '0'"
+
+/// Makes `dir` a Git directory, or completes the one it is and keeps what it holds. `shared` is
+/// what all its worktrees share. Fails with `CONFIG_HELD` while another process writes the config.
+pub fn set_up(dir: Dir, shared: Dir, setup: Setup) -> Result[(), String] waits {
+    set_up_with(
+        dir,
+        shared,
+        setup,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            Ok(())
+        },
+    )
+}
+
+pub fn set_up_with(
+    dir: Dir,
+    shared: Dir,
+    setup: Setup,
+    attach: scoped fn(mut repo: Repository) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let fresh = lacks(dir, "HEAD")
+    if fresh {
+        check_first_branch(setup.branch)?
+    }
+    let lock = match lockfile.open(shared, "config.lock") {
+        Ok(take lock) => take lock,
+        Error(Exists) => return Error(CONFIG_HELD),
+        Error(_) => return Error("cannot create Git config"),
+    }
+    let mut held = take lock
+    let staged = stage_setup(dir, shared, setup, fresh, mut held.file)
+    let _ = finish_ref("config", take held, take staged, false)?
+    if fresh {
+        let mut repo = open(dir, shared, Appending)?
+        attach(mut repo)?
+        check_or_start(repo, "create a repository", ["reference-transaction"])?
+        write_first_head(mut repo, setup.branch)?
+    }
+    Ok(())
+}
+
+// Another process can complete the same directory. The HEAD that comes first stays.
+fn write_first_head(mut repo: Repository, branch: String) -> Result[(), String] waits {
+    let dir = repo.head
+    let lock = match lockfile.open(dir, "HEAD.lock") {
+        Ok(take lock) => take lock,
+        Error(Exists) => return Error("cannot lock Git HEAD: File exists"),
+        Error(_) => return Error("cannot create Git HEAD"),
+    }
+    let mut held = take lock
+    let staged: Result[Publication, String] = if lacks(dir, "HEAD") {
+        match host.write(mut held.file, string.as_bytes("ref: refs/heads/\(branch)\n")) {
+            Ok(()) => Ok(Applied),
+            Error(_) => Error("cannot write Git HEAD"),
+        }
+    } else {
+        Ok(Already)
+    }
+    let mut lines: Bytes = []
+    if let Ok(Applied) = staged {
+        lines = ref_line(repo, "HEAD", "ref: refs/heads/\(branch)")?
+        transaction_hook(mut repo, Prepared, lines)?
+    }
+    let changed = finish_ref("HEAD", take held, take staged, false)
+    let _ = settled_ref(mut repo, lines, take changed)?
+    Ok(())
+}
+
+fn lacks(dir: Dir, name: String) -> bool waits {
+    match host.stat(dir, name) {
+        Error(NotFound) => true,
+        _ => false,
+    }
+}
+
+fn stage_setup(
+    dir: Dir,
+    shared: Dir,
+    setup: Setup,
+    fresh: bool,
+    mut file: HostFile,
+) -> Result[Publication, String] waits {
+    let before = config_text(shared)?
+    let mut format = clone(setup.format)
+    if !list.is_empty(before) {
+        let there = open(dir, shared, Structural)?
+        if !fresh || config_file.count(before, "extensions.objectformat") > 0 {
+            format = clone(there.format)
+        }
+    } else if !fresh {
+        format = Sha1
+    }
+    if let Some(other) = view setup.asked && other != format {
+        return Error("attempt to reinitialize repository with different hash")
+    }
+    for path in [
+        "objects",
+        "objects/info",
+        "objects/pack",
+        "refs",
+        "refs/heads",
+        "refs/tags",
+        "info",
+        "hooks",
+    ] {
+        match host.mkdir(shared, path) {
+            Ok(()) | Error(Exists) => (),
+            Error(_) => return Error("cannot initialize Git directories"),
+        }
+    }
+    let text = setup_text(shared, before, setup, format)?
+    if list.is_empty(before) {
+        host.write(mut file, text) ?=> |_| "cannot write Git config"
+    } else {
+        config_file.stage_private(shared, "config.lock", text)?
+    }
+    Ok(Applied)
+}
+
+fn setup_text(
+    shared: Dir,
+    before: Bytes,
+    setup: Setup,
+    format: object.Format,
+) -> Result[Bytes, String] waits {
+    let mut text = clone(before)
+    if format == Sha256 && config_file.count(text, "extensions.objectformat") == 0 {
+        text = config_set(text, "extensions.objectformat", "sha256", false)?
+    }
+    let version = if config_file.count(text, "extensions.objectformat") > 0 {
+        "1"
+    } else {
+        "0"
+    }
+    let mut rows: List[
+        (String, String),
+    ] = [
+        ("core.repositoryformatversion", version),
+        ("core.filemode", "true"),
+        ("core.bare", "\(setup.bare)"),
+    ]
+    if setup.logs && config_file.count(text, "core.logallrefupdates") == 0 {
+        list.push(mut rows, ("core.logallrefupdates", "true"))
+    }
+    if let Some(path) = setup.worktree {
+        list.push(mut rows, ("core.worktree", clone(path)))
+    }
+    if result.is_ok(host.stat(shared, "OBJECTS")) {
+        list.push(mut rows, ("core.ignorecase", "true"))
+    }
+    for (key, value) in rows {
+        text = config_set(text, key, value, false)?
+    }
+    Ok(take text)
+}

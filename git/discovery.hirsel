@@ -1,0 +1,561 @@
+/// Whether `d` has a HEAD file that Git treats as a repository marker.
+pub fn valid_head(d: Dir) -> bool waits {
+    option.is_some(read_head(d, "HEAD"))
+}
+
+/// What the HEAD file at `path` below `d` says, if Git treats it as a repository marker.
+pub fn read_head(d: Dir, path: String) -> Option[String] waits {
+    let mut data: Bytes = []
+    if result.is_err(std.file.read_bounded(d, mut data, path, 8192)) {
+        return None
+    }
+    let head = raw_text(data)
+    let tip = string.trim_ascii(head)
+    let raw = string.as_bytes(tip)
+    let marks = if let Some(rest) = string.strip_prefix(tip, "ref:") {
+        string.starts_with(string.trim_ascii(rest), "refs/")
+    } else {
+        list.len(raw) >= 40 && all_hex(raw, 40) || list.len(raw) >= 64 && all_hex(raw, 64)
+    }
+    if marks {
+        Some(clone(tip))
+    } else {
+        None
+    }
+}
+
+fn all_hex(raw: Bytes, count: u64) -> bool noalloc {
+    for i in 0u64 .. count {
+        let b = raw[i]
+        let ok = b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn repository_at(
+    root: Dir,
+    path: String,
+    open_dir: scoped fn(String) -> Result[Dir, String] waits,
+) -> Result[Option[(Dir, Dir, String)], String] waits {
+    if let Ok(git) = host.open_dir(root, ".git") {
+        if valid_head(git) {
+            return Ok(Some((git, git, "\(path)/.git")))
+        }
+        return Ok(None)
+    }
+    let mut raw_in: Bytes = []
+    match std.file.read_bounded(root, mut raw_in, ".git", 8192) {
+        Error(ReadError(Io(NotFound))) => return Ok(None),
+        Error(_) => return Error("cannot read .git"),
+        Ok(()) => (),
+    }
+    let raw = raw_text(raw_in)
+    let Some(target) = string.strip_prefix(string.trim_ascii(raw), "gitdir: ") else {
+        return Error("invalid Git directory pointer")
+    }
+    let head_path = if string.starts_with(target, "/") {
+        clone(target)
+    } else {
+        "\(path)/\(target)"
+    }
+    let head = open_dir(head_path)?
+    let mut shared = string.new()
+    match std.file.read_string_bounded(head, mut shared, "commondir", 8192) {
+        Error(ReadError(Io(NotFound))) => Ok(Some((head, head, take head_path))),
+        Error(_) => Error("cannot read Git common directory"),
+        Ok(()) => {
+            let name = string.trim_ascii(shared)
+            let common = if string.starts_with(name, "/") {
+                clone(name)
+            } else {
+                "\(head_path)/\(name)"
+            }
+            Ok(Some((head, open_dir(common)?, take common)))
+        }
+    }
+}
+
+pub fn find(
+    d: Dir,
+    path: String,
+    trust: Trust,
+    open_dir: scoped fn(String) -> Result[Dir, String] waits,
+    lend: scoped fn(from: String, path: String) -> Result[Lender, String] waits,
+    current: scoped fn() -> Result[String, String] waits,
+) -> Result[(Repository, String), String] waits {
+    let mut relative = string.new()
+    let mut parent = clone(path)
+    loop {
+        let root = if parent == "." {
+            d
+        } else {
+            open_dir(parent)?
+        }
+        if let Some((head, common, shared)) = repository_at(root, parent, open_dir)? {
+            let mut repo = open(head, common, trust)?
+            borrow_objects(mut repo, "\(shared)/objects", lend)?
+            return Ok((
+                take repo,
+                if string.is_empty(relative) {
+                    "."
+                } else {
+                    take relative
+                },
+            ))
+        }
+        if parent == "." {
+            parent = current()?
+        }
+        let name = clone(std.path.name(parent))
+        if string.is_empty(name) {
+            return Error("no enclosing Git repository")
+        }
+        relative = if string.is_empty(relative) {
+            take name
+        } else {
+            "\(name)/\(relative)"
+        }
+        let next = if let Some(prefix) = std.path.parent(parent) {
+            if string.is_empty(prefix) {
+                return Error("no enclosing Git repository")
+            }
+            clone(prefix)
+        } else {
+            "."
+        }
+        parent = take next
+    }
+}
+
+/// Where a path in an object directory's list of others leads: an object directory and its place,
+/// the same however it was reached; one met before; a place without a directory; or a path through
+/// something that is missing. The last two also say what is in the way, or "" if nothing is there.
+pub type Lender = Lends(Dir, String) | Known | Absent(String, String) | Lost(String, String)
+
+/// Lets a repository use its own object directory, at `objects`, where links lead to that or to its
+/// packs, and read those it borrows from. `find` looks up a path that the one at a place holds, or
+/// one below `objects` from "".
+/// Like stock Git, this follows five steps from one directory to the next and reads each once.
+/// Folders of references and logs beside `objects` may be links as well.
+pub fn borrow_objects(
+    mut repo: Repository,
+    objects: String,
+    find: scoped fn(from: String, path: String) -> Result[Lender, String] waits,
+) -> Result[(), String] waits {
+    if let Some(shared) = string.strip_suffix(objects, "/objects") {
+        follow_ref_links(mut repo, shared, find)?
+    }
+    borrow_stores(mut repo, objects, find)
+}
+
+// Finds what links that references are behind stand for. `shared` is where `repo.common` is. A link
+// deeper than these is followed only while it stays in the directory that holds it.
+fn follow_ref_links(
+    mut repo: Repository,
+    shared: String,
+    find: scoped fn(from: String, path: String) -> Result[Lender, String] waits,
+) -> Result[(), String] waits {
+    let mut away: List[Away] = []
+    let mut top: Option[String] = None
+    for name in [
+        "packed-refs",
+        "refs",
+        "refs/heads",
+        "refs/tags",
+        "refs/remotes",
+        "logs",
+        "logs/refs",
+    ] {
+        let mut dir = repo.common
+        let mut path = clone(name)
+        let mut from: Option[String] = None
+        for one in away {
+            if at_or_below(one.from, name) {
+                dir = one.dir
+                path = "\(one.path)\(string.slice(name, string.byte_len(one.from), string.byte_len(name)))"
+                from = Some(clone(one.place))
+            }
+        }
+        if !is_link(dir, path) {
+            continue
+        }
+        let mut above_it = if let Some(place) = from {
+            clone(place)
+        } else {
+            if option.is_none(top) {
+                let Lends(_, place) = find("", shared)? else {
+                    return Ok(())
+                }
+                top = Some(take place)
+            }
+            option.unwrap_or(clone(top), "")
+        }
+        let mut base = string.new()
+        let mut leaf = clone(path)
+        if let Some((above, own)) = string.rsplit_once(path, "/") {
+            base = "\(above)/"
+            above_it = "\(above_it)/\(above)"
+            leaf = clone(own)
+        }
+        if let Some((to, last, place)) = resolve_link(dir, base, above_it, leaf, find)? {
+            list.push(
+                mut away,
+                Away(from: clone(name), dir: to, path: clone(last), place: clone(place)),
+            )
+        }
+    }
+    if !list.is_empty(away) {
+        repo.main = match (host.stat(repo.head, "HEAD"), host.stat(repo.common, "HEAD")) {
+            (Ok(own), Ok(first)) => own.inode == first.inode,
+            _ => false,
+        }
+        repo.away = take away
+        repo.ref_dirs = ref_places(repo)
+    }
+    Ok(())
+}
+
+fn borrow_stores(
+    mut repo: Repository,
+    objects: String,
+    find: scoped fn(from: String, path: String) -> Result[Lender, String] waits,
+) -> Result[(), String] waits {
+    let mut own: Option[String] = None
+    if is_link(repo.common, "objects") {
+        let Lends(dir, place) = find("", objects)? else {
+            return Error("not a git repository")
+        }
+        repo.store = dir
+        repo.base = ""
+        own = Some(take place)
+    }
+    let dir = clone(repo.store)
+    let base = clone(repo.base)
+    repo.databases = [(dir, clone(base))]
+    list.clear(mut repo.lenders)
+    list.clear(mut repo.unlent)
+    let place = pack_place(mut repo, dir, base, "", "\(objects)/pack", find)?
+    repo.pack_places = [take place]
+    if list.is_empty(alternates(dir, base)?) {
+        return Ok(())
+    }
+    let from = if let Some(place) = own {
+        clone(place)
+    } else {
+        let Lends(_, place) = find("", objects)? else {
+            return Error("cannot open Git object database")
+        }
+        clone(place)
+    }
+    let mut seen: Map[String, ()] = map.new()
+    map.insert(mut seen, clone(from), ())
+    borrow_listed(mut repo, dir, base, from, 0, mut seen, find)
+}
+
+fn borrow_listed(
+    mut repo: Repository,
+    dir: Dir,
+    base: String,
+    from: String,
+    steps: u64,
+    mut seen: Map[String, ()],
+    find: scoped fn(from: String, path: String) -> Result[Lender, String] waits,
+) -> Result[(), String] waits {
+    let paths = alternates(dir, base)?
+    if steps > 5 && !list.is_empty(paths) {
+        list.push(
+            mut repo.unlent, "error: \(from): ignoring alternate object stores, nesting too deep",
+        )
+        return Ok(())
+    }
+    borrow_paths(mut repo, paths, from, steps, mut seen, find)
+}
+
+fn borrow_paths(
+    mut repo: Repository,
+    paths: List[String],
+    from: String,
+    steps: u64,
+    mut seen: Map[String, ()],
+    find: scoped fn(from: String, path: String) -> Result[Lender, String] waits,
+) -> Result[(), String] waits {
+    for path in paths {
+        match find(from, path)? {
+            Lends(db, place) => {
+                if map.contains(seen, place) {
+                    continue
+                }
+                map.insert(mut seen, clone(place), ())
+                let packs = pack_place(mut repo, db, "", place, "pack", find)?
+                list.push(mut repo.databases, (db, ""))
+                list.push(mut repo.pack_places, take packs)
+                list.push(mut repo.lenders, clone(place))
+                borrow_listed(mut repo, db, "", place, steps + 1, mut seen, find)?
+            },
+            Known => (),
+            Absent(
+                place,
+                _,
+            ) => list.push(
+                mut repo
+                    .unlent, "error: object directory \(shown_lender(place)) does not exist; check .git/objects/info/alternates",
+            ),
+            Lost(
+                place,
+                _,
+            ) => list.push(
+                mut repo
+                    .unlent, "error: unable to normalize alternate object path: \(shown_lender(place))",
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn shown_lender(place: String) -> String {
+    let mut raw = raw_bytes(place)
+    let mut i: u64 = 0
+    while i < list.len(raw) {
+        let c = raw[i]
+        if (c < 32 && c != b'\t' && c != b'\n') || c == 127 {
+            raw[i] = b'?'
+        }
+        i += 1
+    }
+    raw_text(raw)
+}
+
+/// Warns through repo.warn about every missing store listed in info/alternates.
+/// Calling this again warns again.
+pub fn warn_missing_lenders(repo: Repository) waits {
+    for line in repo.unlent {
+        say(repo, line, b"", "")
+    }
+}
+
+/// Whether it names a directory to borrow from that cannot be read.
+pub fn lacks_lenders(repo: Repository) -> bool {
+    !list.is_empty(repo.unlent)
+}
+
+/// The object directories this repository borrows from.
+pub fn lenders(repo: Repository) -> View[List[String]] in repo {
+    view repo.lenders
+}
+
+// The paths of the object directories that the one in `dir` borrows from, as it names them.
+fn alternates(dir: Dir, base: String) -> Result[List[String], String] waits {
+    let mut lines = string.new()
+    match std.file.read_string_bounded(dir, mut lines, "\(base)info/alternates", 1048576) {
+        Error(ReadError(Io(NotFound))) => Ok([]),
+        Error(_) => Error("cannot read Git alternate object directories"),
+        Ok(()) => Ok(store_names(lines, "\n")),
+    }
+}
+
+/// Reads the names in an alternates file or environment setting.
+pub fn store_names(text: String, separator: String) -> List[String] {
+    let mut names: List[String] = []
+    let input = raw_bytes(text)
+    let stop = list.len(input)
+    if string.is_empty(separator) {
+        return take names
+    }
+    let delimiter = string.as_bytes(separator)[0]
+    let mut start: u64 = 0
+    while start < stop {
+        if input[start] == b'"' {
+            if let Some((take decoded, after)) = rules.unquote(input, start) {
+                if !list.is_empty(decoded) {
+                    list.push(mut names, raw_text(decoded))
+                }
+                start = after + 1
+                continue
+            }
+        }
+        let mut end = start
+        while end < stop && input[end] != delimiter {
+            end += 1
+        }
+        if end > start && input[start] != b'#' {
+            list.push(mut names, raw_text(list.slice(input, start, end)))
+        }
+        start = end + 1
+    }
+    take names
+}
+
+/// Where a repository keeps its own objects and which other directories it reads.
+pub opaque type Stores: send {
+    store: Dir,
+    base: String,
+    name: Option[String],
+    databases: List[(Dir, String)],
+    pack_places: List[Option[PackPlace]],
+    lenders: List[String],
+    unlent: List[String],
+    away: List[Away],
+    main: bool,
+}
+
+pub fn stores(repo: Repository) -> Stores {
+    Stores(
+        store: clone(repo.store),
+        base: clone(repo.base),
+        name: clone(repo.store_name),
+        databases: clone(repo.databases),
+        pack_places: clone(repo.pack_places),
+        lenders: clone(repo.lenders),
+        unlent: clone(repo.unlent),
+        away: clone(repo.away),
+        main: repo.main,
+    )
+}
+
+/// Makes `repo` keep and read objects where another opening of the same repository does.
+pub fn use_stores(mut repo: Repository, take from: Stores) {
+    let Stores(store, base, name, databases, pack_places, lenders, unlent, away, main) = take from
+    repo.store = store
+    repo.base = take base
+    repo.store_name = take name
+    repo.databases = take databases
+    repo.pack_places = take pack_places
+    repo.lenders = take lenders
+    repo.unlent = take unlent
+    repo.away = take away
+    repo.main = main
+    repo.ref_dirs = ref_places(repo)
+    forget_objects(mut repo)
+}
+
+// Reads the objects in `dir` before all others, until `use_stores` restores what there was.
+fn read_first(mut repo: Repository, dir: Dir) {
+    let own = store_shown(repo, 0)
+    list.insert(mut repo.lenders, 0, take own)
+    list.insert(mut repo.pack_places, 0, Some(PackPlace(dir, base: "pack/", links: map.new())))
+    list.insert(mut repo.databases, 0, (dir, ""))
+    forget_objects(mut repo)
+}
+
+// Drops what was read from the object directories in use until now.
+fn forget_objects(mut repo: Repository) {
+    repo.indexes = None
+    repo.graph = None
+    repo.recent = nothing_recent()
+    repo.scans += 1
+    list.clear(mut repo.held)
+    repo.loose_names = []
+    repo.fan_outs = map.new()
+}
+
+/// Reads the object directories in `more` too, before those that the repository's own one, `dir` at
+/// `place`, borrows from. `name` is what the caller calls that, unless it's the usual one.
+/// `find` looks up a path as in `borrow_objects`, with "" for the names in `more`.
+pub fn choose_stores(
+    mut repo: Repository,
+    dir: Dir,
+    place: String,
+    name: Option[String],
+    more: List[String],
+    find: scoped fn(from: String, path: String) -> Result[Lender, String] waits,
+) -> Result[(), String] waits {
+    if name != None || is_link(repo.common, "objects") {
+        repo.store = dir
+        repo.base = ""
+        repo.store_name = clone(name)
+    }
+    let own = clone(repo.store)
+    let base = clone(repo.base)
+    repo.databases = [(own, clone(base))]
+    list.clear(mut repo.lenders)
+    list.clear(mut repo.unlent)
+    forget_objects(mut repo)
+    let packs = pack_place(mut repo, own, base, place, "pack", find)?
+    repo.pack_places = [take packs]
+    let mut seen: Map[String, ()] = map.new()
+    map.insert(mut seen, clone(place), ())
+    borrow_paths(mut repo, more, "", 0, mut seen, find)?
+    borrow_listed(mut repo, own, base, place, 0, mut seen, find)
+}
+
+/// What the caller calls the directory with the repository's own objects, unless it's the usual one.
+pub fn store_name(repo: Repository) -> View[Option[String]] in repo {
+    view repo.store_name
+}
+
+fn lender_path(from: String, path: String) -> String {
+    if string.starts_with(path, "/") || string.is_empty(from) {
+        clone(path)
+    } else {
+        "\(from)/\(path)"
+    }
+}
+
+/// Open exactly this location, never a containing checkout. The caller grants
+/// each gitdir, common directory and alternate object database independently.
+pub fn local(
+    path: String,
+    trust: Trust,
+    open_dir: scoped fn(String) -> Result[(Dir, u64, u64), String] waits,
+) -> Result[Repository, String] waits {
+    let (base, _, _) = open_dir(path)?
+    let layout = repository_at(
+        base,
+        path,
+        scoped fn(p: String) -> Result[Dir, String] waits {
+            let (dir, _, _) = open_dir(p)?
+            Ok(dir)
+        },
+    )?
+    let (head, common, common_path) = match take layout {
+        Some(take dirs) => take dirs,
+        None => {
+            if option.is_none(any_text(base, "HEAD")?) {
+                return Error("not a Git repository")
+            }
+            (base, base, clone(path))
+        },
+    }
+    let mut repo = open(head, common, trust)?
+    follow_ref_links(
+        mut repo,
+        common_path,
+        scoped fn(from: String, p: String) -> Result[Lender, String] waits {
+            let place = lender_path(from, p)
+            let (dir, _, _) = open_dir(place)?
+            Ok(Lends(dir, take place))
+        },
+    )?
+    let mut seen: Map[(u64, u64), ()] = map.new()
+    borrow_stores(
+        mut repo, "\(common_path)/objects",
+        scoped fn(from: String, p: String) -> Result[Lender, String] waits {
+            let place = lender_path(from, p)
+            let (db, dev, ino) = open_dir(place)?
+            if map.contains(seen, (dev, ino)) {
+                return Ok(Known)
+            }
+            map.insert(mut seen, (dev, ino), ())
+            Ok(Lends(db, take place))
+        },
+    )?
+    Ok(take repo)
+}
+
+pub fn pinned(mut repo: Repository, expected: object.Id) -> Result[Revision, String] waits {
+    let obj = read_walked(mut repo, expected)?
+    commit_revision(repo, expected, obj)
+}
+
+fn commit_revision(repo: Repository, expected: object.Id, obj: Object) -> Result[Revision, String] {
+    if obj.kind != Commit {
+        return Error("Git object is not a commit")
+    }
+    let Some(take tree) = object.parse(repo.format, field(obj.body, "tree ", 1)?) else {
+        return Error("invalid Git tree")
+    }
+    Ok(Revision(id: clone(expected), tree: take tree))
+}

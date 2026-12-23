@@ -1,0 +1,558 @@
+/// What a check of the commit graph found, in Git's words.
+pub type GraphReport {
+    lines: List[String],
+    // A layer failed its checksum but had no other fault.
+    checksum_only: bool,
+    // Invalid structure or disagreement with a commit object.
+    inconsistent: bool,
+    // Why the check ended early.
+    stopped: Option[String],
+}
+
+const HIGHEST_LEVEL: u64 = 0x3fffffff
+
+/// Lists every difference between the commit graph and the commits.
+pub fn check_commit_graph(mut repo: Repository) -> Result[GraphReport, String] waits {
+    check_commit_graph_in(mut repo, None, false)
+}
+
+/// Lists every difference between the commit graph and the commits. When `store` is given, only
+/// that object directory is checked, and it must be one of the repository's stores. When `shallow`
+/// is true, only the tip file of a split graph is checked.
+pub fn check_commit_graph_in(
+    mut repo: Repository,
+    store: Option[(Dir, u64, String)],
+    shallow: bool,
+) -> Result[GraphReport, String] waits {
+    let mut report = GraphReport(
+        lines: [],
+        stopped: None,
+        checksum_only: false,
+        inconsistent: false,
+    )
+    let mut graph = Graph(layers: [], width: repo.width, count: 0)
+    let (saved_store, saved_base) = (clone(repo.store), clone(repo.base))
+    if let Some((dir, inode, shown)) = store {
+        let Some((db, base)) = match_store(repo, dir, inode) else {
+            report.stopped = Some("could not find object directory matching \(shown)")
+            return Ok(take report)
+        }
+        repo.store = db
+        repo.base = base
+    }
+    let loaded = load_graph_layers(repo, Structural, mut graph, true, mut report.lines)
+    repo.store = saved_store
+    repo.base = saved_base
+    let mut incomplete = false
+    if let Error(take why) = loaded {
+        if string.starts_with(why, "cannot read Git ") {
+            report.stopped = Some(take why)
+            return Ok(take report)
+        }
+        report.inconsistent = true
+        if why == MISSING_LAYER {
+            list.push(mut report.lines, "warning: unable to find all commit-graph files")
+            incomplete = !list.is_empty(graph.layers)
+        } else {
+            graph_load_issue(why, mut report.lines)
+        }
+    }
+    let mut dated = true
+    for i in 0u64 .. list.len(graph.layers) {
+        if !graph.layers[i].table.paged {
+            hold_layer(mut graph.layers[i])?
+        }
+        dated = dated && graph.layers[i].dates != 0
+    }
+    // A damaged index can send every row to the same long list of extra parents.
+    let mut edge_room = GRAPH_READ_BUDGET / 8
+    for layer in graph.layers {
+        edge_room += (layer.extra.1 - layer.extra.0) / 2
+    }
+    let mut lower: Map[object.Id, u64] = map.new()
+    let mut at = list.len(graph.layers)
+    while at > 0 {
+        at -= 1
+        if let Error(
+            take why,
+        ) = inspect_index(mut repo, mut graph, at, dated, mut lower, mut edge_room, mut report) {
+            report.stopped = Some(take why)
+            return Ok(take report)
+        }
+        if shallow {
+            break
+        }
+    }
+    if incomplete {
+        list.push(
+            mut report.lines,
+            "error: one or more commit-graph chain files could not be loaded",
+        )
+    }
+    Ok(take report)
+}
+
+fn match_store(repo: Repository, dir: Dir, wanted: u64) -> Option[(Dir, String)] waits {
+    for (db, base) in repo.databases {
+        if let Some(place) = own_root(base) {
+            if let Ok(found) = host.stat(db, place) && found.inode == wanted {
+                return Some((clone(db), clone(base)))
+            }
+        } else {
+            for child in ["info", "pack"] {
+                if let (
+                    Ok(a),
+                    Ok(b),
+                ) = (host.stat(db, child), host.stat(dir, child)) && a.inode == b.inode {
+                    return Some((clone(db), clone(base)))
+                }
+            }
+        }
+    }
+    None
+}
+
+// Reads the whole file of a layer into one page.
+fn hold_layer(mut layer: Layer) -> Result[(), String] waits {
+    if !layer.table.whole && !read_table(mut layer.table, mut layer.file) {
+        return Error("cannot read the Git commit-graph")
+    }
+    // An unread page is empty.
+    let _ = table_word(mut layer.table, mut layer.file, 0) ?=> |fault| load_error(fault)
+    Ok(())
+}
+
+type RowFault = PastEdges | FarParent(u64) | TooManyEdges | UnreadableRow(String)
+
+// Lists the parent positions of one row as they stand.
+fn listed_parents(
+    mut layer: Layer,
+    width: u64,
+    row: u64,
+    mut parents: List[u64],
+    mut edge_room: u64,
+) -> Result[(), RowFault] waits {
+    list.clear(mut parents)
+    let at = layer.data + row * (width + 16) + width
+    let pair = table_long(mut layer.table, mut layer.file, at)
+        ?=> |why| UnreadableRow(load_error(why))
+    let first = pair >> 32
+    let second = pair & 0xffffffff
+    if first == NO_PARENT {
+        return Ok(())
+    }
+    let limit = layer.base + layer.count
+    if first >= limit {
+        return Error(FarParent(first))
+    }
+    list.push(mut parents, first)
+    if second >= EXTRA {
+        let mut cursor = layer.extra.0 + (second - EXTRA) * 4
+        loop {
+            if cursor + 4 > layer.extra.1 {
+                return Error(PastEdges)
+            }
+            if edge_room == 0 {
+                return Error(TooManyEdges)
+            }
+            edge_room -= 1
+            let edge = table_word(mut layer.table, mut layer.file, cursor)
+                ?=> |why| UnreadableRow(load_error(why))
+            cursor += 4
+            let target = edge & 0x7fffffff
+            if target >= limit {
+                return Error(FarParent(target))
+            }
+            list.push(mut parents, target)
+            if edge >= EXTRA {
+                break
+            }
+        }
+    } else if second != NO_PARENT {
+        if second >= limit {
+            return Error(FarParent(second))
+        }
+        list.push(mut parents, second)
+    }
+    Ok(())
+}
+
+fn corrupt_graph_commit(
+    mut repo: Repository,
+    id: object.Id,
+    fault: LoadFault,
+    mut lines: List[String],
+) -> String waits {
+    let hex = object.hex(id)
+    let loose = loose_path(id)
+    for (db, base) in repo.databases {
+        let path = "\(base)\(loose)"
+        if let Stop(why) = loose_trouble(db, path, hex, path, true, mut lines) {
+            return why
+        }
+    }
+    load_error(fault)
+}
+
+fn graph_generation(mut graph: Graph, pos: u64, dated: bool) -> Result[u64, String] waits {
+    if dated {
+        graph_corrected(mut graph, pos)
+    } else {
+        graph_level(mut graph, pos)
+    }
+}
+
+fn recorded_rank(mut graph: Graph, pos: u64, dated: bool) -> Result[u64, String] waits {
+    match graph_generation(mut graph, pos, dated) {
+        Ok(value) => Ok(value),
+        Error(take why) => {
+            if why == "invalid Git generation overflow" {
+                let i = layer_at(graph, pos)
+                if graph.layers[i].overflow.0 == 0 {
+                    return Error("commit-graph requires overflow generation data but has none")
+                }
+                return Error("commit-graph overflow generation data is too small")
+            }
+            Error(take why)
+        },
+    }
+}
+
+fn advance_buckets(fanout: List[u64], rows: u64, mut next: u64, end: u64, mut lines: List[String]) {
+    while next < end {
+        let count = fanout[next]
+        if count != rows {
+            list.push(
+                mut lines, "commit-graph has incorrect fanout value: fanout[\(next)] = \(count) != \(rows)",
+            )
+        }
+        next += 1
+    }
+}
+
+fn inspect_layer_header(
+    mut layer: Layer,
+    format: object.Format,
+) -> Result[(bool, List[u64]), String] waits {
+    let bad_digest = !table_checksum_matches(mut layer.table, mut layer.file, format)?
+    let mut fanout: List[u64] = []
+    let first = layer.fanout
+    for byte in 0u64 .. 256 {
+        let n = table_word(mut layer.table, mut layer.file, first + byte * 4)
+            ?=> |why| load_error(why)
+        list.push(mut fanout, n)
+    }
+    Ok((bad_digest, take fanout))
+}
+
+fn inspect_index(
+    mut repo: Repository,
+    mut graph: Graph,
+    i: u64,
+    dated: bool,
+    mut lower: Map[object.Id, u64],
+    mut edge_room: u64,
+    mut report: GraphReport,
+) -> Result[(), String] waits {
+    let base = graph.layers[i].base
+    let count = graph.layers[i].count
+    let (bad_digest, take fanout) = inspect_layer_header(mut graph.layers[i], repo.format)?
+    if bad_digest {
+        list.push(
+            mut report.lines,
+            "the commit-graph file has incorrect checksum and is likely corrupt",
+        )
+    }
+    let start = list.len(report.lines)
+    let mut bucket = 0u64
+    let mut referenced: Bytes = []
+    list.fill(mut referenced, count, 0)
+    let mut previous: Option[object.Id] = None
+    let mut ranked_rows = count
+    let mut zero: Option[object.Id] = None
+    let mut positive: Option[object.Id] = None
+    let mut links: List[u64] = []
+    for row in 0u64 .. count {
+        if list.len(report.lines) >= GRAPH_READ_BUDGET / 1024 {
+            return Error("commit-graph exceeds verification diagnostic budget")
+        }
+        let pos = base + row
+        let id = graph_name(mut graph, pos)?
+        let byte: u64 = int.widen(object.first_byte(id))
+        if let Some(prior) = previous && object.order(prior, id) != Less {
+            list.push(
+                mut report
+                    .lines, "commit-graph has incorrect OID order: \(object.hex(prior)) then \(object.hex(id))",
+            )
+        }
+        let repeated = previous == Some(id)
+        previous = Some(id)
+        advance_buckets(fanout, row, mut bucket, byte, mut report.lines)
+        let mut found = repeated
+            || referenced[row] != 0
+            || (row < fanout[byte] && (byte == 0 || row >= fanout[byte - 1]))
+            || map.contains(lower, id)
+        if found {
+            match listed_parents(mut graph.layers[i], graph.width, row, mut links, mut edge_room) {
+                Error(
+                    TooManyEdges,
+                ) => return Error("commit-graph exceeds verification edge budget"),
+                Error(UnreadableRow(take why)) => return Error(take why),
+                Error(FarParent(n)) => return Error("invalid parent position \(n)"),
+                Error(PastEdges) => {
+                    list.push(
+                        mut report.lines,
+                        "error: commit-graph extra-edges pointer out of bounds",
+                    )
+                    found = false
+                },
+                Ok(()) => {
+                    for link in links {
+                        if link >= base {
+                            referenced[link - base] = 1
+                        } else {
+                            let key = graph_name(mut graph, link)?
+                            map.insert(mut lower, key, link)
+                        }
+                    }
+                },
+            }
+        }
+        if !found {
+            list.push(
+                mut report.lines, "failed to parse commit \(object.hex(id)) from commit-graph",
+            )
+        } else if recorded_rank(mut graph, pos, dated)? == 0 {
+            ranked_rows = order.min(ranked_rows, row)
+            zero = Some(id)
+        } else {
+            positive = Some(id)
+        }
+    }
+    advance_buckets(fanout, count, mut bucket, 256, mut report.lines)
+    let mut notes = 0u64
+    let mut other: List[u64] = []
+    if list.len(report.lines) == start {
+        for row in 0u64 .. count {
+            let Ok(
+                (),
+            ) = listed_parents(
+                mut graph.layers[i],
+                graph.width,
+                row,
+                mut links,
+                mut edge_room,
+            ) else {
+                return Error("invalid commit-graph parent list")
+            }
+            for k in 0u64 .. list.len(links) {
+                if links[k] < base {
+                    let key = graph_name(mut graph, links[k])?
+                    links[k] = option.unwrap(option.copied(map.get(lower, key)))
+                    let slot = layer_at(graph, links[k])
+                    let from = graph.layers[slot].base
+                    match listed_parents(
+                        mut graph.layers[slot],
+                        graph.width,
+                        links[k] - from,
+                        mut other,
+                        mut edge_room,
+                    ) {
+                        Error(
+                            TooManyEdges,
+                        ) => return Error("commit-graph exceeds verification edge budget"),
+                        Error(UnreadableRow(take why)) => return Error(take why),
+                        Error(FarParent(n)) => return Error("invalid parent position \(n)"),
+                        Error(PastEdges) => {
+                            list.push(
+                                mut report.lines,
+                                "error: commit-graph extra-edges pointer out of bounds",
+                            )
+                            notes += 1
+                        },
+                        Ok(()) => (),
+                    }
+                }
+            }
+            compare_object(
+                mut repo,
+                mut graph,
+                base + row,
+                links,
+                dated,
+                row < ranked_rows,
+                mut report.lines,
+            )?
+        }
+    }
+    if let (Some(a), Some(b)) = (zero, positive) {
+        list.push(
+            mut report
+                .lines, "commit-graph has both zero and non-zero generations (e.g., commits '\(object.hex(a))' and '\(object.hex(b))')",
+        )
+    }
+    if list.len(report.lines) != start + notes {
+        report.inconsistent = true
+    } else if bad_digest {
+        report.checksum_only = true
+    }
+    Ok(())
+}
+
+fn compare_object(
+    mut repo: Repository,
+    mut graph: Graph,
+    pos: u64,
+    links: List[u64],
+    dated: bool,
+    ranked: bool,
+    mut lines: List[String],
+) -> Result[(), String] waits {
+    if list.len(lines) >= GRAPH_READ_BUDGET / 1024 {
+        return Error("commit-graph exceeds verification diagnostic budget")
+    }
+    let name = graph_name(mut graph, pos)?
+    let commit = match load_once(mut repo, name, 0, GRAPH_READ_BUDGET, Named) {
+        Ok(take value) => take value,
+        Error(MissingObject(_)) => {
+            let id = object.hex(name)
+            list.push(mut lines, "error: Could not read \(id)")
+            list.push(
+                mut lines, "failed to parse commit \(id) from object database for commit-graph",
+            )
+            return Ok(())
+        },
+        Error(take fault) => return Error(corrupt_graph_commit(mut repo, name, fault, mut lines)),
+    }
+    let raw = view commit.body
+    let digits = graph.width * 2
+    let tree_end = 5 + digits
+    if commit.kind != Commit
+        || list.len(raw) <= tree_end
+        || !list.starts_with(raw, b"tree ")
+        || raw[tree_end] != b'\n' {
+        return Error("invalid Git commit tree")
+    }
+    let Some(wanted) = object.parse_digits(repo.format, list.slice(raw, 5, tree_end)) else {
+        return Error("invalid Git commit tree")
+    }
+    let tree = graph_tree(mut graph, pos)?
+    if wanted != tree {
+        list.push(
+            mut lines, "root tree OID for commit \(object.hex(name)) in commit-graph is \(object.hex(tree)) != \(object.hex(wanted))",
+        )
+    }
+    let mut threshold = 1u64
+    let mut expected = 0u64
+    let mut cursor = tree_end + 1
+    while list.starts_with(list.slice(raw, cursor, list.len(raw)), b"parent ") {
+        let end = cursor + 7 + digits
+        if end >= list.len(raw) || raw[end] != b'\n' {
+            return Error("invalid Git commit parent")
+        }
+        let Some(want) = object.parse_digits(repo.format, list.slice(raw, cursor + 7, end)) else {
+            return Error("invalid Git commit parent")
+        }
+        if expected < list.len(links) {
+            let parent = links[expected]
+            let actual = graph_name(mut graph, parent)?
+            if actual != want {
+                if list.len(lines) >= GRAPH_READ_BUDGET / 1024 {
+                    return Error("commit-graph exceeds verification diagnostic budget")
+                }
+                list.push(
+                    mut lines, "commit-graph parent for \(object.hex(name)) is \(object.hex(actual)) != \(object.hex(want))",
+                )
+            }
+            if ranked {
+                let rank = recorded_rank(mut graph, parent, dated)?
+                if rank == 0xffffffffffffffffu64 {
+                    return Error("Git corrected commit date overflow")
+                }
+                threshold = order.max(threshold, rank + 1)
+            }
+        }
+        expected += 1
+        cursor = end + 1
+    }
+    if list.len(links) != expected {
+        let why = if list.len(links) < expected {
+            "terminates early"
+        } else {
+            "is too long"
+        }
+        list.push(mut lines, "commit-graph parent list for commit \(object.hex(name)) \(why)")
+    }
+    if !ranked {
+        return Ok(())
+    }
+    if !dated {
+        threshold = order.min(threshold, HIGHEST_LEVEL)
+    }
+    let rank = recorded_rank(mut graph, pos, dated)?
+    if rank < threshold {
+        list.push(
+            mut lines, "commit-graph generation for commit \(object.hex(name)) is \(rank) < \(threshold)",
+        )
+    }
+    let seconds = graph_date(mut graph, pos)?
+    let date = commit_date(commit)
+    if seconds != date {
+        list.push(
+            mut lines, "commit date for commit \(object.hex(name)) in commit-graph is \(seconds) != \(date)",
+        )
+    }
+    Ok(())
+}
+
+// Layers outside this cache budget stay paged during verification.
+const GRAPH_READ_BUDGET: u64 = 512 * 1024 * 1024
+
+fn graph_hex(word: u64, upper: bool) -> String {
+    let mut raw: Bytes = []
+    list.put_word_be(mut raw, word)
+    let text = if upper {
+        std.hex.encode_upper(raw)
+    } else {
+        std.hex.encode(raw)
+    }
+    let mut start = 0u64
+    while start < 15 && string.as_bytes(text)[start] == b'0' {
+        start += 1
+    }
+    clone(string.slice(text, start, 16))
+}
+
+fn graph_load_issue(why: String, mut lines: List[String]) {
+    if why == "commit-graph has no base graphs chunk"
+        || why == "commit-graph chain does not match" {
+        list.push(mut lines, "warning: \(why)")
+        return
+    }
+    let chunk = match why {
+        "missing OIDF" => "OID fanout",
+        "missing OIDL" => "OID lookup",
+        "missing CDAT" => "commit data",
+        "commit-graph commit data chunk is wrong size" => {
+            list.push(mut lines, "error: \(why)")
+            "commit data"
+        },
+        "commit-graph oid fanout chunk is wrong size" => {
+            list.push(mut lines, "error: \(why)")
+            "OID fanout"
+        },
+        "invalid Git commit-graph fanout" => {
+            list.push(mut lines, "error: commit-graph fanout values out of order")
+            "OID fanout"
+        },
+        "commit-graph OID lookup chunk is the wrong size" => {
+            list.push(mut lines, "error: \(why)")
+            "OID lookup"
+        },
+        _ => {
+            list.push(mut lines, "error: \(why)")
+            return
+        },
+    }
+    list.push(mut lines, "error: commit-graph required \(chunk) chunk missing or corrupted")
+}

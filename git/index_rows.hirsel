@@ -1,0 +1,1165 @@
+/// Decodes rows a caller will edit and write back with `write_rows`. A row whose file changed
+/// no earlier than the index is marked, so a racy match is never trusted.
+pub fn read_rows(
+    format: object.Format,
+    input: Option[(Bytes, i64)],
+) -> Result[List[Entry], String] {
+    let Some((data, modified_ns)) = input else {
+        return Ok([])
+    }
+    let mut rows = parse(format, data, Rewrite)?
+    let _ = distrust(mut rows, modified_ns)
+    Ok(take rows)
+}
+
+// Set in the change time's nanoseconds, which never need it, where a row is unproven.
+const UNPROVEN: u32 = 0x80000000
+
+/// Decodes rows as `read_rows` does, but trusts their recorded times.
+pkg fn decode_to_edit(format: object.Format, data: Bytes) -> Result[List[Entry], String] {
+    parse(format, data, Rewrite)
+}
+
+/// Whether a row's recorded times say nothing about its file. The size still does.
+pkg fn unproven(stat: Stat) -> bool noalloc {
+    stat.ctime_ns & UNPROVEN != 0
+}
+
+/// Marks what a row records about its file as unproven.
+pkg fn doubt(mut stat: Stat) {
+    stat.ctime_ns |= UNPROVEN
+}
+
+/// What a row recorded before it was marked.
+pkg fn trusted(stat: Stat) -> Stat {
+    let mut out = clone(stat)
+    out.ctime_ns &= UNPROVEN - 1
+    take out
+}
+
+/// What an index holds for an unproven row. Without times, Git reads the file unless the size
+/// alone shows a change.
+pkg fn timeless(row: Entry) -> Stat {
+    let mut out = trusted(row.stat)
+    if row.skip_worktree || row.assume_valid {
+        // Git compares the times of such a file, but nothing else about it.
+        out.ctime_ns = 0
+        out.size = 0
+        return take out
+    }
+    out.ctime = 0
+    out.ctime_ns = 0
+    out.mtime = 0
+    out.mtime_ns = 0
+    take out
+}
+
+/// Whether rows of a new index are still marked as unproven, or its checksum is left out.
+pkg fn unsettled(format: object.Format, data: Bytes) -> bool noalloc {
+    let size = list.len(data)
+    for i in size - object.width(format) .. size {
+        if data[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+// Whether a file changed no earlier than the index, and its size does not already count as unknown.
+fn racy(stat: Stat, modified_ns: i64) -> bool noalloc {
+    let seconds: i64 = int.widen(stat.mtime)
+    // Stock Git compares whole seconds, so an edit within the index's second looks clean to it.
+    seconds >= modified_ns / 1000000000 && stat.size != 0
+}
+
+/// Marks every row whose file changed no earlier than the index as unproven, and returns those
+/// rows with the change time each had.
+pkg fn distrust(mut rows: List[Entry], modified_ns: i64) -> List[(u64, u32)] {
+    let mut out: List[(u64, u32)] = []
+    for i in 0u64 .. list.len(rows) {
+        if racy(rows[i].stat, modified_ns) {
+            list.push(mut out, (i, rows[i].stat.ctime_ns & UNPROVEN - 1))
+            doubt(mut rows[i].stat)
+        }
+    }
+    take out
+}
+
+// Where each row starts, then where the extensions do.
+fn row_starts(format: object.Format, data: Bytes) -> List[u64] {
+    let version: u32 = list.word_be(data, 4)
+    let count: u32 = list.word_be(data, 8)
+    let mut out: List[u64] = list.with_capacity(int.widen(count) + 1)
+    let mut at = 12u64
+    for _ in 0u32 .. count {
+        let start = at
+        list.push(mut out, start)
+        let flags: u16 = list.word_be(data, at + 40 + object.width(format))
+        at += 42 + object.width(format)
+        if flags & 0x4000 != 0 {
+            at += 2
+        }
+        if version == 4 {
+            while data[at] & 0x80 != 0 {
+                at += 1
+            }
+            at += 1
+        }
+        at = option.unwrap(std.list.find_byte(data, at, list.len(data), 0))
+        if version == 4 {
+            at += 1
+        } else {
+            at += 8 - (at - start) % 8
+        }
+    }
+    list.push(mut out, at)
+    take out
+}
+
+/// Replaces the recorded file times of some rows and keeps every other byte, extensions included.
+/// Zeros stand for the checksum while a row is marked as unproven.
+pkg fn restamp(format: object.Format, data: Bytes, stamps: List[(u64, Stat)]) -> Bytes {
+    let starts = row_starts(format, data)
+    let end = list.len(data) - object.width(format)
+    let mut out: Bytes = list.with_capacity(list.len(data))
+    let mut from = 0u64
+    let mut marked = false
+    for (row, stat) in stamps {
+        marked = marked || unproven(stat)
+        let at = starts[row]
+        list.append(mut out, list.slice(data, from, at))
+        for word in [
+            stat.ctime,
+            stat.ctime_ns,
+            stat.mtime,
+            stat.mtime_ns,
+            stat.device,
+            stat.inode,
+        ] {
+            list.put_word_be(mut out, word)
+        }
+        list.append(mut out, list.slice(data, at + 24, at + 28))
+        for word in [stat.uid, stat.gid, stat.size] {
+            list.put_word_be(mut out, word)
+        }
+        from = at + 40
+    }
+    list.append(mut out, list.slice(data, from, end))
+    if marked {
+        list.fill(mut out, object.width(format), 0)
+        return take out
+    }
+    let digest = object.checksum(format, out)
+    list.append(mut out, result.unwrap(std.hex.decode_string(digest)))
+    take out
+}
+
+// Where the extensions start, and whether any row is unmerged.
+fn rows_end(format: object.Format, data: Bytes) -> (u64, bool) {
+    let width = object.width(format)
+    let version: u32 = list.word_be(data, 4)
+    let count: u32 = list.word_be(data, 8)
+    let mut unmerged = false
+    let mut at = 12u64
+    for _ in 0u32 .. count {
+        let flags: u16 = list.word_be(data, at + 40 + width)
+        unmerged = unmerged || flags & 0x3000 != 0
+        let (_, _, next) = option.unwrap(row_bounds(width, version, data, at))
+        at = next
+    }
+    (at, unmerged)
+}
+
+fn undo_section(format: object.Format, data: Bytes, start: u64) -> View[Bytes] in data {
+    section(format, data, start, b"REUC")
+}
+
+// The content of an extension, empty if the index does not have it.
+fn section(format: object.Format, data: Bytes, start: u64, name: Bytes) -> View[Bytes] in data {
+    let (from, to) = option.unwrap_or(extension_at(format, data, start, name), (0, 0))
+    list.slice(data, from, to)
+}
+
+// Where the extensions start in an index that may be damaged, or nothing if its rows run past
+// the end. `rows_end` is only for an index that has been decoded.
+pkg fn extensions_start(format: object.Format, data: Bytes) -> Option[u64] noalloc {
+    let width = object.width(format)
+    if list.len(data) < 12 + width {
+        return None
+    }
+    let version: u32 = list.word_be(data, 4)
+    let count: u32 = list.word_be(data, 8)
+    let mut at = 12u64
+    for _ in 0u32 .. count {
+        let (_, _, next) = row_bounds(width, version, data, at)?
+        at = next
+    }
+    Some(at)
+}
+
+pkg fn checked_version(
+    format: object.Format,
+    data: Bytes,
+    tail: Option[u64],
+) -> Result[u32, String] {
+    let mut c = start(format, data)?
+    let Some(at) = tail else {
+        return Error("truncated Git index entry")
+    }
+    if c.version == 4 {
+        while advance(mut c, format, data, Folders)? {}
+    } else {
+        c.at = at
+    }
+    let mut extra: List[(object.Id, object.Kind)] = []
+    finish(c, format, data, Folders, false, mut extra)?
+    Ok(c.version)
+}
+
+// Where the body of an extension is, given where the extensions start.
+fn extension_at(format: object.Format, data: Bytes, start: u64, name: Bytes) -> Option[(u64, u64)] {
+    let end = list.len(data) - object.width(format)
+    let mut at = start
+    while at < end && end - at >= 8 {
+        let n: u64 = int.widen(list.word_be::[u32](data, at + 4))
+        if n > end - at - 8 {
+            return None
+        }
+        if list.slice(data, at, at + 4) == name {
+            return Some((at + 8, at + 8 + n))
+        }
+        at += 8 + n
+    }
+    None
+}
+
+/// The raw TREE extension body and, for each valid subfolder, its (id, entry_count, start, end)
+/// byte span inside that body.
+pkg fn cached_tree_spans(
+    format: object.Format,
+    data: Bytes,
+) -> (Bytes, Map[Bytes, (object.Id, u64, u64, u64)]) {
+    let Some(start) = extensions_start(format, data) else {
+        return ([], map.new())
+    }
+    let raw = clone(section(format, data, start, b"TREE"))
+    if list.is_empty(raw) {
+        return ([], map.new())
+    }
+    let Some(take spans) = read_tree_spans(format, raw) else {
+        return ([], map.new())
+    }
+    (take raw, take spans)
+}
+
+fn read_tree_spans(
+    format: object.Format,
+    raw: Bytes,
+) -> Option[Map[Bytes, (object.Id, u64, u64, u64)]] {
+    let width = object.width(format)
+    let end = list.len(raw)
+    let mut out: Map[Bytes, (object.Id, u64, u64, u64)] = map.new()
+    let mut open: List[(Bytes, u64, u64, Option[(object.Id, u64)])] = []
+    let mut at = 0u64
+    while at < end {
+        let node_start = at
+        let nul = std.list.find_byte(raw, at, end, 0)?
+        let lf = std.list.find_byte(raw, nul, end, 10)?
+        let (
+            count,
+            below,
+        ) = string.split_once(string.view_utf8(list.slice(raw, nul + 1, lf))?, " ")?
+        let rows = result.ok(int.parse::[i64](count))?
+        let folders = result.ok(int.parse::[u64](below))?
+        let mut path: Bytes = []
+        if let Some((take above, left, pstart, pinfo)) = list.pop(mut open) {
+            if left == 0 {
+                return None
+            }
+            path = clone(above)
+            list.push(mut open, (take above, left - 1, pstart, pinfo))
+            if !list.is_empty(path) {
+                list.push(mut path, b'/')
+            }
+        } else if at != 0 {
+            return None
+        }
+        list.append(mut path, list.slice(raw, at, nul))
+        at = lf + 1
+        let mut info: Option[(object.Id, u64)] = None
+        if rows >= 0 {
+            if width > end - at {
+                return None
+            }
+            let id = object.from_bytes(format, list.slice(raw, at, at + width))?
+            at += width
+            info = Some((take id, int.narrow::[i64, u64](rows)))
+        }
+        list.push(mut open, (take path, folders, node_start, take info))
+        while let Some((_, 0, _, _)) = list.last(open) {
+            let Some((take done_path, _, done_start, done_info)) = list.pop(mut open) else {
+                break
+            }
+            if !list.is_empty(done_path) {
+                if let Some((take id, cnt)) = done_info {
+                    map.insert(mut out, take done_path, (take id, cnt, done_start, at))
+                }
+            }
+        }
+    }
+    if !list.is_empty(open) {
+        return None
+    }
+    Some(take out)
+}
+
+/// The trees and row counts that the index records for its folders, by path, given where the
+/// extensions start.
+pkg fn cached_tree_counts_at(
+    format: object.Format,
+    data: Bytes,
+    start: u64,
+) -> (Map[Bytes, object.Id], Map[Bytes, u64]) {
+    match read_trees(format, section(format, data, start, b"TREE")) {
+        Some(take found) => take found,
+        None => (map.new(), map.new()),
+    }
+}
+
+/// The trees that the index records for its folders, by path. The root is left out, because Git
+/// compares its rows whatever the index says. None are returned if the record is damaged.
+pkg fn cached_trees(format: object.Format, data: Bytes) -> Map[Bytes, object.Id] {
+    let (trees, _) = cached_tree_counts(format, data)
+    take trees
+}
+
+/// The trees and row counts that the index records for its folders, by path.
+pkg fn cached_tree_counts(
+    format: object.Format,
+    data: Bytes,
+) -> (Map[Bytes, object.Id], Map[Bytes, u64]) {
+    let Some(start) = extensions_start(format, data) else {
+        return (map.new(), map.new())
+    }
+    cached_tree_counts_at(format, data, start)
+}
+
+/// Fast pre-scan of a v2/v3 index: locates extension tail, `.gitattributes` / `.gitignore` row
+/// offsets, and optionally all row offsets without decoding entries or copying paths.
+pkg fn scan_meta(
+    format: object.Format,
+    data: Bytes,
+    want_ignores: bool,
+    want_offsets: bool,
+) -> Option[(u64, u64, u64, List[u64], List[u64], List[u64])] {
+    let width = object.width(format)
+    if list.len(data) < 12 + width {
+        return None
+    }
+    let version: u32 = list.word_be(data, 4)
+    if version != 2 && version != 3 {
+        return None
+    }
+    let count: u32 = list.word_be(data, 8)
+    if int.widen::[u32, u64](count) > (list.len(data) - 12 - width) / (42 + width) {
+        return None
+    }
+    let mut live = 0u64
+    let mut attr_starts: List[u64] = []
+    let mut ignore_starts: List[u64] = []
+    let mut offsets: List[u64] = if want_offsets {
+        list.with_capacity(int.widen(count))
+    } else {
+        []
+    }
+    let mut at = 12u64
+    for _ in 0u32 .. count {
+        let (from, stop, next) = row_bounds(width, version, data, at)?
+        if want_offsets {
+            list.push(mut offsets, at)
+        }
+        let skipped = version >= 3
+            && (data[at + 40 + width] & 0x40) != 0
+            && (data[at + 42 + width] & 0x40) != 0
+        if !skipped {
+            live += 1
+        }
+        let len = stop - from
+        if len >= 14 && data[stop - 1] == b's' {
+            if list.ends_with(list.slice(data, from, stop), b".gitattributes") {
+                list.push(mut attr_starts, at)
+            }
+        }
+        if want_ignores && len >= 10 && data[stop - 1] == b'e' {
+            if list.ends_with(list.slice(data, from, stop), b".gitignore") {
+                list.push(mut ignore_starts, at)
+            }
+        }
+        at = next
+    }
+    Some((at, int.widen(count), live, take attr_starts, take ignore_starts, take offsets))
+}
+
+/// Decodes a single v2/v3 row starting at byte offset `row`, applying racy distrust if needed.
+pkg fn entry_at_offset(
+    format: object.Format,
+    data: Bytes,
+    modified_ns: i64,
+    row: u64,
+) -> Result[Entry, String] {
+    let width = object.width(format)
+    let version: u32 = list.word_be(data, 4)
+    let Some((from, stop, _)) = row_bounds(width, version, data, row) else {
+        return Error("truncated Git index entry")
+    }
+    let mode: tree.Mode = match list.word_be::[u32](data, row + 24) {
+        0x81a4 => File,
+        0x81ed => Executable,
+        0xa000 => Link,
+        0xe000 => Submodule,
+        _ => return Error("unsupported Git index mode"),
+    }
+    let flags: u16 = list.word_be(data, row + 40 + width)
+    let stage = (flags >> 12) & 3
+    let extra: u16 = if flags & 0x4000 != 0 {
+        list.word_be(data, row + 42 + width)
+    } else {
+        0
+    }
+    let path = path_name(list.slice(data, from, stop))?
+    let id = option.unwrap(object.from_bytes(format, list.slice(data, row + 40, row + 40 + width)))
+    let head: Inline[u8, 40] = option.unwrap(inline.from_bytes(list.slice(data, row, row + 40)))
+    let mut stat = Stat(
+        ctime: inline.word_be(head, 0),
+        ctime_ns: inline.word_be(head, 4),
+        mtime: inline.word_be(head, 8),
+        mtime_ns: inline.word_be(head, 12),
+        device: inline.word_be(head, 16),
+        inode: inline.word_be(head, 20),
+        uid: inline.word_be(head, 28),
+        gid: inline.word_be(head, 32),
+        size: inline.word_be(head, 36),
+    )
+    if racy(stat, modified_ns) {
+        doubt(mut stat)
+    }
+    Ok(Entry(
+        path: take path,
+        id: take id,
+        mode,
+        stage,
+        assume_valid: flags & 0x8000 != 0,
+        skip_worktree: extra & 0x4000 != 0,
+        intent_to_add: extra & 0x2000 != 0,
+        stat: take stat,
+    ))
+}
+
+/// The path bytes of a version 2 or 3 row starting at `row`.
+pkg fn row_path_at(format: object.Format, data: Bytes, row: u64) -> View[Bytes] in data {
+    let width = object.width(format)
+    let flags: u16 = list.word_be(data, row + 40 + width)
+    let mut from = row + 42 + width
+    if flags & 0x4000 != 0 {
+        from += 2
+    }
+    let told: u64 = int.widen(flags & 4095)
+    let end = list.len(data) - width
+    let mut nul = from + told
+    if told == 4095 || nul >= end || data[nul] != 0 {
+        nul = option.unwrap(std.list.find_byte(data, from, end, 0))
+    }
+    list.slice(data, from, nul)
+}
+
+/// The tree the index records for all its rows, if they have not changed since.
+pkg fn recorded_root(format: object.Format, data: Bytes) -> Option[object.Id] {
+    let raw = section(format, data, extensions_start(format, data)?, b"TREE")
+    let lf = std.list.find_byte(raw, 0, list.len(raw), 10)?
+    let width = object.width(format)
+    if raw[0] != 0 || raw[1] == b'-' || width > list.len(raw) - lf - 1 {
+        return None
+    }
+    object.from_bytes(format, list.slice(raw, lf + 1, lf + 1 + width))
+}
+
+/// The index with another record of its folders' trees. It has the checksum of what it holds, or
+/// keeps the zeros that stand for one.
+pkg fn with_trees(format: object.Format, data: Bytes, trees: Bytes) -> Bytes {
+    let (start, _) = rows_end(format, data)
+    let end = list.len(data) - object.width(format)
+    let mut out = clone(list.slice(data, 0, start))
+    list.append(mut out, b"TREE")
+    list.put_word_be(mut out, int.narrow::[u64, u32](list.len(trees)))
+    list.append(mut out, trees)
+    let mut rest = start
+    if let Some((from, stop)) = extension_at(format, data, start, b"TREE") {
+        list.append(mut out, list.slice(data, start, from - 8))
+        rest = stop
+    }
+    list.append(mut out, list.slice(data, rest, end))
+    if list.all(
+        list.slice(data, end, list.len(data)),
+        fn(byte: u8) -> bool {
+            byte == 0
+        },
+    ) {
+        list.fill(mut out, object.width(format), 0)
+        return take out
+    }
+    let digest = object.checksum(format, out)
+    list.append(mut out, result.unwrap(std.hex.decode_string(digest)))
+    take out
+}
+
+/// The recorded trees of an index that also hold for `rows`, which may differ from its own.
+pkg fn trees_for(format: object.Format, data: Bytes, rows: List[Entry]) -> Map[Bytes, object.Id] {
+    if list.is_empty(data) || list.word_be::[u32](data, 4) == 4 {
+        return map.new()
+    }
+    let mut known = cached_trees(format, data)
+    if map.is_empty(known) {
+        return take known
+    }
+    match touched_folders(format, data, rows) {
+        Ok(touched) => {
+            for (path, _) in touched {
+                let _ = map.remove(mut known, path)
+            }
+            take known
+        },
+        Error(_) => map.new(),
+    }
+}
+
+// The folders in which `rows` differ from the index `data`.
+fn touched_folders(
+    format: object.Format,
+    data: Bytes,
+    rows: List[Entry],
+) -> Result[Map[Bytes, bool], String] {
+    let mut old = beside(format, data)?
+    let mut last: Bytes = []
+    for row in rows {
+        pass(mut old, format, data, last, row)?
+        list.clear(mut last)
+        list.append(mut last, object.path_bytes(row.path))
+    }
+    pass_rest(mut old, format, data, last)?
+    let Beside(touched: take touched, ..) = take old
+    Ok(take touched)
+}
+
+fn read_trees(
+    format: object.Format,
+    raw: Bytes,
+) -> Option[(Map[Bytes, object.Id], Map[Bytes, u64])] {
+    let mut out: Map[Bytes, object.Id] = map.new()
+    let mut counts: Map[Bytes, u64] = map.new()
+    let (take records, _) = tree_records(format, raw)?
+    for take (path, id, rows) in records {
+        if !list.is_empty(path) {
+            map.insert(mut out, clone(path), take id)
+            map.insert(mut counts, take path, rows)
+        }
+    }
+    Some((take out, take counts))
+}
+
+/// The trees that the index records, each folder ahead of those below it. The path of the root is
+/// empty. None are returned if the record is damaged.
+pkg fn recorded_trees(format: object.Format, data: Bytes) -> List[(Bytes, object.Id)] {
+    let mut out: List[(Bytes, object.Id)] = []
+    if let Some(start) = extensions_start(format, data) {
+        if let Some(
+            (take records, true),
+        ) = tree_records(format, section(format, data, start, b"TREE")) {
+            for take (path, id, _) in records {
+                list.push(mut out, (take path, take id))
+            }
+        }
+    }
+    take out
+}
+
+// The path, tree and number of rows of each folder whose tree is recorded, and whether every folder
+// that was announced came.
+fn tree_records(
+    format: object.Format,
+    raw: Bytes,
+) -> Option[(List[(Bytes, object.Id, u64)], bool)] {
+    let width = object.width(format)
+    let end = list.len(raw)
+    let mut out: List[(Bytes, object.Id, u64)] = []
+    // The folders being read, each with the number of its folders still to come.
+    let mut open: List[(Bytes, u64)] = []
+    let mut at = 0u64
+    while at < end {
+        let nul = std.list.find_byte(raw, at, end, 0)?
+        let lf = std.list.find_byte(raw, nul, end, 10)?
+        let (
+            count,
+            below,
+        ) = string.split_once(string.view_utf8(list.slice(raw, nul + 1, lf))?, " ")?
+        let rows = result.ok(int.parse::[i64](count))?
+        let folders = result.ok(int.parse::[u64](below))?
+        let mut path: Bytes = []
+        if let Some((take above, left)) = list.pop(mut open) {
+            if left == 0 {
+                return None
+            }
+            path = clone(above)
+            list.push(mut open, (take above, left - 1))
+            if !list.is_empty(path) {
+                list.push(mut path, b'/')
+            }
+        } else if at != 0 {
+            return None
+        }
+        list.append(mut path, list.slice(raw, at, nul))
+        at = lf + 1
+        if rows >= 0 {
+            if width > end - at {
+                return None
+            }
+            let id = object.from_bytes(format, list.slice(raw, at, at + width))?
+            at += width
+            list.push(mut out, (clone(path), take id, int.narrow::[i64, u64](rows)))
+        }
+        list.push(mut open, (take path, folders))
+        while let Some((_, 0)) = list.last(open) {
+            let _ = list.pop(mut open)
+        }
+    }
+    Some((take out, list.is_empty(open)))
+}
+
+/// The versions that were in conflict at the paths resolved since, as unmerged rows.
+pub fn resolved(format: object.Format, data: Bytes) -> Result[List[Entry], String] {
+    let (start, _) = rows_end(format, data)
+    let raw = undo_section(format, data, start)
+    let width = object.width(format)
+    let end = list.len(raw)
+    let mut out: List[Entry] = []
+    let mut at = 0u64
+    while at < end {
+        let Some(nul) = std.list.find_byte(raw, at, end, 0) else {
+            return Error("invalid index extension path")
+        }
+        let path = path_name(list.slice(raw, at, nul))?
+        at = nul + 1
+        let mut modes: List[(u16, tree.Mode)] = []
+        for stage in 1u16 .. 4 {
+            let Some(stop) = std.list.find_byte(raw, at, end, 0) else {
+                return Error("invalid resolve-undo mode")
+            }
+            let word = list.slice(raw, at, stop)
+            if word != b"0" {
+                let mode = tree.parse_mode(word) ?=> |_| "invalid resolve-undo mode"
+                list.push(mut modes, (stage, mode))
+            }
+            at = stop + 1
+        }
+        for (stage, mode) in modes {
+            if width > end - at {
+                return Error("truncated resolve-undo ID")
+            }
+            let id = option.unwrap(object.from_bytes(format, list.slice(raw, at, at + width)))
+            list.push(mut out, staged(format, path, mode, id, stage)?)
+            at += width
+        }
+    }
+    Ok(take out)
+}
+
+// The record of resolved conflicts for an index that replaces `data` and has conflicts at `open`.
+fn kept_undo(format: object.Format, data: Bytes, open: Map[Bytes, ()]) -> Result[Bytes, String] {
+    let (start, unmerged) = rows_end(format, data)
+    kept_undo_at(format, data, start, unmerged, open)
+}
+
+fn kept_undo_at(
+    format: object.Format,
+    data: Bytes,
+    start: u64,
+    unmerged: bool,
+    open: Map[Bytes, ()],
+) -> Result[Bytes, String] {
+    let mut body = clone(undo_section(format, data, start))
+    if unmerged || !list.is_empty(body) && !map.is_empty(open) {
+        let mut fresh: List[Entry] = []
+        let mut names: Map[Bytes, ()] = map.new()
+        for row in parse(format, data, Rewrite)? {
+            let path = object.path_bytes(row.path)
+            if row.stage != 0 && !map.contains(open, path) {
+                map.insert(mut names, clone(path), ())
+                list.push(mut fresh, clone(row))
+            }
+        }
+        for row in resolved(format, data)? {
+            let path = object.path_bytes(row.path)
+            if !map.contains(names, path) && !map.contains(open, path) {
+                list.push(mut fresh, clone(row))
+            }
+        }
+        list.sort_stable(
+            mut fresh,
+            fn(a: Entry, b: Entry) -> Order {
+                list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+            },
+        )
+        body = []
+        let mut i = 0u64
+        while i < list.len(fresh) {
+            let first = i
+            while i < list.len(fresh) && fresh[i].path == fresh[first].path {
+                i += 1
+            }
+            let group = list.slice(fresh, first, i)
+            list.append(mut body, object.path_bytes(group[0].path))
+            list.push(mut body, 0)
+            for stage in 1u16 .. 4 {
+                let mut word = b"0"
+                for row in group {
+                    if row.stage == stage {
+                        word = match row.mode {
+                            Executable => b"100755",
+                            Link => b"120000",
+                            Submodule => b"160000",
+                            _ => b"100644",
+                        }
+                    }
+                }
+                list.append(mut body, word)
+                list.push(mut body, 0)
+            }
+            for row in group {
+                object.append_raw(mut body, row.id)
+            }
+        }
+    }
+    Ok(undo_extension(body))
+}
+
+fn undo_extension(body: Bytes) -> Bytes {
+    if list.is_empty(body) {
+        return []
+    }
+    let mut out: Bytes = b"REUC"
+    list.put_word_be(mut out, int.narrow::[u64, u32](list.len(body)))
+    list.append(mut out, body)
+    take out
+}
+
+/// The rows of a sparse index as recorded, or nothing for an ordinary index. A row of mode
+/// `Directory` stands for a whole folder outside the checkout and has the ID of its tree. It
+/// sorts as if its path ended in a slash.
+pub fn folders(format: object.Format, data: Bytes) -> Result[Option[List[Entry]], String] {
+    folders_at(format, data, extensions_start(format, data))
+}
+
+pkg fn folders_at(
+    format: object.Format,
+    data: Bytes,
+    tail: Option[u64],
+) -> Result[Option[List[Entry]], String] {
+    let Some(start) = tail else {
+        return Ok(None)
+    }
+    if option.is_none(extension_at(format, data, start, b"sdir")) {
+        return Ok(None)
+    }
+    let rows = parse(format, data, Folders)?
+    Ok(Some(take rows))
+}
+
+/// The row of a file inside a folder that a sparse index records as one row.
+pub fn skipped(
+    format: object.Format,
+    path: object.Path,
+    mode: tree.Mode,
+    id: object.Id,
+) -> Result[Entry, String] {
+    let mut row = fresh(format, path, mode, id)?
+    row.skip_worktree = true
+    Ok(take row)
+}
+
+/// Encodes the ordinary index that a sparse one stands for, given all its rows. The record of
+/// resolved conflicts stays, along with cached trees for folders that were not folded.
+pub fn unfolded(format: object.Format, data: Bytes, rows: List[Entry]) -> Result[Bytes, String] {
+    let (start, _) = rows_end(format, data)
+    let mut extensions = undo_extension(undo_section(format, data, start))
+    let raw_tree = section(format, data, start, b"TREE")
+    if !list.is_empty(raw_tree) {
+        if let Ok(old_rows) = recorded(format, data) {
+            keep_sibling_trees(format, raw_tree, old_rows, mut extensions)
+        }
+    }
+    encode(format, list.word_be(data, 4), rows, extensions)
+}
+
+// Preserves cached TREE entries for folders untouched by folding or unfolding `Directory` rows.
+fn keep_sibling_trees(format: object.Format, raw_tree: Bytes, rows: List[Entry], mut out: Bytes) {
+    let mut touched: Map[Bytes, bool] = map.new()
+    for row in rows {
+        if row.mode == Directory {
+            let path = object.path_bytes(row.path)
+            map.insert(mut touched, clone(path), false)
+            map.insert(mut touched, [], true)
+            for i in 0u64 .. list.len(path) {
+                if path[i] == b'/' {
+                    map.insert(mut touched, clone(list.slice(path, 0, i)), true)
+                }
+            }
+        }
+    }
+    keep_trees(format, raw_tree, take touched, mut out)
+}
+
+/// The row of a sparse index for a whole folder, given its tree.
+pub fn folder(path: object.Path, id: object.Id) -> Entry {
+    Entry(
+        path: clone(path),
+        id: clone(id),
+        mode: Directory,
+        stage: 0,
+        assume_valid: false,
+        skip_worktree: true,
+        intent_to_add: false,
+        stat: Stat(
+            ctime: 0,
+            ctime_ns: 0,
+            mtime: 0,
+            mtime_ns: 0,
+            device: 0,
+            inode: 0,
+            uid: 0,
+            gid: 0,
+            size: 0,
+        ),
+    )
+}
+
+/// Encodes the sparse index with these rows that stands for the ordinary one in `data`.
+pub fn folded(format: object.Format, data: Bytes, rows: List[Entry]) -> Result[Bytes, String] {
+    let (start, _) = rows_end(format, data)
+    let mut extensions = undo_extension(undo_section(format, data, start))
+    let raw_tree = section(format, data, start, b"TREE")
+    if !list.is_empty(raw_tree) {
+        keep_sibling_trees(format, raw_tree, rows, mut extensions)
+    }
+    list.append(mut extensions, b"sdir\0\0\0\0")
+    encode(format, row_version(list.word_be(data, 4), rows), rows, extensions)
+}
+
+/// The rows of an index as recorded, sparse or not.
+pkg fn recorded(format: object.Format, data: Bytes) -> Result[List[Entry], String] {
+    parse(format, data, Folders)
+}
+
+/// Whether `folded` or `with_folders` encoded this index.
+pkg fn ends_folded(format: object.Format, data: Bytes) -> bool {
+    let tail = object.width(format) + 8
+    let size = list.len(data)
+    let mark: Bytes = b"sdir\0\0\0\0"
+    size > tail && list.slice(data, size - tail, size - tail + 8) == mark
+}
+
+/// Puts folder rows among the rows of files, both sorted, in the order of a sparse index.
+pkg fn merged_folders(take files: List[Entry], folders: List[Entry]) -> List[Entry] {
+    let mut out: List[Entry] = list.with_capacity(list.len(files) + list.len(folders))
+    let mut names: List[Bytes] = []
+    for row in folders {
+        list.push(mut names, recorded_path(row))
+    }
+    let mut next = 0u64
+    for take row in take files {
+        while next < list.len(names)
+            && list.compare_bytes(names[next], object.path_bytes(row.path)) == Less {
+            list.push(mut out, clone(folders[next]))
+            next += 1
+        }
+        list.push(mut out, take row)
+    }
+    while next < list.len(names) {
+        list.push(mut out, clone(folders[next]))
+        next += 1
+    }
+    take out
+}
+
+/// Encodes the sparse index with the rows of the ordinary index `data` and these folders.
+pkg fn with_folders(
+    format: object.Format,
+    data: Bytes,
+    folders: List[Entry],
+) -> Result[Bytes, String] {
+    folded(format, data, merged_folders(decode(format, data)?, folders))
+}
+
+/// Encodes sorted rows in the version the index already uses. `keep_undo` carries over the
+/// record of resolved conflicts and adds the ones `rows` resolves.
+pub fn write_rows(
+    format: object.Format,
+    input: Option[(Bytes, i64)],
+    rows: List[Entry],
+    keep_undo: bool,
+) -> Result[Bytes, String] {
+    write_rows_as(format, input, rows, keep_undo, None)
+}
+
+/// As `write_rows`, in another version if there is one.
+pkg fn write_rows_as(
+    format: object.Format,
+    input: Option[(Bytes, i64)],
+    rows: List[Entry],
+    keep_undo: bool,
+    wanted: Option[u32],
+) -> Result[Bytes, String] {
+    let mut next = draft(format, input, room_for(input, rows))?
+    if let Some(version) = wanted {
+        next.version = version
+    }
+    for row in rows {
+        let _ = add_row(mut next, input, row)?
+    }
+    sealed(take next, input, keep_undo)
+}
+
+/// A new stage-zero row without recorded file times.
+pub fn fresh(
+    format: object.Format,
+    path: object.Path,
+    mode: tree.Mode,
+    id: object.Id,
+) -> Result[Entry, String] {
+    let _ = path_name(object.path_bytes(path))?
+    cache_entry(
+        format,
+        path,
+        if mode == GroupWritable {
+            File
+        } else {
+            mode
+        },
+        id,
+    )
+}
+
+// The mode an index row records for a file.
+fn mode_word(mode: tree.Mode) -> Option[u32] noalloc {
+    match mode {
+        File => Some(0x81a4),
+        Executable => Some(0x81ed),
+        Link => Some(0xa000),
+        Submodule => Some(0xe000),
+        Directory => Some(0x4000),
+        _ => None,
+    }
+}
+
+type TreeRecord {
+    raw: Bytes,
+    at: u64,
+    width: u64,
+    // The folders that changed, and whether each still has rows.
+    touched: Map[Bytes, bool],
+}
+
+// Copies the record of one folder and those below it. One that changed loses its tree, and one
+// without rows is left out. Returns whether it was kept, or nothing if the record is damaged.
+fn copy_trees(mut record: TreeRecord, above: Bytes, mut out: Bytes, depth: u64) -> Option[bool] {
+    if depth > 128 {
+        return None
+    }
+    let end = list.len(record.raw)
+    let nul = std.list.find_byte(record.raw, record.at, end, 0)?
+    let lf = std.list.find_byte(record.raw, nul, end, 10)?
+    let name = clone(list.slice(record.raw, record.at, nul))
+    let (
+        count,
+        below,
+    ) = string.split_once(string.view_utf8(list.slice(record.raw, nul + 1, lf))?, " ")?
+    let size = result.ok(int.parse::[i64](count))?
+    let folders = result.ok(int.parse::[u64](below))?
+    if list.is_empty(name) != (depth == 0) {
+        return None
+    }
+    record.at = lf + 1
+    let mut path = clone(above)
+    if !list.is_empty(path) {
+        list.push(mut path, b'/')
+    }
+    list.append(mut path, name)
+    let mut id: Bytes = []
+    if size >= 0 {
+        if record.width > end - record.at {
+            return None
+        }
+        id = clone(list.slice(record.raw, record.at, record.at + record.width))
+        record.at += record.width
+    }
+    let touched = option.copied(map.get(record.touched, path))
+    let mut inner: Bytes = []
+    let mut kept = 0u64
+    for _ in 0u64 .. folders {
+        if copy_trees(mut record, path, mut inner, depth + 1)? {
+            kept += 1
+        }
+    }
+    if touched == Some(false) {
+        return Some(false)
+    }
+    list.append(mut out, name)
+    list.push(mut out, 0)
+    if touched != None || size < 0 {
+        list.append(mut out, string.as_bytes("-1 \(kept)\n"))
+    } else {
+        list.append(mut out, string.as_bytes("\(size) \(kept)\n"))
+        list.append(mut out, id)
+    }
+    list.append(mut out, inner)
+    Some(true)
+}
+
+// Adds the record of folder trees for an index that replaces the one with the record `raw`. As in
+// Git, a folder keeps its tree until something below it changes.
+fn keep_trees(format: object.Format, raw: Bytes, take touched: Map[Bytes, bool], mut out: Bytes) {
+    if list.is_empty(raw) {
+        return
+    }
+    let mut record = TreeRecord(
+        raw: clone(raw),
+        at: 0,
+        width: object.width(format),
+        touched: take touched,
+    )
+    let mut body: Bytes = []
+    if copy_trees(mut record, [], mut body, 0) != Some(true) || record.at != list.len(raw) {
+        return
+    }
+    list.append(mut out, b"TREE")
+    list.put_word_be(mut out, int.narrow::[u64, u32](list.len(body)))
+    list.append(mut out, body)
+}
+
+/// Drops the recorded trees of `touched` folders from the index `data`.
+pkg fn invalidate_trees(
+    format: object.Format,
+    data: Bytes,
+    take touched: Map[Bytes, bool],
+) -> Bytes {
+    let Some(start) = extensions_start(format, data) else {
+        return clone(data)
+    }
+    let raw = section(format, data, start, b"TREE")
+    if list.is_empty(raw) {
+        return clone(data)
+    }
+    let mut record = TreeRecord(
+        raw: clone(raw),
+        at: 0,
+        width: object.width(format),
+        touched: take touched,
+    )
+    let mut body: Bytes = []
+    if copy_trees(mut record, [], mut body, 0) != Some(true) || record.at != list.len(raw) {
+        return clone(data)
+    }
+    with_trees(format, data, body)
+}
+
+// Where the name of the row at `at` starts and ends and where the next row starts, or nothing if
+// the row does not fit. The name of a version 4 row leaves out what it shares with the last one.
+fn row_bounds(width: u64, version: u32, data: Bytes, at: u64) -> Option[(u64, u64, u64)] noalloc {
+    let end = list.len(data) - width
+    if 44 + width > end - at {
+        return None
+    }
+    let flags: u16 = list.word_be(data, at + 40 + width)
+    let mut from = at + 42 + width
+    if flags & 0x4000 != 0 {
+        if version == 2 || list.word_be::[u16](data, from) & 0x9fff != 0 {
+            return None
+        }
+        from += 2
+    }
+    if version == 4 {
+        while from < end && data[from] & 0x80 != 0 {
+            from += 1
+        }
+        from += 1
+    }
+    if from > end {
+        return None
+    }
+    let mut stop = from + int.widen(flags & 0xfff)
+    if version == 4 || flags & 0xfff == 0xfff {
+        stop = std.list.find_byte(data, from, end, 0)?
+    }
+    if stop >= end || data[stop] != 0 {
+        return None
+    }
+    let next = if version == 4 {
+        stop + 1
+    } else {
+        stop + 8 - (stop - at) % 8
+    }
+    if next > end {
+        return None
+    }
+    Some((from, stop, next))
+}
+
+/// The rows of an index whose file has this name in any folder: path, mode, ID and stage. Reads
+/// only those rows, and returns nothing if the whole index must be decoded to find them.
+pkg fn rows_named(
+    format: object.Format,
+    data: Bytes,
+    name: Bytes,
+) -> Option[List[(Bytes, u32, object.Id, u16)]] {
+    let width = object.width(format)
+    let mut out: List[(Bytes, u32, object.Id, u16)] = []
+    if list.len(data) < 12 + width || list.slice(data, 0, 4) != b"DIRC" {
+        return None
+    }
+    let version: u32 = list.word_be(data, 4)
+    let count: u32 = list.word_be(data, 8)
+    if version != 2 && version != 3 {
+        return None
+    }
+    let mut at = 12u64
+    for _ in 0u32 .. count {
+        let (from, stop, next) = row_bounds(width, version, data, at)?
+        let path = list.slice(data, from, stop)
+        if list.ends_with(path, name)
+            && (stop - from == list.len(name) || data[stop - list.len(name) - 1] == b'/') {
+            let flags: u16 = list.word_be(data, at + 40 + width)
+            list.push(
+                mut out,
+                (
+                    clone(path),
+                    list.word_be(data, at + 24),
+                    object.from_bytes(format, list.slice(data, at + 40, at + 40 + width))?,
+                    flags >> 12 & 3,
+                ),
+            )
+        }
+        at = next
+    }
+    Some(take out)
+}
+
+// As `write_rows`, with each conflicted path's row replaced by the versions in conflict.
+pkg fn write_contested(
+    format: object.Format,
+    input: Option[(Bytes, i64)],
+    rows: List[Entry],
+    conflicts: List[Entry],
+) -> Result[Bytes, String] {
+    if list.is_empty(conflicts) {
+        return write_rows(format, input, rows, false)
+    }
+    write_rows(format, input, contested(rows, conflicts)?, false)
+}

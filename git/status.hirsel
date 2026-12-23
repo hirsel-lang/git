@@ -1,0 +1,2225 @@
+pub type Untracked: key = AllFiles | Normal | NoFiles
+
+pub type TrackedChange {
+    path: object.Path,
+    staged: Option[Status],
+    unstaged: Option[Status],
+    stages: u8,
+    renamed_from: Option[object.Path],
+    /// Whether the file at `renamed_from` stays, so that this one is a copy of it.
+    copied: bool,
+    /// How many percent of a renamed file stayed the same.
+    score: u64,
+    /// What the last commit holds, under the old name of a renamed file, and what the index holds.
+    before: Option[(tree.Mode, object.Id)],
+    after: Option[(tree.Mode, object.Id)],
+    /// What the index holds for each side of a conflict: the base, ours and theirs.
+    sides: List[Option[(tree.Mode, object.Id)]],
+    /// What stands in the worktree, unless it is gone or cannot be recorded.
+    mode: Option[tree.Mode],
+    /// Whether either side is a submodule.
+    module: bool,
+    /// What a changed submodule holds, if it was entered.
+    inside: Option[ModuleState],
+}
+
+/// What a checked-out submodule holds.
+pub type ModuleState {
+    /// Its current commit, or the recorded one where it has none.
+    head: object.Id,
+    modified: bool,
+    untracked: bool,
+}
+
+/// Whether a change is only to a submodule. Rebase, stash and autostash look past those, but not
+/// past a file that became a submodule or the reverse.
+pub fn module_change(
+    before: Option[(tree.Mode, object.Id)],
+    after: Option[(tree.Mode, object.Id)],
+) -> bool {
+    match (before, after) {
+        (Some((Submodule, _)), None | Some((Submodule, _))) => true,
+        (None, Some((Submodule, _))) => true,
+        _ => false,
+    }
+}
+
+/// For a command that does not mind what submodules hold.
+pub fn pass_modules(
+    path: String,
+    recorded: object.Id,
+) -> Result[Option[ModuleState], String] waits {
+    Ok(None)
+}
+
+pub type WorkStatus {
+    tracked: List[TrackedChange],
+    staged: List[Change],
+    /// Another repository is one name that ends in a slash.
+    untracked: List[Bytes],
+    /// What to pass to `write_refresh`, if the index is out of date.
+    refresh: Option[Refresh],
+    /// How many rows the index has, and how many of them a sparse checkout leaves out.
+    rows: u64,
+    skipped: u64,
+}
+
+// The paths in an index with the spelling it holds, found without regard to case where the
+// repository ignores case.
+type Tracked {
+    files: Map[Bytes, Bytes],
+    dirs: Map[Bytes, Bytes],
+    modules: Map[Bytes, ()],
+    // The tracked files seen in each folder, where names keep their case.
+    held: Map[Bytes, Tally],
+    fold: bool,
+}
+
+fn no_paths(repo: Repository) -> Tracked {
+    Tracked(
+        files: map.new(),
+        dirs: map.new(),
+        modules: map.new(),
+        held: map.new(),
+        fold: repo.ignore_case,
+    )
+}
+
+fn lowered(name: Bytes) -> Bytes {
+    let mut out = clone(name)
+    for i in 0u64 .. list.len(out) {
+        out[i] = int.to_ascii_lower(out[i])
+    }
+    take out
+}
+
+fn spelled(paths: Map[Bytes, Bytes], fold: bool, name: Bytes) -> Option[View[Bytes] in paths] {
+    if !fold {
+        return map.get(paths, name)
+    }
+    map.get(paths, lowered(name))
+}
+
+fn track_name(mut paths: Map[Bytes, Bytes], fold: bool, name: Bytes) -> bool {
+    if spelled(paths, fold, name) != None {
+        return false
+    }
+    if fold {
+        map.insert(mut paths, lowered(name), clone(name))
+    } else {
+        map.insert(mut paths, clone(name), [])
+    }
+    true
+}
+
+fn track(mut known: Tracked, name: Bytes) {
+    let _ = track_name(mut known.files, known.fold, name)
+    track_folders(mut known, name)
+}
+
+fn track_folders(mut known: Tracked, name: Bytes) {
+    let mut end = rules.name_start(name)
+    while end > 0 {
+        let dir = list.slice(name, 0, end - 1)
+        if !track_name(mut known.dirs, known.fold, dir) {
+            break
+        }
+        end = rules.name_start(dir)
+    }
+}
+
+// The name Git records for a new file: its directories keep the spelling the index has.
+fn recorded_name(known: Tracked, name: Bytes) -> Bytes {
+    let mut end = if known.fold {
+        rules.name_start(name)
+    } else {
+        0
+    }
+    while end > 0 {
+        let dir = list.slice(name, 0, end - 1)
+        if let Some(kept) = spelled(known.dirs, true, dir) {
+            return path_in(kept, list.slice(name, end, list.len(name)))
+        }
+        end = rules.name_start(dir)
+    }
+    clone(name)
+}
+
+fn hold_names(mut known: Tracked, folder: Bytes, names: Tally) {
+    if names.count > 0 {
+        let old = if let Some(found) = map.get(known.held, folder) {
+            clone(found)
+        } else {
+            NO_NAMES
+        }
+        let sum = int.wrapping_add(old.sum, names.sum)
+        map.insert(mut known.held, clone(folder), Tally(count: old.count + names.count, sum))
+    }
+}
+
+// Whether a directory is the top of another repository.
+fn holds_repository(worktree: Dir, mut real: Folders, name: Bytes) -> Result[bool, String] waits {
+    let own = path_in(name, b".git")
+    match stat_path(worktree, mut real, own) {
+        Ok(Stat(kind: Directory, ..)) => {
+            for part in [b"HEAD", b"objects", b"refs"] {
+                if let Error(_) = stat_path(worktree, mut real, path_in(own, part)) {
+                    return Ok(false)
+                }
+            }
+            Ok(true)
+        },
+        Ok(Stat(kind: File, ..)) => {
+            let mut raw: Bytes = []
+            if result.is_err(read_file_at(worktree, mut real, mut raw, own, 8193))
+                || list.len(raw) > 8192
+                || !list.starts_with(raw, b"gitdir: ") {
+                return Ok(false)
+            }
+            let mut end = list.len(raw)
+            while end > 8 && (raw[end - 1] == b'\n' || raw[end - 1] == b'\r') {
+                end -= 1
+            }
+            // What lies outside the worktree is taken at its word.
+            let Some(path) = beside(name, list.slice(raw, 8, end)) else {
+                return Ok(true)
+            }
+            match stat_path(worktree, mut real, path) {
+                Error(NotFound) => Ok(false),
+                _ => Ok(true),
+            }
+        },
+        Ok(_) | Error(NotFound | Denied) => Ok(false),
+        Error(_) => Error("cannot inspect '\(string.lossy_utf8(own))'"),
+    }
+}
+
+// The commit of a repository in the place of a tracked file, when it has one.
+fn nested_head(
+    worktree: Dir,
+    mut real: Folders,
+    name: Bytes,
+    none: object.Id,
+    enter: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[Option[object.Id], String] waits {
+    let Some(Stat(kind: Directory, ..)) = look(worktree, mut real, name)? else {
+        return Ok(None)
+    }
+    if !holds_repository(worktree, mut real, name)? {
+        return Ok(None)
+    }
+    let Some(found) = enter(tree.name_text(name)?, none)? else {
+        return Ok(None)
+    }
+    Ok(
+        if found.head == none {
+            None
+        } else {
+            Some(clone(found.head))
+        },
+    )
+}
+
+// Whether the index has the file. `near` is where the next one should be, since the walk and the
+// index have nearly the same order.
+fn tracks(known: Tracked, rows: List[index.Entry], mut near: u64, raw: Bytes) -> bool {
+    if known.fold {
+        return spelled(known.files, true, raw) != None
+    }
+    if near >= list.len(rows) || object.path_bytes(rows[near].path) != raw {
+        near = first_row(rows, raw)
+    }
+    if near >= list.len(rows) || object.path_bytes(rows[near].path) != raw {
+        return false
+    }
+    near += 1
+    true
+}
+
+fn first_offset(format: object.Format, data: Bytes, offsets: List[u64], raw: Bytes) -> u64 {
+    let mut low = 0u64
+    let mut high = list.len(offsets)
+    while low < high {
+        let mid = low + (high - low) / 2
+        if list.compare_bytes(index.row_path_at(format, data, offsets[mid]), raw) == Less {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+fn index_has_path(
+    format: object.Format,
+    rows: List[index.Entry],
+    data: Bytes,
+    offsets: List[u64],
+    raw: Bytes,
+) -> bool {
+    if list.is_empty(offsets) {
+        return find_row(rows, raw) != None
+    }
+    let at = first_offset(format, data, offsets, raw)
+    at < list.len(offsets) && index.row_path_at(format, data, offsets[at]) == raw
+}
+
+fn tracks_index(
+    format: object.Format,
+    known: Tracked,
+    rows: List[index.Entry],
+    data: Bytes,
+    offsets: List[u64],
+    mut near: u64,
+    raw: Bytes,
+) -> bool {
+    if known.fold {
+        return spelled(known.files, true, raw) != None
+    }
+    if list.is_empty(offsets) {
+        return tracks(known, rows, mut near, raw)
+    }
+    if near >= list.len(offsets) || index.row_path_at(format, data, offsets[near]) != raw {
+        near = first_offset(format, data, offsets, raw)
+    }
+    if near >= list.len(offsets) || index.row_path_at(format, data, offsets[near]) != raw {
+        return false
+    }
+    near += 1
+    true
+}
+
+// `known` and `rows` describe the same index.
+fn untracked_paths(
+    mut rules: Ignores,
+    mut repo: Repository,
+    worktree: Dir,
+    roots: Pathspec,
+    mode: Untracked,
+    known: Tracked,
+    rows: List[index.Entry],
+    force: bool,
+) -> Result[List[Bytes], String] waits {
+    untracked_in(mut rules, mut repo, worktree, roots, mode, known, rows, [], [], force)
+}
+
+fn untracked_in(
+    mut rules: Ignores,
+    mut repo: Repository,
+    worktree: Dir,
+    roots: Pathspec,
+    mode: Untracked,
+    known: Tracked,
+    rows: List[index.Entry],
+    data: Bytes,
+    offsets: List[u64],
+    force: bool,
+) -> Result[List[Bytes], String] waits {
+    let mut result: List[Bytes] = []
+    if let NoFiles = mode {
+        return Ok([])
+    }
+    let format = repo.format
+    let mut included: Map[Bytes, ()] = map.new()
+    let mut near = 0u64
+    if let Some(folder) = common_folder(roots) {
+        if let Some(slash) = std.list.find_byte(folder, 0, list.len(folder), b'/') {
+            let first = list.slice(folder, 0, slash)
+            if let Some(top) = look(worktree, mut rules.real, first)? && is_directory(top.kind) {
+                let missing = match look(worktree, mut rules.real, folder)? {
+                    Some(stat) => !is_directory(stat.kind),
+                    None => true,
+                }
+                if missing {
+                    if let Some(text) = string.view_utf8(folder) {
+                        match host.entries(worktree, Some(clone(text))) {
+                            Error(
+                                NotFound,
+                            ) => leave_note(mut repo, unlisted_folder(text, NotFound)),
+                            Error(
+                                Other(20),
+                            ) => leave_note(mut repo, unlisted_folder(text, Other(20))),
+                            _ => (),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut scan = walk_asked(repo, worktree, roots, clone(known.held))
+    while let Some(kind) = walk_listed(mut repo, mut scan, mut rules.real)? {
+        if ends_in_dot_git(repo, scan.path) {
+            if is_directory(kind) {
+                walk_past(mut scan)
+            }
+            continue
+        }
+        if !is_directory(kind)
+            && tracks_index(format, known, rows, data, offsets, mut near, scan.path) {
+            if let Other = kind {
+                map.insert(mut rules.real.special, clone(scan.path), ())
+            }
+            continue
+        }
+        let Some(path) = object.path(scan.path) else {
+            return Error("invalid worktree path")
+        }
+        let name = object.path_bytes(path)
+        let mut nested = false
+        if let Directory = kind {
+            if !may_select_below(roots, name) {
+                walk_past(mut scan)
+                continue
+            }
+            let whole = untracked_folder_selected_in(mut repo, roots, name)?
+            if map.contains(known.modules, name) {
+                walk_past(mut scan)
+                continue
+            }
+            if !whole && names_below(roots, name) {
+                continue
+            }
+            if spelled(known.dirs, known.fold, name) != None {
+                continue
+            }
+            if !whole && follows_attributes(roots) {
+                walk_past(mut scan)
+                continue
+            }
+            if untracked_folder_excluded(roots, name) {
+                walk_past(mut scan)
+                continue
+            }
+            if !force && is_ignored(mut rules, mut repo, worktree, name, true)? {
+                walk_past(mut scan)
+                continue
+            }
+            if !holds_repository(worktree, mut rules.real, name)? {
+                continue
+            }
+            walk_past(mut scan)
+            if !whole || index_has_path(format, rows, data, offsets, name) {
+                continue
+            }
+            nested = true
+        }
+        if !nested && !path_matches(mut repo, roots, name, false)? {
+            continue
+        }
+        if let Other = kind {
+            continue
+        }
+        if !nested && !force && is_ignored(mut rules, mut repo, worktree, name, false)? {
+            continue
+        }
+        let mut output = if nested {
+            path_in(name, [])
+        } else {
+            clone(name)
+        }
+        if let Normal = mode {
+            let mut start = 0u64
+            while let Some(at) = next_slash(name, start) {
+                let prefix = list.slice(name, 0, at)
+                if spelled(known.dirs, known.fold, prefix) == None {
+                    if untracked_folder_selected_in(mut repo, roots, prefix)? {
+                        // Git leaves out a directory that replaced a tracked file.
+                        if index_has_path(format, rows, data, offsets, prefix) {
+                            output = []
+                            break
+                        }
+                        output = path_in(prefix, [])
+                        break
+                    }
+                }
+                start = at + 1
+            }
+        }
+        if !list.is_empty(output) && !map.contains(included, output) {
+            map.insert(mut included, clone(output), ())
+            list.push(mut result, take output)
+        }
+    }
+    list.sort_ordered(mut result)
+    Ok(take result)
+}
+
+/// The untracked files that a rule ignores. `matching` names each folder that a rule matches in
+/// place of its files. Otherwise `Normal` names a folder for its files where all of them are ignored.
+/// A folder, or another repository, is one name that ends in a slash.
+pub fn ignored_paths(
+    mut repo: Repository,
+    worktree: Dir,
+    roots: Pathspec,
+    mode: Untracked,
+    matching: bool,
+) -> Result[List[Bytes], String] waits {
+    if mode == NoFiles {
+        return Ok([])
+    }
+    let mut rows: List[index.Entry] = []
+    if let Some((raw, _)) = index_data(mut repo)? {
+        rows = index.decode(repo.format, raw)?
+    }
+    let known = known_paths(repo, rows)?
+    let mut rules = ignores(repo, rows)
+    let mut found: List[Bytes] = []
+    // Untracked folders with something that is not ignored.
+    let mut mixed: Map[Bytes, ()] = map.new()
+    let mut near = 0u64
+    let mut scan = walk_asked(repo, worktree, roots, map.new())
+    while let Some(kind) = walk_listed(mut repo, mut scan, mut rules.real)? {
+        let name = clone(scan.path)
+        if ends_in_dot_git(repo, name) {
+            if is_directory(kind) {
+                walk_past(mut scan)
+            }
+            continue
+        }
+        if !is_directory(kind) {
+            if is_other(kind) || tracks(known, rows, mut near, name) {
+                continue
+            }
+            if !is_ignored(mut rules, mut repo, worktree, name, false)? {
+                mix_folders(mut mixed, name)
+            } else if path_matches(mut repo, roots, name, false)? {
+                list.push(mut found, take name)
+            }
+            continue
+        }
+        if map.contains(known.modules, name) || !may_select_below(roots, name) {
+            walk_past(mut scan)
+            continue
+        }
+        if spelled(known.dirs, known.fold, name) != None {
+            continue
+        }
+        if follows_attributes(roots) && !walk_enters(mut repo, roots, name)? {
+            walk_past(mut scan)
+            continue
+        }
+        let nested = holds_repository(worktree, mut rules.real, name)?
+        if !is_ignored(mut rules, mut repo, worktree, name, true)? {
+            if nested {
+                mix_folders(mut mixed, name)
+                walk_past(mut scan)
+            }
+            continue
+        }
+        if !matching && !nested {
+            if mode == AllFiles
+                || !holds_selected(mut repo, worktree, mut rules.real, roots, name)? {
+                continue
+            }
+        }
+        walk_past(mut scan)
+        list.push(mut found, path_in(name, []))
+    }
+    if matching || mode == AllFiles {
+        list.sort_ordered(mut found)
+        return Ok(take found)
+    }
+    let mut shown: Map[Bytes, ()] = map.new()
+    let mut out: List[Bytes] = []
+    for name in found {
+        let mut line = clone(name)
+        let mut start = 0u64
+        while let Some(at) = next_slash(name, start) {
+            let folder = list.slice(name, 0, at)
+            start = at + 1
+            if spelled(known.dirs, known.fold, folder) == None
+                && find_row(rows, folder) == None
+                && !map.contains(mixed, folder)
+                && untracked_folder_selected(roots, folder) {
+                line = path_in(folder, [])
+                break
+            }
+        }
+        if !map.contains(shown, line) {
+            map.insert(mut shown, clone(line), ())
+            list.push(mut out, take line)
+        }
+    }
+    list.sort_ordered(mut out)
+    Ok(take out)
+}
+
+fn is_other(kind: Kind) -> bool {
+    if let Other = kind {
+        return true
+    }
+    false
+}
+
+fn mix_folders(mut mixed: Map[Bytes, ()], name: Bytes) {
+    let mut start = 0u64
+    while let Some(at) = next_slash(name, start) {
+        map.insert(mut mixed, clone(list.slice(name, 0, at)), ())
+        start = at + 1
+    }
+}
+
+// Whether a folder has a file, or another repository, that is selected.
+fn holds_selected(
+    mut repo: Repository,
+    worktree: Dir,
+    mut real: Folders,
+    roots: Pathspec,
+    folder: Bytes,
+) -> Result[bool, String] waits {
+    let mut scan = walk_below(worktree, folder)
+    while let Some(kind) = walk_listed(mut repo, mut scan, mut real)? {
+        if ends_in_dot_git(repo, scan.path) {
+            if is_directory(kind) {
+                walk_past(mut scan)
+            }
+            continue
+        }
+        let directory = is_directory(kind)
+        if !is_other(kind)
+            && path_matches(mut repo, roots, scan.path, directory)?
+            && (!directory || holds_repository(worktree, mut real, scan.path)?) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// Recorded file times to bring up to date, and the index they were read from.
+pub opaque type Refresh {
+    data: Bytes,
+    stamps: List[(u64, index.Stat)],
+}
+
+type Examined {
+    // Changed rows, by position, and what stands in their place.
+    changed: List[(u64, Status, Option[tree.Mode])],
+    // What changed submodules hold, by position.
+    inside: Map[u64, ModuleState],
+    stamps: List[(u64, index.Stat)],
+    // Whether Git would write the index for these stamps alone.
+    due: bool,
+    // Which rows have their file or link in the worktree.
+    there: List[bool],
+}
+
+fn seen_mode(seen: Option[Seen]) -> Option[tree.Mode] {
+    let found = view seen?
+    Some(found.mode)
+}
+
+// Compares resolved rows with the worktree. `racy` is what `index.distrust` returned, and `now`
+// a time in seconds from before the command read any file.
+fn examine(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    racy: List[(u64, u32)],
+    roots: Pathspec,
+    now: i64,
+    tells: bool,
+    enter: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[Examined, String] waits {
+    let mut out = Examined(changed: [], inside: map.new(), stamps: [], due: false, there: [])
+    attributes_below(mut repo, work.root)
+    attributes_with(mut repo, rows, false)
+    let pre = if option.is_some(precheck_workers(repo, list.len(rows))) {
+        let mut wanted: List[bool] = list.with_capacity(list.len(rows))
+        for at in 0u64 .. list.len(rows) {
+            let row = view rows[at]
+            list.push(
+                mut wanted,
+                row.stage == 0
+                    && !row.skip_worktree
+                    && !row.assume_valid
+                    && selected(row.path, row.mode, roots)
+                    && row.mode != Submodule
+                    && !row.intent_to_add,
+            )
+        }
+        precheck_rows(repo, work.root, rows, wanted, true)
+    } else {
+        []
+    }
+    let has_pre = !list.is_empty(pre)
+    let mut next = 0u64
+    for at in 0u64 .. list.len(rows) {
+        let row = view rows[at]
+        let mut recorded = clone(row.stat)
+        let unsure = next < list.len(racy) && racy[next].0 == at
+        if unsure {
+            recorded.ctime_ns = racy[next].1
+            next += 1
+        }
+        list.push(mut out.there, false)
+        let mut stamp: Option[index.Stat] = if unsure {
+            Some(clone(row.stat))
+        } else {
+            None
+        }
+        if row.stage == 0
+            && !row.skip_worktree
+            && !row.assume_valid
+            && selected_in(mut repo, row.path, row.mode, roots)? {
+            let name = object.path_bytes(row.path)
+            if row.mode == Submodule {
+                let found = look(work.root, mut work.dirs.real, name)
+                let shut = match found {
+                    Ok(Some(_)) => None,
+                    _ => barred(work.root, mut work.dirs.real, name),
+                }
+                if let Some(why) = shut {
+                    pass_barred(repo, tells, name, why, at, mut out)
+                    continue
+                }
+                match found? {
+                    None => list.push(mut out.changed, (at, Deleted, None)),
+                    Some(Stat(kind: Directory, ..)) => {
+                        if let Some(
+                            state,
+                        ) = enter(
+                            tree.name_text(name)?,
+                            row.id,
+                        )? && (state.head != row.id || state.modified || state.untracked) {
+                            list.push(mut out.changed, (at, Modified, Some(Submodule)))
+                            map.insert(mut out.inside, at, take state)
+                        }
+                    },
+                    Some(stat) => {
+                        if let Symlink = stat.kind {
+                            let _ = enter(tree.name_text(name)?, row.id)?
+                        }
+                        let mode = seen_mode(observe(mut work, name, row.mode)?)
+                        list.push(mut out.changed, (at, TypeChanged, mode))
+                    },
+                }
+                continue
+            }
+            if row.intent_to_add {
+                let found = observe(mut work, name, row.mode)
+                let shut = match found {
+                    Ok(Some(_)) => None,
+                    _ => barred(work.root, mut work.dirs.real, name),
+                }
+                if let Some(why) = shut {
+                    pass_barred(repo, tells, name, why, at, mut out)
+                    continue
+                }
+                let mode = seen_mode(found?)
+                let status = if mode == None {
+                    Deleted
+                } else {
+                    Added
+                }
+                list.push(mut out.changed, (at, status, mode))
+                continue
+            }
+            let state = if has_pre && pre[at] != Unchecked {
+                match pre[at] {
+                    Clean(seen) => Ok(Same(seen)),
+                    Changed(status, seen) => Ok(Differs(status, seen)),
+                    _ => row_state(mut work, mut repo, rows, at),
+                }
+            } else {
+                row_state(mut work, mut repo, rows, at)
+            }
+            if let Some(why) = row_barred(mut work, name, state) {
+                pass_barred(repo, tells, name, why, at, mut out)
+            } else {
+                match state? {
+                    Same(seen) => {
+                        out.there[at] = true
+                        // A later edit could still get the same time, so writing the index looks again.
+                        let recent = seen.modified_ns / 1000000000 + 1 >= now
+                        if !recent {
+                            stamp = None
+                        }
+                        if !recorded_as(work.times, recorded, seen) {
+                            let mut fresh = clone(row)
+                            fresh.stat = clone(recorded)
+                            record(mut fresh, seen)
+                            if recent {
+                                index.doubt(mut fresh.stat)
+                            }
+                            if fresh.stat != recorded {
+                                stamp = Some(clone(fresh.stat))
+                                out.due = true
+                            }
+                        }
+                    },
+                    Differs(status, seen) => {
+                        out.there[at] = true
+                        // A recorded size that is not the file's shows the change from now on.
+                        if unsure
+                            && recorded.size != int.narrow::[u64, u32](seen.size & 0xffffffff) {
+                            stamp = None
+                        }
+                        out.due = out.due || stamp != None
+                        list.push(mut out.changed, (at, status, Some(seen.mode)))
+                    },
+                    Gone => {
+                        let mut status: Status = Deleted
+                        let mut mode: Option[tree.Mode] = None
+                        match look(work.root, mut work.dirs.real, name)? {
+                            Some(Stat(kind: Other, ..)) => {
+                                mode = Some(File)
+                                status = if row.mode == Link {
+                                    TypeChanged
+                                } else {
+                                    Modified
+                                }
+                            },
+                            Some(Stat(kind: Directory, ..)) => {
+                                let none = zero_object(repo)
+                                if nested_head(work.root, mut work.dirs.real, name, none, enter)?
+                                    != None {
+                                    status = TypeChanged
+                                    mode = Some(Submodule)
+                                }
+                            },
+                            _ => (),
+                        }
+                        list.push(mut out.changed, (at, status, mode))
+                    },
+                }
+            }
+        }
+        if let Some(stat) = stamp {
+            list.push(mut out.stamps, (at, clone(stat)))
+        }
+    }
+    Ok(take out)
+}
+
+// Leaves alone a row whose file cannot be looked at and says why, or takes it for a missing one.
+fn pass_barred(
+    repo: Repository,
+    tells: bool,
+    name: Bytes,
+    why: String,
+    at: u64,
+    mut out: Examined,
+) waits {
+    if tells {
+        say(repo, "", name, ": \(why)")
+    } else {
+        list.push(mut out.changed, (at, Deleted, None))
+    }
+}
+
+/// Writes back what a status found, as Git does when nothing stands in the way: the index is
+/// left alone if it is locked, has changed since or has a hook to run.
+pub fn write_refresh(mut repo: Repository, refresh: Refresh) waits {
+    if option.is_none(repo.runner) && runs_hook(repo, "post-index-change") != Ok(false) {
+        return
+    }
+    let Ok(take lock) = index_lock(repo) else {
+        return
+    }
+    let next: Result[Option[Bytes], String] = match index_data(mut repo) {
+        Ok(
+            Some((data, _)),
+        ) if data == refresh.data => Ok(Some(index.restamp(repo.format, data, refresh.stamps))),
+        _ => Ok(None),
+    }
+    let _ = finish_index(mut repo, take lock, take next)
+}
+
+/// Records the times of the unchanged files. What keeps it from comparing files is for other steps
+/// to report.
+pub fn refresh_index(base: Repository, worktree: Dir) -> Result[(), String] waits {
+    let mut repo = reopen(base, worktree)?
+    use_worktree(mut repo, worktree)?
+    let _ = refresh_times(mut repo, worktree)
+    Ok(())
+}
+
+// Records the times of files that still hold what the index says. Later reads of the same files
+// can then stay silent, because this one tells what is wrong with their conversion.
+fn refresh_times(mut repo: Repository, worktree: Dir) -> Result[(), String] waits {
+    let Some((take data, written_ns)) = index_data(mut repo)? else {
+        return Ok(())
+    }
+    let Some(
+        (_, row_count, live_count, attr_places, _, _),
+    ) = index.scan_meta(repo.format, data, false, false) else {
+        let mut rows = index.decode(repo.format, data)?
+        reveal(repo, mut rows)?
+        let racy = index.distrust(mut rows, written_ns)
+        let mut work = work_files(repo, worktree, ".", rows)
+        // Files this library wrote have no change time in the index.
+        if work.times == Changed {
+            work.times = Modified
+        }
+        let found = examine(
+            mut work,
+            mut repo,
+            rows,
+            racy,
+            whole_tree(),
+            9223372036854775807i64,
+            false,
+            scoped fn(
+                path: String,
+                recorded: object.Id,
+            ) -> Result[Option[ModuleState], String] waits {
+                Ok(None)
+            },
+        )
+        // As in Git, a file that cannot be compared stops only the step that needs it.
+        if let Ok(Examined(stamps: take stamps, due: true, ..)) = take found {
+            write_refresh(mut repo, Refresh(data: take data, stamps: take stamps))
+        }
+        return Ok(())
+    }
+    let mut attr_rows: List[index.Entry] = []
+    for at in attr_places {
+        list.push(mut attr_rows, index.entry_at_offset(repo.format, data, written_ns, at)?)
+    }
+    reveal(repo, mut attr_rows)?
+    let mut work = work_files(repo, worktree, ".", [])
+    // Files this library wrote have no change time in the index.
+    if work.times == Changed {
+        work.times = Modified
+    }
+    attributes_below(mut repo, work.root)
+    attributes_with(mut repo, attr_rows, false)
+    let pre = precheck_data(
+        repo,
+        work.root,
+        data,
+        written_ns,
+        row_count,
+        live_count,
+        whole_tree(),
+        work.times,
+    )
+    let has_pre = !list.is_empty(pre)
+    let mut stamps: List[(u64, index.Stat)] = []
+    let mut due = false
+    let mut reveal_state = Reveal(real: folders(), missing: [])
+    let mut from = index.scan_inspect(repo.format, data, written_ns)?
+    let mut has_more = index.scan_step(mut from, data)?
+    let mut row_idx = 0u64
+    let mut failed = false
+    while has_more {
+        let unsure = index.scan_racy(from, data)
+        let stage0 = index.scan_stage(from) == 0
+        {
+            let path = index.scan_name(from, data)
+            let mode = index.scan_mode(from)
+            let intent = index.scan_intent_to_add(from)
+            let assume = index.scan_assume_valid(from)
+            let mut skip = index.scan_skip_worktree(from)
+            if stage0 && skip && !repo.sparse_shown && mode != Directory {
+                if let Some(root) = repo.sparse_root {
+                    if (
+                        list.is_empty(reveal_state.missing)
+                            || !list.starts_with(path, reveal_state.missing)
+                    )
+                        && reveal_one(root, mut reveal_state, path)? {
+                        skip = false
+                    }
+                }
+            }
+            let inspect_work = stage0 && !skip && !assume && mode != Submodule && !intent
+            if unsure || inspect_work {
+                let mut recorded = index.scan_raw_stat(from, data)
+                let mut stat_for_check = clone(recorded)
+                let mut stamp: Option[index.Stat] = None
+                if unsure {
+                    recorded = index.trusted(recorded)
+                    index.doubt(mut stat_for_check)
+                    stamp = Some(clone(stat_for_check))
+                }
+                if inspect_work {
+                    let checked = if has_pre && pre[row_idx] != Unchecked {
+                        match pre[row_idx] {
+                            Clean(seen) => Ok(Same(seen)),
+                            Changed(status, seen) => Ok(Differs(status, seen)),
+                            _ => scan_entry_state(
+                                mut work,
+                                mut repo,
+                                path,
+                                mode,
+                                stat_for_check,
+                                from,
+                                data,
+                            ),
+                        }
+                    } else {
+                        scan_entry_state(mut work, mut repo, path, mode, stat_for_check, from, data)
+                    }
+                    match checked {
+                        Ok(Same(seen)) => {
+                            stamp = None
+                            if !recorded_as(work.times, recorded, seen) {
+                                let fresh = record_stat(recorded, seen)
+                                if fresh != recorded {
+                                    stamp = Some(take fresh)
+                                    due = true
+                                }
+                            }
+                        },
+                        Ok(Differs(_, seen)) => {
+                            if unsure
+                                && recorded.size != int.narrow::[u64, u32](seen.size & 0xffffffff) {
+                                stamp = None
+                            }
+                            due = due || stamp != None
+                        },
+                        Ok(Gone) => (),
+                        Error(_) => {
+                            failed = true
+                        },
+                    }
+                }
+                if let Some(st) = stamp {
+                    list.push(mut stamps, (row_idx, st))
+                }
+            }
+        }
+        if failed {
+            break
+        }
+        row_idx += 1
+        has_more = index.scan_step(mut from, data)?
+    }
+    if !failed && due {
+        write_refresh(mut repo, Refresh(data: take data, stamps: take stamps))
+    }
+    Ok(())
+}
+
+pub type StalePath {
+    path: object.Path,
+    status: Status,
+}
+
+// Expands only the folded folders of a sparse index that are present in the worktree or differ
+// from `base`, returning the remaining folded folders as `known` trees for `versions_since`.
+fn status_entries(
+    mut repo: Repository,
+    worktree: Dir,
+    take raw_rows: List[index.Entry],
+    base: Option[object.Id],
+) -> Result[(List[index.Entry], Map[Bytes, object.Id], List[Bytes], bool), String] waits {
+    let mut out: List[index.Entry] = []
+    let mut known: Map[Bytes, object.Id] = map.new()
+    let mut unfolded_dirs: List[Bytes] = []
+    let mut kept_folded = false
+    let mut real = folders()
+    for take row in take raw_rows {
+        if row.mode != Directory {
+            list.push(mut out, take row)
+            continue
+        }
+        let name = clone(object.path_bytes(row.path))
+        let on_disk = match stat_path(worktree, mut real, name) {
+            Error(NotFound) => false,
+            _ => true,
+        }
+        let same_as_head = if !on_disk {
+            match base {
+                Some(root) => match walk_path(mut repo, root, name, false)? {
+                    Entry(id, Some(Directory)) => id == row.id,
+                    _ => false,
+                },
+                None => false,
+            }
+        } else {
+            false
+        }
+        if same_as_head {
+            map.insert(mut known, clone(name), clone(row.id))
+            list.push(mut out, take row)
+            kept_folded = true
+            continue
+        }
+        list.push(mut unfolded_dirs, clone(name))
+        let folder = read(mut repo, row.id)?
+        let mut prefix = clone(name)
+        list.push(mut prefix, b'/')
+        let mut walk = walk_folder(repo, folder, take prefix)?
+        while let Some(file) = next_tree(mut repo, mut walk)? {
+            list.push(mut out, index.skipped(repo.format, file.path, file.mode, file.id)?)
+        }
+    }
+    Ok((take out, take known, take unfolded_dirs, kept_folded))
+}
+
+/// `now` is a time in seconds from before the call.
+pub fn worktree_status(
+    mut repo: Repository,
+    worktree: Dir,
+    roots: Pathspec,
+    untracked: Untracked,
+    now: i64,
+    enter: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[WorkStatus, String] waits {
+    let Some((take raw, modified_ns, tail)) = index_file_layout(mut repo)? else {
+        return status_of(
+            mut repo,
+            worktree,
+            [],
+            [],
+            0,
+            roots,
+            untracked,
+            now,
+            None,
+            map.new(),
+            map.new(),
+            enter,
+        )
+    }
+    if let Some(take folded) = index.folders_at(repo.format, raw, tail)? {
+        let base = if let Some(current) = readable_head(mut repo)? {
+            Some(clone(current.tree))
+        } else {
+            None
+        }
+        let (
+            take kept_rows,
+            take known,
+            take unfolded_dirs,
+            kept_folded,
+        ) = status_entries(mut repo, worktree, take folded, clone(base))?
+        let (
+            take data,
+            take extra_trees,
+            take extra_counts,
+        ): (Bytes, Map[Bytes, object.Id], Map[Bytes, u64]) = if !kept_folded {
+            (index.unfolded(repo.format, raw, kept_rows)?, take known, map.new())
+        } else {
+            let (mut raw_trees, mut raw_counts) = index.cached_tree_counts(repo.format, raw)
+            for dir in unfolded_dirs {
+                let _ = map.remove(mut raw_trees, dir)
+                let _ = map.remove(mut raw_counts, dir)
+                let mut parent = clone(parent_of(dir))
+                loop {
+                    let _ = map.remove(mut raw_trees, parent)
+                    let _ = map.remove(mut raw_counts, parent)
+                    if list.is_empty(parent) {
+                        break
+                    }
+                    parent = clone(parent_of(parent))
+                }
+            }
+            for (path, id) in known {
+                map.insert(mut raw_trees, clone(path), clone(id))
+            }
+            ([], take raw_trees, take raw_counts)
+        }
+        return status_of(
+            mut repo,
+            worktree,
+            take kept_rows,
+            take data,
+            modified_ns,
+            roots,
+            untracked,
+            now,
+            Some(take base),
+            take extra_trees,
+            take extra_counts,
+            enter,
+        )
+    }
+    status_from_data(mut repo, worktree, take raw, modified_ns, roots, untracked, now, None, enter)
+}
+
+/// The status there would be with `rows` in the index, as a commit that changes nothing reports it.
+pub fn proposed_status(
+    mut repo: Repository,
+    worktree: Dir,
+    take rows: List[index.Entry],
+    untracked: Untracked,
+    enter: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[WorkStatus, String] waits {
+    proposed_status_against(mut repo, worktree, Some(take rows), None, untracked, enter)
+}
+
+/// Like `proposed_status`, comparing staged entries against `override_base` when given.
+/// When `rows` is `None`, reads the current index.
+pub fn proposed_status_against(
+    mut repo: Repository,
+    worktree: Dir,
+    take rows: Option[List[index.Entry]],
+    override_base: Option[Option[object.Id]],
+    untracked: Untracked,
+    enter: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[WorkStatus, String] waits {
+    if let Some(take list_rows) = rows {
+        let written_ns = match index_place(repo) {
+            Some((dir, name)) => match host.stat(dir, name) {
+                Ok(meta) => meta.modified_ns,
+                Error(_) => 0,
+            },
+            None => 0,
+        }
+        let all = unfold(mut repo, take list_rows)?
+        return status_of(
+            mut repo,
+            worktree,
+            take all,
+            [],
+            written_ns,
+            whole_tree(),
+            untracked,
+            0,
+            override_base,
+            map.new(),
+            map.new(),
+            enter,
+        )
+    }
+    let Some((take raw, modified_ns)) = index_data(mut repo)? else {
+        return status_of(
+            mut repo,
+            worktree,
+            [],
+            [],
+            0,
+            whole_tree(),
+            untracked,
+            0,
+            override_base,
+            map.new(),
+            map.new(),
+            enter,
+        )
+    }
+    status_from_data(
+        mut repo,
+        worktree,
+        take raw,
+        modified_ns,
+        whole_tree(),
+        untracked,
+        0,
+        override_base,
+        enter,
+    )
+}
+
+fn push_deleted_version(
+    take vpath: object.Path,
+    ventry: tree.Entry,
+    mut staged_out: List[Change],
+    mut tracked: List[TrackedChange],
+) {
+    let before = Some((ventry.mode, clone(ventry.id)))
+    let module = ventry.mode == Submodule
+    list.push(
+        mut staged_out,
+        Change(path: clone(vpath), status: Deleted, before: clone(before), after: None),
+    )
+    list.push(
+        mut tracked,
+        TrackedChange(
+            path: take vpath,
+            staged: Some(Deleted),
+            unstaged: None,
+            stages: 0,
+            renamed_from: None,
+            copied: false,
+            score: 0,
+            before: take before,
+            after: None,
+            sides: [],
+            mode: None,
+            module,
+            inside: None,
+        ),
+    )
+}
+
+// Streaming status directly over raw index bytes, avoiding full `List[index.Entry]` materialization.
+fn status_from_data(
+    mut repo: Repository,
+    worktree: Dir,
+    take data: Bytes,
+    written_ns: i64,
+    roots: Pathspec,
+    untracked: Untracked,
+    now: i64,
+    override_base: Option[Option[object.Id]],
+    enter: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[WorkStatus, String] waits {
+    if !repo.worktree_ref_writes {
+        return Error("status requires basic worktree configuration")
+    }
+    let want_untracked = untracked != NoFiles
+    if follows_attributes(roots) {
+        let entries = index.decode(repo.format, data)?
+        return status_of(
+            mut repo,
+            worktree,
+            take entries,
+            take data,
+            written_ns,
+            roots,
+            untracked,
+            now,
+            override_base,
+            map.new(),
+            map.new(),
+            enter,
+        )
+    }
+    let Some(
+        (tail_at, row_count, live_count, attr_places, ignore_places, take offsets),
+    ) = index.scan_meta(repo.format, data, want_untracked, want_untracked) else {
+        let entries = index.decode(repo.format, data)?
+        return status_of(
+            mut repo,
+            worktree,
+            take entries,
+            take data,
+            written_ns,
+            roots,
+            untracked,
+            now,
+            override_base,
+            map.new(),
+            map.new(),
+            enter,
+        )
+    }
+    let mut attr_rows: List[index.Entry] = []
+    for at in attr_places {
+        list.push(mut attr_rows, index.entry_at_offset(repo.format, data, written_ns, at)?)
+    }
+    let mut ignore_rows: List[index.Entry] = []
+    for at in ignore_places {
+        list.push(mut ignore_rows, index.entry_at_offset(repo.format, data, written_ns, at)?)
+    }
+    reveal(repo, mut attr_rows)?
+    if want_untracked {
+        reveal(repo, mut ignore_rows)?
+    }
+    let base = match override_base {
+        Some(chosen) => chosen,
+        None => if let Some(current) = readable_head(mut repo)? {
+            Some(clone(current.tree))
+        } else {
+            None
+        },
+    }
+    let (trees, counts) = index.cached_tree_counts_at(repo.format, data, tail_at)
+    let compared = versions_to_compare(mut repo, base, roots, take trees, data)?
+    let same_tree = option.is_none(compared)
+    let versions = option.unwrap_or(take compared, [])
+    let mut work = work_files(repo, worktree, ".", ignore_rows)
+    work.sizes = Reading
+    attributes_below(mut repo, work.root)
+    attributes_with(mut repo, attr_rows, false)
+    let pre = precheck_data(
+        repo,
+        work.root,
+        data,
+        written_ns,
+        row_count,
+        live_count,
+        roots,
+        work.times,
+    )
+    let has_pre = !list.is_empty(pre)
+
+    let all_paths = selects_everything(roots)
+    let mut staged_out: List[Change] = []
+    let mut tracked: List[TrackedChange] = []
+    let mut stamps: List[(u64, index.Stat)] = []
+    let mut due = false
+    let mut check_sparse = false
+    let mut skipped = 0u64
+    let mut total_rows = 0u64
+    let mut known = no_paths(repo)
+    let mut folder: Bytes = []
+    let mut names = NO_NAMES
+    let mut reveal_state = Reveal(real: folders(), missing: [])
+    let mut vi = 0u64
+    let mut ver_dir: Bytes = []
+    let mut ver_dir_vi = 0xffffffffffffffffu64
+    let mut ver_dir_left: Option[u64] = None
+
+    let mut from = index.scan_inspect(repo.format, data, written_ns)?
+    let mut has_more = index.scan_step(mut from, data)?
+    let mut row_idx = 0u64
+    while has_more {
+        let stage0 = index.scan_stage(from)
+        if stage0 == 0 {
+            {
+                let path = index.scan_name(from, data)
+                if !object.is_index_path(path) {
+                    return Error("invalid Git index path")
+                }
+                let mode = index.scan_mode(from)
+                let intent = index.scan_intent_to_add(from)
+                let assume = index.scan_assume_valid(from)
+                let mut skip = index.scan_skip_worktree(from)
+                if skip && !repo.sparse_shown && mode != Directory {
+                    if let Some(root) = repo.sparse_root {
+                        if (
+                            list.is_empty(reveal_state.missing)
+                                || !list.starts_with(path, reveal_state.missing)
+                        )
+                            && reveal_one(root, mut reveal_state, path)? {
+                            skip = false
+                            check_sparse = true
+                        }
+                    }
+                }
+                if skip {
+                    skipped += 1
+                }
+                let is_selected = all_paths
+                    || path_selected(roots, path, mode == Directory || mode == Submodule)
+
+                // Match against HEAD `versions` in lockstep.
+                let mut in_cached_dir = false
+                let mut matched_ver = false
+                let mut staged_status: Option[Status] = None
+                let mut staged_before: Option[(tree.Mode, object.Id)] = None
+                let mut staged_after: Option[(tree.Mode, object.Id)] = None
+                let mut staged_module = mode == Submodule
+                while vi < list.len(versions) {
+                    if versions[vi].1.mode == Directory {
+                        if ver_dir_vi != vi {
+                            list.clear(mut ver_dir)
+                            list.append(mut ver_dir, object.path_bytes(versions[vi].0))
+                            list.push(mut ver_dir, b'/')
+                            ver_dir_vi = vi
+                            ver_dir_left = option
+                                .copied(map.get(counts, object.path_bytes(versions[vi].0)))
+                        }
+                        if list.starts_with(path, ver_dir) {
+                            if let Some(n) = ver_dir_left {
+                                if n == 0 {
+                                    vi += 1
+                                    continue
+                                }
+                                ver_dir_left = Some(n - 1)
+                            }
+                            in_cached_dir = true
+                            break
+                        }
+                        if list.compare_bytes(path, ver_dir) == Less {
+                            break
+                        }
+                        vi += 1
+                        continue
+                    }
+                    let vpath = object.path_bytes(versions[vi].0)
+                    let side = list.compare_bytes(vpath, path)
+                    if side == Less {
+                        push_deleted_version(
+                            clone(versions[vi].0),
+                            clone(versions[vi].1),
+                            mut staged_out,
+                            mut tracked,
+                        )
+                        vi += 1
+                        continue
+                    }
+                    if side == Equal {
+                        matched_ver = true
+                        let vmode = versions[vi].1.mode
+                        let vid = view versions[vi].1.id
+                        if intent {
+                            staged_status = Some(Deleted)
+                            staged_before = Some((vmode, clone(vid)))
+                            staged_after = None
+                            staged_module = staged_module || vmode == Submodule
+                            list.push(
+                                mut staged_out,
+                                Change(
+                                    path: clone(versions[vi].0),
+                                    status: Deleted,
+                                    before: Some((vmode, clone(vid))),
+                                    after: None,
+                                ),
+                            )
+                        } else {
+                            let same_id = list.slice(
+                                inline.as_list(object.raw_bytes(vid)),
+                                0,
+                                object.size(vid),
+                            )
+                                == index.scan_raw_id(from, data)
+                            let mut kind: Option[Status] = None
+                            if vmode != mode && !(regular_mode(vmode) && regular_mode(mode)) {
+                                kind = Some(TypeChanged)
+                            } else if !same_id || (vmode == Executable) != (mode == Executable) {
+                                kind = Some(Modified)
+                            }
+                            if let Some(status) = kind {
+                                let id = index.scan_id(from, data)
+                                staged_status = Some(status)
+                                staged_before = Some((vmode, clone(vid)))
+                                staged_after = Some((mode, clone(id)))
+                                staged_module = staged_module || vmode == Submodule
+                                list.push(
+                                    mut staged_out,
+                                    Change(
+                                        path: clone(versions[vi].0),
+                                        status,
+                                        before: Some((vmode, clone(vid))),
+                                        after: Some((mode, take id)),
+                                    ),
+                                )
+                            }
+                        }
+                        vi += 1
+                    }
+                    break
+                }
+                if !same_tree && !in_cached_dir && !matched_ver && !intent && is_selected {
+                    let Some(take opath) = object.index_path(path) else {
+                        return Error("invalid Git index path")
+                    }
+                    let id = index.scan_id(from, data)
+                    staged_status = Some(Added)
+                    staged_before = None
+                    staged_after = Some((mode, clone(id)))
+                    list.push(
+                        mut staged_out,
+                        Change(
+                            path: take opath,
+                            status: Added,
+                            before: None,
+                            after: Some((mode, take id)),
+                        ),
+                    )
+                }
+
+                // Examine unstaged worktree state inline.
+                let unsure = index.scan_racy(from, data)
+                let inspect_work = !skip && !assume && is_selected
+                let mut stamp: Option[index.Stat] = None
+                let mut there_here = false
+                let mut unstaged: Option[Status] = None
+                let mut work_mode: Option[tree.Mode] = Some(mode)
+                let mut state: Option[ModuleState] = None
+                if unsure || inspect_work {
+                    let mut recorded = index.scan_raw_stat(from, data)
+                    if inspect_work
+                        && !check_sparse
+                        && option.is_some(repo.sparse)
+                        && int.widen::[u32, i64](recorded.mtime) >= written_ns / 1000000000 {
+                        check_sparse = true
+                    }
+                    let mut stat_for_check = clone(recorded)
+                    if unsure {
+                        recorded = index.trusted(recorded)
+                        index.doubt(mut stat_for_check)
+                        stamp = Some(clone(stat_for_check))
+                    }
+                    if inspect_work {
+                        let mut shut: Option[String] = None
+                        if mode == Submodule {
+                            let id = index.scan_id(from, data)
+                            let found = look(work.root, mut work.dirs.real, path)
+                            shut = match found {
+                                Ok(Some(_)) => None,
+                                _ => barred(work.root, mut work.dirs.real, path),
+                            }
+                            if shut == None {
+                                match found? {
+                                    None => {
+                                        unstaged = Some(Deleted)
+                                        work_mode = None
+                                    },
+                                    Some(Stat(kind: Directory, ..)) => {
+                                        if let Some(
+                                            found,
+                                        ) = enter(
+                                            tree.name_text(path)?,
+                                            id,
+                                        )? && (
+                                            found.head != id || found.modified || found.untracked
+                                        ) {
+                                            unstaged = Some(Modified)
+                                            work_mode = Some(Submodule)
+                                            state = Some(take found)
+                                        }
+                                    },
+                                    Some(stat) => {
+                                        if let Symlink = stat.kind {
+                                            let _ = enter(tree.name_text(path)?, id)?
+                                        }
+                                        unstaged = Some(TypeChanged)
+                                        work_mode = seen_mode(observe(mut work, path, mode)?)
+                                    },
+                                }
+                            }
+                        } else if intent {
+                            let found = observe(mut work, path, mode)
+                            shut = match found {
+                                Ok(Some(_)) => None,
+                                _ => barred(work.root, mut work.dirs.real, path),
+                            }
+                            if shut == None {
+                                work_mode = seen_mode(found?)
+                                unstaged = Some(
+                                    if work_mode == None {
+                                        Deleted
+                                    } else {
+                                        Added
+                                    },
+                                )
+                            }
+                        } else {
+                            let checked = if has_pre && pre[row_idx] != Unchecked {
+                                match pre[row_idx] {
+                                    Clean(seen) => Ok(Same(seen)),
+                                    Changed(status, seen) => Ok(Differs(status, seen)),
+                                    _ => scan_entry_state(
+                                        mut work,
+                                        mut repo,
+                                        path,
+                                        mode,
+                                        stat_for_check,
+                                        from,
+                                        data,
+                                    ),
+                                }
+                            } else {
+                                scan_entry_state(
+                                    mut work,
+                                    mut repo,
+                                    path,
+                                    mode,
+                                    stat_for_check,
+                                    from,
+                                    data,
+                                )
+                            }
+                            shut = row_barred(mut work, path, checked)
+                            if shut == None {
+                                match checked? {
+                                    Same(seen) => {
+                                        there_here = true
+                                        let recent = seen.modified_ns / 1000000000 + 1 >= now
+                                        if !recent {
+                                            stamp = None
+                                        }
+                                        if !recorded_as(work.times, recorded, seen) {
+                                            let mut fresh = record_stat(recorded, seen)
+                                            if recent {
+                                                index.doubt(mut fresh)
+                                            }
+                                            if fresh != recorded {
+                                                stamp = Some(take fresh)
+                                                due = true
+                                            }
+                                        }
+                                    },
+                                    Differs(status, seen) => {
+                                        there_here = true
+                                        if unsure
+                                            && recorded.size
+                                                != int.narrow::[u64, u32](seen.size & 0xffffffff) {
+                                            stamp = None
+                                        }
+                                        due = due || stamp != None
+                                        unstaged = Some(status)
+                                        work_mode = Some(seen.mode)
+                                    },
+                                    Gone => {
+                                        let mut status: Status = Deleted
+                                        let mut gmode: Option[tree.Mode] = None
+                                        match look(work.root, mut work.dirs.real, path)? {
+                                            Some(Stat(kind: Other, ..)) => {
+                                                gmode = Some(File)
+                                                status = if mode == Link {
+                                                    TypeChanged
+                                                } else {
+                                                    Modified
+                                                }
+                                            },
+                                            Some(Stat(kind: Directory, ..)) => {
+                                                let none = zero_object(repo)
+                                                if nested_head(
+                                                    work.root,
+                                                    mut work.dirs.real,
+                                                    path,
+                                                    none,
+                                                    enter,
+                                                )?
+                                                    != None {
+                                                    status = TypeChanged
+                                                    gmode = Some(Submodule)
+                                                }
+                                            },
+                                            _ => (),
+                                        }
+                                        unstaged = Some(status)
+                                        work_mode = gmode
+                                    },
+                                }
+                            }
+                        }
+                        if let Some(why) = shut {
+                            say(repo, "", path, ": \(why)")
+                        }
+                    }
+                }
+                check_sparse = check_sparse || unstaged != None
+                if let Some(st) = stamp {
+                    list.push(mut stamps, (row_idx, st))
+                }
+                if want_untracked {
+                    if known.fold {
+                        track(mut known, path)
+                    } else if !directly_in(folder, path) {
+                        hold_names(mut known, folder, names)
+                        names = NO_NAMES
+                        track_folders(mut known, path)
+                        folder = clone(parent_of(path))
+                    }
+                    if there_here && !known.fold {
+                        let start = list.len(folder) + order.min(list.len(folder), 1)
+                        tally(mut names, path, start, list.len(path))
+                    }
+                    if mode == Submodule {
+                        map.insert(mut known.modules, clone(path), ())
+                    }
+                }
+                if is_selected && (staged_status != None || unstaged != None) {
+                    let Some(take opath) = object.index_path(path) else {
+                        return Error("invalid Git index path")
+                    }
+                    let arrives = unstaged == Some(Added)
+                    let (before, after) = if staged_status != None {
+                        (take staged_before, take staged_after)
+                    } else if arrives {
+                        (None, None)
+                    } else {
+                        let id = index.scan_id(from, data)
+                        (Some((mode, clone(id))), Some((mode, take id)))
+                    }
+                    list.push(
+                        mut tracked,
+                        TrackedChange(
+                            path: take opath,
+                            staged: staged_status,
+                            unstaged,
+                            stages: 0,
+                            renamed_from: None,
+                            copied: false,
+                            score: 0,
+                            before: take before,
+                            after: take after,
+                            sides: [],
+                            mode: work_mode,
+                            module: staged_module,
+                            inside: take state,
+                        ),
+                    )
+                }
+            }
+            row_idx += 1
+            total_rows += 1
+            has_more = index.scan_step(mut from, data)?
+            continue
+        }
+
+        // Unmerged path: collect the 1-3 consecutive rows for this path.
+        let mut group: List[index.Entry] = []
+        let group_name = clone(index.scan_name(from, data))
+        while has_more && index.scan_name(from, data) == group_name {
+            if !object.is_index_path(index.scan_name(from, data)) {
+                return Error("invalid Git index path")
+            }
+            let unsure = index.scan_racy(from, data)
+            let mut row = index.scan_row_in(from, data)?
+            if row.skip_worktree && !repo.sparse_shown && row.mode != Directory {
+                if let Some(root) = repo.sparse_root {
+                    if (
+                        list.is_empty(reveal_state.missing)
+                            || !list.starts_with(group_name, reveal_state.missing)
+                    )
+                        && reveal_one(root, mut reveal_state, group_name)? {
+                        row.skip_worktree = false
+                    }
+                }
+            }
+            if row.skip_worktree {
+                skipped += 1
+            }
+            if unsure {
+                list.push(mut stamps, (row_idx, clone(row.stat)))
+            }
+            list.push(mut group, take row)
+            row_idx += 1
+            total_rows += 1
+            has_more = index.scan_step(mut from, data)?
+        }
+        let first_row = view group[0]
+        let mut last_content: Option[u64] = None
+        let mut stages = 0u8
+        let mut sides: List[Option[(tree.Mode, object.Id)]] = [None, None, None]
+        for gi in 0u64 .. list.len(group) {
+            if !group[gi].intent_to_add {
+                last_content = Some(gi)
+            }
+            if group[gi].stage > 0 {
+                stages |= 1u8 << (int.narrow::[u16, u8](group[gi].stage) - 1)
+                sides[
+                    int.widen::[u16, u64](group[gi].stage) - 1
+                ] = Some((group[gi].mode, clone(group[gi].id)))
+            }
+        }
+        if want_untracked {
+            if known.fold {
+                track(mut known, group_name)
+            } else if !directly_in(folder, group_name) {
+                hold_names(mut known, folder, names)
+                names = NO_NAMES
+                track_folders(mut known, group_name)
+                folder = clone(parent_of(group_name))
+            }
+            if first_row.mode == Submodule {
+                map.insert(mut known.modules, clone(group_name), ())
+            }
+        }
+        let mut in_cached_dir = false
+        let mut matched_ver = false
+        let mut staged_status: Option[Status] = None
+        let mut staged_before: Option[(tree.Mode, object.Id)] = None
+        let mut staged_after: Option[(tree.Mode, object.Id)] = None
+        let mut staged_module = first_row.mode == Submodule
+        while vi < list.len(versions) {
+            if versions[vi].1.mode == Directory {
+                if ver_dir_vi != vi {
+                    list.clear(mut ver_dir)
+                    list.append(mut ver_dir, object.path_bytes(versions[vi].0))
+                    list.push(mut ver_dir, b'/')
+                    ver_dir_vi = vi
+                }
+                if list.starts_with(group_name, ver_dir) {
+                    in_cached_dir = true
+                    break
+                }
+                if list.compare_bytes(group_name, ver_dir) == Less {
+                    break
+                }
+                vi += 1
+                continue
+            }
+            let vpath = object.path_bytes(versions[vi].0)
+            let side = list.compare_bytes(vpath, group_name)
+            if side == Less {
+                push_deleted_version(
+                    clone(versions[vi].0),
+                    clone(versions[vi].1),
+                    mut staged_out,
+                    mut tracked,
+                )
+                vi += 1
+                continue
+            }
+            if side == Equal {
+                matched_ver = true
+                let vmode = versions[vi].1.mode
+                let vid = view versions[vi].1.id
+                let status: Status = if last_content != None {
+                    Unmerged
+                } else {
+                    Deleted
+                }
+                staged_status = Some(status)
+                staged_before = Some((vmode, clone(vid)))
+                staged_after = None
+                staged_module = staged_module || vmode == Submodule
+                list.push(
+                    mut staged_out,
+                    Change(
+                        path: clone(versions[vi].0),
+                        status,
+                        before: Some((vmode, clone(vid))),
+                        after: None,
+                    ),
+                )
+                vi += 1
+            }
+            break
+        }
+        if !in_cached_dir && !matched_ver {
+            if let Some(gi) = last_content && selected(group[gi].path, group[gi].mode, roots) {
+                staged_status = Some(Unmerged)
+                staged_before = None
+                staged_after = None
+                list.push(
+                    mut staged_out,
+                    Change(
+                        path: clone(group[gi].path),
+                        status: Unmerged,
+                        before: None,
+                        after: None,
+                    ),
+                )
+            }
+        }
+        if selected(first_row.path, first_row.mode, roots) {
+            let work_mode = seen_mode(observe(mut work, group_name, first_row.mode)?)
+            let (before, after) = if staged_status != None {
+                (take staged_before, take staged_after)
+            } else {
+                (
+                    Some((first_row.mode, clone(first_row.id))),
+                    Some((first_row.mode, clone(first_row.id))),
+                )
+            }
+            list.push(
+                mut tracked,
+                TrackedChange(
+                    path: clone(first_row.path),
+                    staged: staged_status,
+                    unstaged: None,
+                    stages,
+                    renamed_from: None,
+                    copied: false,
+                    score: 0,
+                    before: take before,
+                    after: take after,
+                    sides: take sides,
+                    mode: work_mode,
+                    module: staged_module,
+                    inside: None,
+                ),
+            )
+        }
+    }
+    while vi < list.len(versions) {
+        if versions[vi].1.mode != Directory {
+            push_deleted_version(
+                clone(versions[vi].0),
+                clone(versions[vi].1),
+                mut staged_out,
+                mut tracked,
+            )
+        }
+        vi += 1
+    }
+    if list.len(staged_out) > 1 {
+        list.sort_stable(mut staged_out, change_order)
+    }
+    if list.len(tracked) > 1 {
+        list.sort_stable(
+            mut tracked,
+            fn(a: TrackedChange, b: TrackedChange) -> Order {
+                list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+            },
+        )
+    }
+    hold_names(mut known, folder, names)
+    let other = if want_untracked {
+        work.ignores.real = replace(mut work.dirs.real, folders())
+        untracked_in(
+            mut work.ignores,
+            mut repo,
+            worktree,
+            roots,
+            untracked,
+            known,
+            [],
+            data,
+            offsets,
+            false,
+        )?
+    } else {
+        []
+    }
+    if check_sparse || due {
+        warn_sparse_fallback(repo)
+    }
+    let refresh = if due {
+        Some(Refresh(data: take data, stamps: take stamps))
+    } else {
+        None
+    }
+    Ok(WorkStatus(
+        tracked: take tracked,
+        staged: take staged_out,
+        untracked: take other,
+        refresh: take refresh,
+        rows: total_rows,
+        skipped,
+    ))
+}
+
+// `data` is the index that `entries` come from, if they are all of it, last written at `written_ns`.
+fn status_of(
+    mut repo: Repository,
+    worktree: Dir,
+    take rows: List[index.Entry],
+    take data: Bytes,
+    written_ns: i64,
+    roots: Pathspec,
+    untracked: Untracked,
+    now: i64,
+    override_base: Option[Option[object.Id]],
+    take extra_trees: Map[Bytes, object.Id],
+    take extra_counts: Map[Bytes, u64],
+    enter: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[WorkStatus, String] waits {
+    if !repo.worktree_ref_writes {
+        return Error("status requires basic worktree configuration")
+    }
+    let mut entries = take rows
+    reveal(repo, mut entries)?
+    let racy = index.distrust(mut entries, written_ns)
+    let mut skipped = 0u64
+    let mut check_sparse = false
+    for row in entries {
+        if row.skip_worktree {
+            skipped += 1
+        } else if !row.assume_valid
+            && option.is_some(repo.sparse)
+            && int.widen::[u32, i64](row.stat.mtime) >= written_ns / 1000000000 {
+            check_sparse = true
+        }
+    }
+    let base = match override_base {
+        Some(chosen) => chosen,
+        None => if let Some(current) = readable_head(mut repo)? {
+            Some(clone(current.tree))
+        } else {
+            None
+        },
+    }
+    let (mut trees, mut counts): (Map[Bytes, object.Id], Map[Bytes, u64]) = if list.is_empty(data) {
+        (map.new(), map.new())
+    } else {
+        index.cached_tree_counts(repo.format, data)
+    }
+    for (path, id) in extra_trees {
+        map.insert(mut trees, clone(path), clone(id))
+    }
+    for (path, count) in extra_counts {
+        map.insert(mut counts, clone(path), count)
+    }
+    let versions = versions_since(mut repo, base, roots, take trees)?
+    let changes = changes_since(mut repo, take versions, entries, roots, false, counts)?
+    let mut first: Map[object.Path, Change] = map.new()
+    for change in changes {
+        map.insert(mut first, clone(change.path), clone(change))
+    }
+    let mut work = work_files(repo, worktree, ".", entries)
+    work.sizes = Reading
+    let Examined(
+        changed: take changed,
+        inside: take held,
+        stamps: take stamps,
+        due,
+        there: take there,
+    ) = examine(mut work, mut repo, entries, racy, roots, now, true, enter)?
+    if written_ns > 0 && (check_sparse || due || !list.is_empty(changed)) {
+        warn_sparse_fallback(repo)
+    }
+    let mut inside = take held
+    let mut next = 0u64
+    let mut tracked: List[TrackedChange] = []
+    let mut known = no_paths(repo)
+    let mut folder: Bytes = []
+    let mut names = NO_NAMES
+    let mut at = 0u64
+    while at < list.len(entries) {
+        let row = view entries[at]
+        let name = clone(object.path_bytes(row.path))
+        if untracked != NoFiles {
+            if known.fold {
+                track(mut known, name)
+            } else if !directly_in(folder, name) {
+                hold_names(mut known, folder, names)
+                names = NO_NAMES
+                track_folders(mut known, name)
+                folder = clone(parent_of(name))
+            }
+            if there[at] && !known.fold {
+                let start = list.len(folder) + order.min(list.len(folder), 1)
+                tally(mut names, name, start, list.len(name))
+            }
+            if row.mode == Submodule {
+                map.insert(mut known.modules, clone(name), ())
+            }
+        }
+        let mut stages = 0u8
+        let mut sides: List[Option[(tree.Mode, object.Id)]] = []
+        while at < list.len(entries) && entries[at].path == row.path {
+            if entries[at].stage > 0 {
+                stages |= 1u8 << (int.narrow::[u16, u8](entries[at].stage) - 1)
+                if list.is_empty(sides) {
+                    sides = [None, None, None]
+                }
+                sides[
+                    int.widen::[u16, u64](entries[at].stage) - 1
+                ] = Some((entries[at].mode, clone(entries[at].id)))
+            }
+            at += 1
+        }
+        if !selected_in(mut repo, row.path, row.mode, roots)? {
+            continue
+        }
+        let mut module = row.mode == Submodule
+        let mut staged: Option[Status] = None
+        let arrives = next < list.len(changed) && changed[next].0 < at && changed[next].1 == Added
+        // An announced file counts as absent from the index while it exists.
+        let mut after = if arrives {
+            None
+        } else {
+            Some((row.mode, clone(row.id)))
+        }
+        let mut before = clone(after)
+        if let Some(take change) = map.remove(mut first, row.path) {
+            staged = Some(change.status)
+            module = module || links_module(change.before) || links_module(change.after)
+            before = clone(change.before)
+            after = clone(change.after)
+        }
+        let mut mode = Some(row.mode)
+        let mut unstaged: Option[Status] = None
+        let mut state: Option[ModuleState] = None
+        if next < list.len(changed) && changed[next].0 < at {
+            unstaged = Some(changed[next].1)
+            mode = changed[next].2
+            state = map.remove(mut inside, changed[next].0)
+            next += 1
+        }
+        if stages != 0 {
+            mode = seen_mode(observe(mut work, name, row.mode)?)
+        }
+        if staged != None || unstaged != None || stages != 0 {
+            list.push(
+                mut tracked,
+                TrackedChange(
+                    path: clone(row.path),
+                    staged,
+                    unstaged,
+                    stages,
+                    renamed_from: None,
+                    copied: false,
+                    score: 0,
+                    before: take before,
+                    after: take after,
+                    sides: take sides,
+                    mode,
+                    module,
+                    inside: take state,
+                ),
+            )
+        }
+    }
+    hold_names(mut known, folder, names)
+    for (path, change) in first {
+        list.push(
+            mut tracked,
+            TrackedChange(
+                path: clone(path),
+                staged: Some(change.status),
+                unstaged: None,
+                stages: 0,
+                renamed_from: None,
+                copied: false,
+                score: 0,
+                before: clone(change.before),
+                after: clone(change.after),
+                sides: [],
+                mode: None,
+                module: links_module(change.before) || links_module(change.after),
+                inside: None,
+            ),
+        )
+    }
+    list.sort_stable(
+        mut tracked,
+        fn(a: TrackedChange, b: TrackedChange) -> Order {
+            list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+        },
+    )
+    // The folders already open serve the walk too.
+    work.ignores.real = replace(mut work.dirs.real, folders())
+    let other = untracked_paths(
+        mut work.ignores,
+        mut repo,
+        worktree,
+        roots,
+        untracked,
+        known,
+        entries,
+        false,
+    )?
+    let refresh = if due && !list.is_empty(data) {
+        Some(Refresh(data: take data, stamps: take stamps))
+    } else {
+        None
+    }
+    Ok(WorkStatus(
+        tracked: take tracked,
+        staged: take changes,
+        untracked: take other,
+        refresh: take refresh,
+        rows: list.len(entries),
+        skipped,
+    ))
+}
+
+/// Joins each staged deletion with the added file it was renamed to, if at least `threshold`
+/// percent of it stayed the same. With `copies`, an added file may also come from a changed one.
+pub fn pair_renames(
+    mut repo: Repository,
+    mut rows: WorkStatus,
+    threshold: u64,
+    copies: bool,
+) -> Result[(), String] waits {
+    let mut sources: Map[object.Path, Similarity] = map.new()
+    let mut gone: Map[object.Path, ()] = map.new()
+    let limit = move_limit(repo, ["status.renamelimit", "diff.renamelimit"])?
+    let search = MoveSearch(copies, exhaustive: false, threshold, limit)
+    for (to, from) in detect_moves(mut repo, rows.staged, map.new(), search)? {
+        if !from.is_copy {
+            map.insert(mut gone, clone(rows.staged[from.source].path), ())
+        }
+        map.insert(mut sources, clone(rows.staged[to].path), clone(from))
+    }
+    let mut kept: List[TrackedChange] = []
+    for row in rows.tracked {
+        if row.staged == Some(Deleted) && map.contains(gone, row.path) {
+            continue
+        }
+        let mut next = clone(row)
+        if let Some(from) = map.remove(mut sources, row.path) {
+            next.renamed_from = Some(clone(rows.staged[from.source].path))
+            next.before = clone(rows.staged[from.source].before)
+            next.score = from.score
+            next.copied = from.is_copy
+        }
+        list.push(mut kept, take next)
+    }
+    rows.tracked = take kept
+    Ok(())
+}

@@ -1,0 +1,827 @@
+/// What the tests of a bisection said, by the references that keep it.
+pub type Bisection {
+    bad: Option[object.Id],
+    goods: List[object.Id],
+    skips: List[object.Id],
+}
+
+/// The commit to test next.
+pub type Middle {
+    /// None when the tests were skipped for every commit that is left.
+    id: Option[object.Id],
+    /// The commits that may be the first bad one. When tests were skipped, those that tell the most
+    /// come first.
+    listed: List[object.Id],
+    /// How many commits are left after the test.
+    left: i64,
+    /// About how many tests are left after this one.
+    steps: u64,
+}
+
+// Sentinel for an unknown place or weight in `BisectGraph`.
+const NONE_MARK: u64 = 0xffffffffffffffff
+
+// The commits between the bad and the good ones. Those listed come first, the newest at 0. The
+// others are ones that a path limit leaves out.
+type BisectGraph {
+    nodes: List[u64],
+    listed: u64,
+    parent_first: List[u64],
+    parent_count: List[u64],
+    parent_links: List[u64],
+    // How many listed commits each one reaches, itself included, or `NONE_MARK` when unknown.
+    weights: List[u64],
+    // Every commit before its parents, and the place of each one in that order.
+    order: List[u64],
+    turns: List[u64],
+    marks: List[u64],
+}
+
+/// The two terms a bisection uses, the one for bad commits first.
+pub fn bisect_terms(repo: Repository) -> Result[Option[(String, String)], String] waits {
+    let Some(raw) = text(repo.head, "BISECT_TERMS")? else {
+        return Ok(None)
+    }
+    let Some((bad, good)) = string.split_once(raw, "\n") else {
+        return Error("cannot read Git BISECT_TERMS")
+    }
+    Ok(Some((clone(bad), clone(good))))
+}
+
+pub fn bisection(
+    mut repo: Repository,
+    bad: String,
+    good: String,
+) -> Result[Bisection, String] waits {
+    let mut out = Bisection(bad: None, goods: [], skips: [])
+    let found = list_refs(mut repo, AllRefs, None, "", false, ["refs/bisect/"])?
+    for row in found.entries {
+        let Some(name) = string.strip_prefix(row.name, "refs/bisect/") else {
+            continue
+        }
+        if name == bad {
+            out.bad = Some(clone(row.id))
+        } else if string.starts_with(name, "\(good)-") {
+            list.push(mut out.goods, clone(row.id))
+        } else if string.starts_with(name, "skip-") {
+            list.push(mut out.skips, clone(row.id))
+        }
+    }
+    if !list.is_empty(out.skips) {
+        // If no other commit is left, the skipped ones are listed with their titles.
+        keep_texts(mut repo)
+    }
+    Ok(take out)
+}
+
+/// The names of all references that a bisection keeps.
+pub fn bisect_refs(mut repo: Repository) -> Result[List[String], String] waits {
+    let mut out: List[String] = []
+    let found = list_refs(mut repo, AllRefs, None, "", false, ["refs/bisect/"])?
+    for row in found.entries {
+        list.push(mut out, clone(row.name))
+    }
+    Ok(take out)
+}
+
+fn bisect_file(name: String) -> Result[(), String] {
+    if string.starts_with(name, "BISECT_") {
+        Ok(())
+    } else {
+        Error("'\(name)' does not belong to a bisection")
+    }
+}
+
+pub fn read_bisect(repo: Repository, name: String) -> Result[Option[Bytes], String] waits {
+    bisect_file(name)?
+    let mut raw: Bytes = []
+    match std.file.read(repo.head, mut raw, name) {
+        Ok(_) => Ok(Some(take raw)),
+        Error(Io(NotFound)) => Ok(None),
+        Error(_) => Error("cannot read Git \(name)"),
+    }
+}
+
+pub fn write_bisect(repo: Repository, name: String, data: Bytes) -> Result[(), String] waits {
+    bisect_file(name)?
+    swap_file(repo.head, name, data) ?=> |_| "cannot write Git \(name)"
+    Ok(())
+}
+
+pub fn clear_bisect_heads(mut repo: Repository) -> Result[(), String] waits {
+    let names: List[String] = ["BISECT_HEAD", "BISECT_EXPECTED_REV"]
+    clear_refs(mut repo, names, names)
+}
+
+pub fn drop_bisect(repo: Repository, name: String) -> Result[(), String] waits {
+    bisect_file(name)?
+    match host.remove(repo.head, name) {
+        Ok(()) | Error(NotFound) => Ok(()),
+        Error(_) => Error("cannot remove Git \(name)"),
+    }
+}
+
+/// Picks the commit whose test leaves the fewest to test, or None when there is none to test. Of
+/// equal ones it picks the one that Git picks. When `checked_bases` is true, merge bases with the
+/// good commits were just checked, so exclusion follows the commits that search read even where
+/// dates run backwards.
+pub fn bisect_middle(
+    mut repo: Repository,
+    bad: object.Id,
+    known: Bisection,
+    first: bool,
+    roots: Pathspec,
+    checked_bases: bool,
+) -> Result[Option[Middle], String] waits {
+    let mut simplify = plain_history()
+    if checked_bases {
+        simplify.met_with = clone(known.goods)
+    }
+    let tips = bisect_tips(bad, known.goods)
+    let all = !list.is_empty(known.skips)
+    let narrow = !selects_everything(roots)
+    let found = choose_candidates(mut repo, tips, first, roots, all, take simplify)?
+    let alone = if let Some(result) = view found {
+        checked_bases
+            && first
+            && narrow
+            && result.count == 1
+            && result.id == bad
+            && starts_behind(mut repo, bad, known.goods)?
+    } else {
+        false
+    }
+    let Some(take result) = found else {
+        return Ok(None)
+    }
+    if result.count == 0 {
+        return untestable(result.id, known.skips)
+    }
+    if alone {
+        return untestable(bad, known.skips)
+    }
+    let count = result.count
+    let weight = result.weight
+    let mut listed: List[object.Id] = []
+    let mut id = Some(clone(result.id))
+    if all {
+        let mut skipped: Map[object.Id, ()] = map.new()
+        for skip in known.skips {
+            map.insert(mut skipped, clone(skip), ())
+        }
+        let mut open: List[u64] = []
+        for (candidate, _) in result.ranked {
+            if !map.contains(skipped, candidate) {
+                list.push(mut open, list.len(listed))
+            }
+            list.push(mut listed, clone(candidate))
+        }
+        if list.is_empty(open) {
+            id = None
+        } else if open[0] != 0 {
+            id = Some(clone(listed[open[alternative_rank(list.len(open))]]))
+        }
+    }
+    Ok(Some(Middle(
+        id: take id,
+        listed: take listed,
+        left: int.narrow::[u64, i64](count) - int.narrow::[u64, i64](weight) - 1,
+        steps: bisect_steps(count),
+    )))
+}
+
+// No commit that is left touches the paths: only having skipped the last one leaves an answer open.
+fn untestable(id: object.Id, skips: List[object.Id]) -> Result[Option[Middle], String] {
+    if !list.contains(skips, id) {
+        return Ok(None)
+    }
+    Ok(Some(Middle(id: None, listed: [clone(id)], left: 0, steps: 0)))
+}
+
+// Whether the first parent is known to be good only through a commit that contains it.
+fn starts_behind(
+    mut repo: Repository,
+    id: object.Id,
+    goods: List[object.Id],
+) -> Result[bool, String] waits {
+    let line = first_parent(mut repo, object.hex(id), Some(2))?
+    if list.len(line) < 2 || list.contains(goods, line[1]) {
+        return Ok(false)
+    }
+    let start = object.hex(line[1])
+    for good in goods {
+        if is_ancestor(mut repo, start, object.hex(good))? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// The commits that only skipped ones leave open, as the log of a bisection lists them.
+pub fn bisect_left(
+    mut repo: Repository,
+    bad: object.Id,
+    known: Bisection,
+    first: bool,
+    roots: Pathspec,
+    checked_bases: bool,
+) -> Result[List[object.Id], String] waits {
+    let mut simplify = plain_history()
+    if checked_bases {
+        simplify.met_with = clone(known.goods)
+    }
+    if first && !selects_everything(roots) {
+        // Go down the first parents from `bad` and note, for each commit with a single parent, the
+        // one that the path limit leaves it. The walk that lists the commits goes on from there;
+        // commits it meets beside this chain keep all their parents.
+        let mut first_walk = bisect_walk(mut repo, bad, known.goods, true, roots, clone(simplify))?
+        let mut pruned: Map[object.Id, object.Id] = map.new()
+        let mut seen: Map[object.Id, ()] = map.new()
+        let mut queue: List[object.Id] = [clone(bad)]
+        while let Some(id) = list.pop(mut queue) {
+            if map.contains(seen, id)
+                || is_excluded(mut first_walk, id)?
+                || !is_met(mut first_walk, id)? {
+                continue
+            }
+            map.insert(mut seen, clone(id), ())
+            let mut row = walk_commit(clone(id), [], [])
+            settle_parents(mut first_walk, mut row)?
+            if list.len(row.parents) == 1 && row.born == 1 {
+                map.insert(mut pruned, clone(id), clone(row.parents[0]))
+            }
+            if !list.is_empty(row.parents) {
+                list.push(mut queue, clone(row.parents[0]))
+            }
+        }
+        return bisect_left_pruned(mut repo, bad, known.goods, pruned, simplify)
+    }
+    simplify.sparse = true
+    let mut walk = bisect_walk(mut repo, bad, known.goods, false, roots, simplify)?
+    let mut ids: List[object.Id] = []
+    while let Some(take row) = next_commit(mut repo, mut walk)? {
+        list.push(mut ids, clone(row.id))
+    }
+    Ok(take ids)
+}
+
+fn bisect_left_pruned(
+    mut repo: Repository,
+    bad: object.Id,
+    goods: List[object.Id],
+    pruned: Map[object.Id, object.Id],
+    simplify: Simplification,
+) -> Result[List[object.Id], String] waits {
+    let mut walk = bisect_walk(mut repo, bad, goods, false, whole_tree(), simplify)?
+    let mut rows: List[WalkCommit] = []
+    let mut places: Map[object.Id, u64] = map.new()
+    while let Some(take row) = next_commit(mut repo, mut walk)? {
+        let mut row = take row
+        settle_parents(mut walk, mut row)?
+        map.insert(mut places, clone(row.id), list.len(rows))
+        list.push(mut rows, take row)
+    }
+    // The order comes from this walk too: a commit may only be met through the parents that remain.
+    let mut met: Map[object.Id, ()] = map.new()
+    let mut waiting: List[u64] = []
+    if let Some(at) = map.get(places, bad) {
+        list.push(mut waiting, at)
+    }
+    let mut ids: List[object.Id] = []
+    while let Some(at) = list.pop(mut waiting) {
+        list.push(mut ids, clone(rows[at].id))
+        let next: List[object.Id] = if let Some(only) = map.get(pruned, rows[at].id) {
+            [clone(only)]
+        } else {
+            clone(rows[at].parents)
+        }
+        for parent in next {
+            if map.contains(met, parent) {
+                continue
+            }
+            if let Some(place) = map.get(places, parent) {
+                map.insert(mut met, clone(parent), ())
+                wait_by_date(mut waiting, rows, place)
+            }
+        }
+    }
+    Ok(take ids)
+}
+
+// The newest commit stands last; of equally old ones the first to come leaves first.
+fn wait_by_date(mut waiting: List[u64], rows: List[WalkCommit], place: u64) {
+    list.push(mut waiting, place)
+    let mut i = list.len(waiting) - 1
+    while i > 0 && rows[waiting[i - 1]].date >= rows[place].date {
+        waiting[i] = waiting[i - 1]
+        i -= 1
+    }
+    waiting[i] = place
+}
+
+fn bisect_tips(bad: object.Id, goods: List[object.Id]) -> List[WalkTip] {
+    let mut tips: List[WalkTip] = [WalkTip(id: clone(bad), exclude: false, left: false, source: 0)]
+    for id in goods {
+        list.push(mut tips, WalkTip(id: clone(id), exclude: true, left: false, source: 0))
+    }
+    take tips
+}
+
+fn bisect_walk(
+    mut repo: Repository,
+    bad: object.Id,
+    goods: List[object.Id],
+    first: bool,
+    roots: Pathspec,
+    simplify: Simplification,
+) -> Result[CommitWalk, String] waits {
+    candidate_walk(mut repo, bisect_tips(bad, goods), first, roots, simplify)
+}
+
+fn candidate_walk(
+    mut repo: Repository,
+    tips: List[WalkTip],
+    first: bool,
+    roots: Pathspec,
+    simplify: Simplification,
+) -> Result[CommitWalk, String] waits {
+    walk_commits(
+        mut repo,
+        tips,
+        WalkOptions(
+            order: Newest,
+            first,
+            roots: clone(roots),
+            rewrite: false,
+            bodies: false,
+            parents: false,
+            oldest: None,
+            whole: true,
+            simplify: clone(simplify),
+        ),
+    )
+}
+
+/// The selected commit and, on request, all candidates paired with their distance.
+pub type BisectCandidates {
+    id: object.Id,
+    /// Number of candidates reachable from id, including id if it matches the paths.
+    weight: u64,
+    /// Number of matching commits in the revision range.
+    count: u64,
+    ranked: List[(object.Id, u64)],
+}
+
+/// None for an empty range. When only the paths exclude every commit, count is zero
+/// and id names the last commit that a walk limited to them follows. Only all requests a ranking.
+pub fn bisect_candidates(
+    mut repo: Repository,
+    tips: List[WalkTip],
+    first: bool,
+    roots: Pathspec,
+    all: bool,
+) -> Result[Option[BisectCandidates], String] waits {
+    choose_candidates(mut repo, tips, first, roots, all, plain_history())
+}
+
+fn choose_candidates(
+    mut repo: Repository,
+    tips: List[WalkTip],
+    first: bool,
+    roots: Pathspec,
+    all: bool,
+    simplify: Simplification,
+) -> Result[Option[BisectCandidates], String] waits {
+    if !all && selects_everything(roots) {
+        if let Some(take choice) = chain_choice(mut repo, tips)? {
+            return Ok(Some(take choice))
+        }
+    }
+    let mut walk = candidate_walk(mut repo, tips, first, roots, simplify)?
+    let mut graph = bisect_graph(mut repo, mut walk, first)?
+    let count = graph.listed
+    if count == 0 {
+        let Some(last) = walk.last else {
+            return Ok(None)
+        }
+        let id = node_id(mut walk, last)?
+        return Ok(Some(BisectCandidates(id: take id, weight: 0, count: 0, ranked: [])))
+    }
+    let mut rows: List[(object.Id, u64)] = []
+    let at = if all {
+        weigh_all_joins(mut graph)
+        let mut ids: List[object.Id] = list.with_capacity(count)
+        let mut ranked: List[(u64, String, u64)] = list.with_capacity(count)
+        for i in 0 .. count {
+            let id = node_id(mut walk, graph.nodes[i])?
+            let own = weigh(mut graph, i)
+            list.push(mut ranked, (std.order.min(own, count - own), object.hex(id), i))
+            list.push(mut ids, take id)
+        }
+        list.sort_stable(
+            mut ranked,
+            fn(a: (u64, String, u64), b: (u64, String, u64)) -> Order {
+                match order.compare(b.0, a.0) {
+                    Equal => order.compare(a.1, b.1),
+                    other => other,
+                }
+            },
+        )
+        rows = list.with_capacity(count)
+        for (distance, _, i) in ranked {
+            list.push(mut rows, (clone(ids[i]), distance))
+        }
+        ranked[0].2
+    } else {
+        even_split(mut graph, walk)
+    }
+    Ok(Some(BisectCandidates(
+        id: node_id(mut walk, graph.nodes[at])?,
+        weight: weigh(mut graph, at),
+        count,
+        ranked: take rows,
+    )))
+}
+
+fn chain_position(mut graph: Graph, id: object.Id) -> Result[Option[u64], String] waits {
+    let raw = object.raw_bytes(id)
+    position(mut graph, list.slice(inline.as_list(raw), 0, object.size(id)))
+}
+
+fn chain_choice(
+    mut repo: Repository,
+    tips: List[WalkTip],
+) -> Result[Option[BisectCandidates], String] waits {
+    if list.is_empty(tips) || list.len(tips) > 2 || tips[0].exclude {
+        return Ok(None)
+    }
+    let mut graph = walk_graph(mut repo)
+    if graph.count == 0 || !map.is_empty(shallow_roots(repo)?) {
+        return Ok(None)
+    }
+    let Some(start) = chain_position(mut graph, tips[0].id)? else {
+        return Ok(None)
+    }
+    let mut stop = NONE_MARK
+    if list.len(tips) == 2 {
+        if !tips[1].exclude {
+            return Ok(None)
+        }
+        let Some(end) = chain_position(mut graph, tips[1].id)? else {
+            return Ok(None)
+        }
+        stop = end
+    }
+    if let Some(_) = text(repo.common, "info/grafts")? {
+        return Ok(None)
+    }
+    let mut chain: List[u64] = []
+    let mut parents: List[u64] = []
+    let mut at = start
+    let mut ceiling = NONE_MARK
+    while at != stop {
+        list.push(mut chain, at)
+        let level = graph_row(mut graph, at, mut parents)? >> 34
+        if level >= ceiling {
+            return Ok(None)
+        }
+        ceiling = level
+        if list.is_empty(parents) && stop == NONE_MARK {
+            break
+        }
+        if list.len(parents) != 1 {
+            return Ok(None)
+        }
+        at = parents[0]
+    }
+    let count = list.len(chain)
+    if count == 0 || stop != NONE_MARK && graph_level(mut graph, stop)? >= ceiling {
+        return Ok(None)
+    }
+    // A chain gains one per step from the oldest commit. Find the first acceptable split.
+    let mut weight = (count + 1) / 2
+    while weight > 2 && splits(count, weight - 1) {
+        weight -= 1
+    }
+    Ok(Some(BisectCandidates(
+        id: graph_name(mut graph, chain[count - weight])?,
+        count,
+        weight,
+        ranked: [],
+    )))
+}
+
+fn bisect_graph(
+    mut repo: Repository,
+    mut walk: CommitWalk,
+    first: bool,
+) -> Result[BisectGraph, String] waits {
+    let mut nodes: List[u64] = []
+    while let Some(node) = next_node(mut repo, mut walk)? {
+        list.push(mut nodes, node)
+    }
+    let listed = list.len(nodes)
+    let mut place = list.filled(list.len(walk.nodes), NONE_MARK)
+    for i in 0 .. listed {
+        place[nodes[i]] = i
+    }
+    let mut parent_first: List[u64] = list.with_capacity(listed)
+    let mut parent_count: List[u64] = list.with_capacity(listed)
+    let mut parent_links: List[u64] = list.with_capacity(listed)
+    let mut at = 0u64
+    while at < list.len(nodes) {
+        let node = nodes[at]
+        let start = list.len(parent_links)
+        if walk.nodes[node].state & SEEN != 0 {
+            let count = node_count(walk, node)
+            let limit = if first && count > 1 {
+                1
+            } else {
+                count
+            }
+            for i in 0 .. limit {
+                let p = parent_node(walk, node, i)
+                let existing = place[p]
+                if existing != NONE_MARK {
+                    list.push(mut parent_links, existing)
+                    continue
+                }
+                if walk.nodes[p].state & EXCLUDED != 0 || walk.nodes[p].state & SEEN == 0 {
+                    continue
+                }
+                let next = list.len(nodes)
+                place[p] = next
+                list.push(mut nodes, p)
+                list.push(mut parent_links, next)
+            }
+        }
+        list.push(mut parent_first, start)
+        list.push(mut parent_count, list.len(parent_links) - start)
+        at += 1
+    }
+    let count = list.len(nodes)
+    let mut graph = BisectGraph(
+        nodes: take nodes,
+        listed,
+        parent_first: take parent_first,
+        parent_count: take parent_count,
+        parent_links: take parent_links,
+        weights: list.filled(count, NONE_MARK),
+        order: [],
+        turns: [],
+        marks: [],
+    )
+    put_in_order(mut graph)
+    Ok(take graph)
+}
+
+// Orders the commits so that each comes before its parents.
+fn put_in_order(mut graph: BisectGraph) {
+    let count = list.len(graph.nodes)
+    let mut children = list.filled(count, 0u64)
+    for parent in graph.parent_links {
+        children[parent] += 1
+    }
+    let mut order: List[u64] = list.with_capacity(count)
+    for at in 0 .. count {
+        if children[at] == 0 {
+            list.push(mut order, at)
+        }
+    }
+    let mut next = 0u64
+    graph.turns = list.filled(count, 0)
+    while next < list.len(order) {
+        let at = order[next]
+        graph.turns[at] = next
+        let start = graph.parent_first[at]
+        let end = start + graph.parent_count[at]
+        for i in start .. end {
+            let parent = graph.parent_links[i]
+            children[parent] -= 1
+            if children[parent] == 0 {
+                list.push(mut order, parent)
+            }
+        }
+        next += 1
+    }
+    graph.order = take order
+    graph.marks = list.filled(count, 0)
+}
+
+// Finds what up to 64 commits without exactly one parent reach, in one pass over the history: the
+// next ones without a weight below a place in the list. Returns where to go on.
+fn weigh_joins(mut graph: BisectGraph, below: u64) -> u64 {
+    let mut from = below
+    let mut joins: List[u64] = []
+    let mut turn = list.len(graph.order)
+    while from > 0 && list.len(joins) < 64 {
+        from -= 1
+        if graph.parent_count[from] != 1 && graph.weights[from] == NONE_MARK {
+            graph.marks[graph.turns[from]] |= 1 << list.len(joins)
+            turn = std.order.min(turn, graph.turns[from])
+            list.push(mut joins, from)
+        }
+    }
+    if list.is_empty(joins) {
+        return from
+    }
+    // Bit b of digit k is digit k of the count for join b.
+    let mut digits = list.filled(64, 0u64)
+    while turn < list.len(graph.order) {
+        let mark = graph.marks[turn]
+        if mark != 0 {
+            graph.marks[turn] = 0
+            let at = graph.order[turn]
+            let start = graph.parent_first[at]
+            let end = start + graph.parent_count[at]
+            for i in start .. end {
+                graph.marks[graph.turns[graph.parent_links[i]]] |= mark
+            }
+            if at < graph.listed {
+                let mut carry = mark
+                let mut k = 0u64
+                while carry != 0 {
+                    let both = digits[k] & carry
+                    digits[k] ^= carry
+                    carry = both
+                    k += 1
+                }
+            }
+        }
+        turn += 1
+    }
+    for b in 0 .. list.len(joins) {
+        let mut weight = 0u64
+        for k in 0u64 .. 64 {
+            weight |= (digits[k] >> b & 1) << k
+        }
+        graph.weights[joins[b]] = weight
+    }
+    from
+}
+
+fn weigh_all_joins(mut graph: BisectGraph) {
+    let mut from = list.len(graph.nodes)
+    while from > 0 {
+        from = weigh_joins(mut graph, from)
+    }
+}
+
+// A commit with one parent reaches one commit more than that parent. The others were weighed.
+fn weigh(mut graph: BisectGraph, start: u64) -> u64 {
+    let mut above: List[u64] = []
+    let mut at = start
+    let mut weight = 0u64
+    loop {
+        let known = graph.weights[at]
+        if known != NONE_MARK {
+            weight = known
+            break
+        }
+        list.push(mut above, at)
+        at = graph.parent_links[graph.parent_first[at]]
+    }
+    while let Some(next) = list.pop(mut above) {
+        if next < graph.listed {
+            weight += 1
+        }
+        graph.weights[next] = weight
+    }
+    weight
+}
+
+// Whether the `weight` commits that a bad result keeps and the others that a good result keeps are
+// near enough in number to test this one without looking further. They may differ by one, and in a
+// long history by less than one commit for each full 1024: the bigger half is then hardly longer.
+fn splits(count: u64, weight: u64) -> bool {
+    let others = count - weight
+    let gap = std.order.max(weight, others) - std.order.min(weight, others)
+    gap < std.order.max(count / 1024, 2)
+}
+
+// Git stops at the first commit it finds that leaves half of them, and the order in which it looks
+// decides which one that is: merges first, the oldest leading. Then it follows the parents of the
+// others in rounds, and a commit listed before its parent waits for the next round.
+fn even_split(mut graph: BisectGraph, walk: CommitWalk) -> u64 {
+    let count = graph.listed
+    let mut from = count
+    for back in 0 .. count {
+        let at = count - 1 - back
+        if graph.parent_count[at] > 1 {
+            if at < from {
+                from = weigh_joins(mut graph, from)
+            }
+            let weight = weigh(mut graph, at)
+            if splits(count, weight) {
+                return at
+            }
+        }
+    }
+    weigh_all_joins(mut graph)
+    let mut rounds = list.filled(list.len(graph.nodes), NONE_MARK)
+    let mut discovery: List[u64] = []
+    if count < list.len(graph.nodes) {
+        discovery = list.filled(list.len(graph.nodes), NONE_MARK)
+        for i in 0 .. list.len(graph.parent_links) {
+            let at = graph.parent_links[i]
+            if discovery[at] == NONE_MARK {
+                discovery[at] = i
+            }
+        }
+    }
+    let mut early: Option[(u64, u64)] = None
+    let mut best = count - 1
+    let mut most = 0u64
+    for back in 0 .. count {
+        let at = count - 1 - back
+        let weight = weigh(mut graph, at)
+        let least = std.order.min(weight, count - weight)
+        if least > most {
+            most = least
+            best = at
+        }
+        if graph.parent_count[at] == 1 {
+            let turn = round_of(graph, walk, discovery, mut rounds, at)
+            let sooner = match early {
+                Some((round, _)) => turn < round,
+                None => true,
+            }
+            if sooner && splits(count, weight) {
+                early = Some((turn, at))
+            }
+        }
+    }
+    match early {
+        Some((_, at)) => at,
+        None => best,
+    }
+}
+
+fn round_of(
+    graph: BisectGraph,
+    walk: CommitWalk,
+    discovery: List[u64],
+    mut rounds: List[u64],
+    start: u64,
+) -> u64 {
+    let mut above: List[(u64, bool)] = []
+    let mut at = start
+    let mut round = 0u64
+    loop {
+        let known = rounds[at]
+        if known != NONE_MARK {
+            round = known
+            break
+        }
+        if graph.parent_count[at] != 1 {
+            break
+        }
+        let below = graph.parent_links[graph.parent_first[at]]
+        let waits_for = if graph.parent_count[below] != 1 {
+            false
+        } else if at < graph.listed && below < graph.listed {
+            below < at
+        } else {
+            // Path-hidden nodes have no output position. Estimate it by date and discovery order.
+            let parent = graph.nodes[below]
+            let child = graph.nodes[at]
+            let parent_date = walk.nodes[parent].date
+            let child_date = walk.nodes[child].date
+            parent_date > child_date
+                || parent_date == child_date && discovery[below] < discovery[at]
+        }
+        list.push(mut above, (at, waits_for))
+        at = below
+    }
+    while let Some((next, late)) = list.pop(mut above) {
+        if late {
+            round += 1
+        }
+        rounds[next] = round
+    }
+    round
+}
+
+/// Approximate tests left after the next choice. The count includes the bad commit.
+/// Returns zero for both zero and one commit.
+pub fn bisect_steps(count: u64) -> u64 {
+    let mut size = (count / 4) * 3 + (count % 4) * 3 / 4
+    let mut steps = 0u64
+    while size > 1 {
+        steps += 1
+        size /= 2
+    }
+    steps
+}
+
+fn alternative_rank(available: u64) -> u64 {
+    // The rank follows a repeating ramp. Its upper half wraps to rank zero on large histories.
+    let period = 2147483648u64
+    let phase = ((available % period) * 1103515245 + 12345) % period / 65536
+    let position = (available % (2 * period)) * phase % (2 * period)
+    if position >= period {
+        return 0
+    }
+    let slots = position / 32768
+    slots * std.int.isqrt(phase) / 181
+}

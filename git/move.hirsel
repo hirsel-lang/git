@@ -1,0 +1,1035 @@
+pub type MoveRequest {
+    /// Paths from the worktree root, "." for the root itself.
+    sources: List[String],
+    target: String,
+    /// Whether the target was typed with a slash at its end.
+    folder: bool,
+    force: bool,
+    dry: bool,
+    skip_errors: bool,
+    /// Also moves files into and out of the part that a sparse checkout leaves out.
+    sparse: bool,
+    /// The full path of the worktree.
+    top: String,
+}
+
+type Move {
+    from: Bytes,
+    to: Bytes,
+    // The source folder it moves along with.
+    with: Option[Bytes],
+    way: Way,
+}
+
+// How a path moves. Renamed: with one rename of it or of the folder it is in. Unseen: it has no
+// file, since the sparse checkout leaves it out. LeftOut: its new place is left out too, so its
+// file goes. Kept: that place is left out but the file has changes, so it moves by itself.
+// Emptied: a folder whose files move one by one.
+type Way: key = Renamed | Unseen | LeftOut(Seen) | Kept | Emptied | Reported
+
+pub type Moved {
+    /// What was looked at and what moved, in order.
+    checked: List[(Bytes, Bytes)],
+    moved: List[(Bytes, Bytes)],
+    overwritten: List[String],
+    /// Paths outside the sparse checkout, which stay.
+    sparse: List[String],
+    /// Changed files that moved to where the sparse checkout would leave them out.
+    changed: List[String],
+    /// The untracked file that stops a file from being written, for which `failed` is also set.
+    occupied: Option[String],
+    notes: List[String],
+    failed: Option[String],
+}
+
+/// Moves tracked files and folders in the worktree and the index. Nothing moves when any source
+/// is refused, unless the request skips those.
+pub fn move_paths(
+    base: Repository,
+    worktree: Dir,
+    request: MoveRequest,
+) -> Result[Moved, String] waits {
+    with_index_data(
+        base,
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            input: Option[(Bytes, i64)],
+            mut next: Option[Bytes],
+        ) -> Result[Moved, String] waits {
+            warn_sparse_oversized(repo)
+            if let Some(
+                (data, modified_ns),
+            ) = input && option.is_none(repo.sparse_root) && !request.sparse {
+                if let Some(
+                    (_, count, live, attr_starts, _, offsets),
+                ) = index.scan_meta(repo.format, data, false, true) && live == count {
+                    return move_paths_fast(
+                        mut repo,
+                        worktree,
+                        data,
+                        modified_ns,
+                        attr_starts,
+                        offsets,
+                        request,
+                        mut next,
+                    )
+                }
+            }
+            let mut rows = if let Some((data, modified_ns)) = input {
+                let mut decoded = index.decode(repo.format, data)?
+                let _ = index.distrust(mut decoded, modified_ns)
+                take decoded
+            } else {
+                []
+            }
+            reveal(repo, mut rows)?
+            move_paths_rows(mut repo, worktree, input, rows, request, mut next)
+        },
+    )
+}
+
+fn move_paths_rows(
+    mut repo: Repository,
+    worktree: Dir,
+    input: Option[(Bytes, i64)],
+    rows: List[index.Entry],
+    request: MoveRequest,
+    mut next: Option[Bytes],
+) -> Result[Moved, String] waits {
+    let mut out = Moved(
+        checked: [],
+        moved: [],
+        overwritten: [],
+        sparse: [],
+        changed: [],
+        occupied: None,
+        notes: [],
+        failed: None,
+    )
+    let mut work = work_files(repo, worktree, ".", rows)
+    let (moves, standing) = asked_moves(mut work, rows, request, mut out)?
+    if out.failed != None {
+        return Ok(take out)
+    }
+    let mut ready = check_moves(mut work, repo, rows, request, take moves, standing, mut out)?
+    if out.failed != None || !list.is_empty(out.sparse) && !request.skip_errors {
+        return Ok(take out)
+    }
+    if request.sparse && !standing {
+        plan_leaving(mut work, mut repo, rows, request, mut ready, mut out)?
+        if out.failed != None {
+            return Ok(take out)
+        }
+    }
+    let modules = moving_modules(mut work, mut repo, rows, request.top, ready)?
+    if request.dry {
+        for move in ready {
+            list.push(mut out.moved, (clone(move.from), clone(move.to)))
+        }
+        return Ok(take out)
+    }
+    let mut written: Map[Bytes, index.Entry] = map.new()
+    if request.sparse {
+        write_absent(mut work, mut repo, rows, ready, request.force, true, mut written)?
+    }
+    let mut done: List[Move] = []
+    let mut stuck: List[Bytes] = []
+    for move in ready {
+        if let Some(folder) = move.with && list.contains(stuck, folder) {
+            continue
+        }
+        list.push(mut out.moved, (clone(move.from), clone(move.to)))
+        if move.way == Reported {
+            continue
+        }
+        let problem = match move.way {
+            Renamed => if move.with == None {
+                rename_path(mut work, move.from, move.to)?
+            } else {
+                None
+            },
+            Kept => {
+                ensure_parents(mut work, move.to, false)?
+                rename_path(mut work, move.from, move.to)?
+            },
+            _ => None,
+        }
+        if let Some(why) = problem {
+            if !request.skip_errors {
+                out.failed = Some("renaming '\(string.lossy_utf8(move.from))' failed: \(why)")
+                return Ok(take out)
+            }
+            if !already_moved(done, move) {
+                list.push(mut stuck, clone(move.from))
+            }
+            continue
+        }
+        list.push(mut done, clone(move))
+    }
+    if list.is_empty(done) {
+        return Ok(take out)
+    }
+    if request.sparse {
+        write_absent(mut work, mut repo, rows, done, request.force, false, mut written)?
+    }
+    keep_late_edits(mut work, mut done)?
+    for move in done {
+        if let Kept = move.way && outside_sparse(repo, move.to) {
+            list.push(mut out.changed, string.lossy_utf8(move.to))
+        }
+    }
+    let mut moved = moved_rows(repo, rows, done, written)?
+    finish_modules(mut work, mut repo, done, modules, mut moved, mut out.notes)?
+    next = Some(index.write_rows(repo.format, input, moved, true)?)
+    leave_out(mut work, done)?
+    Ok(take out)
+}
+
+fn add_exact_offsets(
+    format: object.Format,
+    data: Bytes,
+    offsets: List[u64],
+    path: Bytes,
+    mut out: List[u64],
+) {
+    let mut at = first_offset(format, data, offsets, path)
+    while at < list.len(offsets) && index.row_path_at(format, data, offsets[at]) == path {
+        list.push(mut out, offsets[at])
+        at += 1
+    }
+}
+
+fn add_prefix_offsets(
+    format: object.Format,
+    data: Bytes,
+    offsets: List[u64],
+    folder: Bytes,
+    mut out: List[u64],
+) {
+    let start = path_in(folder, [])
+    let mut at = first_offset(format, data, offsets, start)
+    while at < list.len(offsets)
+        && list.starts_with(index.row_path_at(format, data, offsets[at]), start) {
+        list.push(mut out, offsets[at])
+        at += 1
+    }
+}
+
+fn move_paths_fast(
+    mut repo: Repository,
+    worktree: Dir,
+    data: Bytes,
+    modified_ns: i64,
+    attr_starts: List[u64],
+    offsets: List[u64],
+    request: MoveRequest,
+    mut next: Option[Bytes],
+) -> Result[Moved, String] waits {
+    let mut out = Moved(
+        checked: [],
+        moved: [],
+        overwritten: [],
+        sparse: [],
+        changed: [],
+        occupied: None,
+        notes: [],
+        failed: None,
+    )
+    let mut init_work = work_files(repo, worktree, ".", [])
+    let (moves, standing) = asked_moves(mut init_work, [], request, mut out)?
+    if out.failed != None {
+        return Ok(take out)
+    }
+    let format = repo.format
+    let mut raw_picked: List[u64] = []
+    for move in moves {
+        add_exact_offsets(format, data, offsets, move.from, mut raw_picked)
+        add_prefix_offsets(format, data, offsets, move.from, mut raw_picked)
+        add_exact_offsets(format, data, offsets, move.to, mut raw_picked)
+        add_prefix_offsets(format, data, offsets, move.to, mut raw_picked)
+        let mut s = 0u64
+        while let Some(end) = next_slash(move.to, s) {
+            add_exact_offsets(format, data, offsets, list.slice(move.to, 0, end), mut raw_picked)
+            s = end + 1
+        }
+    }
+    add_exact_offsets(format, data, offsets, b".gitmodules", mut raw_picked)
+    for off in attr_starts {
+        list.push(mut raw_picked, off)
+    }
+    list.sort_stable(
+        mut raw_picked,
+        fn(a: u64, b: u64) -> Order {
+            if a < b {
+                Less
+            } else if a > b {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    let mut picked: List[u64] = []
+    for off in raw_picked {
+        if list.is_empty(picked) || picked[list.len(picked) - 1] != off {
+            list.push(mut picked, off)
+        }
+    }
+    let mut subset: List[index.Entry] = list.with_capacity(list.len(picked))
+    for off in picked {
+        list.push(mut subset, index.entry_at_offset(format, data, modified_ns, off)?)
+    }
+    let mut work = work_files(repo, worktree, ".", subset)
+    let ready = check_moves(mut work, repo, subset, request, take moves, standing, mut out)?
+    if out.failed != None || !list.is_empty(out.sparse) && !request.skip_errors {
+        return Ok(take out)
+    }
+    let modules = moving_modules(mut work, mut repo, subset, request.top, ready)?
+    if request.dry {
+        for move in ready {
+            list.push(mut out.moved, (clone(move.from), clone(move.to)))
+        }
+        return Ok(take out)
+    }
+    let mut done: List[Move] = []
+    let mut stuck: List[Bytes] = []
+    for move in ready {
+        if let Some(folder) = move.with && list.contains(stuck, folder) {
+            continue
+        }
+        list.push(mut out.moved, (clone(move.from), clone(move.to)))
+        let problem = match move.way {
+            Renamed => if move.with == None {
+                rename_path(mut work, move.from, move.to)?
+            } else {
+                None
+            },
+            Kept => {
+                ensure_parents(mut work, move.to, false)?
+                rename_path(mut work, move.from, move.to)?
+            },
+            _ => None,
+        }
+        if let Some(why) = problem {
+            if !request.skip_errors {
+                out.failed = Some("renaming '\(string.lossy_utf8(move.from))' failed: \(why)")
+                return Ok(take out)
+            }
+            if !already_moved(done, move) {
+                list.push(mut stuck, clone(move.from))
+            }
+            continue
+        }
+        list.push(mut done, clone(move))
+    }
+    if list.is_empty(done) {
+        return Ok(take out)
+    }
+    keep_late_edits(mut work, mut done)?
+    let mut moved = moved_rows(repo, subset, done, map.new())?
+    finish_modules(mut work, mut repo, done, modules, mut moved, mut out.notes)?
+    next = Some(index_with_moved(repo, data, modified_ns, picked, moved)?)
+    Ok(take out)
+}
+
+fn flush_moved(
+    format: object.Format,
+    data: Bytes,
+    moved: List[index.Entry],
+    last_src: u8,
+    last_place: u64,
+    last_moved: u64,
+    cur: Bytes,
+    mut pending: List[Bytes],
+    mut touched: Map[Bytes, bool],
+) {
+    if list.is_empty(pending) {
+        return
+    }
+    if last_src == 1 {
+        let prev = index.row_path_at(format, data, last_place)
+        for p in pending {
+            index.touch_folders(mut touched, p, prev, cur)
+        }
+    } else if last_src == 2 {
+        let prev = object.path_bytes(moved[last_moved].path)
+        for p in pending {
+            index.touch_folders(mut touched, p, prev, cur)
+        }
+    } else {
+        for p in pending {
+            index.touch_folders(mut touched, p, b"", cur)
+        }
+    }
+    list.clear(mut pending)
+}
+
+fn index_with_moved(
+    repo: Repository,
+    data: Bytes,
+    modified_ns: i64,
+    picked: List[u64],
+    moved: List[index.Entry],
+) -> Result[Bytes, String] waits {
+    let mut next = index.draft_same(repo.format, data, list.len(data) + 256)?
+    let mut from = index.scan(repo.format, data, modified_ns)?
+    let mut pi = 0u64
+    let mut mi = 0u64
+    let mut had_unmerged = false
+    let mut touched: Map[Bytes, bool] = map.new()
+    let mut pending: List[Bytes] = []
+    let mut last_src = 0u8
+    let mut last_place = 0u64
+    let mut last_moved = 0u64
+    while index.scan_step(mut from, data)? {
+        if index.scan_stage(from) != 0 {
+            had_unmerged = true
+        }
+        let place = index.scan_place(from)
+        if pi < list.len(picked) && picked[pi] == place {
+            pi += 1
+            list.push(mut pending, clone(index.scan_name(from, data)))
+            continue
+        }
+        let cur_name = index.scan_name(from, data)
+        let cur_stage = index.scan_stage(from)
+        while mi < list.len(moved) {
+            let m_name = object.path_bytes(moved[mi].path)
+            let ord = list.compare_bytes(m_name, cur_name)
+            if ord == Greater || ord == Equal && moved[mi].stage >= cur_stage {
+                break
+            }
+            flush_moved(
+                repo.format,
+                data,
+                moved,
+                last_src,
+                last_place,
+                last_moved,
+                m_name,
+                mut pending,
+                mut touched,
+            )
+            index.touch_folders(mut touched, m_name, m_name, m_name)
+            index.put_same(mut next, clone(moved[mi]))?
+            last_src = 2
+            last_moved = mi
+            mi += 1
+        }
+        flush_moved(
+            repo.format,
+            data,
+            moved,
+            last_src,
+            last_place,
+            last_moved,
+            cur_name,
+            mut pending,
+            mut touched,
+        )
+        index.copy_patched(mut next, from, data)?
+        last_src = 1
+        last_place = place
+    }
+    while mi < list.len(moved) {
+        let m_name = object.path_bytes(moved[mi].path)
+        flush_moved(
+            repo.format,
+            data,
+            moved,
+            last_src,
+            last_place,
+            last_moved,
+            m_name,
+            mut pending,
+            mut touched,
+        )
+        index.touch_folders(mut touched, m_name, m_name, m_name)
+        index.put_same(mut next, clone(moved[mi]))?
+        last_src = 2
+        last_moved = mi
+        mi += 1
+    }
+    flush_moved(
+        repo.format,
+        data,
+        moved,
+        last_src,
+        last_place,
+        last_moved,
+        b"",
+        mut pending,
+        mut touched,
+    )
+    index.sealed_patched(take next, data, index.scan_tail(from), had_unmerged, take touched, true)
+}
+
+// Also whether the destination is a folder in the worktree.
+fn asked_moves(
+    mut work: WorkFiles,
+    rows: List[index.Entry],
+    request: MoveRequest,
+    mut out: Moved,
+) -> Result[(List[Move], bool), String] waits {
+    let standing = request.target == "." || real_folder(mut work, string.as_bytes(request.target))?
+    let into = standing || hides_files(rows, string.as_bytes(request.target))
+    if !into && list.len(request.sources) > 1 {
+        let suffix = if request.folder {
+            "/"
+        } else {
+            ""
+        }
+        out.failed = Some("destination '\(request.target)\(suffix)' is not a directory")
+    }
+    let mut moves: List[Move] = []
+    for source in request.sources {
+        let leaf = if source == "." {
+            ""
+        } else {
+            std.path.name(source)
+        }
+        let to = if !into {
+            clone(request.target)
+        } else if request.target == "." {
+            clone(leaf)
+        } else {
+            "\(request.target)/\(leaf)"
+        }
+        list.push(
+            mut moves,
+            Move(
+                from: clone(string.as_bytes(source)),
+                to: string.into_bytes(take to),
+                with: None,
+                way: Renamed,
+            ),
+        )
+    }
+    Ok((take moves, standing))
+}
+
+fn real_folder(mut work: WorkFiles, name: Bytes) -> Result[bool, String] waits {
+    match look(work.root, mut work.dirs.real, name)? {
+        Some(stat) => Ok(is_directory(stat.kind)),
+        None => Ok(false),
+    }
+}
+
+// Whether files that the sparse checkout leaves out lie below the path.
+fn hides_files(rows: List[index.Entry], name: Bytes) -> bool {
+    let start = path_in(name, [])
+    let mut at = first_row(rows, start)
+    while at < list.len(rows) && list.starts_with(object.path_bytes(rows[at].path), start) {
+        if rows[at].skip_worktree {
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
+fn already_moved(done: List[Move], move: Move) -> bool {
+    for prior in done {
+        if prior.from == move.from && prior.to == move.to {
+            return true
+        }
+    }
+    false
+}
+
+type MoveDecision = FolderMove | NewTarget | Accepted | SkipMove | RefuseMove(String)
+
+fn check_moves(
+    mut work: WorkFiles,
+    repo: Repository,
+    rows: List[index.Entry],
+    request: MoveRequest,
+    take asked: List[Move],
+    standing: bool,
+    mut out: Moved,
+) -> Result[List[Move], String] waits {
+    let mut ready: List[Move] = []
+    let mut claimed: Map[Bytes, ()] = map.new()
+    let mut explicit: Map[Bytes, ()] = map.new()
+    let mut pending = take asked
+    let mut cursor = 0u64
+    while cursor < list.len(pending) {
+        let mut move = clone(pending[cursor])
+        cursor += 1
+        let mut children: List[Move] = []
+        let decision = check_move(
+            mut work,
+            repo,
+            rows,
+            request,
+            mut move,
+            standing,
+            mut children,
+            mut out,
+        )?
+        if out.failed != None {
+            return Ok([])
+        }
+        let mut refusal: Option[String] = None
+        match decision {
+            SkipMove => continue,
+            RefuseMove(why) => {
+                refusal = Some(clone(why))
+            },
+            FolderMove => {
+                for child in children {
+                    list.push(mut pending, clone(child))
+                }
+            },
+            NewTarget | Accepted => {
+                if let Some(parent) = move.with {
+                    if map.contains(explicit, move.from) {
+                        out
+                            .failed = Some(
+                            "cannot move both '\(string.lossy_utf8(move.from))' and its parent directory '\(string.lossy_utf8(parent))'",
+                        )
+                        return Ok([])
+                    }
+                } else {
+                    map.insert(mut explicit, clone(move.from), ())
+                }
+                if let NewTarget = decision {
+                    if map.contains(claimed, move.to) {
+                        refusal = Some("multiple sources for the same target")
+                    } else {
+                        map.insert(mut claimed, clone(move.to), ())
+                    }
+                }
+            },
+        }
+        if let Some(why) = refusal {
+            if request.skip_errors {
+                continue
+            }
+            out
+                .failed = Some(
+                "\(why), source=\(string.lossy_utf8(move.from)), destination=\(string.lossy_utf8(move.to))",
+            )
+            return Ok([])
+        }
+        list.push(mut ready, take move)
+    }
+    Ok(take ready)
+}
+
+fn check_move(
+    mut work: WorkFiles,
+    repo: Repository,
+    rows: List[index.Entry],
+    request: MoveRequest,
+    mut move: Move,
+    standing: bool,
+    mut inner: List[Move],
+    mut out: Moved,
+) -> Result[MoveDecision, String] waits {
+    let source = look(work.root, mut work.dirs.real, move.from)?
+    let folder = if let Some(stat) = source {
+        is_directory(stat.kind)
+    } else {
+        false
+    }
+    let slash = request.folder && !folder && move.to == string.as_bytes(request.target)
+    if slash {
+        list.push(mut move.to, b'/')
+    }
+    if request.dry {
+        list.push(mut out.checked, (clone(move.from), clone(move.to)))
+    }
+    let first = first_row(rows, move.from)
+    let row = if first < list.len(rows) && object.path_bytes(rows[first].path) == move.from {
+        Some(first)
+    } else {
+        None
+    }
+    if option.is_none(source) {
+        if let Some(at) = row && rows[at].skip_worktree {
+            if !request.sparse {
+                list.push(mut out.sparse, string.lossy_utf8(move.from))
+                if !request.skip_errors || slash {
+                    return Ok(SkipMove)
+                }
+                if move.with == None && (!outside_sparse(repo, move.to) || is_row(rows, move.to)) {
+                    move.way = Reported
+                    return Ok(Accepted)
+                }
+            }
+            if slash && request.dry {
+                check_name(repo, string.as_bytes(request.target), File)?
+                move.way = Reported
+                return Ok(NewTarget)
+            }
+            move.way = Unseen
+            if let Some(why) = check_absent(mut work, repo, rows, request, move, mut out)? {
+                return Ok(RefuseMove(clone(why)))
+            }
+            return Ok(NewTarget)
+        }
+        if !hides_files(rows, move.from) {
+            return Ok(RefuseMove("bad source"))
+        }
+        if !standing {
+            return Ok(RefuseMove("not under version control"))
+        }
+        move.way = Emptied
+    }
+    if move.to == move.from || below(move.to, move.from) {
+        return Ok(RefuseMove("can not move directory into itself"))
+    }
+    if let Some(at) = row && rows[at].stage != 0 {
+        return Ok(RefuseMove("conflicted"))
+    }
+    if (folder || option.is_none(source)) && option.is_none(row) {
+        check_name(repo, move.to, File)?
+        if option.is_some(occupant(mut work, repo, source, move.from, move.to)?) {
+            return Ok(RefuseMove("destination already exists"))
+        }
+        inner_moves(rows, move.from, move.to, mut inner)?
+        if list.is_empty(inner) {
+            return Ok(RefuseMove("source directory is empty"))
+        }
+        return Ok(FolderMove)
+    }
+    let Some(at) = row else {
+        return Ok(RefuseMove("not under version control"))
+    }
+    if slash {
+        return Ok(RefuseMove("destination directory does not exist"))
+    }
+    check_name(repo, move.to, rows[at].mode)?
+    if !request.sparse && outside_sparse(repo, move.to) {
+        list.push(mut out.sparse, string.lossy_utf8(move.to))
+        return Ok(SkipMove)
+    }
+    if let Some(kind) = occupant(mut work, repo, source, move.from, move.to)? {
+        if !request.force {
+            return Ok(RefuseMove("destination exists"))
+        }
+        if is_directory(kind) {
+            return Ok(RefuseMove("Cannot overwrite"))
+        }
+    } else if let Some(dest) = find_row(rows, move.to) && rows[dest].skip_worktree {
+        if !request.force {
+            return Ok(RefuseMove("destination exists in the index"))
+        }
+    } else {
+        return Ok(NewTarget)
+    }
+    list.push(mut out.overwritten, string.lossy_utf8(move.to))
+    Ok(Accepted)
+}
+
+fn is_row(rows: List[index.Entry], name: Bytes) -> bool {
+    find_row(rows, name) != None
+}
+
+fn inner_moves(
+    rows: List[index.Entry],
+    from: Bytes,
+    to: Bytes,
+    mut inner: List[Move],
+) -> Result[(), String] {
+    let start = path_in(from, [])
+    let mut at = first_row(rows, start)
+    while at < list.len(rows) && list.starts_with(object.path_bytes(rows[at].path), start) {
+        let name = object.path_bytes(rows[at].path)
+        let rest = list.slice(name, list.len(start), list.len(name))
+        let known = list.len(inner)
+        if known == 0 || inner[known - 1].from != name {
+            list.push(
+                mut inner,
+                Move(
+                    from: clone(name),
+                    to: path_in(to, rest),
+                    with: Some(clone(from)),
+                    way: Renamed,
+                ),
+            )
+        }
+        at += 1
+    }
+    Ok(())
+}
+
+// What is wrong with moving a file that the sparse checkout leaves out.
+fn check_absent(
+    mut work: WorkFiles,
+    repo: Repository,
+    rows: List[index.Entry],
+    request: MoveRequest,
+    move: Move,
+    mut out: Moved,
+) -> Result[Option[String], String] waits {
+    let to = view move.to
+    check_name(repo, to, File)?
+    let there = occupant(mut work, repo, None, move.from, to)?
+    let listed = is_row(rows, to)
+    if !request.force {
+        if listed {
+            return Ok(Some("destination exists"))
+        }
+        if option.is_some(there) && !request.dry {
+            out.occupied = Some(string.lossy_utf8(to))
+            out.failed = Some("cannot checkout \(string.lossy_utf8(to))")
+            return Ok(None)
+        }
+    }
+    if let Some(kind) = there && is_directory(kind) {
+        return Ok(Some("Cannot overwrite"))
+    }
+    if option.is_none(there) && !listed && request.folder && to == string.as_bytes(request.target) {
+        return Ok(Some("destination directory does not exist"))
+    }
+    Ok(None)
+}
+
+// What stands at the destination, unless a file system that ignores case finds the source itself.
+fn occupant(
+    mut work: WorkFiles,
+    repo: Repository,
+    source: Option[Stat],
+    from: Bytes,
+    to: Bytes,
+) -> Result[Option[Kind], String] waits {
+    if let Linked = above(work.root, mut work.dirs.real, to)? {
+        return Error(
+            "cannot move '\(string.lossy_utf8(from))' to '\(string.lossy_utf8(to))', which is beyond a symbolic link",
+        )
+    }
+    let mut seen = visited_dirs()
+    check_nested(work.root, to, mut seen)
+        ?=> |_| "cannot move '\(string.lossy_utf8(from))' to '\(string.lossy_utf8(to))', which is in another repository"
+    let Some(stat) = look(work.root, mut work.dirs.real, to)? else {
+        return Ok(None)
+    }
+    if let Some(
+        same,
+    ) = source && stat.inode == same.inode
+        && folds_case(repo)
+        && std.string.eq_ignore_ascii_case(string.lossy_utf8(from), string.lossy_utf8(to)) {
+        return Ok(None)
+    }
+    Ok(Some(stat.kind))
+}
+
+// Why the system refused the rename.
+fn rename_path(
+    mut work: WorkFiles,
+    from: Bytes,
+    to: Bytes,
+) -> Result[Option[String], String] waits {
+    match above(work.root, mut work.dirs.real, to)? {
+        Missing => return Ok(Some("No such file or directory")),
+        Occupied => return Ok(Some("Not a directory")),
+        Linked => return Ok(Some("a folder became a symbolic link")),
+        Real => (),
+    }
+    let Some(stat) = look(work.root, mut work.dirs.real, from)? else {
+        return Ok(Some("No such file or directory"))
+    }
+    if let (Some(from_text), Some(to_text)) = (string.view_utf8(from), string.view_utf8(to)) {
+        let done = if is_directory(stat.kind) {
+            let done = host.rename_dir(work.root, from_text, to_text)
+            forget_directory(mut work)
+            done
+        } else {
+            host.rename(work.root, from_text, to_text)
+        }
+        return match done {
+            Ok(()) => Ok(None),
+            Error(why) => Ok(Some(io_reason(why))),
+        }
+    }
+    let from_parent = clone(parent_of(from))
+    let to_parent = clone(parent_of(to))
+    if from_parent == to_parent {
+        let dir = if list.is_empty(from_parent) {
+            work.root
+        } else {
+            match folder_handle(work.root, mut work.dirs.real, from_parent) {
+                Ok(dir) => dir,
+                Error(why) => return Ok(Some(io_reason(why))),
+            }
+        }
+        let from_leaf = filename(from)?
+        let to_leaf = filename(to)?
+        let done = if is_directory(stat.kind) {
+            let done = host.rename_dir_component(dir, from_leaf, to_leaf)
+            forget_directory(mut work)
+            done
+        } else {
+            host.rename_component(dir, from_leaf, to_leaf)
+        }
+        return match done {
+            Ok(()) => Ok(None),
+            Error(why) => Ok(Some(io_reason(why))),
+        }
+    }
+    match move_raw_across(mut work, from, to, stat.kind) {
+        Ok(()) => Ok(None),
+        Error(why) => Ok(Some(io_reason(why))),
+    }
+}
+
+fn move_raw_across(
+    mut work: WorkFiles,
+    from: Bytes,
+    to: Bytes,
+    kind: Kind,
+) -> Result[(), IoError] waits {
+    match kind {
+        Directory => {
+            match make_path_folder(work.root, mut work.dirs.real, to) {
+                Ok(()) | Error(Exists) => (),
+                Error(why) => return Error(why),
+            }
+            for (child_kind, inside) in raw_names(work.root, mut work.dirs.real, from)? {
+                move_raw_across(mut work, path_in(from, inside), path_in(to, inside), child_kind)?
+            }
+            remove_path_tree(work.root, mut work.dirs.real, from)?
+            forget_directory(mut work)
+            Ok(())
+        },
+        Symlink => {
+            let from_dir = parent_dir_handle(work.root, mut work.dirs.real, from)?
+            let from_leaf = host
+                .component(clone(list.slice(from, rules.name_start(from), list.len(from))))
+                ?=> |_| Other(36)
+            let mut target: Bytes = list.with_capacity(4096)
+            let _ = host.read_link(from_dir, from_leaf, mut target)?
+            let _ = remove_path(work.root, mut work.dirs.real, to)
+            let to_dir = parent_dir_handle(work.root, mut work.dirs.real, to)?
+            let to_leaf = host.component(clone(list.slice(to, rules.name_start(to), list.len(to))))
+                ?=> |_| Other(36)
+            host.create_link(to_dir, to_leaf, target)?
+            remove_path(work.root, mut work.dirs.real, from)
+        },
+        _ => {
+            let mut src = read_path_file(work.root, mut work.dirs.real, from)?
+            let exec = result.unwrap_or(host.classify_executable(mut src), false)
+            let mut body: Bytes = []
+            let mut chunk: Bytes = list.with_capacity(8192)
+            loop {
+                list.clear(mut chunk)
+                let n = host.read(mut src, mut chunk)?
+                if n == 0 {
+                    break
+                }
+                list.append(mut body, chunk)
+            }
+            let _ = host.close(take src)
+            let _ = remove_path(work.root, mut work.dirs.real, to)
+            let mut dst = if exec {
+                let to_dir = parent_dir_handle(work.root, mut work.dirs.real, to)?
+                let to_leaf = host
+                    .component(clone(list.slice(to, rules.name_start(to), list.len(to))))
+                    ?=> |_| Other(36)
+                host.create_executable(to_dir, to_leaf) ?=> |_| Other(5)
+            } else {
+                create_path_file(work.root, mut work.dirs.real, to)?
+            }
+            let wrote = host.write(mut dst, body)
+            let closed = host.close(take dst)
+            wrote ?=> |_| Other(5)
+            closed?
+            remove_path(work.root, mut work.dirs.real, from)
+        },
+    }
+}
+
+fn parent_dir_handle(root: Dir, mut real: Folders, path: Bytes) -> Result[Dir, IoError] waits {
+    let parent = parent_of(path)
+    if list.is_empty(parent) {
+        return Ok(root)
+    }
+    folder_handle(root, mut real, clone(parent))
+}
+
+// A moved row replaces whatever cannot stand beside it.
+fn moved_rows(
+    repo: Repository,
+    rows: List[index.Entry],
+    done: List[Move],
+    written: Map[Bytes, index.Entry],
+) -> Result[List[index.Entry], String] {
+    let mut renamed: Map[u64, Bytes] = map.new()
+    let mut hidden: Map[u64, ()] = map.new()
+    let mut dropped: Map[u64, ()] = map.new()
+    let mut latest: Map[Bytes, u64] = map.new()
+    for move in done {
+        if let Some(at) = find_row(rows, move.from) {
+            if list.len(done) > 1 {
+                if let Some(earlier) = map.get(latest, move.to) {
+                    let _ = map.remove(mut renamed, earlier)
+                    map.insert(mut dropped, earlier, ())
+                }
+                map.insert(mut latest, clone(move.to), at)
+            }
+            map.insert(mut renamed, at, clone(move.to))
+            match move.way {
+                // Without a file it stays marked, unless one was written.
+                LeftOut(_) | Unseen => map.insert(mut hidden, at, ()),
+                _ => (),
+            }
+        }
+    }
+    for (_, to) in renamed {
+        let mut start = 0u64
+        while let Some(end) = next_slash(to, start) {
+            if let Some(at) = find_row(rows, list.slice(to, 0, end)) {
+                map.insert(mut dropped, at, ())
+            }
+            start = end + 1
+        }
+        let mut at = first_row(rows, to)
+        while at < list.len(rows) && object.path_bytes(rows[at].path) == to {
+            map.insert(mut dropped, at, ())
+            at += 1
+        }
+        at = first_row(rows, path_in(to, []))
+        while at < list.len(rows) && below(object.path_bytes(rows[at].path), to) {
+            map.insert(mut dropped, at, ())
+            at += 1
+        }
+    }
+    let mut out: List[index.Entry] = list.with_capacity(list.len(rows))
+    for i in 0u64 .. list.len(rows) {
+        if let Some(to) = map.get(renamed, i) {
+            let mut row = clone(rows[i])
+            let Some(take path) = object.index_path(to) else {
+                return Error("invalid path '\(string.lossy_utf8(to))'")
+            }
+            row.path = take path
+            if let Some(fresh) = map.get(written, to) {
+                row = clone(fresh)
+            } else if map.contains(hidden, i) {
+                row.skip_worktree = true
+            } else if option.is_some(repo.sparse_root) && !outside_sparse(repo, to) {
+                row.skip_worktree = false
+            }
+            list.push(mut out, take row)
+        } else if !map.contains(dropped, i) {
+            list.push(mut out, clone(rows[i]))
+        }
+    }
+    list.sort_stable(mut out, moved_order)
+    check_shape(out)?
+    Ok(take out)
+}
+
+fn moved_order(a: index.Entry, b: index.Entry) -> Order {
+    let order = list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+    if order != Equal || a.stage == b.stage {
+        return order
+    }
+    if a.stage < b.stage {
+        Less
+    } else {
+        Greater
+    }
+}

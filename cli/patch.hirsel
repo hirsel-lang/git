@@ -1,0 +1,4342 @@
+type Content {
+    mode: git.tree.Mode,
+    id: git.object.Id,
+    data: Bytes,
+    binary: bool,
+    // Set in place of `data` for a file past `core.bigFileThreshold` that is only known by this.
+    over: Option[git.repository.Outline],
+}
+
+fn outlined(mode: git.tree.Mode, id: git.object.Id, over: git.repository.Outline) -> Content {
+    Content(mode, id: clone(id), data: [], binary: true, over: Some(clone(over)))
+}
+
+fn content_size(side: Option[Content]) -> u64 {
+    let Some(content) = side else {
+        return 0
+    }
+    if let Some(over) = content.over {
+        return over.size
+    }
+    list.len(content.data)
+}
+
+fn same_content(old: Option[Content], next: Option[Content]) -> bool {
+    if content_size(old) != content_size(next) {
+        return false
+    }
+    let (Some(a), Some(b)) = (view old, view next) else {
+        return true
+    }
+    match (view a.over, view b.over) {
+        (None, None) => a.data == b.data,
+        (Some(x), Some(y)) => x.id == y.id,
+        (Some(x), None) => x.id == b.id,
+        (None, Some(y)) => a.id == y.id,
+    }
+}
+
+/// The content of a version. That of a submodule is a line that names its commit.
+pkg fn blob(
+    mut repo: git.repository.Repository,
+    mode: git.tree.Mode,
+    id: git.object.Id,
+    path: git.object.Path,
+    o: cmd_diff.Options,
+) -> Result[Content, String] waits {
+    if mode == Submodule {
+        return Ok(Content(
+            mode,
+            id: clone(id),
+            data: string.into_bytes("Subproject commit \(git.object.hex(id))\n"),
+            binary: false,
+            over: None,
+        ))
+    }
+    let obj = git.repository.read_unverified(mut repo, id)?
+    if obj.kind != Blob {
+        return Error("expected a Git blob")
+    }
+    let git.repository.Object(body: take data, ..) = take obj
+    let binary = shown_binary(mut repo, path, mode, id, data, o)?
+    Ok(Content(mode, id: clone(id), data: take data, binary, over: None))
+}
+
+/// Says whether a file is shown as binary: its `diff` attribute decides, or else its content. A
+/// file past `core.bigFileThreshold` is binary too, unless the search for renames has read it or a
+/// patch that is to hold its bytes comes without a summary.
+pkg fn shown_binary(
+    mut repo: git.repository.Repository,
+    path: git.object.Path,
+    mode: git.tree.Mode,
+    id: git.object.Id,
+    data: Bytes,
+    o: cmd_diff.Options,
+) -> Result[bool, String] waits {
+    // Attributes say nothing about the target of a link.
+    let kind: git.repository.DiffKind = if mode == Link {
+        Guessed
+    } else {
+        git.repository.diff_kind(mut repo, git.object.path_bytes(path))?
+    }
+    Ok(
+        match kind {
+            Binary => true,
+            Text => false,
+            Guessed => (!o.binary || o.stat || o.numstat || o.shortstat)
+                && list.len(data) > git.repository.big_file_threshold(repo)?
+                && !git.repository.was_compared(repo, id)
+                || git.repository.is_binary(data),
+        },
+    )
+}
+
+fn changed_content(
+    mut repo: git.repository.Repository,
+    path: git.object.Path,
+    version: Option[(git.tree.Mode, git.object.Id)],
+    o: cmd_diff.Options,
+) -> Result[Option[Content], String] waits {
+    let Some((mode, id)) = version else {
+        return Ok(None)
+    }
+    if let Some(
+        most,
+    ) = cmd_diff.longest_read(
+        repo,
+        o,
+    ) && mode != Submodule && mode != Link && !git.repository.was_compared(repo, id) {
+        let shown = git.repository.diff_kind(mut repo, git.object.path_bytes(path))?
+        if shown != Text {
+            let git.repository.Object(
+                kind,
+                body: take data,
+            ) = match git.repository.read_up_to(mut repo, id, most)? {
+                Over(over) => return Ok(Some(outlined(mode, id, over))),
+                Whole(take obj) => take obj,
+            }
+            if kind != Blob {
+                return Error("expected a Git blob")
+            }
+            let binary = shown == Binary || git.repository.is_binary(data)
+            return Ok(Some(Content(mode, id: clone(id), data: take data, binary, over: None)))
+        }
+    }
+    Ok(Some(blob(mut repo, mode, id, path, o)?))
+}
+
+// One side of a change, where `live` says that it is the worktree's.
+fn side_content(
+    mut repo: git.repository.Repository,
+    path: git.object.Path,
+    version: Option[(git.tree.Mode, git.object.Id)],
+    live: bool,
+    bodies: Map[git.object.Path, Bytes],
+    o: cmd_diff.Options,
+) -> Result[Option[Content], String] waits {
+    if let Some(data) = map.get(bodies, path) && live {
+        if let Some((mode, id)) = version {
+            if let Some(over) = map.get(o.over, path) {
+                return Ok(Some(outlined(mode, id, over)))
+            }
+            let binary = shown_binary(mut repo, path, mode, id, data, o)?
+            return Ok(Some(Content(mode, id: clone(id), data: clone(data), binary, over: None)))
+        }
+    }
+    changed_content(mut repo, path, version, o)
+}
+
+fn append_span(mut out: Bytes, start: u64, count: u64) {
+    if count == 0 {
+        support_output.append_decimal(mut out, start)
+        list.append(mut out, b",0")
+    } else if count == 1 {
+        support_output.append_decimal(mut out, start + 1)
+    } else {
+        support_output.append_decimal(mut out, start + 1)
+        list.push(mut out, b',')
+        support_output.append_decimal(mut out, count)
+    }
+}
+
+type Side: key = Old | New | Common
+
+// How whitespace errors of a file are marked.
+type Marks {
+    rules: git.repository.WhitespaceRules,
+    kinds: (bool, bool, bool),
+    // Where the blank lines at the end of both versions start, if the new one has more of them.
+    blank_end: Option[(u64, u64)],
+}
+
+fn marked(marks: Marks, side: Side) -> bool {
+    match side {
+        Old => marks.kinds.0,
+        New => marks.kinds.1,
+        Common => marks.kinds.2,
+    }
+}
+
+fn data_of(side: Option[Content]) -> Bytes {
+    if let Some(content) = side {
+        clone(content.data)
+    } else {
+        []
+    }
+}
+
+fn marks_of(
+    take rules: git.repository.WhitespaceRules,
+    old: Option[Content],
+    next: Option[Content],
+    o: cmd_diff.Options,
+) -> Marks {
+    let blank_end = git.repository.new_blank_end(rules, data_of(old), data_of(next))
+    Marks(rules: take rules, kinds: option.unwrap_or(o.highlight, (false, true, false)), blank_end)
+}
+
+fn marks_errors(o: cmd_diff.Options) -> bool {
+    o.color
+        && o.word == "none"
+        && !string.is_empty(o.paint.whitespace)
+        && o.highlight != Some((false, false, false))
+}
+
+fn file_marks(
+    mut repo: git.repository.Repository,
+    path: git.object.Path,
+    old: Option[Content],
+    next: Option[Content],
+    o: cmd_diff.Options,
+) -> Result[Option[Marks], String] waits {
+    if !marks_errors(o) {
+        return Ok(None)
+    }
+    Ok(Some(marks_of(file_rules(mut repo, path)?, old, next, o)))
+}
+
+fn file_rules(
+    mut repo: git.repository.Repository,
+    path: git.object.Path,
+) -> Result[git.repository.WhitespaceRules, String] waits {
+    let found = git.repository.whitespace_of(mut repo, git.object.path_bytes(path))?
+    Ok(option.unwrap_or(take found, git.repository.lenient_whitespace()))
+}
+
+fn patch_lines(
+    mut out: Bytes,
+    data: Bytes,
+    lines: List[u64],
+    start: u64,
+    end: u64,
+    side: Side,
+    o: cmd_diff.Options,
+    marks: Option[Marks],
+    old_line: u64,
+    mut moves: Option[support_moved.Moves],
+) {
+    let sign = match side {
+        New => o.signs.0,
+        Old => o.signs.1,
+        Common => o.signs.2,
+    }
+    if o.color {
+        painted_lines(
+            mut out,
+            data,
+            lines,
+            start,
+            end,
+            side,
+            sign,
+            o.paint,
+            marks,
+            old_line,
+            mut moves,
+        )
+        return
+    }
+    if end > start {
+        list.reserve(mut out, lines[end] - lines[start] + (end - start))
+    }
+    for i in start .. end {
+        list.push(mut out, sign)
+        list.append(mut out, list.slice(data, lines[i], lines[i + 1]))
+        if data[lines[i + 1] - 1] != b'\n' {
+            list.append(mut out, b"\n\\ No newline at end of file\n")
+        }
+    }
+}
+
+fn painted_lines(
+    mut out: Bytes,
+    data: Bytes,
+    lines: List[u64],
+    start: u64,
+    end: u64,
+    side: Side,
+    sign: u8,
+    paint: support_color.Paint,
+    marks: Option[Marks],
+    old_line: u64,
+    mut moves: Option[support_moved.Moves],
+) {
+    let base = if option.is_some(moves) && side != Common {
+        ""
+    } else {
+        match side {
+            Old => view paint.old,
+            New => view paint.new,
+            Common => view paint.context,
+        }
+    }
+    let mut parts: List[(git.repository.Stretch, u64)] = []
+    for i in start .. end {
+        let line = list.slice(data, lines[i], lines[i + 1])
+        let content = support_pretty.line_end(line, 0)
+        if let Some(mut all) = moves && side != Common {
+            support_moved.push(mut all, line, side == New, list.len(out))
+        }
+        if let Some(check) = marks && marked(check, side) {
+            let terminal = if let Some((before, after)) = check.blank_end {
+                side == New
+                    && old_line >= before
+                    && i + 2 >= after
+                    && (i + 1 >= after || blank_record(line, content))
+            } else {
+                false
+            }
+            if terminal {
+                list.append(mut out, string.as_bytes(paint.whitespace))
+                list.push(mut out, sign)
+                let body = without_return(list.slice(line, 0, content))
+                list.append(mut out, body)
+                list.append(mut out, string.as_bytes(support_color.RESET))
+                list.append(mut out, list.slice(line, list.len(body), content))
+            } else {
+                note(mut moves, side, out)
+                support_color.tint(mut out, base, [sign])
+                marked_text(
+                    mut out,
+                    line,
+                    content,
+                    mut parts,
+                    base,
+                    paint.whitespace,
+                    check.rules,
+                    side,
+                    mut moves,
+                )
+            }
+        } else {
+            note(mut moves, side, out)
+            list.append(mut out, string.as_bytes(base))
+            list.push(mut out, sign)
+            let body = without_return(list.slice(line, 0, content))
+            list.append(mut out, body)
+            list.append(mut out, string.as_bytes(support_color.RESET))
+            list.append(mut out, list.slice(line, list.len(body), content))
+        }
+        list.push(mut out, b'\n')
+        if content == list.len(line) {
+            support_color.tint(mut out, paint.context, b"\\ No newline at end of file")
+            list.push(mut out, b'\n')
+        }
+        if let Some(mut all) = moves && side != Common {
+            support_moved.finish(mut all, list.len(out))
+        }
+    }
+}
+
+fn note(mut moves: Option[support_moved.Moves], side: Side, out: Bytes) {
+    if let Some(mut all) = moves && side != Common {
+        support_moved.spot(mut all, list.len(out))
+    }
+}
+
+fn blank_record(line: Bytes, end: u64) -> bool noalloc {
+    for i in 0u64 .. end {
+        let c = line[i]
+        if c != b' ' && c != b'\t' && c != b'\r' {
+            return false
+        }
+    }
+    true
+}
+
+// Prints a line without its line end and with its whitespace errors marked.
+fn marked_text(
+    mut out: Bytes,
+    line: Bytes,
+    stop: u64,
+    mut parts: List[(git.repository.Stretch, u64)],
+    code: String,
+    fault: String,
+    rules: git.repository.WhitespaceRules,
+    side: Side,
+    mut moves: Option[support_moved.Moves],
+) {
+    list.clear(mut parts)
+    git.repository.whitespace_stretches(rules, line, mut parts)
+    let mut at = 0u64
+    for (kind, end) in parts {
+        let piece = list.slice(line, at, end)
+        match kind {
+            Blank => list.append(mut out, piece),
+            Text => {
+                note(mut moves, side, out)
+                support_color.tint(mut out, code, piece)
+            },
+            Fault => support_color.tint(mut out, fault, piece),
+        }
+        at = end
+    }
+    list.append(mut out, list.slice(line, at, stop))
+}
+
+fn conflict_marker(line: Bytes, size: u64) -> bool {
+    if list.len(line) < size || !list.contains(b"<|=>", line[0]) {
+        return false
+    }
+    for i in 1u64 .. size {
+        if line[i] != line[0] {
+            return false
+        }
+    }
+    list.len(line) == size || git.repository.only_space(list.slice(line, size, size + 1))
+}
+
+// Reports whitespace errors and conflict markers in the lines that a change adds.
+fn check_lines(
+    mut repo: git.repository.Repository,
+    mut out: Bytes,
+    path: git.object.Path,
+    name: Bytes,
+    old: Option[Content],
+    next: Option[Content],
+    rules: git.repository.WhitespaceRules,
+    size: u64,
+    o: cmd_diff.Options,
+) -> Result[(), String] waits {
+    let mut exact = clone(o)
+    exact.space = Exact
+    exact.blank = false
+    exact.context = 3
+    let diff = compare(mut repo, path, old, next, exact, false)?
+    let data = data_of(next)
+    let mut parts: List[(git.repository.Stretch, u64)] = []
+    for change in diff.changes {
+        for i in change.after .. change.after + change.added {
+            let line = list.slice(data, diff.right[i], diff.right[i + 1])
+            let place = ":\(i+1): "
+            if conflict_marker(line, size) {
+                list.append(mut out, name)
+                list.append(mut out, string.as_bytes("\(place)leftover conflict marker\n"))
+            }
+            let faults = git.repository.line_faults(rules, line)
+            if faults != "" {
+                list.append(mut out, name)
+                list.append(mut out, string.as_bytes("\(place)\(faults).\n"))
+                if o.color {
+                    support_color.tint(mut out, o.paint.new, b"+")
+                    let mut none: Option[support_moved.Moves] = None
+                    let fault = view o.paint.whitespace
+                    marked_text(
+                        mut out,
+                        line,
+                        support_pretty.line_end(line, 0),
+                        mut parts,
+                        o.paint.new,
+                        fault,
+                        rules,
+                        Common,
+                        mut none,
+                    )
+                } else {
+                    list.push(mut out, b'+')
+                    list.append(mut out, list.slice(line, 0, support_pretty.line_end(line, 0)))
+                }
+                list.push(mut out, b'\n')
+            }
+            if git.repository.lacks_end(rules, line) {
+                list.append(mut out, name)
+                list.append(mut out, string.as_bytes("\(place)no newline at the end of file.\n"))
+            }
+        }
+    }
+    if let Some((_, at)) = git.repository.new_blank_end(rules, data_of(old), data) {
+        list.append(mut out, name)
+        list.append(mut out, string.as_bytes(":\(at): new blank line at EOF.\n"))
+    }
+    Ok(())
+}
+
+// The first heading at or below a line, kept because hunks look for it in order.
+fn heads(data: Bytes, lines: List[u64], at: u64, mut rules: List[Heading]) -> Result[bool, String] {
+    if !list.is_empty(rules) {
+        let line = list.slice(data, lines[at], support_pretty.line_end(data, lines[at]))
+        return Ok(picked(mut rules, without_return(line))? != None)
+    }
+    let first = data[lines[at]]
+    Ok(int.is_ascii_alpha(first) || first == b'_' || first == b'$')
+}
+
+fn vacant(data: Bytes, lines: List[u64], at: u64) -> bool noalloc {
+    for i in lines[at] .. lines[at + 1] {
+        if !int.is_ascii_whitespace(data[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// A configured one may have a second pattern, which finds the group in a line that the first picks.
+pkg type Heading =
+    Language(git.repository.DiffLanguage)
+    | Configured(bool, support_match.Pattern, Option[support_match.Pattern])
+
+fn heading_driver(
+    mut repo: git.repository.Repository,
+    source: Bytes,
+    path: Bytes,
+) -> Result[git.repository.DiffDriver, String] waits {
+    let driver = git.repository.diff_driver(mut repo, source)?
+    if source != path
+        && driver.heading == None
+        && git.repository.diff_language(driver.name) == None {
+        return git.repository.diff_driver(mut repo, path)
+    }
+    Ok(take driver)
+}
+
+pkg fn headings(
+    mut repo: git.repository.Repository,
+    source: Bytes,
+    path: Bytes,
+) -> Result[List[Heading], String] waits {
+    let mut rules: List[Heading] = []
+    let driver = heading_driver(mut repo, source, path)?
+    let Some((text, extended)) = driver.heading else {
+        if let Some(language) = git.repository.diff_language(driver.name) {
+            list.push(mut rules, Language(language))
+        }
+        return Ok(take rules)
+    }
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(text, at, "\n") {
+        at = next
+        let skip = string.starts_with(line, "!")
+        let body = if skip {
+            string.slice(line, 1, string.byte_len(line))
+        } else {
+            line
+        }
+        let syntax: support_match.Syntax = if extended {
+            Extended
+        } else {
+            Basic
+        }
+        let locale = clone(git.repository.repository_settings(repo).locale)
+        let raw = git.repository.raw_bytes(body)
+        let compiled = support_match.prepare(locale, raw, syntax, false, true)
+            ?=> |fault| heading_fault(fault, line)
+        let grouped = support_match.prepare_group(locale, raw, syntax)
+            ?=> |fault| heading_fault(fault, line)
+        let mut group: Option[support_match.Pattern] = None
+        if let Some(one) = grouped {
+            group = Some(support_match.start(one))
+        }
+        list.push(mut rules, Configured(skip, support_match.start(compiled), take group))
+        if skip && next > string.byte_len(text) {
+            return Error("Last expression must not be negated: \(line)")
+        }
+    }
+    Ok(take rules)
+}
+
+fn heading_fault(fault: support_match.Fault, line: String) -> String {
+    match fault {
+        Invalid(_) => "Invalid regexp to look for hunk header: \(line)",
+        _ => "\(support_match.explain(fault)) in hunk header pattern: \(line)",
+    }
+}
+
+// A line without the carriage return of its line end, which a heading's patterns do not see.
+// `grep` shows them the whole line, as Git does.
+pkg fn without_return(line: Bytes) -> View[Bytes] in line {
+    let size = list.len(line)
+    if size > 0 && line[size - 1] == b'\r' {
+        list.slice(line, 0, size - 1)
+    } else {
+        list.slice(line, 0, size)
+    }
+}
+
+// The part of a line that its driver's patterns pick as a heading.
+pkg fn picked(mut rules: List[Heading], line: Bytes) -> Result[Option[(u64, u64)], String] {
+    for i in 0u64 .. list.len(rules) {
+        match rules[i] {
+            Language(language) => return Ok(git.repository.language_heading(language, line)),
+            Configured(skip, mut pattern, mut group) => {
+                if let Some(part) = support_match.find_group(mut pattern, line)? {
+                    if skip {
+                        return Ok(None)
+                    }
+                    if let Some(mut one) = group {
+                        if let Some(inner) = support_match.find_group(mut one, line)? {
+                            return Ok(Some(inner))
+                        }
+                    }
+                    return Ok(Some(part))
+                }
+            },
+        }
+    }
+    Ok(None)
+}
+
+// Leaves `out` as it is without a heading from line `least` on.
+fn section(
+    mut out: Bytes,
+    data: Bytes,
+    lines: List[u64],
+    before: u64,
+    least: u64,
+    mut rules: List[Heading],
+) -> Result[(), String] {
+    let mut at = before
+    while at > least {
+        at -= 1
+        if !list.is_empty(rules) {
+            let line = list.slice(data, lines[at], support_pretty.line_end(data, lines[at]))
+            if let Some((start, end)) = picked(mut rules, without_return(line))? {
+                list.clear(mut out)
+                push_heading(mut out, data, lines[at] + start, order.min(end - start, 80))
+                break
+            }
+            continue
+        }
+        let first = data[lines[at]]
+        if !int.is_ascii_alpha(first) && first != b'_' && first != b'$' {
+            continue
+        }
+        list.clear(mut out)
+        push_heading(mut out, data, lines[at], order.min(80, lines[at + 1] - lines[at]))
+        break
+    }
+    Ok(())
+}
+
+fn push_heading(mut out: Bytes, data: Bytes, start: u64, size: u64) {
+    let mut stop = start + size
+    while stop > start && list.contains(b" \t\r\n", data[stop - 1]) {
+        stop -= 1
+    }
+    if stop > start {
+        list.push(mut out, b' ')
+        // The space stays even where nothing of the heading is UTF-8.
+        if let Error(broken) = std.utf8.validate(list.slice(data, start, stop)) {
+            stop = start + broken.valid_up_to
+        }
+        list.append(mut out, list.slice(data, start, stop))
+    }
+}
+
+type Extent {
+    start: u64,
+    stop: u64,
+}
+
+fn context_range(
+    a: Bytes,
+    rows: List[u64],
+    edit: git.repository.LineChange,
+    o: cmd_diff.Options,
+    mut rules: List[Heading],
+    mut known: Extent,
+) -> Result[Extent, String] {
+    let count = list.len(rows) - 1
+    let past = edit.before + edit.removed
+    let mut start = edit.before - order.min(edit.before, o.context)
+    let mut stop = past + order.min(count - past, o.context)
+    if o.functions && edit.before < count {
+        if edit.before >= known.stop || past > known.stop {
+            let mut first = edit.before
+            while first > 0 && !heads(a, rows, first, mut rules)? {
+                first -= 1
+            }
+            while first > 0
+                && !vacant(a, rows, first - 1)
+                && !heads(a, rows, first - 1, mut rules)? {
+                first -= 1
+            }
+            let mut limit = past
+            while limit < count && !heads(a, rows, limit, mut rules)? {
+                limit += 1
+            }
+            if limit < count {
+                while limit > past && vacant(a, rows, limit - 1) {
+                    limit -= 1
+                }
+            }
+            known = Extent(start: first, stop: limit)
+        }
+        start = order.min(start, known.start)
+        stop = order.max(stop, known.stop)
+    }
+    Ok(Extent(start, stop))
+}
+
+fn hunk_title(
+    mut out: Bytes,
+    range: Extent,
+    result: Extent,
+    title: Bytes,
+    o: cmd_diff.Options,
+    omit_old: bool,
+) {
+    let mut line: Bytes = b"@@ -"
+    if omit_old {
+        list.append(mut line, b"?,?")
+    } else {
+        append_span(mut line, range.start, range.stop - range.start)
+    }
+    list.append(mut line, b" +")
+    append_span(mut line, result.start, result.stop - result.start)
+    list.append(mut line, b" @@")
+    if o.color {
+        support_color.tint(mut out, o.paint.frag, line)
+        if !list.is_empty(title) {
+            let mut indent = 0u64
+            while indent < list.len(title) && int.is_ascii_whitespace(title[indent]) {
+                indent += 1
+            }
+            support_color.tint(mut out, o.paint.context, list.slice(title, 0, indent))
+            support_color.tint(mut out, o.paint.func, list.slice(title, indent, list.len(title)))
+        }
+    } else {
+        list.append(mut out, line)
+        list.append(mut out, title)
+    }
+    list.push(mut out, b'\n')
+}
+
+// Tells whether a hunk of whole functions that ends at `stop` goes on with the change `edit`.
+fn same_function(
+    a: Bytes,
+    rows: List[u64],
+    stop: u64,
+    edit: git.repository.LineChange,
+    o: cmd_diff.Options,
+    mut rules: List[Heading],
+) -> Result[bool, String] {
+    if edit.before <= stop || edit.before - stop <= o.context {
+        return Ok(true)
+    }
+    for i in stop + 1 .. order.min(edit.before + 1, list.len(rows) - 1) {
+        if heads(a, rows, i, mut rules)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+// Tells whether a change that the options hide stands between two that are printed.
+fn leaves_out(
+    a: Bytes,
+    b: Bytes,
+    diff: git.repository.LineDiff,
+    first: git.repository.LineChange,
+    second: git.repository.LineChange,
+    o: cmd_diff.Options,
+) -> Result[bool, String] {
+    if o.between == 0 || !o.blank && list.is_empty(o.ignored) {
+        return Ok(false)
+    }
+    let old = list.slice(a, diff.left[first.before + first.removed], diff.left[second.before])
+    let new = list.slice(b, diff.right[first.after + first.added], diff.right[second.after])
+    let gap = git.repository.compare_text(old, new, Myers, o.space, false, false)?
+    Ok(!list.is_empty(gap.changes))
+}
+
+fn hunks(
+    mut out: Bytes,
+    a: Bytes,
+    b: Bytes,
+    o: cmd_diff.Options,
+    diff: git.repository.LineDiff,
+    headed: bool,
+    omit_old: bool,
+    mut rules: List[Heading],
+    marks: Option[Marks],
+    mut moves: Option[support_moved.Moves],
+) -> Result[(), String] {
+    let mut words = if omit_old || o.word == "none" {
+        None
+    } else {
+        Some(support_words.start(o)?)
+    }
+    let mut known = Extent(start: 0, stop: 0)
+    let mut title: Bytes = []
+    let mut searched = 0u64
+    let mut begin = 0u64
+    let mut pending: Option[Extent] = None
+    while begin < list.len(diff.changes) {
+        let first = view diff.changes[begin]
+        let mut range = if let Some(take window) = pending {
+            take window
+        } else {
+            context_range(a, diff.left, first, o, mut rules, mut known)?
+        }
+        pending = None
+        let mut end = begin + 1
+        while end < list.len(diff.changes) {
+            let edit = view diff.changes[end]
+            let window = context_range(a, diff.left, edit, o, mut rules, mut known)?
+            let previous = view diff.changes[end - 1]
+            let gap = order.max(
+                edit.before - previous.before - previous.removed,
+                edit.after - previous.after - previous.added,
+            )
+            let reach = (range.stop - previous.before - previous.removed)
+                + (edit.before - window.start)
+            let far = gap - order.min(gap, o.between) > order.min(gap, o.context) * 2
+            let meets = if o.functions {
+                window.start < range.stop
+                    || same_function(a, diff.left, range.stop, edit, o, mut rules)?
+            } else {
+                gap <= reach
+            }
+            if !meets && (far || leaves_out(a, b, diff, previous, edit, o)?) {
+                pending = Some(take window)
+                break
+            }
+            range.stop = order.max(range.stop, window.stop)
+            end += 1
+        }
+        if headed {
+            section(mut title, a, diff.left, range.start, searched, mut rules)?
+            searched = range.start
+        }
+        let last = view diff.changes[end - 1]
+        let result = Extent(
+            start: first.after - (first.before - range.start),
+            stop: last.after + last.added + (range.stop - last.before - last.removed),
+        )
+        hunk_title(mut out, range, result, title, o, omit_old)
+        let mut pos = result.start
+        for i in begin .. end {
+            let edit = view diff.changes[i]
+            let left = edit.before + edit.removed
+            let right = edit.after + edit.added
+            if let Some(mut how) = words {
+                support_words.common(
+                    mut out,
+                    list.slice(b, diff.right[pos], diff.right[edit.after]),
+                    how,
+                )
+                support_words.words(
+                    mut out,
+                    list.slice(a, diff.left[edit.before], diff.left[left]),
+                    list.slice(b, diff.right[edit.after], diff.right[right]),
+                    mut how,
+                )?
+            } else {
+                patch_lines(
+                    mut out,
+                    b,
+                    diff.right,
+                    pos,
+                    edit.after,
+                    Common,
+                    o,
+                    marks,
+                    pos,
+                    mut moves,
+                )
+                if !omit_old {
+                    patch_lines(
+                        mut out,
+                        a,
+                        diff.left,
+                        edit.before,
+                        left,
+                        Old,
+                        o,
+                        marks,
+                        edit.before,
+                        mut moves,
+                    )
+                }
+                let old_line = if range.start == range.stop {
+                    left
+                } else {
+                    left + 1
+                }
+                patch_lines(
+                    mut out,
+                    b,
+                    diff.right,
+                    edit.after,
+                    right,
+                    New,
+                    o,
+                    marks,
+                    old_line,
+                    mut moves,
+                )
+            }
+            pos = right
+        }
+        if let Some(how) = words {
+            support_words.common(
+                mut out,
+                list.slice(b, diff.right[pos], diff.right[result.stop]),
+                how,
+            )
+        } else {
+            patch_lines(mut out, b, diff.right, pos, result.stop, Common, o, marks, pos, mut moves)
+        }
+        begin = end
+    }
+    Ok(())
+}
+
+fn patch_path(mut out: Bytes, prefix: Bytes, path: Bytes, high: bool) {
+    git.tree.quote_prefixed(mut out, prefix, path, false, high)
+}
+
+pkg fn patch_side(
+    mut out: Bytes,
+    prefix: Bytes,
+    path: Bytes,
+    present: bool,
+    tab: bool,
+    high: bool,
+) {
+    if present {
+        patch_path(mut out, prefix, path, high)
+        if tab && (list.contains(prefix, b' ') || list.contains(path, b' ')) {
+            list.push(mut out, b'\t')
+        }
+    } else {
+        list.append(mut out, b"/dev/null")
+    }
+}
+
+// Writes the change of one file. The header is coloured here and `hunks` colours the rest.
+fn emit_patch(
+    mut out: Bytes,
+    source: Bytes,
+    path: Bytes,
+    before: Option[Content],
+    after: Option[Content],
+    old_id: String,
+    new_id: String,
+    movement: Option[git.repository.Similarity],
+    rewrite: Option[u64],
+    o: cmd_diff.Options,
+    diff: git.repository.LineDiff,
+    mut rules: List[Heading],
+    marks: Option[Marks],
+    mut moves: Option[support_moved.Moves],
+) -> Result[(), String] {
+    let mut body: Option[Bytes] = None
+    if !o.color {
+        return write_patch(
+            mut out,
+            mut body,
+            source,
+            path,
+            before,
+            after,
+            old_id,
+            new_id,
+            movement,
+            rewrite,
+            o,
+            diff,
+            mut rules,
+            marks,
+            mut moves,
+        )
+    }
+    let known = if let Some(all) = view moves {
+        support_moved.count(all)
+    } else {
+        (0, 0)
+    }
+    let mut plain: Bytes = []
+    body = Some([])
+    write_patch(
+        mut plain,
+        mut body,
+        source,
+        path,
+        before,
+        after,
+        old_id,
+        new_id,
+        movement,
+        rewrite,
+        o,
+        diff,
+        mut rules,
+        marks,
+        mut moves,
+    )?
+    support_words.colored(mut out, plain, o.paint)
+    if let Some(rows) = body {
+        if let Some(mut all) = moves {
+            support_moved.shift(mut all, known, list.len(out))
+        }
+        list.append(mut out, rows)
+    }
+    Ok(())
+}
+
+// What goes before the names of the old and the new side.
+fn prefixes(o: cmd_diff.Options) -> (String, String) {
+    let first = if let Some(given) = view o.given.0 {
+        view given
+    } else {
+        view o.marks.0
+    }
+    let last = if let Some(given) = view o.given.1 {
+        view given
+    } else {
+        view o.marks.1
+    }
+    let longer = if string.is_empty(o.within) {
+        None
+    } else {
+        Some(("\(first)\(o.within)", "\(last)\(o.within)"))
+    }
+    let a_prefix = if let Some((whole, _)) = view longer {
+        view whole
+    } else {
+        view first
+    }
+    let b_prefix = if let Some((_, whole)) = view longer {
+        view whole
+    } else {
+        view last
+    }
+    if o.reverse {
+        (clone(b_prefix), clone(a_prefix))
+    } else {
+        (clone(a_prefix), clone(b_prefix))
+    }
+}
+
+// Under `--relative`, Git looks the remarks up by the shorter name.
+fn remark_lines(mut out: Bytes, path: Bytes, o: cmd_diff.Options) {
+    if let Some(lines) = map.get(o.remarks, path) {
+        for line in lines {
+            list.append(mut out, b"remerge ")
+            list.append(mut out, string.as_bytes(string.trim_ascii(line)))
+            list.push(mut out, b'\n')
+        }
+    }
+}
+
+// The remarks about a path that has no other change to show.
+fn remark_header(mut out: Bytes, path: Bytes, o: cmd_diff.Options) {
+    let (left, right) = prefixes(o)
+    let mut plain = clone(b"diff --git ")
+    patch_path(mut plain, string.as_bytes(left), path, o.high)
+    list.push(mut plain, b' ')
+    patch_path(mut plain, string.as_bytes(right), path, o.high)
+    list.push(mut plain, b'\n')
+    remark_lines(mut plain, path, o)
+    if o.color {
+        support_words.colored(mut out, plain, o.paint)
+    } else {
+        list.append(mut out, plain)
+    }
+}
+
+// Coloured hunks go to `body`, which the caller puts after the coloured header.
+fn write_patch(
+    mut out: Bytes,
+    mut body: Option[Bytes],
+    source: Bytes,
+    path: Bytes,
+    before: Option[Content],
+    after: Option[Content],
+    old_id: String,
+    new_id: String,
+    movement: Option[git.repository.Similarity],
+    rewrite: Option[u64],
+    o: cmd_diff.Options,
+    diff: git.repository.LineDiff,
+    mut rules: List[Heading],
+    marks: Option[Marks],
+    mut moves: Option[support_moved.Moves],
+) -> Result[(), String] {
+    let old = if let Some(side) = before {
+        support_output.file_mode(side.mode)
+    } else {
+        ""
+    }
+    let new_mode = if let Some(side) = after {
+        support_output.file_mode(side.mode)
+    } else {
+        ""
+    }
+    let a = if let Some(side) = before {
+        view side.data
+    } else {
+        string.as_bytes("")
+    }
+    let b = if let Some(side) = after {
+        view side.data
+    } else {
+        string.as_bytes("")
+    }
+    if old == new_mode && same_content(before, after) && movement == None {
+        return Ok(())
+    }
+    let (left, right) = prefixes(o)
+    list.append(mut out, b"diff --git ")
+    patch_path(mut out, string.as_bytes(left), source, o.high)
+    list.push(mut out, b' ')
+    patch_path(mut out, string.as_bytes(right), path, o.high)
+    list.push(mut out, b'\n')
+    if old == "" {
+        list.append(mut out, b"new file mode ")
+        list.append(mut out, string.as_bytes(new_mode))
+        list.push(mut out, b'\n')
+    } else if new_mode == "" {
+        list.append(mut out, b"deleted file mode ")
+        list.append(mut out, string.as_bytes(old))
+        list.push(mut out, b'\n')
+    } else if old != new_mode {
+        list.append(mut out, string.as_bytes("old mode \(old)\nnew mode \(new_mode)\n"))
+    }
+    movement_header(mut out, movement, source, path, o)
+    if let Some(score) = rewrite {
+        list.append(mut out, string.as_bytes("dissimilarity index \(score)%\n"))
+    }
+    if !map.is_empty(o.remarks) {
+        remark_lines(mut out, source, o)
+    }
+    if old != "" && new_mode != "" && same_content(before, after) {
+        return Ok(())
+    }
+    // Only a submodule can differ at one commit: its own files changed.
+    if old_id != new_id {
+        list.append(mut out, b"index ")
+        list.append(mut out, string.as_bytes(old_id))
+        list.append(mut out, b"..")
+        list.append(mut out, string.as_bytes(new_id))
+        if old == new_mode {
+            list.push(mut out, b' ')
+            list.append(mut out, string.as_bytes(old))
+        }
+        list.push(mut out, b'\n')
+    }
+    if same_content(before, after) || o.irreversible && new_mode == "" {
+        return Ok(())
+    }
+    let headed = list.len(out)
+    let binary = !o.text && binary_pair(before, after)
+    if binary && o.binary {
+        list.append(mut out, b"GIT binary patch\n")
+        git.repository.binary_literal(mut out, b)
+        git.repository.binary_literal(mut out, a)
+        return Ok(())
+    }
+    if binary {
+        list.append(mut out, b"Binary files ")
+    } else {
+        list.append(mut out, b"--- ")
+    }
+    patch_side(mut out, string.as_bytes(left), source, old != "", !binary, o.high)
+    if binary {
+        list.append(mut out, b" and ")
+    } else {
+        list.append(mut out, b"\n+++ ")
+    }
+    patch_side(mut out, string.as_bytes(right), path, new_mode != "", !binary, o.high)
+    if binary {
+        list.append(mut out, b" differ\n")
+        return Ok(())
+    }
+    list.push(mut out, b'\n')
+    let named = list.len(out)
+    let hidden = if let Some(mut rows) = body {
+        hunks(
+            mut rows,
+            a,
+            b,
+            o,
+            diff,
+            true,
+            rewrite != None && o.irreversible,
+            mut rules,
+            marks,
+            mut moves,
+        )?
+        list.is_empty(rows)
+    } else {
+        hunks(
+            mut out,
+            a,
+            b,
+            o,
+            diff,
+            true,
+            rewrite != None && o.irreversible,
+            mut rules,
+            None,
+            mut moves,
+        )?
+        list.len(out) == named
+    }
+    // A change of mode or name is all there is when the options hide the changes to the text.
+    if hidden {
+        list.truncate(mut out, headed)
+    }
+    Ok(())
+}
+
+/// Shows two texts as one file's change, without anything about the file itself.
+pkg fn plain_patch(
+    mut out: Bytes,
+    path: String,
+    before: Bytes,
+    after: Bytes,
+) -> Result[(), String] {
+    let o = cmd_diff.defaults()
+    if before == after || git.repository.is_binary(before) || git.repository.is_binary(after) {
+        return Ok(())
+    }
+    let diff = git.repository.compare_text(before, after, Myers, o.space, o.blank, false)?
+    list.append(mut out, string.as_bytes("--- a/\(path)\n+++ b/\(path)\n"))
+    let mut rules: List[Heading] = []
+    let mut moves: Option[support_moved.Moves] = None
+    hunks(mut out, before, after, o, diff, false, false, mut rules, None, mut moves)
+}
+
+fn label(
+    mut repo: git.repository.Repository,
+    content: Option[Content],
+    working: bool,
+    full: bool,
+    digits: Option[u64],
+) -> Result[String, String] waits {
+    let id = if let Some(item) = content {
+        Some(clone(item.id))
+    } else {
+        None
+    }
+    short_name(mut repo, id, working, full, digits)
+}
+
+/// The id a patch shows for one side, or zeros for a missing one.
+pkg fn short_name(
+    mut repo: git.repository.Repository,
+    known: Option[git.object.Id],
+    working: bool,
+    full: bool,
+    digits: Option[u64],
+) -> Result[String, String] waits {
+    if let Some(id) = known {
+        if full {
+            return Ok(git.object.hex(id))
+        }
+        if working {
+            let n = git.repository.short_width(mut repo, digits)?
+            return Ok(clone(string.slice(git.object.hex(id), 0, n)))
+        }
+        return git.repository.abbreviate_to(mut repo, id, digits)
+    }
+    let mut zeros = string.new()
+    string.push_repeat(
+        mut zeros,
+        "0",
+        if full {
+            git.object.width(git.repository.format(repo)) * 2
+        } else {
+            git.repository.short_width(mut repo, digits)?
+        },
+    )
+    Ok(take zeros)
+}
+
+fn binary_pair(old: Option[Content], next: Option[Content]) -> bool {
+    if let Some(a) = old && a.binary {
+        return true
+    }
+    if let Some(b) = next && b.binary {
+        return true
+    }
+    false
+}
+
+fn kind_of(mode: git.tree.Mode) -> u8 {
+    match mode {
+        Link => 1,
+        Submodule => 2,
+        _ => 0,
+    }
+}
+
+// The names that `diff --no-index` was given for both sides, where a missing one is /dev/null.
+fn typed_names(
+    o: cmd_diff.Options,
+    source: git.object.Path,
+    path: git.object.Path,
+) -> Option[(Bytes, Bytes)] {
+    let from = map.get(o.outside, source)?
+    let to = map.get(o.outside, path)?
+    Some(
+        if o.reverse {
+            (clone(from.right), clone(to.left))
+        } else {
+            (clone(from.left), clone(to.right))
+        },
+    )
+}
+
+fn rootless(name: Bytes) -> View[Bytes] in name {
+    if list.starts_with(name, b"/") {
+        return list.slice(name, 1, list.len(name))
+    }
+    name
+}
+
+/// Standard input goes without an id in a comparison outside a repository.
+fn is_input(o: cmd_diff.Options, name: Bytes) -> bool {
+    if map.is_empty(o.outside) {
+        return false
+    }
+    match string.view_utf8(name) {
+        Some(text) => text == "-" || support_input.is_standard("/\(text)"),
+        None => false,
+    }
+}
+
+fn file_patch(
+    mut repo: git.repository.Repository,
+    mut out: Bytes,
+    source: git.object.Path,
+    path: git.object.Path,
+    old: Option[Content],
+    new_file: Option[Content],
+    working: bool,
+    o: cmd_diff.Options,
+    diff: git.repository.LineDiff,
+    movement: Option[git.repository.Similarity],
+    rewrite: Option[u64],
+    mut moves: Option[support_moved.Moves],
+) -> Result[(), String] waits {
+    if o.word != "none" && !o.word_given {
+        let mut driver = git.repository.diff_driver(mut repo, git.object.path_bytes(source))?
+        if path != source
+            && driver.words == None
+            && git.repository.diff_language(driver.name) == None {
+            driver = git.repository.diff_driver(mut repo, git.object.path_bytes(path))?
+        }
+        let language = git.repository.diff_language(driver.name)
+        if language != None || driver.words != None {
+            let mut own = clone(o)
+            // In a UTF-8 locale Git retains the built-in word boundaries even
+            // when the driver has its own wordRegex. In C the setting wins.
+            if let Some(text) = driver.words && (language == None || o.locale != Utf8) {
+                own
+                    .word_pattern = Some(cmd_diff.word_rule(
+                    o.locale,
+                    git.repository.raw_bytes(text),
+                ))
+            } else {
+                own.word_language = language
+                own.word_pattern = None
+            }
+            own.word_given = true
+            return file_patch(
+                mut repo,
+                mut out,
+                source,
+                path,
+                old,
+                new_file,
+                working,
+                own,
+                diff,
+                movement,
+                rewrite,
+                mut moves,
+            )
+        }
+    }
+    let full = o.whole_ids || o.binary && binary_pair(old, new_file)
+    let mut a_id = label(mut repo, old, working && o.reverse, full, o.digits)?
+    let mut b_id = label(mut repo, new_file, working && !o.reverse, full, o.digits)?
+    let mut rules = headings(mut repo, git.object.path_bytes(source), git.object.path_bytes(path))?
+    let first = if let Some(other) = view o.other {
+        if o.reverse {
+            view path
+        } else {
+            view other
+        }
+    } else {
+        view source
+    }
+    let last = if let Some(other) = view o.other && o.reverse {
+        view other
+    } else {
+        view path
+    }
+    let typed = typed_names(o, source, path)
+    let from = if let Some((left, right)) = view typed {
+        rootless(
+            if left == b"/dev/null" {
+                view right
+            } else {
+                view left
+            },
+        )
+    } else {
+        cmd_diff.shown_name(o, first)
+    }
+    let to = if let Some((left, right)) = view typed {
+        rootless(
+            if right == b"/dev/null" {
+                view left
+            } else {
+                view right
+            },
+        )
+    } else {
+        cmd_diff.shown_name(o, last)
+    }
+    // Standard input goes without an id.
+    if is_input(o, from) {
+        a_id = label(mut repo, None, false, full, o.digits)?
+    }
+    if is_input(o, to) {
+        b_id = label(mut repo, None, false, full, o.digits)?
+    }
+    if let Some(a) = old {
+        if let Some(b) = new_file && kind_of(a.mode) != kind_of(b.mode) {
+            // Each half has whole ids only if its own side is binary.
+            let left = o.whole_ids || o.binary && a.binary
+            let right = o.whole_ids || o.binary && b.binary
+            emit_patch(
+                mut out,
+                from,
+                from,
+                old,
+                None,
+                if is_input(o, from) {
+                    clone(a_id)
+                } else {
+                    label(mut repo, old, working && o.reverse, left, o.digits)?
+                },
+                label(mut repo, None, false, left, o.digits)?,
+                None,
+                None,
+                o,
+                git.repository.compare_lines(a.data, [])?,
+                mut rules,
+                file_marks(mut repo, source, old, None, o)?,
+                mut moves,
+            )?
+            return emit_patch(
+                mut out,
+                to,
+                to,
+                None,
+                new_file,
+                label(mut repo, None, false, right, o.digits)?,
+                if is_input(o, to) {
+                    clone(b_id)
+                } else {
+                    label(mut repo, new_file, working && !o.reverse, right, o.digits)?
+                },
+                None,
+                None,
+                o,
+                git.repository.compare_lines([], b.data)?,
+                mut rules,
+                file_marks(mut repo, path, None, new_file, o)?,
+                mut moves,
+            )
+        }
+    }
+    let marks = file_marks(mut repo, path, old, new_file, o)?
+    emit_patch(
+        mut out,
+        from,
+        to,
+        old,
+        new_file,
+        a_id,
+        b_id,
+        movement,
+        rewrite,
+        o,
+        diff,
+        mut rules,
+        marks,
+        mut moves,
+    )
+}
+
+// Both names of a move, sharing what they have in common unless one needs quotes.
+fn moved_path(a: Bytes, b: Bytes, high: bool) -> Bytes {
+    let mut left: Bytes = list.with_capacity(list.len(a) + 2)
+    git.tree.quote_name(mut left, a, false, high)
+    if a == b {
+        return take left
+    }
+    let mut right: Bytes = []
+    git.tree.quote_name(mut right, b, false, high)
+    if left != a || right != b {
+        list.append(mut left, b" => ")
+        list.append(mut left, right)
+        return take left
+    }
+    let mut prefix = 0u64
+    for i in 0u64 .. order.min(list.len(a), list.len(b)) {
+        if a[i] != b[i] {
+            break
+        }
+        if a[i] == b'/' {
+            prefix = i + 1
+        }
+    }
+    // Both may share the slash between them.
+    let apart = order.max(prefix, 1) - 1
+    let mut suffix = 0u64
+    for i in 1u64 .. order.min(list.len(a), list.len(b)) - apart + 1 {
+        if a[list.len(a) - i] != b[list.len(b) - i] {
+            break
+        }
+        if a[list.len(a) - i] == b'/' {
+            suffix = i
+        }
+    }
+    let mut text = clone(list.slice(a, 0, prefix))
+    if prefix + suffix > 0 {
+        list.push(mut text, b'{')
+    }
+    list.append(mut text, list.slice(a, prefix, order.max(prefix, list.len(a) - suffix)))
+    list.append(mut text, b" => ")
+    list.append(mut text, list.slice(b, prefix, order.max(prefix, list.len(b) - suffix)))
+    if prefix + suffix > 0 {
+        list.push(mut text, b'}')
+    }
+    list.append(mut text, list.slice(b, list.len(b) - suffix, list.len(b)))
+    take text
+}
+
+fn append_count(mut out: Bytes, n: u64, word: Bytes) {
+    support_output.append_decimal(mut out, n)
+    list.push(mut out, b' ')
+    list.append(mut out, word)
+    if n != 1 {
+        list.push(mut out, b's')
+    }
+}
+
+fn append_total(mut out: Bytes, files: u64, add: u64, del: u64) {
+    if files == 0 {
+        return
+    }
+    list.push(mut out, b' ')
+    append_count(mut out, files, b"file")
+    list.append(mut out, b" changed")
+    if add > 0 || del == 0 {
+        list.append(mut out, b", ")
+        append_count(mut out, add, b"insertion")
+        list.append(mut out, b"(+)")
+    }
+    if del > 0 || add == 0 {
+        list.append(mut out, b", ")
+        append_count(mut out, del, b"deletion")
+        list.append(mut out, b"(-)")
+    }
+    list.push(mut out, b'\n')
+}
+
+// The algorithm for a file: the one its driver names, unless an option chose one.
+fn algorithm_for(
+    mut repo: git.repository.Repository,
+    path: git.object.Path,
+    o: cmd_diff.Options,
+) -> Result[git.repository.Algorithm, String] waits {
+    if !o.algorithm_given {
+        let mut named = false
+        for row in git.repository.repository_settings(repo).rows {
+            named = named || string.ends_with(row.key, ".algorithm") && row.key != "diff.algorithm"
+        }
+        if named {
+            let known = scoped fn(name: String) -> bool {
+                cmd_diff.algorithm_named(name) != None
+            }
+            let whole = git.object.path_bytes(path)
+            if let Some(name) = git.repository.driver_algorithm(mut repo, whole, known)? {
+                return Ok(option.unwrap_or(cmd_diff.algorithm_named(name), o.algorithm))
+            }
+        }
+    }
+    Ok(o.algorithm)
+}
+
+// Tells of each change whether the patterns of `-I` match all its lines.
+fn ignored_changes(
+    diff: git.repository.LineDiff,
+    a: Bytes,
+    b: Bytes,
+    o: cmd_diff.Options,
+) -> Result[Option[List[bool]], String] {
+    if list.is_empty(o.ignored) {
+        return Ok(None)
+    }
+    let mut patterns: List[support_match.Pattern] = []
+    for rule in o.ignored {
+        list.push(mut patterns, support_match.start(rule))
+    }
+    let mut out: List[bool] = []
+    for edit in diff.changes {
+        list.push(
+            mut out,
+            all_match(mut patterns, a, diff.left, edit.before, edit.removed)?
+                && all_match(mut patterns, b, diff.right, edit.after, edit.added)?,
+        )
+    }
+    Ok(Some(take out))
+}
+
+fn all_match(
+    mut patterns: List[support_match.Pattern],
+    data: Bytes,
+    rows: List[u64],
+    from: u64,
+    many: u64,
+) -> Result[bool, String] {
+    for i in from .. from + many {
+        let mut found = false
+        for k in 0u64 .. list.len(patterns) {
+            found = found
+                || support_match.matches(mut patterns[k], list.slice(data, rows[i], rows[i + 1]))?
+        }
+        if !found {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn complete_change(a: Bytes, b: Bytes) -> Result[git.repository.LineDiff, String] {
+    let git.repository.LineDiff(left: take left, ..) = git.repository.compare_lines(a, [])?
+    let git.repository.LineDiff(right: take right, ..) = git.repository.compare_lines([], b)?
+    let change = git.repository.LineChange(
+        before: 0,
+        after: 0,
+        removed: list.len(left) - 1,
+        added: list.len(right) - 1,
+    )
+    Ok(git.repository.LineDiff(left: take left, right: take right, changes: [change]))
+}
+
+// Tells whether the changes from `first` up to `stop` remove more lines than they add.
+fn shrinks(all: List[git.repository.LineChange], first: u64, stop: u64) -> bool {
+    let mut removed = 0u64
+    let mut added = 0u64
+    for i in first .. stop {
+        removed += all[i].removed
+        added += all[i].added
+    }
+    removed > added
+}
+
+fn complete_context(
+    mut diff: git.repository.LineDiff,
+    all: List[git.repository.LineChange],
+    a: Bytes,
+    o: cmd_diff.Options,
+    mut rules: List[Heading],
+) -> Result[(), String] {
+    let mut known = Extent(start: 0, stop: 0)
+    let mut restored: List[git.repository.LineChange] = []
+    let mut at = 0u64
+    for visible in diff.changes {
+        if at > 0 && all[at - 1].before >= visible.before {
+            continue
+        }
+        let mut span = context_range(a, diff.left, visible, o, mut rules, mut known)?
+        let mut here = at
+        while all[here].before < visible.before {
+            here += 1
+        }
+        // Each earlier change that the lines reach brings the beginning of its own function.
+        let mut low = here
+        while true {
+            let mut k = at
+            while k < low
+                && (
+                    all[k].before < span.start
+                        || all[k].before == span.start
+                            && all[k].removed == 0
+                            && !(low == here && shrinks(all, k + 1, here))
+                ) {
+                k += 1
+            }
+            if k == low {
+                break
+            }
+            low = k
+            let mut own = Extent(start: 0, stop: 0)
+            let window = context_range(a, diff.left, all[k], o, mut rules, mut own)?
+            span.start = order.min(span.start, window.start)
+        }
+        for k in low .. here + 1 {
+            list.push(mut restored, clone(all[k]))
+        }
+        at = here + 1
+        while at < list.len(all) {
+            let item = view all[at]
+            if !same_function(a, diff.left, span.stop, item, o, mut rules)? {
+                break
+            }
+            let window = context_range(a, diff.left, item, o, mut rules, mut known)?
+            span.stop = order.max(span.stop, window.stop)
+            list.push(mut restored, clone(item))
+            at += 1
+        }
+    }
+    diff.changes = take restored
+    Ok(())
+}
+
+fn compare(
+    mut repo: git.repository.Repository,
+    path: git.object.Path,
+    old: Option[Content],
+    next: Option[Content],
+    o: cmd_diff.Options,
+    readable: bool,
+) -> Result[git.repository.LineDiff, String] waits {
+    let mut all: List[git.repository.LineChange] = []
+    compare_for_patch(mut repo, path, old, next, o, readable, mut all)
+}
+
+// Tells whether the options hide every change to a file of which nothing but the text changed.
+fn all_hidden(
+    source: git.repository.Change,
+    row: git.repository.Change,
+    diff: git.repository.LineDiff,
+) -> bool {
+    row.status == Modified
+        && raw_mode(source.before) == raw_mode(row.after)
+        && !list.is_empty(diff.left)
+        && list.is_empty(diff.changes)
+}
+
+// `path` is that of the old side, whose driver chooses the algorithm.
+fn compare_for_patch(
+    mut repo: git.repository.Repository,
+    path: git.object.Path,
+    old: Option[Content],
+    next: Option[Content],
+    o: cmd_diff.Options,
+    readable: bool,
+    mut all: List[git.repository.LineChange],
+) -> Result[git.repository.LineDiff, String] waits {
+    let a = if let Some(left) = old {
+        view left.data
+    } else {
+        string.as_bytes("")
+    }
+    let b = if let Some(right) = next {
+        view right.data
+    } else {
+        string.as_bytes("")
+    }
+    if !o.text && binary_pair(old, next) || a == b {
+        return Ok(git.repository.LineDiff(left: [], right: [], changes: []))
+    }
+    let algorithm = algorithm_for(mut repo, path, o)?
+    let unseen = if o.context == 0 && !o.functions {
+        git.repository.unseen_tail(a, b)
+    } else {
+        0
+    }
+    let before = list.slice(a, 0, list.len(a) - unseen)
+    let after = list.slice(b, 0, list.len(b) - unseen)
+    let mut diff = if algorithm == Patience && !list.is_empty(o.anchors) {
+        git.repository.compare_anchored(before, after, o.anchors, o.space, readable)?
+    } else {
+        git.repository.compare_text(before, after, algorithm, o.space, false, readable)?
+    }
+    if o.blank || !list.is_empty(o.ignored) {
+        if o.functions {
+            all = clone(diff.changes)
+        }
+        let matched = ignored_changes(diff, before, after, o)?
+        git.repository.hide_changes(
+            mut diff,
+            before,
+            after,
+            o.space,
+            o.context,
+            o.between,
+            o.blank,
+            matched,
+        )
+    }
+    Ok(take diff)
+}
+
+pkg fn tree_entries(
+    mut repo: git.repository.Repository,
+    base: Option[git.object.Id],
+    tip: git.object.Id,
+) -> Result[List[git.repository.Change], String] waits {
+    if let Some(tree) = base {
+        return git.repository.tree_changes(mut repo, tree, tip, git.repository.whole_tree())
+    }
+    let mut changes: List[git.repository.Change] = []
+    let obj = git.repository.read_walked(mut repo, tip)?
+    let mut walk = git.repository.walk_tree(
+        repo,
+        obj,
+        git.repository.TreeSelection(
+            recursive: true,
+            show_trees: false,
+            only_trees: false,
+            roots: [],
+        ),
+    )?
+    while let Some(
+        git.repository.TreeRow(path: take path, mode, id: take id, ..),
+    ) = git.repository.next_tree(mut repo, mut walk)? {
+        list.push(
+            mut changes,
+            git.repository.Change(
+                path: take path,
+                status: Added,
+                before: None,
+                after: Some((mode, take id)),
+            ),
+        )
+    }
+    Ok(take changes)
+}
+
+pkg fn format_trees(
+    mut repo: git.repository.Repository,
+    base: Option[git.object.Id],
+    tip: git.object.Id,
+    patch: bool,
+    stat: bool,
+) -> Result[Bytes, String] waits {
+    let changes = tree_entries(mut repo, base, tip)?
+    format_entries(mut repo, changes, patch, stat, false, false, false, false)
+}
+
+pkg fn tree_patch(
+    mut repo: git.repository.Repository,
+    base: Option[git.object.Id],
+    tip: git.object.Id,
+) -> Result[Bytes, String] waits {
+    let changes = tree_entries(mut repo, base, tip)?
+    let mut o = cmd_diff.defaults()
+    o.patch = true
+    o.renames = false
+    o.high = support_output.quotes_high(repo)?
+    render(mut repo, changes, map.new(), o, false)
+}
+
+pkg fn summary(
+    mut repo: git.repository.Repository,
+    base: Option[git.object.Id],
+    tip: git.object.Id,
+    stat: bool,
+) -> Result[Bytes, String] waits {
+    let changes = tree_entries(mut repo, base, tip)?
+    format_entries(mut repo, changes, false, stat, false, !stat, false, true)
+}
+
+fn compact_tag(old: Option[Content], next: Option[Content]) -> String {
+    match (old, next) {
+        (None, Some(b)) => match b.mode {
+            Executable => " (new +x)",
+            Link => " (new +l)",
+            _ => " (new)",
+        },
+        (Some(_), None) => " (gone)",
+        (Some(a), Some(b)) if a.mode != b.mode => if b.mode == Link {
+            " (mode +l)"
+        } else if a.mode == Link {
+            " (mode -l)"
+        } else if a.mode == Submodule || b.mode == Submodule {
+            ""
+        } else if b.mode == Executable {
+            " (mode +x)"
+        } else if a.mode == Executable {
+            " (mode -x)"
+        } else {
+            ""
+        },
+        _ => "",
+    }
+}
+
+type Stats {
+    added: u64,
+    deleted: u64,
+    files: u64,
+    numeric: Bytes,
+    details: Bytes,
+    table: List[(Bytes, u64, u64, String)],
+}
+
+fn empty_stats() -> Stats {
+    Stats(added: 0, deleted: 0, files: 0, numeric: [], details: [], table: [])
+}
+
+fn record(
+    mut stats: Stats,
+    source: Bytes,
+    path: Bytes,
+    // The same from the root.
+    whole_source: Bytes,
+    whole_path: Bytes,
+    old: Option[Content],
+    next: Option[Content],
+    stat: bool,
+    compact: bool,
+    numstat: bool,
+    nul: bool,
+    high: bool,
+    details: bool,
+    // None for a submodule that only holds changes of its own, which counts no lines.
+    diff: Option[View[git.repository.LineDiff]],
+    moved: Option[(bool, u64)],
+    rewrite: Option[u64],
+) -> Result[(), String] {
+    let binary = binary_pair(old, next)
+    let mut add = 0u64
+    let mut del = 0u64
+    if let Some(lines) = diff && !binary {
+        for change in lines.changes {
+            add += change.added
+            del += change.removed
+        }
+    }
+    stats.added += add
+    stats.deleted += del
+    stats.files += 1
+    let mut display = if numstat || stat {
+        moved_path(source, path, high)
+    } else {
+        []
+    }
+    if numstat {
+        if binary {
+            list.append(mut stats.numeric, b"-\t-\t")
+        } else {
+            support_output.append_decimal(mut stats.numeric, add)
+            list.push(mut stats.numeric, b'\t')
+            support_output.append_decimal(mut stats.numeric, del)
+            list.push(mut stats.numeric, b'\t')
+        }
+        if nul && source != path {
+            list.push(mut stats.numeric, 0)
+            support_output.emit_name(mut stats.numeric, source, true, false, high)
+            support_output.emit_name(mut stats.numeric, path, true, false, high)
+        } else if nul {
+            support_output.emit_name(mut stats.numeric, path, true, false, high)
+        } else {
+            list.append(mut stats.numeric, display)
+            list.push(mut stats.numeric, b'\n')
+        }
+    }
+    if stat {
+        if compact {
+            list.append(mut display, string.as_bytes(compact_tag(old, next)))
+        }
+        let sizes = if !binary {
+            ""
+        } else if same_content(old, next) && !(source == path && same_mode(old, next)) {
+            "Bin"
+        } else {
+            "Bin \(content_size(old)) -> \(content_size(next)) bytes"
+        }
+        if binary {
+            add = content_size(next)
+            del = content_size(old)
+        }
+        list.push(mut stats.table, (take display, add, del, take sizes))
+    }
+    if details {
+        let old_mode = if let Some(a) = old {
+            support_output.file_mode(a.mode)
+        } else {
+            ""
+        }
+        let new_mode = if let Some(b) = next {
+            support_output.file_mode(b.mode)
+        } else {
+            ""
+        }
+        if let Some((copied, score)) = moved {
+            let action = if copied {
+                "copy"
+            } else {
+                "rename"
+            }
+            list.append(mut stats.details, string.as_bytes(" \(action) "))
+            list.append(mut stats.details, moved_path(whole_source, whole_path, high))
+            list.append(mut stats.details, string.as_bytes(" (\(score)%)\n"))
+        }
+        if let Some(score) = rewrite {
+            list.append(mut stats.details, b" rewrite ")
+            git.tree.quote_name(mut stats.details, whole_path, false, high)
+            list.append(mut stats.details, string.as_bytes(" (\(score)%)\n"))
+        }
+        if old_mode != new_mode && (option.is_some(moved) || rewrite != None) {
+            list.append(
+                mut stats.details,
+                string.as_bytes(" mode change \(old_mode) => \(new_mode)\n"),
+            )
+        } else if old_mode != new_mode {
+            let action = if old_mode == "" {
+                "create mode \(new_mode)"
+            } else if new_mode == "" {
+                "delete mode \(old_mode)"
+            } else {
+                "mode change \(old_mode) => \(new_mode)"
+            }
+            list.append(mut stats.details, string.as_bytes(" \(action) "))
+            support_output.emit_name(mut stats.details, whole_path, false, false, high)
+        }
+    }
+    Ok(())
+}
+
+fn same_mode(old: Option[Content], next: Option[Content]) -> bool {
+    if let Some(a) = old {
+        if let Some(b) = next {
+            return a.mode == b.mode
+        }
+    }
+    false
+}
+
+type StatGrid {
+    names: u64,
+    figures: u64,
+    marks: u64,
+    peak: u64,
+}
+
+fn stat_cells(name: Bytes) -> u64 {
+    for octet in name {
+        if octet >= 128 {
+            return support_width.columns(string.lossy_utf8(name))
+        }
+    }
+    list.len(name)
+}
+
+fn stat_limit(wanted: u64, limit: Option[u64]) -> u64 noalloc {
+    if let Some(cap) = limit && cap > 0 {
+        return order.min(wanted, cap)
+    }
+    wanted
+}
+
+fn stat_grid(stats: Stats, rows: u64, o: cmd_diff.Options) -> StatGrid {
+    let mut names = 0u64
+    let mut figures = 1u64
+    let mut peak = 0u64
+    let mut binary_room = 0u64
+    for (name, add, del, label) in list.slice(stats.table, 0, rows) {
+        names = order.max(names, stat_cells(name))
+        if label == "" {
+            peak = order.max(peak, add + del)
+        } else if string.starts_with(label, "Bin") {
+            figures = 3
+            let description = if label == "Bin" {
+                string.byte_len("0 -> 0 bytes")
+            } else {
+                string.byte_len(label) - string.byte_len("Bin ")
+            }
+            binary_room = order.max(binary_room, description)
+        }
+    }
+    figures = order.max(figures, support_output.decimal_width(peak))
+    names = stat_limit(names, o.stat_name_width)
+    let request = stat_limit(order.max(peak, binary_room), o.stat_graph_width)
+    let chosen = match o.stat_width {
+        Some(0) => 80u64,
+        Some(width) => width,
+        None => o.columns,
+    }
+    let width = order.max(chosen, 22 + figures)
+    let usable = width - figures - 6
+    let share = width / 8 * 3 + width % 8 * 3 / 8
+    // Marks that need more than their share leave the name all but that share, and at least six columns
+    // stay free for them, however few there are.
+    if names + request > usable {
+        let room = order.max(share, figures + 6) - figures - 6
+        let reserved = if request <= room {
+            request
+        } else {
+            order.max(room, 6)
+        }
+        names = order.min(names, usable - reserved)
+    }
+    StatGrid(names: names, figures: figures, marks: order.min(request, usable - names), peak: peak)
+}
+
+fn stat_path(mut out: Bytes, name: Bytes, cells: u64) {
+    let used = stat_cells(name)
+    list.push(mut out, b' ')
+    if used <= cells {
+        list.append(mut out, name)
+        list.fill(mut out, cells - used, b' ')
+    } else {
+        list.append(mut out, b"...")
+        let start = order.min(list.len(name), used - cells + 3)
+        let at = option.unwrap_or(list.find_byte(name, start, list.len(name), b'/'), start)
+        list.append(mut out, list.slice(name, at, list.len(name)))
+        list.fill(mut out, at - start, b' ')
+    }
+    list.append(mut out, b" | ")
+}
+
+fn stat_share(grid: StatGrid, amount: u64) -> u64 noalloc {
+    if amount == 0 || grid.peak <= grid.marks {
+        return amount
+    }
+    1 + amount * (grid.marks - 1) / grid.peak
+}
+
+fn stat_run(mut out: Bytes, mark: u8, count: u64, color: bool, code: String) {
+    if count == 0 {
+        return
+    }
+    if color {
+        list.append(mut out, string.as_bytes(code))
+    }
+    list.fill(mut out, count, mark)
+    if color {
+        list.append(mut out, string.as_bytes(support_color.RESET))
+    }
+}
+
+fn stat_changes(mut out: Bytes, grid: StatGrid, add: u64, del: u64, o: cmd_diff.Options) {
+    let total = add + del
+    list.fill(mut out, grid.figures - support_output.decimal_width(total), b' ')
+    support_output.append_decimal(mut out, total)
+    if total == 0 {
+        return
+    }
+    list.push(mut out, b' ')
+    let marks = stat_share(grid, total)
+    let small = stat_share(grid, order.min(add, del))
+    let large = order.max(1u64, marks - small)
+    let (plus, minus) = if add < del {
+        (small, large)
+    } else {
+        (large, small)
+    }
+    stat_run(mut out, b'+', plus, o.color, o.paint.new)
+    stat_run(mut out, b'-', minus, o.color, o.paint.old)
+}
+
+fn unmerged_total(changes: List[git.repository.Change], o: cmd_diff.Options) -> bool {
+    if !passes(o.filter, b'U') {
+        return false
+    }
+    for change in changes {
+        if change.status == Unmerged {
+            return true
+        }
+    }
+    false
+}
+
+fn render_stats(
+    take input: Stats,
+    o: cmd_diff.Options,
+    changes: List[git.repository.Change],
+) -> Bytes {
+    let mut stats = take input
+    let mut out = replace(mut stats.numeric, [])
+    if o.stat {
+        let rows = stat_limit(list.len(stats.table), o.stat_count)
+        let grid = stat_grid(stats, rows, o)
+        for (name, add, del, label) in list.slice(stats.table, 0, rows) {
+            stat_path(mut out, name, grid.names)
+            if string.starts_with(label, "Bin") {
+                list.fill(mut out, grid.figures - 3, b' ')
+            }
+            if label == "" {
+                stat_changes(mut out, grid, add, del, o)
+            } else if o.color && string.starts_with(label, "Bin ") {
+                list.append(mut out, b"Bin ")
+                support_color.tint(mut out, o.paint.old, string.as_bytes("\(del)"))
+                list.append(mut out, b" -> ")
+                support_color.tint(mut out, o.paint.new, string.as_bytes("\(add)"))
+                list.append(mut out, b" bytes")
+            } else {
+                list.append(mut out, string.as_bytes(label))
+            }
+            list.push(mut out, b'\n')
+        }
+        if rows < list.len(stats.table) {
+            list.append(mut out, b" ...\n")
+        }
+    }
+    for requested in [o.stat, o.shortstat] {
+        if !requested {
+            continue
+        }
+        if stats.files == 0 && (!list.is_empty(stats.table) || unmerged_total(changes, o)) {
+            list.append(mut out, b" 0 files changed\n")
+        } else {
+            append_total(mut out, stats.files, stats.added, stats.deleted)
+        }
+    }
+    list.append(mut out, stats.details)
+    take out
+}
+
+/// The diffstat and the summary of what a patch does. Unlike those of `diff`, they are the same on
+/// every screen.
+pkg fn patch_totals(
+    files: List[git.repository.PatchedFile],
+    stat: bool,
+    numstat: bool,
+    details: bool,
+    nul: bool,
+    high: bool,
+) -> Bytes {
+    let mut out: Bytes = []
+    let mut names: List[Bytes] = []
+    let mut added = 0u64
+    let mut deleted = 0u64
+    let mut width = 0u64
+    let mut most = 0u64
+    for file in files {
+        let mut name: Bytes = []
+        git.tree.quote_name(mut name, file.to, false, high)
+        // A rename is listed under its new name, but the old one takes its room too.
+        let mut before: Bytes = []
+        git.tree.quote_name(mut before, file.from, false, high)
+        let longest = order.max(list.len(name), list.len(before))
+        width = order.max(width, order.min(longest, PATCH_NAMES))
+        list.push(mut names, take name)
+        most = order.max(most, file.added + file.deleted)
+        added += file.added
+        deleted += file.deleted
+    }
+    if stat {
+        let room = PATCH_ROW - width
+        for i in 0u64 .. list.len(files) {
+            let file = view files[i]
+            let name = view names[i]
+            let size = list.len(name)
+            list.push(mut out, b' ')
+            if size > PATCH_NAMES {
+                list.append(mut out, b"...")
+                list.append(mut out, list.slice(name, size - PATCH_NAMES + 3, size))
+            } else {
+                list.append(mut out, name)
+                list.fill(mut out, width - size, b' ')
+            }
+            list.append(mut out, b" |")
+            if file.binary {
+                list.append(mut out, b"  Bin\n")
+                continue
+            }
+            let count = "\(file.added + file.deleted)"
+            list.fill(mut out, 5 - order.min(string.byte_len(count), 5u64), b' ')
+            list.append(mut out, string.as_bytes(count))
+            list.push(mut out, b' ')
+            let mut plus = file.added
+            let mut all = file.added + file.deleted
+            if most > room {
+                plus = (plus * room + most / 2) / most
+                all = (all * room + most / 2) / most
+            }
+            list.fill(mut out, plus, b'+')
+            list.fill(mut out, all - order.min(plus, all), b'-')
+            list.push(mut out, b'\n')
+        }
+        if list.is_empty(files) {
+            list.append(mut out, b" 0 files changed\n")
+        } else {
+            append_total(mut out, list.len(files), added, deleted)
+        }
+    }
+    if numstat {
+        for file in files {
+            if file.binary {
+                list.append(mut out, b"-\t-\t")
+            } else {
+                support_output.append_decimal(mut out, file.added)
+                list.push(mut out, b'\t')
+                support_output.append_decimal(mut out, file.deleted)
+                list.push(mut out, b'\t')
+            }
+            support_output.emit_name(mut out, file.to, nul, false, high)
+        }
+    }
+    if details {
+        for file in files {
+            append_patch_summary(mut out, file, high)
+        }
+    }
+    take out
+}
+
+// The longest name in the diffstat of a patch, and how much a name and its marks take up together.
+const PATCH_NAMES: u64 = 50
+
+const PATCH_ROW: u64 = 70
+
+fn append_patch_summary(mut out: Bytes, file: git.repository.PatchedFile, high: bool) {
+    let score = if let Some((n, _)) = file.kept {
+        n
+    } else {
+        0u64
+    }
+    if file.from != file.to {
+        let action = if file.copied {
+            "copy"
+        } else {
+            "rename"
+        }
+        list.append(mut out, string.as_bytes(" \(action) "))
+        list.append(mut out, moved_path(file.from, file.to, high))
+        list.append(mut out, string.as_bytes(" (\(score)%)\n"))
+    } else if let Some((_, true)) = file.kept {
+        list.append(mut out, b" rewrite ")
+        git.tree.quote_name(mut out, file.to, false, high)
+        list.append(mut out, string.as_bytes(" (\(score)%)\n"))
+    }
+    if file.old_mode == file.new_mode {
+        return
+    }
+    let change = if file.old_mode == "" {
+        " create mode \(file.new_mode)"
+    } else if file.new_mode == "" {
+        " delete mode \(file.old_mode)"
+    } else {
+        " mode change \(file.old_mode) => \(file.new_mode)"
+    }
+    list.append(mut out, string.as_bytes(change))
+    if file.from == file.to {
+        list.push(mut out, b' ')
+        git.tree.quote_name(mut out, file.to, false, high)
+    }
+    list.push(mut out, b'\n')
+}
+
+pkg fn format_entries(
+    mut repo: git.repository.Repository,
+    changes: List[git.repository.Change],
+    patch: bool,
+    stat: bool,
+    numstat: bool,
+    shortstat: bool,
+    nul: bool,
+    details: bool,
+) -> Result[Bytes, String] waits {
+    let mut o = cmd_diff.defaults()
+    o.patch = patch
+    o.stat = stat
+    o.numstat = numstat
+    o.shortstat = shortstat
+    o.nul = nul
+    o.high = support_output.quotes_high(repo)?
+    render(mut repo, changes, map.new(), o, details)
+}
+
+pkg fn raw_side(
+    mut repo: git.repository.Repository,
+    mut out: Bytes,
+    version: Option[(git.tree.Mode, git.object.Id)],
+    working: bool,
+    full: bool,
+    digits: Option[u64],
+) -> Result[(), String] waits {
+    if let Some((_, id)) = version && !working {
+        let hex = if full {
+            git.object.hex(id)
+        } else {
+            git.repository.abbreviate_to(mut repo, id, digits)?
+        }
+        list.append(mut out, string.as_bytes(hex))
+    } else {
+        let n = if full {
+            git.object.width(git.repository.format(repo)) * 2
+        } else {
+            git.repository.short_width(mut repo, digits)?
+        }
+        list.fill(mut out, n, b'0')
+    }
+    Ok(())
+}
+
+pkg fn raw_mode(version: Option[(git.tree.Mode, git.object.Id)]) -> String {
+    if let Some((mode, _)) = version {
+        return support_output.file_mode(mode)
+    }
+    "000000"
+}
+
+fn append_score(mut out: Bytes, score: u64) {
+    if score < 100 {
+        list.push(mut out, b'0')
+    }
+    if score < 10 {
+        list.push(mut out, b'0')
+    }
+    support_output.append_decimal(mut out, score)
+}
+
+// Upper case letters name the kinds to keep, lower case ones the kinds to drop.
+pkg fn passes(filter: String, kind: u8) -> bool {
+    let letters = string.as_bytes(filter)
+    let mut chosen = false
+    let mut left = false
+    for b in letters {
+        if b >= b'A' && b <= b'Z' {
+            chosen = true
+            left = left || !list.contains(letters, b | 32)
+        }
+    }
+    if list.contains(letters, b'*') {
+        return list.contains(letters, kind) && !list.contains(letters, kind | 32)
+    }
+    // Dropping every kind that was asked for leaves no filter.
+    if chosen && !left {
+        return true
+    }
+    !list.contains(letters, kind | 32) && (!chosen || list.contains(letters, kind))
+}
+
+// The filter for each row. With `*` one row of a kept kind keeps all of them.
+fn row_filter(filter: String, kinds: List[u8]) -> String {
+    if string.contains(filter, "*") {
+        for kind in kinds {
+            if passes(filter, kind) {
+                return ""
+            }
+        }
+    }
+    clone(filter)
+}
+
+fn shown_filter(
+    changes: List[git.repository.Change],
+    moves: Map[u64, git.repository.Similarity],
+    dissimilar: Map[u64, u64],
+    skipped: Map[u64, ()],
+    filter: String,
+) -> String {
+    let mut kinds: List[u8] = []
+    if string.contains(filter, "*") {
+        for i in 0u64 .. list.len(changes) {
+            if !map.contains(skipped, i) {
+                list.push(mut kinds, shown_kind(changes, moves, dissimilar, i))
+            }
+        }
+    }
+    row_filter(filter, kinds)
+}
+
+fn side_kind(side: support_combined.Side, row: git.repository.Change) -> u8 {
+    match map.get(side.moved, row.path) {
+        Some(true) => b'C',
+        Some(false) => b'R',
+        None => cmd_status.status_code(Some(row.status)),
+    }
+}
+
+/// The rows of one side of a merge that `--diff-filter`, `-S` and `-G` leave.
+pkg fn sifted(
+    mut repo: git.repository.Repository,
+    take side: support_combined.Side,
+    o: cmd_diff.Options,
+) -> Result[support_combined.Side, String] waits {
+    if string.is_empty(o.filter) && (!cmd_diff.seeks(o) || o.plumbing && option.is_none(o.search)) {
+        return Ok(take side)
+    }
+    let mut kept: List[git.repository.Change] = []
+    let mut hit = false
+    let mut kinds: List[u8] = []
+    for row in side.rows {
+        list.push(mut kinds, side_kind(side, row))
+    }
+    let filter = row_filter(o.filter, kinds)
+    for row in side.rows {
+        if !string.is_empty(filter) && !passes(filter, side_kind(side, row)) {
+            continue
+        }
+        // `diff-tree` looks at all parents together instead.
+        if !list.is_empty(o.objects)
+            && !o.plumbing
+            && !cmd_diff.sought_side(o, row.before)
+            && !cmd_diff.sought_side(o, row.after) {
+            continue
+        }
+        if let Some(search) = view o.search {
+            let mut pattern = support_match.start(search.pattern)
+            let mut source = clone(row)
+            if let Some(path) = map.get(side.sources, row.path) {
+                source.path = clone(path)
+            }
+            // One hit is enough to keep every file, so the rest is not read.
+            let found = o.pickaxe_all && hit
+                || searched(mut repo, source, row, map.new(), o, mut pattern)?
+            hit = hit || found
+            if !found && !o.pickaxe_all {
+                continue
+            }
+        }
+        list.push(mut kept, clone(row))
+    }
+    if o.pickaxe_all && option.is_some(o.search) && !hit {
+        kept = []
+    }
+    side.rows = take kept
+    Ok(take side)
+}
+
+fn occurrences(mut pattern: support_match.Pattern, text: Bytes) -> Result[u64, String] {
+    let mut n = 0u64
+    let mut at = 0u64
+    let mut spare: Bytes = []
+    while at < list.len(text) {
+        let found = support_match.find_rest(mut pattern, text, mut spare, at)?
+        let Some((start, end)) = found else {
+            break
+        }
+        n += 1
+        at = end
+        if end == start {
+            at += 1
+        }
+    }
+    Ok(n)
+}
+
+// A line is searched with its line break, which `\s` and `^$` can match.
+fn any_match(
+    mut pattern: support_match.Pattern,
+    data: Bytes,
+    rows: List[u64],
+    from: u64,
+    many: u64,
+) -> Result[bool, String] {
+    for i in from .. from + many {
+        let end = order.min(support_pretty.line_end(data, rows[i]) + 1, list.len(data))
+        let line = list.slice(data, rows[i], end)
+        if support_match.matches(mut pattern, line)? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// What a count of matches needs of one side. Git reads the attributes even there, and tells what is
+// wrong with them.
+fn searched_data(
+    mut repo: git.repository.Repository,
+    path: git.object.Path,
+    version: Option[(git.tree.Mode, git.object.Id)],
+    live: bool,
+    bodies: Map[git.object.Path, Bytes],
+) -> Result[Bytes, String] waits {
+    let Some((mode, id)) = version else {
+        return Ok([])
+    }
+    if mode != Link {
+        git.repository.read_attributes_above(mut repo, git.object.path_bytes(path))?
+    }
+    if let Some(data) = map.get(bodies, path) && live {
+        return Ok(clone(data))
+    }
+    if mode == Submodule {
+        return Ok(string.into_bytes("Subproject commit \(git.object.hex(id))\n"))
+    }
+    let git.repository.Object(kind, body: take data) = git.repository.read_unverified(mut repo, id)?
+    if kind != Blob {
+        return Error("expected a Git blob")
+    }
+    Ok(take data)
+}
+
+fn searched(
+    mut repo: git.repository.Repository,
+    source: git.repository.Change,
+    row: git.repository.Change,
+    bodies: Map[git.object.Path, Bytes],
+    o: cmd_diff.Options,
+    mut pattern: support_match.Pattern,
+) -> Result[bool, String] waits {
+    if o.folders && is_folder(row) {
+        return Error("unable to read files to diff")
+    }
+    let lines = if let Some(search) = view o.search {
+        search.lines
+    } else {
+        false
+    }
+    if !lines && !o.drivers && !o.converts {
+        let a = searched_data(mut repo, source.path, source.before, o.reverse, bodies)?
+        let b = searched_data(mut repo, row.path, row.after, !o.reverse, bodies)?
+        return Ok(occurrences(mut pattern, a)? != occurrences(mut pattern, b)?)
+    }
+    let mut old = side_content(mut repo, source.path, source.before, o.reverse, bodies, o)?
+    let mut next = side_content(mut repo, row.path, row.after, !o.reverse, bodies, o)?
+    if o.converts {
+        convert_content(
+            mut repo,
+            mut old,
+            source.path,
+            o.reverse && map.contains(bodies, source.path),
+            false,
+            o,
+        )?
+        convert_content(
+            mut repo,
+            mut next,
+            row.path,
+            !o.reverse && map.contains(bodies, row.path),
+            false,
+            o,
+        )?
+    }
+    let a = if let Some(side) = old {
+        view side.data
+    } else {
+        string.as_bytes("")
+    }
+    let b = if let Some(side) = next {
+        view side.data
+    } else {
+        string.as_bytes("")
+    }
+    if !lines {
+        return Ok(occurrences(mut pattern, a)? != occurrences(mut pattern, b)?)
+    }
+    let diff = compare(mut repo, source.path, old, next, o, false)?
+    for change in diff.changes {
+        if any_match(mut pattern, a, diff.left, change.before, change.removed)?
+            || any_match(mut pattern, b, diff.right, change.after, change.added)? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn reads_content(o: cmd_diff.Options) -> bool {
+    o.directories.enabled
+        || o.rewrite != None
+        || o.patch
+        || o.check
+        || o.stat
+        || o.numstat
+        || o.shortstat
+        || option.is_some(o.search)
+}
+
+pkg fn render(
+    mut repo: git.repository.Repository,
+    changes: List[git.repository.Change],
+    bodies: Map[git.object.Path, Bytes],
+    o: cmd_diff.Options,
+    details: bool,
+) -> Result[Bytes, String] waits {
+    let mut ending = unended()
+    let out = render_readable(mut repo, changes, bodies, o, details, mut ending)?
+    if let Some(Failed(why)) = view ending.stopped {
+        return Error(clone(why))
+    }
+    Ok(take out)
+}
+
+/// The files among `changes` that came from others, as far as the options ask for that.
+pkg fn moves_of(
+    mut repo: git.repository.Repository,
+    changes: List[git.repository.Change],
+    bodies: Map[git.object.Path, Bytes],
+    o: cmd_diff.Options,
+) -> Result[Map[u64, git.repository.Similarity], String] waits {
+    let git.repository.Rewrites(moves: take moves, ..) = pair_changes(mut repo, changes, bodies, o)?
+    Ok(take moves)
+}
+
+fn pair_changes(
+    mut repo: git.repository.Repository,
+    changes: List[git.repository.Change],
+    bodies: Map[git.object.Path, Bytes],
+    o: cmd_diff.Options,
+) -> Result[git.repository.Rewrites, String] waits {
+    let search = if o.renames || o.harder {
+        let limit = if let Some(n) = o.move_limit {
+            git.repository.limit_of(n)
+        } else {
+            git.repository.move_limit(repo, ["diff.renamelimit"])?
+        }
+        Some(git.repository.MoveSearch(
+            copies: o.copies || o.harder,
+            exhaustive: o.harder,
+            threshold: o.threshold,
+            limit,
+        ))
+    } else {
+        None
+    }
+    if let Some(thresholds) = o.rewrite {
+        return git.repository.detect_rewrites(mut repo, changes, bodies, search, thresholds)
+    }
+    let moves = if let Some(options) = search {
+        git.repository.detect_moves(mut repo, changes, bodies, options)?
+    } else {
+        map.new()
+    }
+    Ok(git.repository.Rewrites(moves: take moves, dissimilar: map.new()))
+}
+
+/// Renders changes up to the first file whose content is needed but `unread`, which ends up in
+/// `stopped`.
+pkg fn render_readable(
+    mut repo: git.repository.Repository,
+    given: List[git.repository.Change],
+    bodies: Map[git.object.Path, Bytes],
+    o: cmd_diff.Options,
+    details: bool,
+    mut ending: Ending,
+) -> Result[Bytes, String] waits {
+    let mut emitted = false
+    let mut closed = false
+    render_readable_to(
+        mut repo,
+        given,
+        bodies,
+        o,
+        details,
+        mut ending,
+        None,
+        None,
+        mut emitted,
+        mut closed,
+    )
+}
+
+/// Like `render_readable`, streaming plain patch output to `sink` in chunks when safe.
+pkg fn render_readable_to(
+    mut repo: git.repository.Repository,
+    every: List[git.repository.Change],
+    bodies: Map[git.object.Path, Bytes],
+    o: cmd_diff.Options,
+    details: bool,
+    mut ending: Ending,
+    sink: Option[Stdout],
+    programs: Option[support_programs.Host],
+    mut emitted: bool,
+    mut closed: bool,
+) -> Result[Bytes, String] waits {
+    let within = if cmd_diff.narrowed(o) {
+        Some(cmd_diff.scoped_changes(o, clone(every)))
+    } else {
+        None
+    }
+    let given = if let Some(rows) = view within {
+        view rows
+    } else {
+        view every
+    }
+    if reads_content(o) && git.repository.can_ask(repo) {
+        // Before the search for moves, which would otherwise ask for its own files first.
+        let mut shown: List[git.repository.Change] = []
+        for row in given {
+            if !git.repository.is_unchanged(row) {
+                list.push(mut shown, clone(row))
+            }
+        }
+        git.repository.fetch_changed(mut repo, shown, bodies)?
+    }
+    let flipped = if o.reverse {
+        let mut rows: List[git.repository.Change] = []
+        for row in given {
+            list.push(mut rows, git.repository.reversed(row))
+        }
+        Some(take rows)
+    } else {
+        None
+    }
+    let changes = if let Some(rows) = view flipped {
+        view rows
+    } else {
+        view given
+    }
+    let git.repository.Rewrites(
+        moves: take moves,
+        dissimilar: take dissimilar,
+    ) = pair_changes(mut repo, changes, bodies, o)?
+    let mut skipped: Map[u64, ()] = map.new()
+    for (_, info) in moves {
+        if !info.is_copy && changes[info.source].status == Deleted {
+            map.insert(mut skipped, info.source, ())
+        }
+    }
+    if o.harder {
+        for i in 0u64 .. list.len(changes) {
+            if git.repository.is_unchanged(changes[i]) && !map.contains(o.dirty, changes[i].path) {
+                map.insert(mut skipped, i, ())
+            }
+        }
+    }
+    let live_sink = if git.repository.unpaired(repo) == 0 {
+        sink
+    } else {
+        None
+    }
+    render_paired_to(
+        mut repo,
+        changes,
+        moves,
+        dissimilar,
+        skipped,
+        bodies,
+        o,
+        details,
+        mut ending,
+        live_sink,
+        programs,
+        mut emitted,
+        mut closed,
+    )
+}
+
+/// Renders changes whose moves are known and that `o.reverse` has turned round already. `skipped`
+/// lists the rows that do not appear themselves.
+pkg fn render_paired(
+    mut repo: git.repository.Repository,
+    changes: List[git.repository.Change],
+    moves: Map[u64, git.repository.Similarity],
+    skipped: Map[u64, ()],
+    bodies: Map[git.object.Path, Bytes],
+    o: cmd_diff.Options,
+    details: bool,
+    mut ending: Ending,
+) -> Result[Bytes, String] waits {
+    let mut emitted = false
+    let mut closed = false
+    render_paired_to(
+        mut repo,
+        changes,
+        moves,
+        map.new(),
+        skipped,
+        bodies,
+        o,
+        details,
+        mut ending,
+        None,
+        None,
+        mut emitted,
+        mut closed,
+    )
+}
+
+const STREAM_CHUNK: u64 = 65536
+
+fn holds_object(
+    o: cmd_diff.Options,
+    source: git.repository.Change,
+    row: git.repository.Change,
+    bodies: Map[git.object.Path, Bytes],
+) -> bool {
+    // Git goes by the id zero for a file of the worktree that differs from the index.
+    let working = map.contains(
+        bodies,
+        if o.reverse {
+            source.path
+        } else {
+            row.path
+        },
+    )
+    let mut unread = false
+    if working {
+        for id in o.objects {
+            unread = unread || git.object.is_zero(id)
+        }
+    }
+    unread
+        || !(working && o.reverse) && cmd_diff.sought_side(o, source.before)
+        || !(working && !o.reverse) && cmd_diff.sought_side(o, row.after)
+}
+
+fn is_folder(row: git.repository.Change) -> bool noalloc {
+    for side in [view row.before, view row.after] {
+        if let Some((mode, _)) = side && mode == Directory {
+            return true
+        }
+    }
+    false
+}
+
+// The letter that `--diff-filter` knows a row by.
+fn shown_kind(
+    changes: List[git.repository.Change],
+    moves: Map[u64, git.repository.Similarity],
+    dissimilar: Map[u64, u64],
+    i: u64,
+) -> u8 {
+    let row = view changes[i]
+    if let Some(score) = map.get(dissimilar, i) && score > 0 && row.status == Modified {
+        return b'B'
+    }
+    if let Some(info) = map.get(moves, i) && row.status != Unmerged {
+        return if info.is_copy {
+            b'C'
+        } else {
+            b'R'
+        }
+    }
+    cmd_status.status_code(Some(row.status))
+}
+
+fn source_path(
+    changes: List[git.repository.Change],
+    moves: Map[u64, git.repository.Similarity],
+    at: u64,
+) -> View[Bytes] in changes {
+    if let Some(info) = map.get(moves, at) {
+        return git.object.path_bytes(changes[info.source].path)
+    }
+    git.object.path_bytes(changes[at].path)
+}
+
+// The places of the changes, sorted by the paths they start from.
+fn by_source(
+    changes: List[git.repository.Change],
+    moves: Map[u64, git.repository.Similarity],
+) -> List[u64] {
+    let mut keyed: List[(Bytes, u64)] = []
+    for i in 0u64 .. list.len(changes) {
+        list.push(mut keyed, (clone(source_path(changes, moves, i)), i))
+    }
+    list.sort_ordered(mut keyed)
+    let mut places: List[u64] = []
+    for (_, i) in keyed {
+        list.push(mut places, i)
+    }
+    take places
+}
+
+// The paths with remarks that no shown row carries, the last one first.
+fn unshown_remarks(
+    changes: List[git.repository.Change],
+    moves: Map[u64, git.repository.Similarity],
+    dissimilar: Map[u64, u64],
+    skipped: Map[u64, ()],
+    o: cmd_diff.Options,
+) -> List[Bytes] {
+    let mut left: List[Bytes] = []
+    if map.is_empty(o.remarks)
+        || cmd_diff.narrowed(o)
+        || !o.patch
+        || o.check
+        || o.quiet
+        || option.is_some(o.search)
+        || !list.is_empty(o.objects)
+        || !string.is_empty(o.filter) && !passes(o.filter, b'U') {
+        return take left
+    }
+    let mut carried: Map[Bytes, ()] = map.new()
+    let filter = shown_filter(changes, moves, dissimilar, skipped, o.filter)
+    for i in 0u64 .. list.len(changes) {
+        if map.contains(skipped, i)
+            || !string.is_empty(filter)
+                && !passes(filter, shown_kind(changes, moves, dissimilar, i)) {
+            continue
+        }
+        let source = if let Some(info) = map.get(moves, i) {
+            info.source
+        } else {
+            i
+        }
+        map.insert(mut carried, clone(git.object.path_bytes(changes[source].path)), ())
+    }
+    for (path, _) in o.remarks {
+        if !map.contains(carried, path) {
+            list.push(mut left, clone(path))
+        }
+    }
+    list.sort_ordered(mut left)
+    list.reverse(mut left)
+    take left
+}
+
+fn render_paired_to(
+    mut repo: git.repository.Repository,
+    changes: List[git.repository.Change],
+    moves: Map[u64, git.repository.Similarity],
+    dissimilar: Map[u64, u64],
+    skipped: Map[u64, ()],
+    bodies: Map[git.object.Path, Bytes],
+    o: cmd_diff.Options,
+    details: bool,
+    mut ending: Ending,
+    sink: Option[Stdout],
+    programs: Option[support_programs.Host],
+    mut emitted: bool,
+    mut closed: bool,
+) -> Result[Bytes, String] waits {
+    let filter = shown_filter(changes, moves, dissimilar, skipped, o.filter)
+    let mut weights: List[FileWeight] = []
+    let direct = option.is_some(sink)
+        && !o.directories.enabled
+        && o.patch
+        && !o.check
+        && !o.stat
+        && !o.numstat
+        && !o.shortstat
+        && !details
+        && !o.raw
+        && !o.status
+        && !o.names
+        && !o.quiet
+        && !o.silent
+    let streaming = direct && !o.color
+    let mut stats = if o.stat || o.numstat || o.shortstat || details {
+        Some(empty_stats())
+    } else {
+        None
+    }
+    let mut out: Bytes = if streaming {
+        list.with_capacity(2 * STREAM_CHUNK)
+    } else {
+        []
+    }
+    let mut listing: Bytes = []
+    if reads_content(o) && git.repository.can_ask(repo) {
+        let mut shown: List[git.repository.Change] = []
+        for i in 0u64 .. list.len(changes) {
+            if let Some(info) = map.get(moves, i) {
+                list.push(mut shown, clone(changes[info.source]))
+            }
+            if !map.contains(skipped, i) {
+                list.push(mut shown, clone(changes[i]))
+            }
+        }
+        if o.reverse {
+            for i in 0u64 .. list.len(shown) {
+                shown[i] = git.repository.reversed(shown[i])
+            }
+        }
+        git.repository.fetch_changed(mut repo, shown, bodies)?
+    }
+    let mut finder = if let Some(search) = view o.search {
+        Some(support_match.start(search.pattern))
+    } else {
+        None
+    }
+    let mut pickaxe_hit = false
+    if o.pickaxe_all {
+        if let Some(mut wanted) = finder {
+            for i in 0u64 .. list.len(changes) {
+                if map.contains(skipped, i) {
+                    continue
+                }
+                let row = view changes[i]
+                let source = if let Some(info) = map.get(moves, i) {
+                    view changes[info.source]
+                } else {
+                    view row
+                }
+                if searched(mut repo, source, row, bodies, o, mut wanted)? {
+                    pickaxe_hit = true
+                    break
+                }
+            }
+            if !pickaxe_hit {
+                return Ok([])
+            }
+        }
+    }
+    if o.folders && !o.pickaxe_all && option.is_some(o.search) {
+        for row in changes {
+            if is_folder(row) {
+                return Error("unable to read files to diff")
+            }
+        }
+    }
+    let mut order: List[u64] = []
+    for i in 0u64 .. list.len(changes) {
+        if !map.contains(skipped, i) {
+            list.push(mut order, i)
+        }
+    }
+    let mut hidden_rows = clone(skipped)
+    if !list.is_empty(o.objects) || cmd_diff.arranges(o) {
+        let mut chosen: List[u64] = []
+        let mut paths: List[Bytes] = []
+        for i in order {
+            let row = view changes[i]
+            let source = if let Some(info) = map.get(moves, i) {
+                view changes[info.source]
+            } else {
+                view row
+            }
+            if !list.is_empty(o.objects) && !holds_object(o, source, row, bodies) {
+                continue
+            }
+            if !pickaxe_hit {
+                if let Some(mut wanted) = finder {
+                    if !searched(mut repo, source, row, bodies, o, mut wanted)? {
+                        continue
+                    }
+                }
+            }
+            list.push(mut chosen, i)
+            list.push(mut paths, clone(git.object.path_bytes(row.path)))
+        }
+        if list.is_empty(chosen) && cmd_diff.seeks(o) {
+            return Ok([])
+        }
+        pickaxe_hit = true
+        for i in order {
+            map.insert(mut hidden_rows, i, ())
+        }
+        order = []
+        for at in cmd_diff.arranged(o, paths, true)? {
+            let _ = map.remove(mut hidden_rows, chosen[at])
+            list.push(mut order, chosen[at])
+        }
+    }
+    let readable = if let Some(value) = o.readable {
+        value
+    } else {
+        git.repository.readable_changes(repo)?
+    }
+    // Git reads a new file to look for the one it came from, and then lists its real id.
+    let mut identified = false
+    for row in changes {
+        identified = identified
+            || (o.renames || o.harder)
+                && (
+                    if o.reverse {
+                        row.before == None
+                    } else {
+                        row.status == Deleted || (o.copies || o.harder) && row.before != None
+                    }
+                )
+    }
+    let mut arrived = false
+    let mut could_move = false
+    for row in changes {
+        arrived = arrived || row.before == None
+        could_move = could_move || row.after == None || (o.copies || o.harder) && row.before != None
+    }
+    let total = list.len(changes) - map.len(skipped)
+    let searches = (o.renames || o.harder) && arrived && could_move
+    let mut listed = o.raw || o.status || o.names
+    // A patch stands apart from what comes before it, even when there is nothing to show.
+    let parted = listed || o.stat || o.numstat || o.shortstat
+    let weighs = o.exit_code || cmd_diff.lenient(o)
+    if listed && o.patch && weighs && (o.by_path || o.program != None) {
+        // The programs run for the whole list before they run again for the patch.
+        let mut own = clone(o)
+        own.patch = false
+        own.stat = false
+        own.numstat = false
+        own.shortstat = false
+        own.directories.enabled = false
+        listing = render_paired_to(
+            mut repo,
+            changes,
+            moves,
+            dissimilar,
+            skipped,
+            bodies,
+            own,
+            false,
+            mut ending,
+            None,
+            None,
+            mut emitted,
+            mut closed,
+        )?
+        if option.is_some(ending.stopped) {
+            return Ok(take listing)
+        }
+        listed = false
+    }
+    let mut patching = o.patch
+    let mut preset: Option[Bytes] = None
+    if o.patch && (o.by_source || !map.is_empty(o.remarks)) {
+        if parted || details {
+            // The lists keep the usual order.
+            let mut own = clone(o)
+            own.patch = false
+            preset = Some(
+                render_paired_to(
+                    mut repo,
+                    changes,
+                    moves,
+                    dissimilar,
+                    skipped,
+                    bodies,
+                    own,
+                    details,
+                    mut ending,
+                    None,
+                    None,
+                    mut emitted,
+                    mut closed,
+                )?,
+            )
+            if option.is_some(ending.stopped) {
+                return Ok(option.unwrap(take preset))
+            }
+            listed = false
+            stats = None
+        }
+        order = by_source(changes, moves)
+    }
+    let mut kept = false
+    let mut noted = if o.patch && o.color && o.word == "none" && o.moved_color != Off {
+        Some(support_moved.start(o.moved_space))
+    } else {
+        None
+    }
+    // Git keeps a patch with moved lines back until it is whole, unlike what the programs write.
+    let moving = o.patch && o.color && o.moved_color != Off
+    let mut ahead: Bytes = []
+    let mut lone = unshown_remarks(changes, moves, dissimilar, hidden_rows, o)
+    let remarked = !list.is_empty(lone)
+    for i in order {
+        if map.contains(hidden_rows, i) {
+            continue
+        }
+        if o.quiet && emitted {
+            break
+        }
+        let row = view changes[i]
+        while patching
+            && !list.is_empty(lone)
+            && lone[list.len(lone) - 1] <= source_path(changes, moves, i) {
+            remark_header(mut out, option.unwrap(list.pop(mut lone)), o)
+        }
+        let rewrite = if let Some(score) = map.get(dissimilar, i) && score > 0 {
+            Some(clone(score))
+        } else {
+            None
+        }
+        let movement = if let Some(found) = map.get(moves, i) {
+            Some(clone(found))
+        } else {
+            None
+        }
+        let source = if let Some(info) = movement {
+            view changes[info.source]
+        } else {
+            view row
+        }
+        let working = map.contains(
+            bodies,
+            if o.reverse {
+                source.path
+            } else {
+                row.path
+            },
+        )
+        let live = if o.reverse {
+            view source.before
+        } else {
+            view row.after
+        }
+        // Whether the worktree's side was read before anything is listed.
+        let read = identified
+            && (
+                if o.reverse {
+                    row.after == None || o.copies || o.harder
+                } else {
+                    row.before == None
+                }
+            )
+            || (o.renames || o.harder) && (map.contains(dissimilar, i) || movement != None)
+            || o.exit_code && !o.plumbing && source.before != None && row.after != None
+            || listed && cmd_diff.lenient(o)
+        let hidden = working
+            && !read
+            && (
+                !support_modules.is_module(live)
+                    || row.status == Unmerged
+                    || map.contains(o.moved, row.path)
+            )
+        if !string.is_empty(filter) {
+            if !passes(filter, shown_kind(changes, moves, dissimilar, i)) {
+                continue
+            }
+        }
+        if !pickaxe_hit {
+            if let Some(mut wanted) = finder {
+                if !searched(mut repo, source, row, bodies, o, mut wanted)? {
+                    continue
+                }
+            }
+        }
+        if map.contains(o.unread, row.path)
+            && o.exit_code
+            && !o.plumbing
+            && typed_names(o, source.path, row.path) == None {
+            ending.stopped = Some(Unread(clone(row.path)))
+            break
+        }
+        let typed = typed_names(o, source.path, row.path)
+        if let Some(
+            (old, new_name),
+        ) = view typed && movement != None && old == new_name && source.before == row.after {
+            // One file that is below both folders.
+            continue
+        }
+        let first = if let Some(other) = view o.other {
+            if o.reverse {
+                view row.path
+            } else {
+                view other
+            }
+        } else {
+            view source.path
+        }
+        let last = if let Some(other) = view o.other && o.reverse {
+            view other
+        } else {
+            view row.path
+        }
+        let from = if let Some((left, _)) = view typed {
+            view left
+        } else {
+            cmd_diff.shown_name(o, first)
+        }
+        let to = if let Some((_, right)) = view typed {
+            view right
+        } else {
+            cmd_diff.shown_name(o, last)
+        }
+        // Git has read only the files outside a repository that the search for moves compared.
+        let (unnamed_old, unnamed_new) = if typed == None {
+            (hidden && o.reverse, hidden && !o.reverse)
+        } else {
+            (
+                !searches || movement == None && row.after != None && !(o.copies || o.harder),
+                !searches || row.before != None,
+            )
+        }
+        kept = true
+        ending.selected = ending.selected || !list.is_empty(o.objects)
+        // Outside a repository, each side has the attributes of the path given for it.
+        let origin = if let Some(other) = view o.other && !o.reverse {
+            view other
+        } else if let Some(names) = map.get(o.outside, source.path) && !o.reverse {
+            view names.path
+        } else {
+            view source.path
+        }
+        let place = if let Some(names) = map.get(o.outside, row.path) && o.reverse {
+            view names.path
+        } else {
+            view row.path
+        }
+        let compares = (listed || o.check) && weighs
+        let program = if patching || compares {
+            let found = external_program(mut repo, o, origin)?
+            if option.is_some(found) && !list.is_empty(o.outputs) {
+                return Error("unsupported --output with an external diff program")
+            }
+            found
+        } else {
+            None
+        }
+        let mut same = false
+        if let Some(found) = view program && found.trust && compares && row.status != Unmerged {
+            let old = side_content(mut repo, origin, source.before, o.reverse, bodies, o)?
+            let next = side_content(mut repo, place, row.after, !o.reverse, bodies, o)?
+            let (
+                changed,
+                _,
+            ) = programmed(
+                mut repo,
+                found,
+                total,
+                old,
+                next,
+                from,
+                to,
+                origin,
+                place,
+                working,
+                typed != None,
+                movement,
+                o,
+            )?
+            let Some(differs) = changed else {
+                return Error(died(from))
+            }
+            same = !differs
+        } else if listed
+            && cmd_diff.lenient(o)
+            && row.status == Modified
+            && movement == None
+            && !map.contains(o.unread, row.path)
+            && raw_mode(source.before) == raw_mode(row.after) {
+            let mut old = side_content(mut repo, origin, source.before, o.reverse, bodies, o)?
+            let mut next = side_content(mut repo, place, row.after, !o.reverse, bodies, o)?
+            if o.converts {
+                let outside = typed != None
+                convert_sides(mut repo, mut old, mut next, origin, place, working, outside, o)?
+            }
+            if !binary_pair(old, next) {
+                same = list.is_empty(compare(mut repo, origin, old, next, o, readable)?.changes)
+            }
+        }
+        if listed && !same {
+            emitted = true
+            if o.raw {
+                list.append(
+                    mut listing,
+                    string.as_bytes(":\(raw_mode(source.before)) \(raw_mode(row.after)) "),
+                )
+                raw_side(mut repo, mut listing, source.before, unnamed_old, o.full, o.digits)?
+                list.push(mut listing, b' ')
+                raw_side(mut repo, mut listing, row.after, unnamed_new, o.full, o.digits)?
+                list.push(mut listing, b' ')
+            }
+            // An unmerged file that came from another one goes by the name of that one alone.
+            let conflict = row.status == Unmerged
+            if o.raw || o.status {
+                if let Some(info) = movement && !(conflict && source.path == row.path) {
+                    list.push(
+                        mut listing,
+                        if conflict {
+                            b'U'
+                        } else if info.is_copy {
+                            b'C'
+                        } else {
+                            b'R'
+                        },
+                    )
+                    append_score(mut listing, info.score)
+                    if !conflict {
+                        list.push(
+                            mut listing,
+                            if o.nul {
+                                0u8
+                            } else {
+                                b'\t'
+                            },
+                        )
+                        if o.nul {
+                            list.append(mut listing, from)
+                        } else {
+                            git.tree.quote_name(mut listing, from, false, o.high)
+                        }
+                    }
+                } else {
+                    list.push(mut listing, cmd_status.status_code(Some(row.status)))
+                    if let Some(score) = rewrite {
+                        append_score(mut listing, score)
+                    }
+                }
+                list.push(
+                    mut listing,
+                    if o.nul {
+                        0u8
+                    } else {
+                        b'\t'
+                    },
+                )
+            }
+            support_output.emit_name(
+                mut listing,
+                if (
+                    conflict
+                        || o.other != None
+                        || typed != None && movement == None && from != b"/dev/null"
+                )
+                    && !o.names {
+                    view from
+                } else {
+                    view to
+                },
+                o.nul,
+                false,
+                o.high,
+            )
+        }
+        if !patching
+            && !o.check
+            && !o.stat
+            && !o.numstat
+            && !o.shortstat
+            && !details
+            && !o.directories.enabled {
+            continue
+        }
+        if let Some(Unread(_)) = ending.stopped {
+            continue
+        }
+        if o.folders && is_folder(row) {
+            // Of all the counts and lists, only this one names folders.
+            if let Some(mut stats) = stats && details {
+                let action = if row.status == Added {
+                    "create"
+                } else {
+                    "delete"
+                }
+                if row.status == Added || row.status == Deleted {
+                    list.append(mut stats.details, string.as_bytes(" \(action) mode 040000 "))
+                    let name = git.object.path_bytes(row.path)
+                    support_output.emit_name(mut stats.details, name, false, false, o.high)
+                }
+            }
+            continue
+        }
+        let trusted = if let Some(found) = view program {
+            found.trust
+        } else {
+            false
+        }
+        let runs = patching && (trusted || row.status == Unmerged || !o.quiet && !o.silent)
+        let external = if runs {
+            take program
+        } else {
+            None
+        }
+        if direct && option.is_some(external) {
+            if let Some(h) = view programs {
+                if !list.is_empty(out) && !moving {
+                    if let Error(why) = stdout.write_bytes(option.unwrap(sink), out) {
+                        if let Closed = why.error {
+                            closed = true
+                            return Ok([])
+                        }
+                        return Error("write failure on standard output")
+                    }
+                    list.clear(mut out)
+                }
+                let _ = channel.try_send(h.direct_diff, ())
+            }
+        }
+        let start = list.len(out)
+        let known = if let Some(all) = view noted {
+            support_moved.count(all)
+        } else {
+            (0, 0)
+        }
+        if row.status == Unmerged {
+            if let Some(mut stats) = stats {
+                if let Some(info) = movement && details {
+                    list.append(mut stats.details, b" rewrite ")
+                    git.tree.quote_name(mut stats.details, to, false, o.high)
+                    list.append(mut stats.details, string.as_bytes(" (\(info.score)%)\n"))
+                    if let (Some((a, _)), Some((b, _))) = (source.before, row.after) && a != b {
+                        let before = support_output.file_mode(a)
+                        let after = support_output.file_mode(b)
+                        list.append(
+                            mut stats.details,
+                            string.as_bytes(" mode change \(before) => \(after)\n"),
+                        )
+                    }
+                }
+                if o.numstat {
+                    list.append(mut stats.numeric, b"0\t0\t")
+                    support_output.emit_name(mut stats.numeric, from, o.nul, false, o.high)
+                }
+                if o.stat {
+                    let display = moved_path(from, from, o.high)
+                    list.push(mut stats.table, (take display, 0, 0, "Unmerged"))
+                }
+            }
+            if let Some(Program(command, trust, ..)) = view external {
+                let call = git.repository.ExternalCall(
+                    before: None,
+                    after: None,
+                    extra: [],
+                    total,
+                    trust,
+                )
+                match git.repository.external_diff(mut repo, command, from, take call) {
+                    Ok((changed, shown)) => {
+                        said(mut out, mut ahead, mut ending, moving, shown)
+                        if let Some(differs) = changed {
+                            emitted = emitted || differs
+                        } else {
+                            ending.stopped = Some(Failed(died(from)))
+                            patching = false
+                        }
+                    },
+                    Error(take why) => {
+                        ending.stopped = Some(Failed(take why))
+                        patching = false
+                    },
+                }
+            } else if patching {
+                emitted = true
+                list.append(mut out, b"* Unmerged path ")
+                list.append(mut out, from)
+                list.push(mut out, b'\n')
+            }
+            continue
+        }
+        let mut old = side_content(mut repo, origin, source.before, o.reverse, bodies, o)?
+        let mut next = side_content(mut repo, place, row.after, !o.reverse, bodies, o)?
+        if map.contains(o.unread, row.path) {
+            ending.stopped = Some(Unread(clone(row.path)))
+            continue
+        }
+        if let Some(found) = view external {
+            match programmed(
+                mut repo,
+                found,
+                total,
+                old,
+                next,
+                from,
+                to,
+                origin,
+                place,
+                working,
+                typed != None,
+                movement,
+                o,
+            ) {
+                Ok((changed, shown)) => {
+                    if !o.quiet {
+                        said(mut out, mut ahead, mut ending, moving, shown)
+                    }
+                    if let Some(differs) = changed {
+                        emitted = emitted || differs
+                    } else {
+                        ending.stopped = Some(Failed(died(from)))
+                        patching = false
+                    }
+                },
+                Error(take why) => {
+                    ending.stopped = Some(Failed(take why))
+                    patching = false
+                },
+            }
+            if !o.stat && !o.numstat && !o.shortstat && !details && !o.directories.enabled {
+                continue
+            }
+        }
+        let convert = o.converts && patching && option.is_none(external)
+        let outside = typed != None
+        // A binary file has its ids in full, even when a program made text of it.
+        let whole_ids = o.whole_ids || convert && o.binary && binary_pair(old, next)
+        if convert && option.is_none(stats) {
+            if let Error(
+                take why,
+            ) = convert_sides(mut repo, mut old, mut next, origin, place, working, outside, o) {
+                ending.stopped = Some(Failed(take why))
+                patching = false
+                continue
+            }
+        }
+        let mut all_edits: List[git.repository.LineChange] = []
+        let needs_diff = patching
+            || o.check
+            || o.stat
+            || o.numstat
+            || o.shortstat
+            || details
+            || o.directories.unit == ChangedLines
+        let mut diff = if !needs_diff {
+            git.repository.LineDiff(left: [], right: [], changes: [])
+        } else if rewrite != None && (o.text || !binary_pair(old, next)) {
+            complete_change(data_of(old), data_of(next))?
+        } else {
+            compare_for_patch(mut repo, origin, old, next, o, readable, mut all_edits)?
+        }
+        if o.directories.enabled {
+            let weight = weigh(o.directories.unit, old, next, diff)
+            if weight > 0 {
+                list.push(
+                    mut weights,
+                    FileWeight(
+                        path: clone(
+                            if to == b"/dev/null" {
+                                view from
+                            } else {
+                                view to
+                            },
+                        ),
+                        weight,
+                    ),
+                )
+            }
+            if !needs_diff {
+                continue
+            }
+        }
+        if o.check {
+            if all_hidden(source, row, diff) {
+                continue
+            }
+            emitted = emitted || !same
+            if !binary_pair(old, next) && !list.is_empty(diff.changes) {
+                let rules = file_rules(mut repo, row.path)?
+                let size = git.repository.conflict_marker_size(
+                    mut repo,
+                    git.object.path_bytes(row.path),
+                )?
+                check_lines(mut repo, mut out, origin, to, old, next, rules, size, o)?
+            }
+            continue
+        }
+        // A file listed for its times alone has nothing to count, but Git shows its size.
+        let untouched = row.status == Modified
+            && movement == None
+            && raw_mode(row.before) == raw_mode(row.after)
+            && !support_modules.is_module(row.after)
+            && list.is_empty(diff.changes)
+            && !binary_pair(old, next)
+        if let Some(mut stats) = stats && !untouched {
+            let unmoved = support_modules.is_module(source.before) && source.before == row.after
+            record(
+                mut stats,
+                from,
+                to,
+                if typed == None {
+                    git.object.path_bytes(source.path)
+                } else {
+                    from
+                },
+                if typed == None {
+                    git.object.path_bytes(row.path)
+                } else if to == b"/dev/null" {
+                    from
+                } else {
+                    to
+                },
+                old,
+                next,
+                o.stat,
+                o.compact && (typed == None || source.before != None && row.after != None),
+                o.numstat,
+                o.nul,
+                o.high,
+                details,
+                if unmoved {
+                    None
+                } else {
+                    Some(view diff)
+                },
+                if let Some(info) = movement {
+                    Some((info.is_copy, info.score))
+                } else {
+                    None
+                },
+                rewrite,
+            )?
+        }
+        if option.is_some(external) {
+            continue
+        }
+        if convert && option.is_some(stats) {
+            if let Error(
+                take why,
+            ) = convert_sides(mut repo, mut old, mut next, origin, place, working, outside, o) {
+                ending.stopped = Some(Failed(take why))
+                patching = false
+                continue
+            }
+            list.clear(mut all_edits)
+            diff = compare_for_patch(mut repo, origin, old, next, o, readable, mut all_edits)?
+        }
+        if all_hidden(source, row, diff) {
+            continue
+        }
+        let whole = o.modules != "short" && support_modules.is_module(source.before)
+        if patching && whole && movement != None {
+            let id = clone(string.slice(
+                git.object.hex(option.unwrap(clone(old)).id),
+                0,
+                git.repository.short_width(mut repo, None)?,
+            ))
+            list.append(mut out, b"Submodule ")
+            list.append(mut out, git.object.path_bytes(source.path))
+            list.append(mut out, string.as_bytes(" \(id)...\(id) (commits not present)\n"))
+        } else if let Some(text) = map.get(o.notes, row.path) && patching {
+            if row.before != None && !support_modules.is_module(row.before) {
+                let gone = compare(mut repo, origin, old, None, o, false)?
+                file_patch(
+                    mut repo,
+                    mut out,
+                    row.path,
+                    row.path,
+                    old,
+                    None,
+                    false,
+                    o,
+                    gone,
+                    None,
+                    None,
+                    mut noted,
+                )?
+            }
+            if o.color {
+                support_words.colored(mut out, text, o.paint)
+            } else {
+                list.append(mut out, text)
+            }
+            if row.after != None && !support_modules.is_module(row.after) {
+                let made = compare(mut repo, origin, None, next, o, false)?
+                file_patch(
+                    mut repo,
+                    mut out,
+                    row.path,
+                    row.path,
+                    None,
+                    next,
+                    working,
+                    o,
+                    made,
+                    None,
+                    None,
+                    mut noted,
+                )?
+            }
+        } else if patching {
+            if list.len(all_edits) > list.len(diff.changes) && !list.is_empty(diff.changes) {
+                let mut rules = headings(
+                    mut repo,
+                    git.object.path_bytes(source.path),
+                    git.object.path_bytes(row.path),
+                )?
+                let left = if let Some(content) = old {
+                    view content.data
+                } else {
+                    string.as_bytes("")
+                }
+                complete_context(mut diff, all_edits, left, o, mut rules)?
+            }
+            let own = if whole_ids && !o.whole_ids {
+                let mut own = clone(o)
+                own.whole_ids = true
+                Some(take own)
+            } else {
+                None
+            }
+            let chosen = if let Some(changed) = view own {
+                view changed
+            } else {
+                view o
+            }
+            if let Error(
+                take why,
+            ) = file_patch(
+                mut repo,
+                mut out,
+                source.path,
+                row.path,
+                old,
+                next,
+                working,
+                chosen,
+                diff,
+                movement,
+                rewrite,
+                mut noted,
+            ) {
+                list.truncate(mut out, start)
+                if let Some(mut all) = noted {
+                    support_moved.forget(mut all, known)
+                }
+                ending.stopped = Some(Failed(take why))
+                patching = false
+                continue
+            }
+        }
+        emitted = emitted || list.len(out) > start
+        if streaming && list.len(out) >= STREAM_CHUNK {
+            emitted = true
+            let sent = stdout.write_bytes(option.unwrap(sink), out)
+            list.clear(mut out)
+            if let Error(why) = sent {
+                if let Closed = why.error {
+                    closed = true
+                    return Ok([])
+                }
+                return Error("write failure on standard output")
+            }
+        }
+    }
+    while patching && !list.is_empty(lone) {
+        remark_header(mut out, option.unwrap(list.pop(mut lone)), o)
+    }
+    ending.bare = remarked && !kept
+    kept = kept || remarked
+    if let Some(Unread(_)) = ending.stopped && (o.stat || o.numstat || o.shortstat) {
+        return Ok(take listing)
+    }
+    if moving {
+        if let Some(Failed(_)) = ending.stopped {
+            list.clear(mut out)
+        } else if let Some(all) = view noted {
+            out = support_moved.painted(out, all, o.moved_color, o.paint)
+        }
+        if !list.is_empty(ahead) {
+            list.push(mut ending.programs, (0, list.len(ahead)))
+            list.append(mut ahead, out)
+            out = take ahead
+        }
+    }
+    let mut lead = option.unwrap_or(take preset, take listing)
+    let mut summary: Bytes = []
+    if let Some(take values) = stats {
+        let mut counted = take values
+        if o.directories.enabled {
+            summary = replace(mut counted.details, [])
+        }
+        let text = render_stats(take counted, o, changes)
+        emitted = emitted || !list.is_empty(text)
+        list.append(mut lead, text)
+    }
+    let separate = parted || !list.is_empty(lead) || !list.is_empty(summary)
+    if o.directories.enabled {
+        directory_report(mut lead, take weights, o.directories)
+    }
+    emitted = emitted || !list.is_empty(summary)
+    list.append(mut lead, summary)
+    if kept && o.patch && separate {
+        ending.separator = Some(list.len(lead))
+        list.push(
+            mut lead,
+            if o.nul {
+                0
+            } else {
+                b'\n'
+            },
+        )
+    }
+    if list.is_empty(lead) {
+        return Ok(take out)
+    }
+    ending.programs = shifted(ending.programs, list.len(lead))
+    list.append(mut lead, out)
+    Ok(take lead)
+}
+
+/// The same ranges in text that has `by` more bytes before it.
+pkg fn shifted(ranges: List[(u64, u64)], by: u64) -> List[(u64, u64)] {
+    let mut found: List[(u64, u64)] = []
+    for (from, to) in ranges {
+        list.push(mut found, (from + by, to + by))
+    }
+    take found
+}
+
+/// The same ranges in text without its first `by` bytes.
+pkg fn shifted_back(ranges: List[(u64, u64)], by: u64) -> List[(u64, u64)] {
+    let mut found: List[(u64, u64)] = []
+    for (from, to) in ranges {
+        list.push(mut found, (from - by, to - by))
+    }
+    take found
+}
+
+// Keeps what a program wrote, apart from the patch when that is colored later.
+fn said(mut out: Bytes, mut ahead: Bytes, mut ending: Ending, apart: bool, shown: Bytes) {
+    if apart {
+        list.append(mut ahead, shown)
+    } else if !list.is_empty(shown) {
+        let from = list.len(out)
+        list.append(mut out, shown)
+        list.push(mut ending.programs, (from, list.len(out)))
+    }
+}
+
+/// The summary printed after a commit; first marks one that began its branch.
+/// Dated commits also show when they were written.
+pkg fn commit_report(
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+    first: bool,
+    dated: bool,
+    usual: git.repository.ModuleIgnore,
+) -> Result[Bytes, String] waits {
+    let name = if git.repository.symbolic_target(mut repo, "HEAD", false)? == None {
+        "detached HEAD"
+    } else {
+        support_revision.branch_name(mut repo)?
+    }
+    commit_report_on(mut repo, name, id, first, dated, usual)
+}
+
+/// The report for a commit made on `name`.
+pkg fn commit_report_on(
+    mut repo: git.repository.Repository,
+    name: String,
+    id: git.object.Id,
+    first: bool,
+    dated: bool,
+    usual: git.repository.ModuleIgnore,
+) -> Result[Bytes, String] waits {
+    let row = git.repository.commit_details(mut repo, git.object.hex(id))?
+    let short = git.repository.abbreviate(mut repo, id)?
+    let mut base: Option[git.object.Id] = None
+    let marker = if first {
+        " (root-commit)"
+    } else {
+        ""
+    }
+    if !list.is_empty(row.parents) {
+        let prior = git.repository.pinned(mut repo, row.parents[0])?
+        base = Some(clone(prior.tree))
+    }
+    let mut out = git.repository.raw_bytes("[\(name)\(marker) \(short)]")
+    list.push(mut out, b' ')
+    let git.repository.Object(body: raw, ..) = git.repository.read_walked(mut repo, id)?
+    let (body, _, found) = support_pretty.parsed_unicode(clone(raw))
+    let mut told = support_pretty.subject(list.slice(body, found.message, list.len(body)))
+    list.push(mut told, b'\n')
+    let (who, email, _) = git.repository.person_fields(row.author)?
+    let (other, address, _) = git.repository.person_fields(row.committer)?
+    if who != other || email != address {
+        // Git takes the author as stored, whatever encoding the commit names.
+        let stored = support_pretty.parse(raw).author
+        let author = support_pretty.person(list.slice(raw, stored.0, stored.1))
+        list.append(mut told, b" Author: ")
+        list.append(mut told, author.name)
+        list.append(mut told, b" <")
+        list.append(mut told, author.mail)
+        list.append(mut told, b">\n")
+    }
+    // The title and the author are converted together, or neither is.
+    list.append(mut out, support_pretty.shown_text(take told, cmd_log.output_encoding(repo)))
+    if dated {
+        let when = support_pretty.person(string.as_bytes(row.author)).when
+        list.append(
+            mut out,
+            string.as_bytes(
+                " Date: \(git.dates.show(when, git.dates.plain(Default), git.dates.utc(0))?)\n",
+            ),
+        )
+    }
+    if list.len(row.parents) < 2 {
+        let entries = tree_entries(mut repo, base, row.tree)?
+        let changes = past_hidden(mut repo, take entries, usual)?
+        list.append(
+            mut out,
+            format_entries(mut repo, changes, false, false, false, true, false, true)?,
+        )
+    }
+    Ok(take out)
+}
+
+// Leaves out the submodules whose settings hide every change.
+fn past_hidden(
+    mut repo: git.repository.Repository,
+    take changes: List[git.repository.Change],
+    usual: git.repository.ModuleIgnore,
+) -> Result[List[git.repository.Change], String] waits {
+    let on_module = fn(change: git.repository.Change) -> bool {
+        let hides = fn(side: Option[(git.tree.Mode, git.object.Id)]) -> bool {
+            match side {
+                Some((mode, _)) => mode == Submodule,
+                None => true,
+            }
+        }
+        hides(change.before) && hides(change.after)
+    }
+    if !list.any(changes, on_module) {
+        return Ok(take changes)
+    }
+    let known = git.repository.repository_modules(mut repo)?
+    let mut out: List[git.repository.Change] = []
+    for take change in take changes {
+        if on_module(change) {
+            let own = git.repository.module_ignore(
+                git.repository.repository_settings(repo),
+                known,
+                string.lossy_utf8(git.object.path_bytes(change.path)),
+            )?
+            if option.unwrap_or(own, usual) == All {
+                continue
+            }
+        }
+        list.push(mut out, take change)
+    }
+    Ok(take out)
+}
+
+fn movement_header(
+    mut out: Bytes,
+    movement: Option[git.repository.Similarity],
+    source: Bytes,
+    path: Bytes,
+    o: cmd_diff.Options,
+) {
+    if let Some(info) = movement {
+        let action = if info.is_copy {
+            "copy"
+        } else {
+            "rename"
+        }
+        list.append(mut out, string.as_bytes("similarity index \(info.score)%\n\(action) from "))
+        support_output.emit_name(mut out, source, false, false, o.high)
+        list.append(mut out, string.as_bytes("\(action) to "))
+        support_output.emit_name(mut out, path, false, false, o.high)
+    }
+}
+
+/// Why a listing ends before its last file.
+pkg type Stop = Unread(git.object.Path) | Failed(String)
+
+/// Why rendering stopped early, and which ranges of the output came from other programs. Git
+/// starts no line of those with a prefix.
+pkg type Ending {
+    separator: Option[u64],
+    stopped: Option[Stop],
+    programs: List[(u64, u64)],
+    // Whether only remarks were shown, and no change.
+    bare: bool,
+    // Whether `--find-object` found a change, which a patch may leave out.
+    selected: bool,
+}
+
+pkg fn unended() -> Ending {
+    Ending(stopped: None, programs: [], separator: None, bare: false, selected: false)
+}
+
+fn died(path: Bytes) -> String {
+    "external diff died, stopping at \(string.lossy_utf8(path))"
+}
+
+// Has a program compare the two sides of a file. Says whether they differ, or None when the
+// program failed, and what it printed.
+fn programmed(
+    mut repo: git.repository.Repository,
+    program: Program,
+    total: u64,
+    old: Option[Content],
+    next: Option[Content],
+    from: Bytes,
+    to: Bytes,
+    origin: git.object.Path,
+    place: git.object.Path,
+    working: bool,
+    outside: bool,
+    movement: Option[git.repository.Similarity],
+    o: cmd_diff.Options,
+) -> Result[(Option[bool], Bytes), String] waits {
+    let mut extra: List[Bytes] = []
+    if let (Some(a), Some(b)) = (view old, view next) {
+        if program.own && kind_of(a.mode) != kind_of(b.mode) {
+            // A file that became a link, or a link that became a file, is one gone and one new.
+            let (
+                gone,
+                take first,
+            ) = programmed(
+                mut repo,
+                program,
+                total,
+                old,
+                None,
+                from,
+                from,
+                origin,
+                place,
+                working,
+                outside,
+                None,
+                o,
+            )?
+            let mut out = take first
+            let Some(removed) = gone else {
+                return Ok((None, take out))
+            }
+            let (
+                made,
+                rest,
+            ) = programmed(
+                mut repo,
+                program,
+                total,
+                None,
+                next,
+                to,
+                to,
+                origin,
+                place,
+                working,
+                outside,
+                None,
+                o,
+            )?
+            list.append(mut out, rest)
+            let Some(added) = made else {
+                return Ok((None, take out))
+            }
+            return Ok((Some(removed || added), take out))
+        }
+    }
+    if option.is_some(movement) || from != to {
+        let mut header: Bytes = []
+        movement_header(mut header, movement, from, to, o)
+        let a = label(mut repo, old, working && o.reverse, o.whole_ids, o.digits)?
+        let b = label(mut repo, next, working && !o.reverse, o.whole_ids, o.digits)?
+        if a != b {
+            list.append(mut header, string.as_bytes("index \(a)..\(b)"))
+            if let (Some(left), Some(right)) = (view old, view next) && left.mode == right.mode {
+                list.append(mut header, string.as_bytes(" \(support_output.file_mode(right.mode))"))
+            }
+            list.push(mut header, b'\n')
+        }
+        extra = [clone(to), take header]
+    }
+    let before = diff_input(mut repo, old, from, origin, working && o.reverse, outside, o)?
+    let after = diff_input(mut repo, next, to, place, working && !o.reverse, outside, o)?
+    let call = git.repository.ExternalCall(
+        before: take before,
+        after: take after,
+        extra: take extra,
+        total,
+        trust: program.trust,
+    )
+    git.repository.external_diff(mut repo, program.command, from, take call)
+}
+
+type Program {
+    command: String,
+    trust: bool,
+    // Whether it belongs to the driver of a file, and not to all of them.
+    own: bool,
+}
+
+fn external_program(
+    mut repo: git.repository.Repository,
+    o: cmd_diff.Options,
+    path: git.object.Path,
+) -> Result[Option[Program], String] waits {
+    if o.by_path {
+        let driver = git.repository.diff_driver(mut repo, git.object.path_bytes(path))?
+        if let Some(take command) = clone(driver.command) {
+            let trust = git.repository.config_switch(repo, "diff.\(driver.name).trustexitcode")?
+            return Ok(Some(Program(
+                command: take command,
+                trust: option.unwrap_or(trust, false),
+                own: true,
+            )))
+        }
+    }
+    let Some((command, trust)) = view o.program else {
+        return Ok(None)
+    }
+    Ok(Some(Program(command: clone(command), trust, own: false)))
+}
+
+fn diff_input(
+    mut repo: git.repository.Repository,
+    side: Option[Content],
+    path: Bytes,
+    place: git.object.Path,
+    live: bool,
+    outside: bool,
+    o: cmd_diff.Options,
+) -> Result[Option[git.repository.DiffInput], String] waits {
+    let Some(file) = view side else {
+        return Ok(None)
+    }
+    let working = live || outside
+    let plain = file.mode != Link && file.mode != Submodule
+    let direct = plain && (working && path != b"-" || !outside && is_clean(o, place, file))
+    let data = if direct {
+        []
+    } else if outside || !plain {
+        clone(file.data)
+    } else {
+        let whole = git.object.path_bytes(place)
+        git.repository.filtered_blob(mut repo, whole, file.id, clone(file.data))?
+    }
+    let id = if working {
+        git.object.hex(git.object.zero(git.object.format(file.id)))
+    } else {
+        git.object.hex(file.id)
+    }
+    Ok(Some(git.repository.DiffInput(
+        // Under the shorter name that `--relative` gives a file, a program would not find it.
+        path: if direct && !outside {
+            clone(git.object.path_bytes(place))
+        } else {
+            clone(path)
+        },
+        live: direct,
+        data: take data,
+        id: take id,
+        mode: support_output.file_mode(file.mode),
+    )))
+}
+
+// Whether the worktree has this very version, as the index took it.
+fn is_clean(o: cmd_diff.Options, path: git.object.Path, file: Content) -> bool {
+    map.get(o.clean, path) == Some(file.id)
+}
+
+fn convert_sides(
+    mut repo: git.repository.Repository,
+    mut old: Option[Content],
+    mut next: Option[Content],
+    origin: git.object.Path,
+    place: git.object.Path,
+    working: bool,
+    outside: bool,
+    o: cmd_diff.Options,
+) -> Result[(), String] waits {
+    convert_content(mut repo, mut old, origin, working && o.reverse, outside, o)?
+    convert_content(mut repo, mut next, place, working && !o.reverse, outside, o)
+}
+
+/// Replaces what a file holds with what its `textconv` program prints for it.
+pkg fn convert_content(
+    mut repo: git.repository.Repository,
+    mut side: Option[Content],
+    path: git.object.Path,
+    live: bool,
+    outside: bool,
+    o: cmd_diff.Options,
+) -> Result[(), String] waits {
+    if let Some(mut file) = side {
+        if file.mode == Link || file.mode == Submodule {
+            return Ok(())
+        }
+        let id = if live || outside {
+            None
+        } else {
+            Some(clone(file.id))
+        }
+        if let Some(
+            take text,
+        ) = git.repository.textconv(
+            mut repo,
+            git.object.path_bytes(path),
+            id,
+            !outside && (live || is_clean(o, path, file)),
+            file.data,
+        )? {
+            file.data = take text
+            file.binary = false
+        }
+    }
+    Ok(())
+}

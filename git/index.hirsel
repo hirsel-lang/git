@@ -1,0 +1,1153 @@
+pub type Entry: key + send {
+    path: object.Path,
+    id: object.Id,
+    mode: tree.Mode,
+    stage: u16,
+    assume_valid: bool,
+    skip_worktree: bool,
+    intent_to_add: bool,
+    stat: Stat,
+}
+
+pub type Stat: key + send {
+    ctime: u32,
+    ctime_ns: u32,
+    mtime: u32,
+    mtime_ns: u32,
+    device: u32,
+    inode: u32,
+    uid: u32,
+    gid: u32,
+    size: u32,
+}
+
+fn path_name(raw: Bytes) -> Result[object.Path, String] {
+    let Some(take path) = object.index_path(raw) else {
+        return Error("invalid Git index path")
+    }
+    Ok(take path)
+}
+
+pub fn decode(format: object.Format, input: Bytes) -> Result[List[Entry], String] {
+    parse(format, input, Inspect)
+}
+
+// Only `Folders` accepts a sparse index, whose rows of mode `Directory` stand for whole folders.
+/// As `decode`, but leaves out the rows below `folders`, which end in a slash and are in the order
+/// of the index. Those rows are still checked.
+pkg fn decode_outside(
+    format: object.Format,
+    input: Bytes,
+    folders: List[Bytes],
+) -> Result[List[Entry], String] {
+    let mut extra: List[(object.Id, object.Kind)] = []
+    parse_entries(format, input, Inspect, folders, [], false, mut extra)
+}
+
+/// As `decode_outside`, with one row of mode `Directory` for each of `folders` that has rows, which
+/// must not be unmerged. `trees` holds the tree of each folder.
+pkg fn decode_folding(
+    format: object.Format,
+    input: Bytes,
+    folders: List[Bytes],
+    trees: List[object.Id],
+) -> Result[List[Entry], String] {
+    let mut extra: List[(object.Id, object.Kind)] = []
+    parse_entries(format, input, Folders, folders, trees, false, mut extra)
+}
+
+// `Half` is for either file of a split index, whose rows need not be sorted or have a path.
+type IndexUse: key = Inspect | Rewrite | Folders | Half
+
+fn parse(format: object.Format, input: Bytes, usage: IndexUse) -> Result[List[Entry], String] {
+    let mut extra: List[(object.Id, object.Kind)] = []
+    parse_entries(format, input, usage, [], [], false, mut extra)
+}
+
+/// The entries, then the objects that the cache tree and the resolve-undo records name. Only the
+/// cache tree names trees there.
+pkg fn all_named(
+    format: object.Format,
+    input: Bytes,
+) -> Result[(List[Entry], List[(object.Id, object.Kind)]), String] {
+    check_trailer(format, input)?
+    let mut ids: List[(object.Id, object.Kind)] = []
+    let rows = parse_entries(format, input, Folders, [], [], true, mut ids)?
+    Ok((take rows, take ids))
+}
+
+/// As `all_named`, for `fsck`: records warnings for unknown optional extensions or invalid
+/// resolve-undo records instead of failing the index, and names any unknown required extension.
+pkg fn all_named_fsck(
+    format: object.Format,
+    input: Bytes,
+    mut notes: List[String],
+) -> Result[(List[Entry], List[(object.Id, object.Kind)]), String] {
+    check_trailer(format, input)?
+    let mut c = start(format, input)?
+    let mut rows: List[
+        Entry,
+    ] = list.with_capacity(order.min(c.left, (c.end - 12) / (42 + object.width(format))))
+    while advance(mut c, format, input, Folders)? {
+        let name = if c.version == 4 {
+            list.slice(c.whole, 0, list.len(c.whole))
+        } else {
+            list.slice(input, c.from, c.to)
+        }
+        let size = if c.mode == Directory {
+            list.len(name) - 1
+        } else {
+            list.len(name)
+        }
+        let path = path_name(list.slice(name, 0, size))?
+        list.push(mut rows, entry_at(c, format, input, take path))
+    }
+    let mut ids: List[(object.Id, object.Kind)] = []
+    finish_fsck(c, format, input, mut ids, mut notes)?
+    Ok((take rows, take ids))
+}
+
+pkg fn roots(
+    format: object.Format,
+    input: Bytes,
+) -> Result[List[(object.Id, object.Kind)], String] {
+    let (rows, take ids) = all_named(format, input)?
+    let mut out = take ids
+    for item in rows {
+        if item.mode != Submodule && !item.intent_to_add {
+            list.push(mut out, (clone(item.id), tree.kind(item.mode)))
+        }
+    }
+    Ok(take out)
+}
+
+// Git writes a trailer of zeros under `index.skipHash`. Like Git, only commands that go through
+// every object check it, because hashing the whole file would dominate reading it.
+pkg fn check_trailer(format: object.Format, input: Bytes) -> Result[(), String] {
+    let size = list.len(input)
+    let width = object.width(format)
+    if size < width {
+        return Error("invalid Git index header")
+    }
+    let end = size - width
+    let mut skipped = true
+    for i in end .. size {
+        skipped = skipped && input[i] == 0
+    }
+    if !skipped
+        && object.checksum(format, list.slice(input, 0, end))
+            != std.hex.encode_slice(input, end, size) {
+        return Error("wrong Git index checksum")
+    }
+    Ok(())
+}
+
+// Reads the rows of an index in order. The last path is in `whole` in version 4, whose rows leave
+// out what they share, and in the data itself before that.
+type Cursor {
+    version: u32,
+    left: u64,
+    end: u64,
+    at: u64,
+    whole: Bytes,
+    from: u64,
+    to: u64,
+    // Where the last row starts, or 0 before the first.
+    row: u64,
+    mode: tree.Mode,
+    stage: u16,
+    flags: u16,
+    extra: u16,
+    folded: bool,
+}
+
+fn start(format: object.Format, input: Bytes) -> Result[Cursor, String] {
+    let width = object.width(format)
+    let size = list.len(input)
+    if size < 12 + width || list.slice(input, 0, 4) != b"DIRC" {
+        return Error("invalid Git index header")
+    }
+    let version: u32 = list.word_be(input, 4)
+    if version < 2 || version > 4 {
+        return Error("unsupported Git index version")
+    }
+    Ok(Cursor(
+        version,
+        left: int.widen(list.word_be::[u32](input, 8)),
+        end: size - width,
+        at: 12,
+        whole: [],
+        from: 0,
+        to: 0,
+        row: 0,
+        mode: File,
+        stage: 0,
+        flags: 0,
+        extra: 0,
+        folded: false,
+    ))
+}
+
+// Checks the next row and moves to it, or returns false after the last one. The caller checks the
+// path.
+fn advance(
+    mut c: Cursor,
+    format: object.Format,
+    data: Bytes,
+    usage: IndexUse,
+) -> Result[bool, String] {
+    if c.left == 0 {
+        return Ok(false)
+    }
+    c.left -= 1
+    let width = object.width(format)
+    let end = c.end
+    let start = c.at
+    if end - start < 42 + width {
+        return Error("truncated Git index entry")
+    }
+    let mode: tree.Mode = match list.word_be::[u32](data, start + 24) {
+        0x81a4 => File,
+        0x81ed => Executable,
+        0xa000 => Link,
+        0xe000 => Submodule,
+        0x4000 if usage == Folders || usage == Half => Directory,
+        0x4000 => return Error("unsupported sparse Git index"),
+        _ => return Error("unsupported Git index mode"),
+    }
+    let flags: u16 = list.word_be(data, start + 40 + width)
+    let mut at = start + 42 + width
+    let stage = (flags >> 12) & 3
+    let mut extra = 0u16
+    if flags & 0x4000 != 0 {
+        if c.version == 2 || end - at < 2 {
+            return Error("invalid Git index flags")
+        }
+        extra = list.word_be(data, at)
+        at += 2
+        if extra & 0x9fff != 0 {
+            return Error("unsupported Git index flags")
+        }
+    }
+    let mut keep = 0u64
+    if c.version == 4 {
+        let shared = list.len(c.whole)
+        let Some((remove, next)) = object.decode_offset(list.slice(data, 0, end), at, shared) else {
+            return Error("invalid Git index prefix")
+        }
+        at = next
+        keep = shared - remove
+    }
+    // The row says how long its path is, up to a size.
+    let told: u64 = int.widen(flags & 4095)
+    let mut nul = at + told - order.min(told, keep)
+    if told == 4095 || nul >= end || data[nul] != 0 {
+        let Some(found) = std.list.find_byte(data, at, end, 0) else {
+            return Error("unterminated Git index path")
+        }
+        nul = found
+    }
+    let size = keep + (nul - at)
+    if order.min(size, 4095) != told {
+        return Error("wrong Git index path length")
+    }
+    let rest = list.slice(data, at, nul)
+    if c.row != 0 && usage != Half {
+        let old = if c.version == 4 {
+            list.slice(c.whole, keep, list.len(c.whole))
+        } else {
+            list.slice(data, c.from, c.to)
+        }
+        let cmp = list.compare_bytes(old, rest)
+        if cmp == Greater || cmp == Equal && (c.stage == 0 || stage <= c.stage) {
+            return Error("unsorted Git index")
+        }
+        if c.mode == Directory && list.starts_with(rest, old) {
+            return Error("Git index file and directory conflict")
+        }
+    }
+    if c.version == 4 {
+        list.truncate(mut c.whole, keep)
+        list.append(mut c.whole, rest)
+        c.at = nul + 1
+    } else {
+        let next = start + (nul - start) / 8 * 8 + 8
+        if next > end || list.word_be::[u64](data, next - 8) << (8 * (8 - (next - nul))) != 0 {
+            return Error("invalid Git index padding")
+        }
+        c.at = next
+    }
+    if mode == Directory && (usage != Half || size != 0) {
+        if size == 0 || data[nul - 1] != b'/' || stage != 0 || extra & 0x4000 == 0 {
+            return Error("invalid sparse Git index folder")
+        }
+        c.folded = true
+    }
+    c.row = start
+    c.from = at
+    c.to = nul
+    c.mode = mode
+    c.stage = stage
+    c.flags = flags
+    c.extra = extra
+    Ok(true)
+}
+
+// A cached root alone does not establish equality. Compare the encoded rows while
+// the index supplies the name, ordering and uniqueness checks for both inputs.
+pkg fn matches_files(format: object.Format, data: Bytes, body: Bytes) -> Result[bool, String] {
+    let mut c = start(format, data)?
+    let width = object.width(format)
+    let mut at = 0u64
+    while advance(mut c, format, data, Inspect)? {
+        if c.stage != 0 || c.extra & 0x2000 != 0 {
+            return Ok(false)
+        }
+        let Some(row) = tree.row_at(body, at, width) else {
+            return Ok(false)
+        }
+        let name = tree.row_name(body, row)
+        let path = if c.version == 4 {
+            list.slice(c.whole, 0, list.len(c.whole))
+        } else {
+            list.slice(data, c.from, c.to)
+        }
+        if name != path
+            || list.find_byte(name, 0, list.len(name), b'/') != None
+            || !object.is_index_path(path)
+            || list.slice(body, row.id, row.end)
+                != list.slice(data, c.row + 40, c.row + 40 + width) {
+            return Ok(false)
+        }
+        let Ok(mode) = tree.stored_mode(list.slice(body, at, row.name - 1)) else {
+            return Ok(false)
+        }
+        if mode != c.mode {
+            return Ok(false)
+        }
+        at = row.end
+    }
+    let mut extra: List[(object.Id, object.Kind)] = []
+    finish(c, format, data, Inspect, false, mut extra)?
+    Ok(at == list.len(body))
+}
+
+fn row_id(c: Cursor, format: object.Format, data: Bytes) -> object.Id {
+    let at = c.row + 40
+    option.unwrap(object.from_bytes(format, list.slice(data, at, at + object.width(format))))
+}
+
+fn row_stat(c: Cursor, data: Bytes) -> Stat {
+    // One check for all the numbers.
+    let head: Inline[u8, 40] = option.unwrap(inline.from_bytes(list.slice(data, c.row, c.row + 40)))
+    Stat(
+        ctime: inline.word_be(head, 0),
+        ctime_ns: inline.word_be(head, 4),
+        mtime: inline.word_be(head, 8),
+        mtime_ns: inline.word_be(head, 12),
+        device: inline.word_be(head, 16),
+        inode: inline.word_be(head, 20),
+        uid: inline.word_be(head, 28),
+        gid: inline.word_be(head, 32),
+        size: inline.word_be(head, 36),
+    )
+}
+
+fn entry_at(c: Cursor, format: object.Format, data: Bytes, take path: object.Path) -> Entry {
+    Entry(
+        path: take path,
+        id: row_id(c, format, data),
+        mode: c.mode,
+        stage: c.stage,
+        assume_valid: c.flags & 0x8000 != 0,
+        skip_worktree: c.extra & 0x4000 != 0,
+        intent_to_add: c.extra & 0x2000 != 0,
+        stat: row_stat(c, data),
+    )
+}
+
+// Checks what follows the last row.
+fn finish(
+    c: Cursor,
+    format: object.Format,
+    data: Bytes,
+    usage: IndexUse,
+    collect: bool,
+    mut extra_ids: List[(object.Id, object.Kind)],
+) -> Result[(), String] {
+    let end = c.end
+    let mut at = c.at
+    let mut marked = false
+    while at < end {
+        if end - at < 8 {
+            return Error("truncated Git index extension")
+        }
+        let extension = list.slice(data, at, at + 4)
+        if extension == b"sdir" {
+            if usage != Folders {
+                return Error("unsupported sparse Git index")
+            }
+            marked = true
+        } else if data[at] < b'A' || data[at] > b'Z' {
+            return Error("unsupported required Git index extension")
+        }
+        if usage == Rewrite
+            && extension != b"REUC"
+            && extension != b"TREE"
+            && extension != b"EOIE"
+            && extension != b"IEOT"
+            && extension != b"UNTR"
+            && extension != b"FSMN" {
+            return Error("cannot preserve Git index extension")
+        }
+        let n: u64 = int.widen(list.word_be::[u32](data, at + 4))
+        at += 8
+        if n > end - at {
+            return Error("truncated Git index extension")
+        }
+        if collect && (extension == b"TREE" || extension == b"REUC") {
+            extension_roots(
+                format,
+                list.slice(data, at, at + n),
+                extension == b"TREE",
+                mut extra_ids,
+            )?
+        }
+        at += n
+    }
+    if c.folded && !marked {
+        return Error("unmarked sparse Git index")
+    }
+    Ok(())
+}
+
+fn finish_fsck(
+    c: Cursor,
+    format: object.Format,
+    data: Bytes,
+    mut extra_ids: List[(object.Id, object.Kind)],
+    mut notes: List[String],
+) -> Result[(), String] {
+    let end = c.end
+    let mut at = c.at
+    let mut marked = false
+    while at < end {
+        if end - at < 8 {
+            break
+        }
+        let extension = list.slice(data, at, at + 4)
+        let n: u64 = int.widen(list.word_be::[u32](data, at + 4))
+        let first = data[at]
+        at += 8
+        if extension == b"sdir" {
+            marked = true
+        } else if first < b'A' || first > b'Z' {
+            return Error(
+                "index uses \(string.lossy_utf8(extension)) extension, which we do not understand",
+            )
+        } else if extension != b"TREE"
+            && extension != b"REUC"
+            && extension != b"UNTR"
+            && extension != b"FSMN"
+            && extension != b"EOIE"
+            && extension != b"IEOT" {
+            list.push(mut notes, "ignoring \(string.lossy_utf8(extension)) extension")
+            if n > end - at {
+                break
+            }
+            at += n
+            continue
+        }
+        if n > end - at {
+            if extension == b"REUC" {
+                list.push(mut notes, "error: Index records invalid resolve-undo information")
+            }
+            break
+        }
+        if extension == b"TREE" {
+            let _ = extension_roots(format, list.slice(data, at, at + n), true, mut extra_ids)
+        } else if extension == b"REUC" {
+            if result
+                .is_err(extension_roots(
+                format,
+                list.slice(data, at, at + n),
+                false,
+                mut extra_ids,
+            )) {
+                list.push(mut notes, "error: Index records invalid resolve-undo information")
+            }
+        }
+        at += n
+    }
+    if c.folded && !marked {
+        return Error("unmarked sparse Git index")
+    }
+    Ok(())
+}
+
+/// The rows of an index one at a time, for a command that does not keep them.
+pub opaque type Reader {
+    format: object.Format,
+    data: Bytes,
+    cursor: Cursor,
+}
+
+/// Starts before the first row. Like `decode`, this refuses a sparse index.
+pub fn reader(format: object.Format, take data: Bytes) -> Result[Reader, String] {
+    let cursor = start(format, data)?
+    Ok(Reader(format, data: take data, cursor: take cursor))
+}
+
+/// Moves to the next row, or checks the rest of the index and returns false after the last one.
+/// An error can come after rows that were good.
+pub fn next_row(mut from: Reader) -> Result[bool, String] {
+    if !advance(mut from.cursor, from.format, from.data, Inspect)? {
+        let mut extra: List[(object.Id, object.Kind)] = []
+        finish(from.cursor, from.format, from.data, Inspect, false, mut extra)?
+        return Ok(false)
+    }
+    if !object.is_index_path(row_path(from)) {
+        return Error("invalid Git index path")
+    }
+    Ok(true)
+}
+
+/// The mode of the row that `next_row` moved to last.
+pub fn row_mode(from: Reader) -> tree.Mode {
+    from.cursor.mode
+}
+
+/// Its ID.
+pub fn row_object(from: Reader) -> object.Id {
+    row_id(from.cursor, from.format, from.data)
+}
+
+/// Whether that row is assumed unchanged, and whether it is left out of the worktree.
+pub fn row_marks(from: Reader) -> (bool, bool) noalloc {
+    (from.cursor.flags & 0x8000 != 0, from.cursor.extra & 0x4000 != 0)
+}
+
+/// Whether that row only says that a file will be added.
+pub fn row_added(from: Reader) -> bool noalloc {
+    from.cursor.extra & 0x2000 != 0
+}
+
+/// The size its file had, 0 where the index does not say it.
+pub fn row_size(from: Reader) -> u32 noalloc {
+    list.word_be(from.data, from.cursor.row + 36)
+}
+
+pub fn row_stage(from: Reader) -> u16 noalloc {
+    from.cursor.stage
+}
+
+/// Its path.
+pub fn row_path(from: Reader) -> View[Bytes] in from {
+    if from.cursor.version == 4 {
+        list.slice(from.cursor.whole, 0, list.len(from.cursor.whole))
+    } else {
+        list.slice(from.data, from.cursor.from, from.cursor.to)
+    }
+}
+
+fn parse_entries(
+    format: object.Format,
+    input: Bytes,
+    usage: IndexUse,
+    left_out: List[Bytes],
+    trees: List[object.Id],
+    collect: bool,
+    mut extra_ids: List[(object.Id, object.Kind)],
+) -> Result[List[Entry], String] {
+    let mut c = start(format, input)?
+    let mut rows: List[Entry] = list.with_capacity(
+        if list.is_empty(left_out) {
+            // No row takes fewer than 42 bytes and an ID, whatever the header says.
+            order.min(c.left, (c.end - 12) / (42 + object.width(format)))
+        } else {
+            0
+        },
+    )
+    let mut next_out = 0u64
+    let mut standing: Option[u64] = None
+    while advance(mut c, format, input, usage)? {
+        let name = if c.version == 4 {
+            list.slice(c.whole, 0, list.len(c.whole))
+        } else {
+            list.slice(input, c.from, c.to)
+        }
+        while next_out < list.len(left_out)
+            && list.compare_bytes(left_out[next_out], name) == Less
+            && !list.starts_with(name, left_out[next_out]) {
+            next_out += 1
+        }
+        let size = if c.mode == Directory {
+            list.len(name) - 1
+        } else {
+            list.len(name)
+        }
+        if next_out < list.len(left_out) && list.starts_with(name, left_out[next_out]) {
+            if !object.is_index_path(list.slice(name, 0, size)) {
+                return Error("invalid Git index path")
+            }
+            if next_out < list.len(trees) {
+                if c.stage != 0 {
+                    return Error("unmerged Git index")
+                }
+                if standing != Some(next_out) {
+                    standing = Some(next_out)
+                    let above = view left_out[next_out]
+                    let path = path_name(list.slice(above, 0, list.len(above) - 1))?
+                    list.push(mut rows, folder(path, trees[next_out]))
+                }
+            }
+            continue
+        }
+        let path = path_name(list.slice(name, 0, size))?
+        list.push(mut rows, entry_at(c, format, input, take path))
+    }
+    finish(c, format, input, usage, collect, mut extra_ids)?
+    Ok(take rows)
+}
+
+pub type Edit: key + send = CacheInfo(tree.Mode, object.Id, bool) | Remove
+
+fn append_prefix(mut out: Bytes, previous: Bytes, path: Bytes) {
+    let mut keep = 0u64
+    while keep < list.len(previous) && keep < list.len(path) && previous[keep] == path[keep] {
+        keep += 1
+    }
+    let mut remove = list.len(previous) - keep
+    let mut code: Bytes = [int.narrow(remove & 127)]
+    while remove > 127 {
+        remove = (remove >> 7) - 1
+        list.push(mut code, int.narrow(128 | (remove & 127)))
+    }
+    while let Some(b) = list.pop(mut code) {
+        list.push(mut out, b)
+    }
+    list.append(mut out, list.slice(path, keep, list.len(path)))
+    list.push(mut out, 0)
+}
+
+// The path as an index has it, where a folder's ends in a slash.
+pkg fn recorded_path(row: Entry) -> Bytes {
+    let mut path = clone(object.path_bytes(row.path))
+    if row.mode == Directory {
+        list.push(mut path, b'/')
+    }
+    take path
+}
+
+// Zeros stand for the checksum while a row is marked as unproven.
+fn encode(
+    format: object.Format,
+    version: u32,
+    rows: List[Entry],
+    extensions: Bytes,
+) -> Result[Bytes, String] {
+    let mut raw = encode_rows(format, version, [], rows, extensions)?
+    for row in rows {
+        if unproven(row.stat) {
+            list.fill(mut raw, object.width(format), 0)
+            return Ok(take raw)
+        }
+    }
+    let digest = object.checksum(format, raw)
+    list.append(mut raw, result.unwrap(std.hex.decode_string(digest)))
+    Ok(take raw)
+}
+
+// As `encode`, with zeros for the checksum. For an index that is only read.
+fn encode_unsummed(
+    format: object.Format,
+    version: u32,
+    rows: List[Entry],
+    extensions: Bytes,
+) -> Result[Bytes, String] {
+    let mut raw = encode_rows(format, version, [], rows, extensions)?
+    list.fill(mut raw, object.width(format), 0)
+    Ok(take raw)
+}
+
+// As `encode`, with rows before the others that are written without their paths.
+fn encode_halves(
+    format: object.Format,
+    version: u32,
+    nameless: List[Entry],
+    rows: List[Entry],
+    extensions: Bytes,
+) -> Result[Bytes, String] {
+    let mut raw = encode_rows(format, version, nameless, rows, extensions)?
+    let digest = object.checksum(format, raw)
+    list.append(mut raw, result.unwrap(std.hex.decode_string(digest)))
+    Ok(take raw)
+}
+
+fn encode_rows(
+    format: object.Format,
+    version: u32,
+    nameless: List[Entry],
+    rows: List[Entry],
+    extensions: Bytes,
+) -> Result[Bytes, String] {
+    let mut raw: Bytes = b"DIRC"
+    list.put_word_be(mut raw, version)
+    list.put_word_be(mut raw, int.narrow::[u64, u32](list.len(nameless) + list.len(rows)))
+    let mut previous: Bytes = []
+    for row in nameless {
+        put_row(format, version, row, false, mut previous, mut raw)?
+    }
+    for row in rows {
+        put_row(format, version, row, true, mut previous, mut raw)?
+    }
+    list.append(mut raw, extensions)
+    Ok(take raw)
+}
+
+fn put_row(
+    format: object.Format,
+    version: u32,
+    row: Entry,
+    named: bool,
+    mut previous: Bytes,
+    mut raw: Bytes,
+) -> Result[(), String] {
+    let at = list.len(raw)
+    let Some(mode) = mode_word(row.mode) else {
+        return Error("unsupported Git index mode")
+    }
+    let stat = view row.stat
+    for word in [
+        stat.ctime,
+        stat.ctime_ns,
+        stat.mtime,
+        stat.mtime_ns,
+        stat.device,
+        stat.inode,
+        mode,
+        stat.uid,
+        stat.gid,
+        stat.size,
+    ] {
+        list.put_word_be(mut raw, word)
+    }
+    object.append_raw(mut raw, row.id)
+    let path = object.path_bytes(row.path)
+    let size = if !named {
+        0
+    } else if row.mode == Directory {
+        list.len(path) + 1
+    } else {
+        list.len(path)
+    }
+    let mut flags: u16 = int.narrow(order.min(size, 4095))
+    flags |= row.stage << 12
+    if row.assume_valid {
+        flags |= 0x8000
+    }
+    let mut extra = 0u16
+    if row.skip_worktree {
+        extra |= 0x4000
+    }
+    if row.intent_to_add {
+        extra |= 0x2000
+    }
+    if extra != 0 {
+        flags |= 0x4000
+    }
+    list.put_word_be(mut raw, flags)
+    if extra != 0 {
+        list.put_word_be(mut raw, extra)
+    }
+    if version == 4 {
+        let whole = if named {
+            recorded_path(row)
+        } else {
+            []
+        }
+        append_prefix(mut raw, previous, whole)
+        previous = take whole
+    } else {
+        if named {
+            list.append(mut raw, path)
+        }
+        if named && row.mode == Directory {
+            list.push(mut raw, b'/')
+        }
+        let padding = 8 - (list.len(raw) - at) % 8
+        list.fill(mut raw, padding, 0)
+    }
+    Ok(())
+}
+
+fn child_of(path: Bytes, parent: Bytes) -> bool noalloc {
+    let n = list.len(parent)
+    list.len(path) > n && path[n] == b'/' && list.slice(path, 0, n) == parent
+}
+
+pub opaque type Editable {
+    format: object.Format,
+    rows: List[Entry],
+    path: object.Path,
+    before: Option[(Bytes, i64)],
+}
+
+pub fn entries(input: Editable) -> View[List[Entry]] in input noalloc {
+    view input.rows
+}
+
+pub fn editable(
+    format: object.Format,
+    input: Option[(Bytes, i64)],
+    path: object.Path,
+) -> Result[Editable, String] {
+    let raw = object.path_bytes(path)
+    let _ = path_name(raw)?
+    let mut rows: List[Entry] = []
+    if let Some((data, modified_ns)) = input {
+        rows = parse(format, data, Rewrite)?
+        // Advancing the index timestamp must not make a racy stat match look clean.
+        let _ = distrust(mut rows, modified_ns)
+    }
+    Ok(Editable(format, rows: take rows, path: clone(path), before: clone(input)))
+}
+
+pub fn edited(take draft: Editable, edit: Edit) -> Result[Option[Bytes], String] {
+    let Editable(format, rows: take original, path: take path, before) = take draft
+    let mut rows = take original
+    let raw = object.path_bytes(path)
+    let mut pos = 0u64
+    let mut found = 0u64
+    for row in rows {
+        let other = object.path_bytes(row.path)
+        if edit != Remove && (child_of(raw, other) || child_of(other, raw)) {
+            return Error("Git index file and directory conflict")
+        }
+        if raw == other {
+            found += 1
+        } else if list.compare_bytes(other, raw) == Less {
+            pos += 1
+        }
+    }
+    for _ in 0u64 .. found {
+        let _ = list.remove(mut rows, pos)
+    }
+    match edit {
+        Remove => {
+            if found == 0 {
+                return Ok(None)
+            }
+        },
+        CacheInfo(mode, id, add) => {
+            if found == 0 && !add {
+                return Error("missing --add for new Git index path")
+            }
+            list.insert(mut rows, pos, cache_entry(format, path, mode, id)?)
+        },
+    }
+    Ok(Some(write_rows(format, before, rows, true)?))
+}
+
+/// Whether the path is that of a `.gitmodules` file, which may not be a link.
+pub fn names_modules_file(path: object.Path) -> bool {
+    let raw = object.path_bytes(path)
+    let mut start = 0u64
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == b'/' {
+            start = i + 1
+        }
+    }
+    match string.view_utf8(list.slice(raw, start, list.len(raw))) {
+        Some(name) => std.string.eq_ignore_ascii_case(name, ".gitmodules"),
+        None => false,
+    }
+}
+
+fn cache_entry(
+    format: object.Format,
+    path: object.Path,
+    mode: tree.Mode,
+    id: object.Id,
+) -> Result[Entry, String] {
+    new_entry(format, clone(path), mode, clone(id))
+}
+
+fn new_entry(
+    format: object.Format,
+    take path: object.Path,
+    mode: tree.Mode,
+    take id: object.Id,
+) -> Result[Entry, String] {
+    if object.format(id) != format || object.is_zero(id) {
+        return Error("invalid staged object name")
+    }
+    if mode == Link && names_modules_file(path) {
+        return Error("invalid Git index path")
+    }
+    Ok(Entry(
+        path: take path,
+        mode,
+        id: take id,
+        stage: 0,
+        assume_valid: false,
+        skip_worktree: false,
+        intent_to_add: false,
+        stat: Stat(
+            ctime: 0,
+            ctime_ns: 0,
+            mtime: 0,
+            mtime_ns: 0,
+            device: 0,
+            inode: 0,
+            uid: 0,
+            gid: 0,
+            size: 0,
+        ),
+    ))
+}
+
+/// One of a conflicted path's versions: 1 for the base, 2 for ours and 3 for theirs.
+pub fn staged(
+    format: object.Format,
+    path: object.Path,
+    mode: tree.Mode,
+    id: object.Id,
+    stage: u16,
+) -> Result[Entry, String] {
+    let mut row = cache_entry(format, path, mode, id)?
+    row.stage = stage
+    Ok(take row)
+}
+
+pub fn from_tree(
+    format: object.Format,
+    input: Option[(Bytes, i64)],
+    files: List[(object.Path, tree.Entry)],
+) -> Result[Bytes, String] {
+    let mut next = draft(format, input, list.len(files) * 128)?
+    for (path, file) in files {
+        add_file(mut next, input, clone(path), clone(file))?
+    }
+    sealed(take next, input, false)
+}
+
+/// Which rows keep their skip-worktree and assume-unchanged bits when a tree replaces them.
+/// `Unmoved` keeps those of rows whose content stays, and the record of resolved conflicts. Such
+/// rows keep their recorded times too, unless their path is in `restaged`.
+pub type Keep: key + send = Nothing | Unmoved
+
+pub fn from_tree_keeping(
+    format: object.Format,
+    input: Option[(Bytes, i64)],
+    files: List[(object.Path, tree.Entry)],
+    keep: Keep,
+    restaged: Map[Bytes, ()],
+) -> Result[Bytes, String] {
+    let mut rows = tree_rows(format, files)?
+    if let Some((data, modified_ns)) = input && keep != Nothing {
+        let mut old = parse(format, data, Rewrite)?
+        let _ = distrust(mut old, modified_ns)
+        carry_bits(mut rows, old, false)
+        carry_stats(mut rows, old, restaged)
+    }
+    write_rows(format, input, rows, keep == Unmoved)
+}
+
+/// Carries the bits of a resolved row over to the row that replaces it.
+pub fn keep_bits(mut next: Entry, old: Entry, moved: bool) {
+    if old.stage != 0 || next.stage != 0 {
+        return
+    }
+    let same = old.id == next.id && old.mode == next.mode
+    next.skip_worktree = old.skip_worktree && (same || moved)
+    next.assume_valid = old.assume_valid && same
+}
+
+// Version 2 has no room for the extended flags.
+fn row_version(version: u32, rows: List[Entry]) -> u32 noalloc {
+    if version == 4 {
+        return 4
+    }
+    for row in rows {
+        if row.skip_worktree || row.intent_to_add {
+            return 3
+        }
+    }
+    2
+}
+
+fn tree_rows(
+    format: object.Format,
+    files: List[(object.Path, tree.Entry)],
+) -> Result[List[Entry], String] {
+    let mut rows: List[Entry] = list.with_capacity(list.len(files))
+    let mut above = nested()
+    for (path, file) in files {
+        let raw = object.path_bytes(path)
+        let _ = path_name(raw)?
+        if let Some(
+            prev,
+        ) = list.last(rows) && list.compare_bytes(object.path_bytes(prev.path), raw) != Less {
+            return Error("unsorted Git index")
+        }
+        if under_file(mut above, raw) {
+            return Error("Git index file and directory conflict")
+        }
+        let mode = if file.mode == GroupWritable {
+            tree.File
+        } else {
+            file.mode
+        }
+        list.push(mut rows, cache_entry(format, path, mode, file.id)?)
+    }
+    Ok(take rows)
+}
+
+fn carry_stats(mut rows: List[Entry], old: List[Entry], restaged: Map[Bytes, ()]) {
+    let mut at = 0u64
+    for i in 0u64 .. list.len(rows) {
+        let path = clone(object.path_bytes(rows[i].path))
+        while at < list.len(old)
+            && list.compare_bytes(object.path_bytes(old[at].path), path) == Less {
+            at += 1
+        }
+        if at < list.len(old)
+            && old[at].path == rows[i].path
+            && old[at].stage == 0
+            && old[at].id == rows[i].id
+            && old[at].mode == rows[i].mode
+            && !map.contains(restaged, path) {
+            rows[i].stat = clone(old[at].stat)
+        }
+    }
+}
+
+fn carry_bits(mut rows: List[Entry], old: List[Entry], moved: bool) {
+    let mut at = 0u64
+    for i in 0u64 .. list.len(rows) {
+        while at < list.len(old)
+            && list.compare_bytes(object.path_bytes(old[at].path), object.path_bytes(rows[i].path))
+                == Less {
+            at += 1
+        }
+        if at < list.len(old) && old[at].path == rows[i].path {
+            keep_bits(mut rows[i], old[at], moved)
+        }
+    }
+}
+
+pub fn with_conflicts(
+    format: object.Format,
+    clean: Bytes,
+    conflicts: List[Entry],
+) -> Result[Bytes, String] {
+    let rows = contested(parse(format, clean, Rewrite)?, conflicts)?
+    encode(format, list.word_be(clean, 4), rows, [])
+}
+
+/// Replaces each conflicted path's row with the versions in conflict.
+pub fn contested(rows: List[Entry], conflicts: List[Entry]) -> Result[List[Entry], String] {
+    let mut out: List[Entry] = []
+    let mut at = 0u64
+    let count = list.len(conflicts)
+    for row in rows {
+        let raw = object.path_bytes(row.path)
+        let mut replaced = false
+        while at < count {
+            let side = list.compare_bytes(object.path_bytes(conflicts[at].path), raw)
+            if side == Greater {
+                break
+            }
+            if conflicts[at].stage == 0 {
+                return Error("expected a Git conflict stage")
+            }
+            replaced = side == Equal
+            list.push(mut out, clone(conflicts[at]))
+            at += 1
+        }
+        if !replaced {
+            list.push(mut out, clone(row))
+        }
+    }
+    while at < count {
+        list.push(mut out, clone(conflicts[at]))
+        at += 1
+    }
+    Ok(take out)
+}
+
+fn extension_roots(
+    format: object.Format,
+    data: Bytes,
+    cache_tree: bool,
+    mut ids: List[(object.Id, object.Kind)],
+) -> Result[(), String] {
+    let mut at = 0u64
+    let width = object.width(format)
+    let end = list.len(data)
+    while at < end {
+        let Some(nul) = list.find_byte(data, at, end, 0) else {
+            return Error("invalid index extension path")
+        }
+        at = nul + 1
+        if cache_tree {
+            let Some(lf) = list.find_byte(data, at, end, 10) else {
+                return Error("invalid cache-tree header")
+            }
+            let Some(line) = string.view_utf8(list.slice(data, at, lf)) else {
+                return Error("invalid cache-tree header")
+            }
+            let Some((count, children)) = string.split_once(line, " ") else {
+                return Error("invalid cache-tree header")
+            }
+            let entries = int.parse::[i64](count) ?=> |_| "invalid cache-tree count"
+            let _ = int.parse::[u64](children) ?=> |_| "invalid cache-tree child count"
+            at = lf + 1
+            if entries < 0 {
+                continue
+            }
+            if width > end - at {
+                return Error("truncated cache-tree ID")
+            }
+            list.push(
+                mut ids,
+                (option.unwrap(object.from_bytes(format, list.slice(data, at, at + width))), Tree),
+            )
+            at += width
+        } else {
+            let mut modes: List[tree.Mode] = []
+            for _ in 0u64 .. 3 {
+                let Some(stop) = list.find_byte(data, at, end, 0) else {
+                    return Error("invalid resolve-undo mode")
+                }
+                let raw = list.slice(data, at, stop)
+                if raw != b"0" {
+                    let mode = tree.parse_mode(raw) ?=> |_| "invalid resolve-undo mode"
+                    list.push(mut modes, mode)
+                }
+                at = stop + 1
+            }
+            for mode in modes {
+                if width > end - at {
+                    return Error("truncated resolve-undo ID")
+                }
+                if mode != Submodule {
+                    list.push(
+                        mut ids,
+                        (
+                            option
+                                .unwrap(object.from_bytes(
+                                format,
+                                list.slice(data, at, at + width),
+                            )),
+                            tree.kind(mode),
+                        ),
+                    )
+                }
+                at += width
+            }
+        }
+    }
+    Ok(())
+}

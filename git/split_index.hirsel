@@ -1,0 +1,508 @@
+/// The part of a split index that says how it changes the shared index it names.
+type Link {
+    base: object.Id,
+    gone: List[bool],
+    replaced: List[bool],
+}
+
+/// The ID of the shared index that a split index builds on, or nothing for a whole one.
+pkg fn shared_id(format: object.Format, data: Bytes) -> Option[object.Id] {
+    shared_id_at(format, data, extensions_start(format, data))
+}
+
+pkg fn shared_id_at(format: object.Format, data: Bytes, tail: Option[u64]) -> Option[object.Id] {
+    let start = tail?
+    let (from, to) = extension_at(format, data, start, b"link")?
+    let width = object.width(format)
+    if to - from < width {
+        return None
+    }
+    let id = object.from_bytes(format, list.slice(data, from, from + width))?
+    if object.is_zero(id) {
+        return None
+    }
+    Some(take id)
+}
+
+// Reads a compressed bitmap at `at`: its size in bits, the number of its words, the words and the
+// place of the last marker. A marker holds a bit, how many whole words repeat it, and how many
+// plain words follow.
+fn read_bits(data: Bytes, mut at: u64, limit: u64) -> Option[List[bool]] {
+    let end = list.len(data)
+    if end - at < 8 {
+        return None
+    }
+    let bits: u64 = int.widen(list.word_be::[u32](data, at))
+    let words: u64 = int.widen(list.word_be::[u32](data, at + 4))
+    at += 8
+    // Without this a short file could ask for any amount of memory.
+    if bits > limit || end - at < 4 || words > (end - at - 4) / 8 {
+        return None
+    }
+    let last = at + words * 8
+    let mut out: List[bool] = list.with_capacity(bits)
+    while at < last {
+        let marker: u64 = list.word_be(data, at)
+        at += 8
+        let run = (marker >> 1) & 0xffffffff
+        let plain = marker >> 33
+        if run > (bits - list.len(out) + 63) / 64 || plain > (last - at) / 8 {
+            return None
+        }
+        for _ in 0u64 .. order.min(run * 64, bits - list.len(out)) {
+            list.push(mut out, marker & 1 != 0)
+        }
+        for _ in 0u64 .. plain {
+            let word: u64 = list.word_be(data, at)
+            at += 8
+            for bit in 0u64 .. order.min(64, bits - list.len(out)) {
+                list.push(mut out, (word >> bit) & 1 != 0)
+            }
+        }
+    }
+    at += 4
+    while list.len(out) < bits {
+        list.push(mut out, false)
+    }
+    Some(take out)
+}
+
+// Writes a bitmap the way `read_bits` reads it, with one marker for all its words.
+fn put_bits(mut out: Bytes, bits: List[bool]) {
+    let words = (list.len(bits) + 63) / 64
+    list.put_word_be(mut out, int.narrow::[u64, u32](list.len(bits)))
+    list.put_word_be(mut out, int.narrow::[u64, u32](words + 1))
+    list.put_word_be(mut out, words << 33)
+    for at in 0u64 .. words {
+        let mut word = 0u64
+        for bit in 0u64 .. order.min(64, list.len(bits) - at * 64) {
+            if bits[at * 64 + bit] {
+                word |= 1 << bit
+            }
+        }
+        list.put_word_be(mut out, word)
+    }
+    list.put_word_be(mut out, 0u32)
+}
+
+fn read_link(format: object.Format, body: Bytes, rows: u64) -> Option[Link] {
+    let width = object.width(format)
+    if list.len(body) < width {
+        return None
+    }
+    let base = object.from_bytes(format, list.slice(body, 0, width))?
+    if list.len(body) == width {
+        return Some(Link(base: take base, gone: [], replaced: []))
+    }
+    let mut from = width
+    let gone = read_bits(body, mut from, rows)?
+    let replaced = read_bits(body, mut from, rows)?
+    Some(Link(base: take base, gone: take gone, replaced: take replaced))
+}
+
+// The rows of one half of a split index, in the order of the file. The path is missing in a row
+// that replaces one of the shared index.
+fn half(format: object.Format, data: Bytes) -> Result[List[(Option[object.Path], Entry)], String] {
+    let mut c = start(format, data)?
+    let mut out: List[(Option[object.Path], Entry)] = []
+    let nameless = option.unwrap(object.index_path(b"-"))
+    while advance(mut c, format, data, Half)? {
+        let name = if c.version == 4 {
+            list.slice(c.whole, 0, list.len(c.whole))
+        } else {
+            list.slice(data, c.from, c.to)
+        }
+        let size = if c.mode == Directory && !list.is_empty(name) {
+            list.len(name) - 1
+        } else {
+            list.len(name)
+        }
+        let path = if size == 0 {
+            None
+        } else {
+            Some(path_name(list.slice(name, 0, size))?)
+        }
+        let row = Entry(
+            path: clone(option.unwrap_or(clone(path), clone(nameless))),
+            id: row_id(c, format, data),
+            mode: c.mode,
+            stage: c.stage,
+            assume_valid: c.flags & 0x8000 != 0,
+            skip_worktree: c.extra & 0x4000 != 0,
+            intent_to_add: c.extra & 0x2000 != 0,
+            stat: row_stat(c, data),
+        )
+        list.push(mut out, (take path, take row))
+    }
+    Ok(take out)
+}
+
+fn row_order(a: Entry, b: Entry) -> Order {
+    let found = list.compare_bytes(recorded_path(a), recorded_path(b))
+    if found != Equal {
+        return found
+    }
+    order.compare(a.stage, b.stage)
+}
+
+// Whether both files hold rows that stand alone. Those of version 4 build on the row before them.
+fn rows_stand_alone(a: Bytes, b: Bytes) -> bool noalloc {
+    let first: u32 = list.word_be(a, 4)
+    let second: u32 = list.word_be(b, 4)
+    (first == 2 || first == 3) && (second == 2 || second == 3)
+}
+
+// A row in the bytes of an index: where it starts, its name, and where the next row starts.
+type Place {
+    at: u64,
+    from: u64,
+    to: u64,
+    next: u64,
+    flags: u16,
+}
+
+fn place_at(width: u64, data: Bytes, at: u64) -> Option[Place] noalloc {
+    let (from, to, next) = row_bounds(width, 3, data, at)?
+    Some(Place(at, from, to, next, flags: list.word_be(data, at + 40 + width)))
+}
+
+fn place_order(a: Bytes, x: Place, b: Bytes, y: Place) -> Order {
+    let found = list.compare_bytes(list.slice(a, x.from, x.to), list.slice(b, y.from, y.to))
+    if found != Equal {
+        return found
+    }
+    order.compare(x.flags & 0x3000, y.flags & 0x3000)
+}
+
+// `joined` for rows that stand alone, which are copied as they are. Nothing if the link is broken.
+fn joined_rows(
+    format: object.Format,
+    data: Bytes,
+    shared: Bytes,
+    link: Link,
+    extensions: Bytes,
+) -> Option[Bytes] {
+    let width = object.width(format)
+    let olds: u32 = list.word_be(shared, 8)
+    let mut added: u32 = list.word_be(data, 8)
+    let mut own = 12u64
+    // The rows that replace shared ones come first.
+    let mut fresh = own
+    for bit in link.replaced {
+        if bit {
+            let row = place_at(width, data, fresh)?
+            if added == 0 || row.from != row.to {
+                return None
+            }
+            added -= 1
+            fresh = row.next
+        }
+    }
+    let mut out: Bytes = list.with_capacity(list.len(shared) + list.len(data))
+    list.append(mut out, b"DIRC\0\0\0\x02\0\0\0\0")
+    let mut count = 0u32
+    let mut extended = 0u16
+    let mut at = 12u64
+    // The shared rows from here to `at` are still to be copied.
+    let mut uncopied = at
+    for i in 0u64 .. int.widen(olds) {
+        let old = place_at(width, shared, at)?
+        let mut kept = !(i < list.len(link.gone) && link.gone[i])
+        while kept && added != 0 {
+            let row = place_at(width, data, fresh)?
+            let side = place_order(data, row, shared, old)
+            if row.from == row.to {
+                return None
+            }
+            if side == Greater {
+                break
+            }
+            if side == Equal {
+                kept = false
+                break
+            }
+            list.append(mut out, list.slice(shared, uncopied, at))
+            uncopied = at
+            list.append(mut out, list.slice(data, row.at, row.next))
+            extended |= row.flags
+            count += 1
+            added -= 1
+            fresh = row.next
+        }
+        let replaced = i < list.len(link.replaced) && link.replaced[i]
+        if replaced || !kept {
+            list.append(mut out, list.slice(shared, uncopied, at))
+            uncopied = old.next
+        }
+        if replaced {
+            let row = place_at(width, data, own)?
+            own = row.next
+            if kept {
+                let start = list.len(out)
+                list.append(mut out, list.slice(data, row.at, row.at + 40 + width))
+                list.put_word_be(mut out, row.flags & 0xf000 | old.flags & 0xfff)
+                list.append(mut out, list.slice(data, row.at + 42 + width, row.from))
+                list.append(mut out, list.slice(shared, old.from, old.to))
+                let padding = 8 - (list.len(out) - start) % 8
+                list.fill(mut out, padding, 0)
+                extended |= row.flags
+                count += 1
+            }
+        } else if kept {
+            extended |= old.flags
+            count += 1
+        }
+        at = old.next
+    }
+    list.append(mut out, list.slice(shared, uncopied, at))
+    for _ in 0u32 .. added {
+        let row = place_at(width, data, fresh)?
+        if row.from == row.to {
+            return None
+        }
+        list.append(mut out, list.slice(data, row.at, row.next))
+        extended |= row.flags
+        count += 1
+        fresh = row.next
+    }
+    let mut head: Bytes = []
+    list.put_word_be(
+        mut head,
+        if extended & 0x4000 != 0 {
+            3u32
+        } else {
+            2u32
+        },
+    )
+    list.put_word_be(mut head, count)
+    for i in 0u64 .. 8 {
+        out[4 + i] = head[i]
+    }
+    list.append(mut out, extensions)
+    list.fill(mut out, width, 0)
+    Some(take out)
+}
+
+/// The whole index that a split one and its shared index stand for. It has no checksum, like an
+/// index written under `index.skipHash`.
+pkg fn joined(format: object.Format, data: Bytes, shared: Bytes) -> Result[Bytes, String] {
+    let broken = "invalid link extension in the Git index"
+    let Some(begin) = extensions_start(format, data) else {
+        return Error("invalid Git index header")
+    }
+    if extensions_start(format, shared) == None || !list.starts_with(shared, b"DIRC") {
+        return Error("invalid Git index header")
+    }
+    let Some((from, to)) = extension_at(format, data, begin, b"link") else {
+        return Error(clone(broken))
+    }
+    let limit: u64 = int.widen(list.word_be::[u32](shared, 8))
+    let Some(link) = read_link(format, list.slice(data, from, to), limit) else {
+        return Error(clone(broken))
+    }
+    let mut extensions = clone(list.slice(data, begin, from - 8))
+    list.append(mut extensions, list.slice(data, to, list.len(data) - object.width(format)))
+    if rows_stand_alone(data, shared) {
+        let Some(take out) = joined_rows(format, data, shared, link, extensions) else {
+            return Error(clone(broken))
+        }
+        return Ok(take out)
+    }
+    let base = half(format, shared)?
+    let own = half(format, data)?
+    let mut next = 0u64
+    let mut kept: List[Entry] = list.with_capacity(list.len(base) + list.len(own))
+    for i in 0u64 .. list.len(base) {
+        let gone = i < list.len(link.gone) && link.gone[i]
+        if i < list.len(link.replaced) && link.replaced[i] {
+            if next == list.len(own) || option.is_some(own[next].0) {
+                return Error(clone(broken))
+            }
+            let mut row = clone(own[next].1)
+            row.path = clone(base[i].1.path)
+            next += 1
+            if !gone {
+                list.push(mut kept, take row)
+            }
+        } else if !gone {
+            list.push(mut kept, clone(base[i].1))
+        }
+    }
+    let mut rows: List[Entry] = list.with_capacity(list.len(kept) + list.len(own) - next)
+    let mut at = 0u64
+    while next < list.len(own) {
+        if option.is_none(own[next].0) {
+            return Error(clone(broken))
+        }
+        while at < list.len(kept) && row_order(kept[at], own[next].1) == Less {
+            list.push(mut rows, clone(kept[at]))
+            at += 1
+        }
+        if at < list.len(kept) && row_order(kept[at], own[next].1) == Equal {
+            at += 1
+        }
+        list.push(mut rows, clone(own[next].1))
+        next += 1
+    }
+    while at < list.len(kept) {
+        list.push(mut rows, clone(kept[at]))
+        at += 1
+    }
+    encode_unsummed(format, row_version(list.word_be(data, 4), rows), rows, extensions)
+}
+
+/// A split index: the file, how many rows it has, and how many of them the shared one lacks.
+pkg type Split {
+    data: Bytes,
+    fresh: u64,
+    rows: u64,
+}
+
+// How an index differs from a shared one: a bit for every shared row that is gone and for every one
+// that is replaced, then the rows that replace them, the rows that it lacks and how many there are.
+type Changes {
+    gone: List[bool],
+    replaced: List[bool],
+    changed: List[Entry],
+    added: List[Entry],
+    rows: u64,
+}
+
+fn changes_to(format: object.Format, data: Bytes, shared: Bytes) -> Result[Changes, String] {
+    let base = half(format, shared)?
+    let rows = recorded(format, data)?
+    let mut gone: List[bool] = list.with_capacity(list.len(base))
+    let mut replaced: List[bool] = list.with_capacity(list.len(base))
+    let mut changed: List[Entry] = []
+    let mut added: List[Entry] = []
+    let mut at = 0u64
+    for (_, old) in base {
+        while at < list.len(rows) && row_order(rows[at], old) == Less {
+            list.push(mut added, clone(rows[at]))
+            at += 1
+        }
+        let here = at < list.len(rows) && row_order(rows[at], old) == Equal
+        let differs = here && rows[at] != old
+        list.push(mut gone, !here)
+        list.push(mut replaced, differs)
+        if differs {
+            list.push(mut changed, clone(rows[at]))
+        }
+        if here {
+            at += 1
+        }
+    }
+    while at < list.len(rows) {
+        list.push(mut added, clone(rows[at]))
+        at += 1
+    }
+    Ok(Changes(
+        gone: take gone,
+        replaced: take replaced,
+        changed: take changed,
+        added: take added,
+        rows: list.len(rows),
+    ))
+}
+
+// `changes_to` for rows that stand alone: only those that differ are decoded.
+fn row_changes(format: object.Format, data: Bytes, shared: Bytes) -> Result[Changes, String] {
+    let broken = "invalid Git index entry"
+    let width = object.width(format)
+    let olds: u64 = int.widen(list.word_be::[u32](shared, 8))
+    let rows: u64 = int.widen(list.word_be::[u32](data, 8))
+    let mut gone: List[bool] = list.with_capacity(olds)
+    let mut replaced: List[bool] = list.with_capacity(olds)
+    let mut changed: Bytes = []
+    let mut added: Bytes = []
+    let mut changes = 0u32
+    let mut fresh = 0u32
+    let mut left = rows
+    let mut at = 12u64
+    let mut from = 12u64
+    for _ in 0u64 .. olds {
+        let Some(old) = place_at(width, shared, from) else {
+            return Error(clone(broken))
+        }
+        from = old.next
+        let mut here = false
+        let mut differs = false
+        while left != 0 {
+            let Some(row) = place_at(width, data, at) else {
+                return Error(clone(broken))
+            }
+            let raw = list.slice(data, row.at, row.next)
+            let same = raw == list.slice(shared, old.at, old.next)
+            let side = if same {
+                Equal
+            } else {
+                place_order(data, row, shared, old)
+            }
+            if side == Greater {
+                break
+            }
+            left -= 1
+            at = row.next
+            if side == Equal {
+                here = true
+                differs = !same
+                if differs {
+                    list.append(mut changed, raw)
+                    changes += 1
+                }
+                break
+            }
+            list.append(mut added, raw)
+            fresh += 1
+        }
+        list.push(mut gone, !here)
+        list.push(mut replaced, differs)
+    }
+    let (end, _) = rows_end(format, data)
+    list.append(mut added, list.slice(data, at, end))
+    fresh += int.narrow::[u64, u32](left)
+    Ok(Changes(
+        gone: take gone,
+        replaced: take replaced,
+        changed: only_rows(format, changes, changed)?,
+        added: only_rows(format, fresh, added)?,
+        rows,
+    ))
+}
+
+fn only_rows(format: object.Format, count: u32, rows: Bytes) -> Result[List[Entry], String] {
+    let mut data: Bytes = b"DIRC"
+    list.put_word_be(mut data, 3u32)
+    list.put_word_be(mut data, count)
+    list.append(mut data, rows)
+    list.fill(mut data, object.width(format), 0)
+    recorded(format, data)
+}
+
+/// Encodes the whole index `data` as the changes it makes to `shared`.
+pkg fn split(format: object.Format, data: Bytes, shared: Bytes) -> Result[Split, String] {
+    let found = if rows_stand_alone(data, shared) {
+        row_changes(format, data, shared)?
+    } else {
+        changes_to(format, data, shared)?
+    }
+    let mut body: Bytes = []
+    let sum = list.slice(shared, list.len(shared) - object.width(format), list.len(shared))
+    list.append(mut body, sum)
+    put_bits(mut body, found.gone)
+    put_bits(mut body, found.replaced)
+    let mut extensions: Bytes = b"link"
+    list.put_word_be(mut extensions, int.narrow::[u64, u32](list.len(body)))
+    list.append(mut extensions, body)
+    let (start, _) = rows_end(format, data)
+    list.append(mut extensions, list.slice(data, start, list.len(data) - object.width(format)))
+    // The rows that both files have need no place in this one, but its version is that of all.
+    let version: u32 = list.word_be(data, 4)
+    let raw = encode_halves(format, version, found.changed, found.added, extensions)?
+    Ok(Split(data: take raw, fresh: list.len(found.added), rows: found.rows))
+}
+
+/// The shared index with the rows of the whole index `data` and none of its extensions.
+pkg fn shared_form(format: object.Format, data: Bytes) -> Result[Bytes, String] {
+    encode(format, list.word_be(data, 4), recorded(format, data)?, [])
+}

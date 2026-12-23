@@ -1,0 +1,752 @@
+/// A file that `-L` follows, with its ranges as first lines, counted from zero, and ends.
+type Followed {
+    path: git.object.Path,
+    ranges: List[(u64, u64)],
+}
+
+/// What a commit did to the ranges of one file.
+pkg type Piece {
+    path: git.object.Path,
+    blob: git.object.Id,
+    before: Option[(git.object.Path, git.object.Id)],
+    ranges: List[(u64, u64)],
+}
+
+/// The commits that changed the ranges, the last to be shown first, and what each of them did.
+pkg type Trace {
+    rows: git.repository.RowStack,
+    /// How many parents each of the rows has.
+    ids: Map[git.object.Id, u64],
+    pieces: Map[git.object.Id, List[Piece]],
+    /// The one parent that each merge left out was followed to.
+    narrowed: Map[git.object.Id, git.object.Id],
+    /// Whether any commit changed a followed file.
+    moved: bool,
+}
+
+const FORM: String = "-L argument not 'start,end:file' or ':funcname:file': "
+
+fn escaped_end(raw: Bytes, start: u64, stop: u8) -> u64 {
+    let mut at = start
+    while at < list.len(raw) && raw[at] != stop {
+        if raw[at] == b'\\' && at + 1 < list.len(raw) {
+            at += 1
+        }
+        at += 1
+    }
+    order.min(at, list.len(raw))
+}
+
+// The range and the file of one `-L` value.
+fn halves(word: String) -> Option[(String, String)] {
+    let raw = string.as_bytes(word)
+    let mut at = 0u64
+    if string.starts_with(word, ":") || string.starts_with(word, "^:") {
+        let start = option.unwrap_or(list.find_slice(raw, b":"), 0) + 1
+        at = escaped_end(raw, start, b':')
+        if at == start {
+            return None
+        }
+    } else {
+        for _ in 0u64 .. 2 {
+            if at < list.len(raw) && raw[at] == b'^' {
+                at += 1
+            }
+            if at < list.len(raw) && raw[at] == b'/' {
+                at = escaped_end(raw, at + 1, b'/') + 1
+            }
+            while at < list.len(raw) && raw[at] != b':' && raw[at] != b',' {
+                at += 1
+            }
+            if at < list.len(raw) && raw[at] == b',' {
+                at += 1
+            } else {
+                break
+            }
+        }
+    }
+    if at + 1 >= list.len(raw) || raw[at] != b':' {
+        return None
+    }
+    Some((
+        git.repository.raw_text(list.slice(raw, 0, at)),
+        git.repository.raw_text(list.slice(raw, at + 1, list.len(raw))),
+    ))
+}
+
+fn by_place(a: (u64, u64), b: (u64, u64)) -> Order {
+    order.compare(a, b)
+}
+
+// Ranges in order, with those that overlap or adjoin as one, and without the empty ones.
+fn joined(take ranges: List[(u64, u64)]) -> List[(u64, u64)] {
+    list.sort_stable(mut ranges, by_place)
+    let mut out: List[(u64, u64)] = []
+    for (start, end) in ranges {
+        if start >= end {
+            continue
+        }
+        if let Some((from, to)) = list.pop(mut out) {
+            if start <= to {
+                list.push(mut out, (from, order.max(to, end)))
+                continue
+            }
+            list.push(mut out, (from, to))
+        }
+        list.push(mut out, (start, end))
+    }
+    take out
+}
+
+fn by_path(a: Followed, b: Followed) -> Order {
+    order.compare(git.object.path_bytes(a.path), git.object.path_bytes(b.path))
+}
+
+// The one commit to start from. Git names two of them the later one first.
+fn only_start(
+    mut repo: git.repository.Repository,
+    q: support_select.Query,
+) -> Result[git.object.Id, String] waits {
+    let mut left_out: List[git.object.Id] = []
+    for tip in q.tips {
+        if tip.exclude {
+            list.push(mut left_out, clone(tip.id))
+        }
+    }
+    let mut found: Option[(git.object.Id, String)] = None
+    let mut at = 0u64
+    for i in 0 ..= list.len(q.tips) {
+        while at < list.len(q.others) && q.others[at].tips <= i {
+            if !q.others[at].exclude
+                && support_select.commit_under(mut repo, q.others[at].id)? == None {
+                return Error("Non commit \(q.others[at].word)?")
+            }
+            at += 1
+        }
+        if i == list.len(q.tips) {
+            break
+        }
+        let tip = view q.tips[i]
+        if tip.exclude || list.contains(left_out, tip.id) {
+            continue
+        }
+        let name = view q.names[tip.source]
+        if let Some((_, before)) = view found {
+            return Error("More than one commit to dig from: \(name) and \(before)?")
+        }
+        found = Some((clone(tip.id), clone(name)))
+    }
+    let Some((take id, _)) = take found else {
+        return Error("No commit specified?")
+    }
+    Ok(take id)
+}
+
+fn text_of(mut repo: git.repository.Repository, id: git.object.Id) -> Result[Bytes, String] waits {
+    if let Ok(take found) = git.repository.read_unverified(mut repo, id) {
+        let git.repository.Object(kind, body: take body, ..) = take found
+        if kind == Blob {
+            return Ok(take body)
+        }
+    }
+    Error("Cannot read blob \(git.object.hex(id))")
+}
+
+// The file or folder at a path.
+fn entry_at(
+    mut repo: git.repository.Repository,
+    tree: git.object.Id,
+    name: String,
+) -> Result[Option[git.object.Id], String] waits {
+    let mut id = clone(tree)
+    if name == "." {
+        return Ok(Some(take id))
+    }
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(name, at, "/") {
+        at = next
+        let obj = git.repository.read_unverified(mut repo, id)?
+        if obj.kind != Tree {
+            return Ok(None)
+        }
+        let mut found: Option[git.object.Id] = None
+        for entry in git.tree.decode(git.repository.format(repo), obj.body) ?=> |_| "not a tree" {
+            if entry.name == string.as_bytes(part) {
+                found = Some(clone(entry.id))
+                break
+            }
+        }
+        let Some(take lower) = found else {
+            return Ok(None)
+        }
+        id = take lower
+    }
+    Ok(Some(take id))
+}
+
+fn first_files(
+    mut repo: git.repository.Repository,
+    q: support_select.Query,
+    words: List[String],
+    tree: git.object.Id,
+) -> Result[List[Followed], String] waits {
+    let mut out: List[Followed] = []
+    let mut anchors: Map[git.object.Path, u64] = map.new()
+    for word in words {
+        let Some((take range, take file)) = halves(word) else {
+            return Error("\(FORM)\(word)")
+        }
+        let name = support_path_query.within(repo, q.prefix, file)?
+        let Some(take id) = entry_at(mut repo, tree, name)? else {
+            return Error("There is no path \(name) in the commit")
+        }
+        let text = text_of(mut repo, id)?
+        let Some(take path) = git.object.path(string.as_bytes(name)) else {
+            return Error("Cannot read blob \(git.object.hex(id))")
+        }
+        let mut lines = support_line_range.lines_of(mut repo, text, path, [clone(range)])?
+        let anchor = option.unwrap_or(map.remove(mut anchors, path), 0)
+        let Some(
+            (start, end),
+        ) = support_line_range.line_range(mut lines, range, anchor, path)? else {
+            return Error("\(FORM)\(word)")
+        }
+        map.insert(mut anchors, clone(path), end)
+        let mut held = false
+        for i in 0 .. list.len(out) {
+            if out[i].path == path {
+                list.push(mut out[i].ranges, (start, end))
+                held = true
+            }
+        }
+        if !held {
+            list.push(mut out, Followed(path: take path, ranges: [(start, end)]))
+        }
+    }
+    for i in 0 .. list.len(out) {
+        let own = replace(mut out[i].ranges, [])
+        out[i].ranges = joined(take own)
+    }
+    list.sort_stable(mut out, by_path)
+    Ok(take out)
+}
+
+fn touches(change: git.repository.LineChange, range: (u64, u64)) -> bool noalloc {
+    let (start, end) = range
+    if change.added > 0 {
+        return change.after < end && change.after + change.added > start
+    }
+    start < change.after && change.after < end
+}
+
+// Where the text of a range stood before these changes.
+fn earlier(changes: List[git.repository.LineChange], range: (u64, u64)) -> (u64, u64) noalloc {
+    let (start, end) = range
+    let last = end - 1
+    let mut from = start
+    let mut to = end
+    for change in changes {
+        let after = change.after + change.added
+        let before = change.before + change.removed
+        if after <= start {
+            from = start - after + before
+        } else if change.added > 0 && change.after <= start {
+            from = change.before
+        }
+        if after <= last {
+            to = end - after + before
+        } else if change.added > 0 && change.after <= last {
+            to = before
+        }
+    }
+    (from, to)
+}
+
+fn lines_changed(
+    repo: git.repository.Repository,
+    before: Bytes,
+    after: Bytes,
+) -> Result[git.repository.LineDiff, String] {
+    git.repository.compare_text(
+        before,
+        after,
+        Myers,
+        Exact,
+        false,
+        git.repository.readable_changes(repo)?,
+    )
+}
+
+// What became of the files between a parent and a commit.
+type Turn {
+    pieces: List[Piece],
+    before: List[Followed],
+    // Whether a followed file changed, in its ranges or elsewhere.
+    moved: bool,
+}
+
+fn status_letter(status: git.repository.Status) -> u8 {
+    cmd_status.status_code(Some(status))
+}
+
+fn turn(
+    mut repo: git.repository.Repository,
+    o: cmd_diff.Options,
+    base: Option[git.object.Id],
+    tree: git.object.Id,
+    files: List[Followed],
+) -> Result[Turn, String] waits {
+    let mut out = Turn(pieces: [], before: [], moved: false)
+    let mut paths: List[git.object.Path] = []
+    let mut live = false
+    for file in files {
+        live = live || !list.is_empty(file.ranges)
+        if !list.contains(paths, file.path) {
+            list.push(mut paths, clone(file.path))
+        }
+    }
+    if !live {
+        out.before = clone(files)
+        return Ok(take out)
+    }
+    let roots = git.repository.exact_paths(paths)
+    let mut changes: List[git.repository.Change] = []
+    let mut origins: Map[u64, git.repository.Similarity] = map.new()
+    let mut came = false
+    if let Some(from) = view base {
+        changes = git.repository.tree_changes(mut repo, from, tree, roots)?
+        for change in changes {
+            came = came || change.status == Added && list.contains(paths, change.path)
+        }
+        if came && (o.renames || o.harder) {
+            let mut look = clone(o)
+            look.renames = true
+            look.copies = false
+            look.harder = false
+            look.rewrite = None
+            changes = git.repository.tree_changes(
+                mut repo,
+                from,
+                tree,
+                git.repository.whole_tree(),
+            )?
+            origins = support_patch.moves_of(mut repo, changes, map.new(), look)?
+        }
+    } else {
+        came = true
+        for take row in git.repository.files_in(mut repo, tree, roots)? {
+            list.push(
+                mut changes,
+                git.repository.Change(
+                    path: clone(row.0),
+                    status: Added,
+                    before: None,
+                    after: Some((row.1, clone(row.2))),
+                ),
+            )
+        }
+    }
+    // A filter says nothing of files that only changed, unless one of them is new here.
+    let filter = if came && o.renames {
+        view o.filter
+    } else {
+        ""
+    }
+    let mut at: Map[git.object.Path, u64] = map.new()
+    for i in 0 .. list.len(changes) {
+        if list.contains(paths, changes[i].path) && changes[i].after != None {
+            map.insert(mut at, clone(changes[i].path), i)
+        }
+    }
+    for file in files {
+        let Some(i) = map.remove(mut at, file.path) else {
+            list.push(mut out.before, clone(file))
+            continue
+        }
+        let change = view changes[i]
+        let mut source = if let Some((_, id)) = view change.before {
+            Some((clone(change.path), clone(id)))
+        } else {
+            None
+        }
+        let mut letter = status_letter(change.status)
+        if let Some(origin) = map.get(origins, i) {
+            let from = view changes[origin.source]
+            if let Some((_, id)) = view from.before {
+                source = Some((clone(from.path), clone(id)))
+                letter = b'R'
+            }
+        }
+        let Some((_, blob)) = view change.after else {
+            continue
+        }
+        if !string.is_empty(filter) && !support_patch.passes(filter, letter) {
+            list.push(mut out.before, clone(file))
+            continue
+        }
+        out.moved = true
+        let Some((path, old)) = view source else {
+            if !list.is_empty(file.ranges) {
+                list.push(
+                    mut out.pieces,
+                    Piece(
+                        path: clone(file.path),
+                        blob: clone(blob),
+                        before: None,
+                        ranges: clone(file.ranges),
+                    ),
+                )
+            }
+            list.push(mut out.before, Followed(path: clone(file.path), ranges: []))
+            continue
+        }
+        if old == blob || list.is_empty(file.ranges) {
+            list.push(mut out.before, Followed(path: clone(path), ranges: clone(file.ranges)))
+            continue
+        }
+        let before = text_of(mut repo, old)?
+        let after = text_of(mut repo, blob)?
+        let diff = lines_changed(repo, before, after)?
+        let mut hit = false
+        let mut ranges: List[(u64, u64)] = []
+        for range in file.ranges {
+            for one in diff.changes {
+                hit = hit || touches(one, range)
+            }
+            list.push(mut ranges, earlier(diff.changes, range))
+        }
+        if hit {
+            list.push(
+                mut out.pieces,
+                Piece(
+                    path: clone(file.path),
+                    blob: clone(blob),
+                    before: Some((clone(path), clone(old))),
+                    ranges: clone(file.ranges),
+                ),
+            )
+        }
+        list.push(mut out.before, Followed(path: clone(path), ranges: joined(take ranges)))
+    }
+    Ok(take out)
+}
+
+// Adds the files with their ranges to those that another child of the same commit left.
+fn meet(take a: List[Followed], b: List[Followed]) -> List[Followed] {
+    let mut out: List[Followed] = []
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(a) || j < list.len(b) {
+        let place = if j >= list.len(b) {
+            Less
+        } else if i >= list.len(a) {
+            Greater
+        } else {
+            by_path(a[i], b[j])
+        }
+        match place {
+            Less => {
+                list.push(mut out, clone(a[i]))
+                i += 1
+            },
+            Greater => {
+                list.push(mut out, clone(b[j]))
+                j += 1
+            },
+            Equal => {
+                let mut ranges = clone(a[i].ranges)
+                list.append(mut ranges, b[j].ranges)
+                list.push(mut out, Followed(path: clone(a[i].path), ranges: joined(take ranges)))
+                i += 1
+                j += 1
+            },
+        }
+    }
+    take out
+}
+
+fn hand_down(
+    mut held: Map[git.object.Id, List[Followed]],
+    id: git.object.Id,
+    take files: List[Followed],
+) {
+    let whole = if let Some(take others) = map.remove(mut held, id) {
+        meet(take others, files)
+    } else {
+        take files
+    }
+    map.insert(mut held, clone(id), take whole)
+}
+
+/// Follows the ranges that `words` name from the one commit that `q` starts from.
+pkg fn trace(
+    mut repo: git.repository.Repository,
+    mut q: support_select.Query,
+    o: cmd_diff.Options,
+    words: List[String],
+    bodies: bool,
+) -> Result[Trace, String] waits {
+    let start = only_start(mut repo, q)?
+    let first = clone(git.repository.pinned(mut repo, start)?.tree)
+    let mut files = first_files(mut repo, q, words, first)?
+    let mut within: List[Followed] = []
+    for take file in files {
+        if cmd_diff.in_scope(o, file.path) {
+            list.push(mut within, take file)
+        }
+    }
+    files = take within
+    let mut held: Map[git.object.Id, List[Followed]] = map.new()
+    map.insert(mut held, clone(start), take files)
+    let mut rows: List[git.repository.WalkCommit] = []
+    let mut pieces: Map[git.object.Id, List[Piece]] = map.new()
+    // The parent to which each commit left out leads.
+    let mut toward: Map[git.object.Id, Option[git.object.Id]] = map.new()
+    let mut narrowed: Map[git.object.Id, git.object.Id] = map.new()
+    let rewrites = q.parents || q.children || q.graph || q.simplify.tidy
+    let kept = if q.labelled && !q.no_walk {
+        Some(support_select.decorated(mut repo, q)?)
+    } else {
+        None
+    }
+    let mut moved = false
+    let mut run = support_select.open_plain(mut repo, q, bodies)?
+    let mut row = support_select.no_commit(repo)
+    while support_select.next_into(mut repo, mut run, mut row)? {
+        let Some(take files) = map.remove(mut held, row.id) else {
+            continue
+        }
+        let tree = clone(git.repository.pinned(mut repo, row.id)?.tree)
+        let count = if q.no_walk {
+            0u64
+        } else if q.first {
+            order.min(list.len(row.parents), 1)
+        } else {
+            list.len(row.parents)
+        }
+        if count == 0 {
+            let done = turn(mut repo, o, None, tree, files)?
+            moved = moved || done.moved
+            if list.is_empty(done.pieces) {
+                map.insert(mut toward, clone(row.id), None)
+            } else {
+                let Turn(pieces: take own, ..) = take done
+                if !(q.no_walk && (rewrites || list.len(row.parents) > 1)) {
+                    map.insert(mut pieces, clone(row.id), take own)
+                }
+                list.push(mut rows, clone(row))
+            }
+            continue
+        }
+        let mut turns: List[Turn] = []
+        let mut same = false
+        for i in 0 .. count {
+            let base = clone(git.repository.pinned(mut repo, row.parents[i])?.tree)
+            let done = turn(mut repo, o, Some(take base), tree, files)?
+            moved = moved || done.moved
+            if list.is_empty(done.pieces) {
+                let Turn(before: take before, ..) = take done
+                hand_down(mut held, row.parents[i], take before)
+                map.insert(mut toward, clone(row.id), Some(clone(row.parents[i])))
+                same = true
+                if list.len(row.parents) > 1 {
+                    map.insert(mut narrowed, clone(row.id), clone(row.parents[i]))
+                }
+                break
+            }
+            list.push(mut turns, take done)
+        }
+        if same {
+            continue
+        }
+        let mut own: List[Piece] = []
+        let mut i = 0u64
+        for take done in turns {
+            let Turn(pieces: take found, before: take before, ..) = take done
+            hand_down(mut held, row.parents[i], take before)
+            if list.len(row.parents) == 1 {
+                own = take found
+            }
+            i += 1
+        }
+        map.insert(mut pieces, clone(row.id), take own)
+        list.push(mut rows, clone(row))
+    }
+    let mut out = git.repository.row_stack(repo)
+    let mut ids: Map[git.object.Id, u64] = map.new()
+    if cmd_diff.seeks(o) {
+        rows = []
+    }
+    if let Some(ids) = view kept {
+        let mut left: List[git.repository.WalkCommit] = []
+        for take one in rows {
+            if map.contains(ids, one.id) {
+                list.push(mut left, take one)
+            } else {
+                let on: Option[git.object.Id] = if list.is_empty(one.parents) {
+                    None
+                } else {
+                    Some(clone(one.parents[0]))
+                }
+                map.insert(mut toward, clone(one.id), take on)
+            }
+        }
+        rows = take left
+    }
+    list.reverse(mut rows)
+    for take one in rows {
+        if !rewrites {
+            map.insert(mut ids, clone(one.id), one.born)
+            git.repository.put_row(mut out, one)
+            continue
+        }
+        let mut parents: List[git.object.Id] = []
+        for id in one.parents {
+            let mut at = Some(clone(id))
+            while let Some(place) = view at {
+                let Some(next) = map.get(toward, place) else {
+                    break
+                }
+                at = clone(next)
+            }
+            if let Some(take place) = at && !list.contains(parents, place) {
+                list.push(mut parents, take place)
+            }
+        }
+        let mut shown = one
+        shown.born = list.len(parents)
+        map.insert(mut ids, clone(shown.id), shown.born)
+        shown.parents = take parents
+        git.repository.put_row(mut out, shown)
+    }
+    Ok(Trace(rows: take out, ids: take ids, pieces: take pieces, narrowed: take narrowed, moved))
+}
+
+fn shade(o: cmd_diff.Options, code: String) -> Option[String] {
+    if o.color {
+        Some(clone(code))
+    } else {
+        None
+    }
+}
+
+fn put(mut out: Bytes, code: Option[String], sign: String, text: Bytes) {
+    let mut line = clone(string.as_bytes(sign))
+    list.append(mut line, text)
+    match code {
+        Some(color) => support_color.tint(mut out, color, line),
+        None => list.append(mut out, line),
+    }
+    list.push(mut out, b'\n')
+}
+
+fn put_line(
+    mut out: Bytes,
+    code: Option[String],
+    sign: String,
+    text: Bytes,
+    starts: List[u64],
+    at: u64,
+) {
+    let end = starts[at + 1]
+    let ended = text[end - 1] == b'\n'
+    let stop = if ended {
+        end - 1
+    } else {
+        end
+    }
+    put(mut out, code, sign, list.slice(text, starts[at], stop))
+    if !ended {
+        list.append(mut out, b"\\ No newline at end of file\n")
+    }
+}
+
+fn file_line(sign: String, side: String, path: git.object.Path) -> Bytes {
+    let mut out = clone(string.as_bytes("\(sign)\(side)/"))
+    list.append(mut out, git.object.path_bytes(path))
+    take out
+}
+
+/// The changes of a commit within the ranges.
+pkg fn render(
+    mut repo: git.repository.Repository,
+    pieces: List[Piece],
+    o: cmd_diff.Options,
+) -> Result[Bytes, String] waits {
+    let mut out: Bytes = []
+    let meta = shade(o, o.paint.meta)
+    let frag = shade(o, o.paint.frag)
+    let gone = shade(o, o.paint.old)
+    let fresh = shade(o, o.paint.new)
+    let plain = shade(o, o.paint.context)
+    for piece in pieces {
+        let after = text_of(mut repo, piece.blob)?
+        let ends = support_line_range.line_starts(after)
+        let mut old = clone(piece.path)
+        let mut before: Bytes = []
+        if let Some((path, id)) = view piece.before {
+            old = clone(path)
+            before = text_of(mut repo, id)?
+        }
+        let starts = support_line_range.line_starts(before)
+        let mut head = file_line("diff --git ", "a", old)
+        list.append(mut head, file_line(" ", "b", piece.path))
+        put(mut out, meta, "", head)
+        if piece.before == None {
+            put(mut out, meta, "", b"--- /dev/null")
+        } else {
+            put(mut out, meta, "", file_line("--- ", "a", old))
+        }
+        put(mut out, meta, "", file_line("+++ ", "b", piece.path))
+        let changes: List[git.repository.LineChange] = if piece.before == None {
+            [git.repository.LineChange(before: 0, after: 0, removed: 0, added: list.len(ends) - 1)]
+        } else {
+            let git.repository.LineDiff(
+                changes: take found,
+                ..,
+            ) = lines_changed(repo, before, after)?
+            take found
+        }
+        for whole in piece.ranges {
+            // A change that a filter hid can leave a range longer than the file.
+            let range = (whole.0, order.min(whole.1, list.len(ends) - 1))
+            let mut touched = false
+            for one in changes {
+                touched = touched || touches(one, range)
+            }
+            if !touched || range.0 >= range.1 {
+                continue
+            }
+            let (start, end) = range
+            let (from, to) = earlier(changes, range)
+            let shown = if to > from || from > 0 {
+                from + 1
+            } else {
+                0
+            }
+            put(mut out, frag, "@@ -\(shown),\(to-from) +\(start+1),\(end-start) @@", [])
+            let mut at = start
+            for one in changes {
+                if !touches(one, range) {
+                    continue
+                }
+                while at < one.after {
+                    put_line(mut out, plain, " ", after, ends, at)
+                    at += 1
+                }
+                for i in one.before .. one.before + one.removed {
+                    put_line(mut out, gone, "-", before, starts, i)
+                }
+                while at < order.min(one.after + one.added, end) {
+                    put_line(mut out, fresh, "+", after, ends, at)
+                    at += 1
+                }
+            }
+            while at < end {
+                put_line(mut out, plain, " ", after, ends, at)
+                at += 1
+            }
+        }
+    }
+    Ok(take out)
+}

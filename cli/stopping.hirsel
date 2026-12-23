@@ -1,0 +1,182 @@
+/// Something a stopped command must not leave behind.
+pkg type Remnant: send {
+    dir: Dir,
+    name: String,
+    // A directory that was there before, which is only emptied.
+    keep: bool,
+}
+
+/// What a stop undoes, and what it then says.
+pkg type Undo: send {
+    remnants: List[Remnant],
+    say: String,
+}
+
+pkg type Event: send =
+    Prepared(Undo)
+    | Ended
+    | Stopped(u8)
+    // Asks for the time, in nanoseconds.
+    | Timed(Sender[u64])
+
+/// Everything the program was started with.
+pkg type Launch: send {
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    d: Dir,
+    ssh_dir: Option[Dir],
+    vars: Env,
+}
+
+/// How to name a directory for listing, where the granted one has no name.
+pkg fn below(path: String) -> Option[String] {
+    if path == "." {
+        return None
+    }
+    Some(clone(path))
+}
+
+/// Removes what an unfinished command made. Returns the first thing that would not go.
+pkg fn clear(remnants: List[Remnant]) -> Result[(), String] waits {
+    for one in remnants {
+        let folder = match host.stat(one.dir, one.name) {
+            Ok(Stat(kind: Directory, ..)) => true,
+            Ok(_) => false,
+            Error(NotFound) => continue,
+            Error(_) => return Error("cannot remove '\(one.name)'"),
+        }
+        if !folder {
+            host.remove(one.dir, one.name) ?=> |_| "cannot remove '\(one.name)'"
+            continue
+        }
+        if !one.keep {
+            std.dir.remove_all(one.dir, one.name) ?=> |_| "cannot remove '\(one.name)'"
+            continue
+        }
+        let mut rows: List[std.dir.Entry] = []
+        std.dir.list(one.dir, mut rows, below(one.name)) ?=> |_| "cannot empty '\(one.name)'"
+        for row in rows {
+            let path = if one.name == "." {
+                clone(row.name)
+            } else {
+                "\(one.name)/\(row.name)"
+            }
+            match row.kind {
+                Directory => {
+                    std.dir.remove_all(one.dir, path) ?=> |_| "cannot remove '\(path)'"
+                },
+                _ => host.remove(one.dir, path) ?=> |_| "cannot remove '\(path)'",
+            }
+        }
+    }
+    Ok(())
+}
+
+const WATCH_BYTES: u64 = 262144
+
+// Says that the work ended, however it did.
+resource type Closing: send {
+    events: Sender[Event]
+} drop(closing) {
+    let _ = channel.send(closing.events, Ended)
+}
+
+fn work[H: send](
+    take given: (Launch, H, Closing, fn(Launch, H, Sender[Event]) -> Result[(), Exit] waits),
+) -> Result[(), Exit] waits {
+    let (launch, extra, closing, body) = view given
+    body(launch, extra, closing.events)
+}
+
+fn watch(take given: (Process, Sender[Event])) waits {
+    host.stopped(given.0)
+    let _ = channel.send(given.1, Stopped(130))
+}
+
+/// Joins a command that ended. One that broke down fails here with its own causes, so the program
+/// reports them instead of ending with a bare status.
+pkg fn outcome(take job: Task[Result[(), Exit]]) -> Result[(), Exit] waits {
+    match task.join(take job) {
+        Ok(take result) => take result,
+        Error(Failed(take causes)) => core.fail_causes(take causes),
+        Error(Cancelled(take causes)) => core.fail_causes(take causes),
+    }
+}
+
+fn broken(err: Stderr, why: String) -> Exit waits {
+    let _ = stderr.write_line(err, "fatal: \(why)")
+    Exit(status: 70)
+}
+
+/// The time, in nanoseconds, if the program still runs.
+pkg fn time(events: Sender[Event]) -> Option[u64] waits {
+    let (ask, answers) = channel.new::[u64](1)
+    if result.is_err(channel.send(events, Timed(take ask))) {
+        return None
+    }
+    result.ok(channel.receive(answers))
+}
+
+/// Runs the program until it ends or a signal stops it. A signal first undoes what the command
+/// said it would leave behind.
+pkg fn run[H: send](
+    take launch: Launch,
+    take extra: H,
+    process: Process,
+    body: fn(Launch, H, Sender[Event]) -> Result[(), Exit] waits,
+) -> Result[(), Exit] waits {
+    let (tx, rx) = channel.new::[Event](8)
+    let tasks = launch.tasks
+    let err = launch.err
+    let clock = launch.clock
+    let closing = match Closing(events: channel.sender(tx)) {
+        Ok(take ready) => ready,
+        Error(_) => return Error(broken(err, "not enough memory to start the command")),
+    }
+    let mut job = task.spawn(
+        tasks,
+        bytes runtime.root_limit() - 2 * WATCH_BYTES,
+        (take launch, take extra, take closing, body),
+        work,
+    )
+    let mut guard = task.spawn(tasks, bytes WATCH_BYTES, (process, channel.sender(tx)), watch)
+    let mut status = 130u8
+    let mut undo = Undo(remnants: [], say: "")
+    loop {
+        match channel.receive(rx) {
+            Ok(Prepared(take next)) => {
+                undo = take next
+            },
+            Ok(Ended) => {
+                task.cancel(mut guard)
+                return outcome(take job)
+            },
+            Ok(Stopped(code)) => {
+                status = code
+                break
+            },
+            Ok(Timed(take answer)) => {
+                let _ = channel.send(answer, host.mono_ns(clock))
+            },
+            Error(_) => return Error(broken(err, "lost contact with the running command")),
+        }
+    }
+    task.cancel(mut job)
+    let _ = task.join(take job)
+    while let Ok(take event) = channel.try_receive(rx) {
+        if let Prepared(take next) = take event {
+            undo = take next
+        }
+    }
+    if let Error(why) = clear(undo.remnants) {
+        let _ = stderr.write_line(err, "error: \(why)")
+    }
+    let _ = stderr.write_bytes(err, string.as_bytes(undo.say))
+    Error(Exit(status))
+}

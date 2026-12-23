@@ -1,0 +1,1148 @@
+/// What a push meets in a repository on this machine.
+pub type ReceiveRules {
+    atomic: bool,
+    options: bool,
+    certificates: bool,
+    // The settings that hide references.
+    hidden: List[String],
+    deny_deletes: bool,
+    deny_rewinds: bool,
+    deny_current: Denial,
+    deny_delete_current: Denial,
+    unpack: u64,
+    // The largest pack it takes.
+    most: u64,
+}
+
+const LOCK_ADVICE: String =
+    "Another Git command may be at work in this repository, perhaps an open editor.\nLet it finish and try again. If none is running, an earlier one crashed:\ndelete the .lock file, then try again."
+
+type Denial: key = Allowed | Warned | Denied | Unset | UpdateInstead
+
+fn denial(repo: Repository, key: String) -> Result[Denial, String] {
+    let Some(text) = config_value(repo, key) else {
+        return Ok(Unset)
+    }
+    let mut word = clone(text)
+    string.make_ascii_lower(mut word)
+    match word {
+        "ignore" => Ok(Allowed),
+        "warn" => Ok(Warned),
+        "refuse" => Ok(Denied),
+        "updateinstead" if key == "receive.denycurrentbranch" => Ok(UpdateInstead),
+        _ => match config_flag(Some(clone(word))) {
+            Some(true) => Ok(Denied),
+            Some(false) => Ok(Allowed),
+            None => Error("unsupported Git peer configuration '\(key)=\(text)'"),
+        },
+    }
+}
+
+/// Reads how a repository takes pushes. Refuses one whose settings would have an effect
+/// that this program does not have.
+pub fn receiver(repo: Repository) -> Result[ReceiveRules, String] waits {
+    receive_rules(repo, false)
+}
+
+fn receive_rules(repo: Repository, serving: bool) -> Result[ReceiveRules, String] waits {
+    check_writable(repo)?
+    for row in repo.settings.rows {
+        let known = !string.starts_with(row.key, "receive.") && row.key != "transfer.fsckobjects"
+            || string.starts_with(row.key, "receive.deny")
+            || string.starts_with(row.key, "receive.fsck.")
+            || serving
+                && (
+                    row.key == "receive.updateserverinfo"
+                        || row.key == "receive.shallowupdate"
+                        || row.key == "receive.fsckobjects"
+                        || row.key == "transfer.fsckobjects"
+                )
+            || row.key == "receive.advertiseatomic"
+            || row.key == "receive.advertisepushoptions"
+            || row.key == "receive.procreceiverefs"
+            || row.key == "receive.autogc"
+            || row.key == "receive.certnonceseed"
+            || row.key == "receive.certnonceslop"
+            || row.key == "receive.hiderefs"
+            || row.key == "receive.keepalive"
+            || row.key == "receive.maxinputsize"
+            || row.key == "receive.unpacklimit"
+        let off = config_flag(clone(row.value)) == Some(false) || row.value == Some("0")
+        if !known && !off && settings.last(repo.settings, row.key) == Some(clone(row)) {
+            return Error("unsupported Git peer configuration '\(row.key)'")
+        }
+    }
+    let mut unpack = 100u64
+    for key in ["transfer.unpacklimit", "receive.unpacklimit"] {
+        if let Some(text) = config_value(repo, key) {
+            unpack = int.parse::[u64](text)
+                ?=> |_| "bad numeric config value '\(text)' for '\(key)'"
+        }
+    }
+    Ok(ReceiveRules(
+        atomic: config_switch(repo, "receive.advertiseatomic")? != Some(false),
+        options: config_switch(repo, "receive.advertisepushoptions")? == Some(true),
+        certificates: config_value(repo, "receive.certnonceseed") != None,
+        hidden: hidden_rules(repo, "receive")?,
+        deny_deletes: config_switch(repo, "receive.denydeletes")? == Some(true),
+        deny_rewinds: config_switch(repo, "receive.denynonfastforwards")? == Some(true),
+        deny_current: denial(repo, "receive.denycurrentbranch")?,
+        deny_delete_current: denial(repo, "receive.denydeletecurrent")?,
+        unpack,
+        most: input_limit(repo)?,
+    ))
+}
+
+fn input_limit(repo: Repository) -> Result[u64, String] {
+    let most = config_number(repo, "receive.maxinputsize", 0)?
+    if most == 0 {
+        return Ok(NO_LIMIT)
+    }
+    Ok(most)
+}
+
+type Welcome {
+    prefix: String,
+    // Branches that a worktree has checked out, each with the record of the one to update.
+    used: Map[String, Option[String]],
+    head: Option[String],
+}
+
+fn sound_place(name: String, deleting: bool) -> bool {
+    let Some(rest) = string.strip_prefix(name, "refs/") else {
+        return false
+    }
+    option.is_some(check_ref_format(rest, deleting, false, false))
+}
+
+/// A worktree that a push updates, opened with its own settings and hooks.
+pub type PushedTree {
+    // The whole paths of its Git directory and of its top, as hooks are told them.
+    git_dir: String,
+    top: String,
+    // The system's reason where its folder cannot be entered.
+    repo: Result[Repository, String],
+}
+
+const UNCHECKED: String = "Up-to-date check failed"
+
+const NOT_UPDATED: String = "Could not update working tree to new HEAD"
+
+const UNSTAGED: String = "Working directory has unstaged changes"
+
+const STAGED: String = "Working directory has staged changes"
+
+// The branches that a worktree has checked out or will come back to, each with the record of the
+// one that a push updates: the main worktree, or else the first in the order of the folder itself.
+fn pushed_over(repo: Repository) -> Result[Map[String, Option[String]], String] waits {
+    let mut out: Map[String, Option[String]] = map.new()
+    if config_flag(config_value(repo, "core.bare")) != Some(true)
+        || config_value(repo, "core.bare") == None {
+        claim_branches(repo, repo.common, "", None, mut out)?
+    }
+    let mut real = folders()
+    let names = match folders_as_listed(repo.common, mut real, b"worktrees") {
+        Ok(take found) => take found,
+        Error(NotFound) => return Ok(take out),
+        Error(_) => return Error("cannot list Git worktrees"),
+    }
+    for name in names {
+        let row = record_of(repo, mut real, name, Directory)?
+        if any_text(row.dir, "\(row.at)gitdir")? != None {
+            claim_branches(repo, row.dir, row.at, Some(clone(row.name)), mut out)?
+        }
+    }
+    Ok(take out)
+}
+
+fn claim_branches(
+    repo: Repository,
+    dir: Dir,
+    at: String,
+    record: Option[String],
+    mut out: Map[String, Option[String]],
+) -> Result[(), String] waits {
+    let mut names = returning_branches(dir, at)?
+    if let Some(take name) = head_target(repo, dir, at)? {
+        list.push(mut names, (take name, ""))
+    }
+    for (name, _) in names {
+        if !map.contains(out, name) {
+            map.insert(mut out, clone(name), clone(record))
+        }
+    }
+    Ok(())
+}
+
+// The worktree to update. A linked worktree of a bare repository is not bare itself.
+fn own_worktree(mut repo: Repository) -> Result[Option[Dir], String] waits {
+    if option.is_some(repo.worktree) && switch_value(repo.settings, "core.bare")? == Some(true) {
+        let mut settings = clone(repo.settings)
+        for i in 0 .. list.len(settings.rows) {
+            if settings.rows[i].key == "core.bare" {
+                settings.rows[i].value = Some("false")
+            }
+        }
+        configure(mut repo, take settings)?
+    }
+    Ok(repo.worktree)
+}
+
+fn fatal_line(repo: Repository, why: String) waits {
+    pass_on(repo, string.into_bytes("fatal: \(why)\n"))
+}
+
+// Why the worktree cannot take the commit `next`. A `push-to-checkout` hook decides that itself.
+fn tree_objection(
+    mut peer: Repository,
+    mut tree: PushedTree,
+    next: Option[object.Id],
+) -> Result[Option[String], String] waits {
+    if starts_hooks(peer, "push", ["push-to-checkout"])? {
+        return Ok(None)
+    }
+    match tree.repo {
+        Ok(mut repo) => {
+            repo.warn = warner(peer)
+            share_runner(peer, mut repo)
+            match unclean(mut peer, mut repo) {
+                Ok(None) if next == None => {
+                    fatal_line(peer, "failed to unpack tree object \(zero_id(peer))")
+                    Ok(Some(NOT_UPDATED))
+                },
+                Ok(take found) => Ok(take found),
+                Error(why) => {
+                    fatal_line(peer, why)
+                    Ok(Some(UNCHECKED))
+                },
+            }
+        },
+        Error(why) => {
+            fatal_line(peer, "exec 'update-index': cd to '\(tree.top)' failed: \(why)")
+            Ok(Some(UNCHECKED))
+        },
+    }
+}
+
+fn unclean(mut peer: Repository, mut repo: Repository) -> Result[Option[String], String] waits {
+    let Some(worktree) = own_worktree(mut repo)? else {
+        return Ok(Some(NOT_UPDATED))
+    }
+    let unmerged = unmerged_names(index.read_rows(repo.format, index_data(mut repo)?)?)?
+    if !list.is_empty(unmerged) {
+        let mut lines = string.new()
+        for name in unmerged {
+            string.push(mut lines, "\(name): needs merge\n")
+        }
+        pass_on(peer, string.into_bytes(take lines))
+        return Ok(Some(UNCHECKED))
+    }
+    let status = worktree_status(mut repo, worktree, whole_tree(), NoFiles, 0, pass_modules)?
+    for row in status.tracked {
+        if row.unstaged != None {
+            return Ok(Some(UNSTAGED))
+        }
+    }
+    // As in Git, the repository that was pushed to says whether there is a commit to compare with.
+    let from = head(mut peer)?
+    let own = head(mut repo)?
+    if from != None && own == None {
+        fatal_line(peer, "bad revision 'HEAD'")
+    }
+    if !list.is_empty(status.staged) || (from == None) != (own == None) {
+        return Ok(Some(STAGED))
+    }
+    Ok(None)
+}
+
+// Brings a worktree to the commit `next`, or says why it stays as it is.
+fn update_tree(
+    mut peer: Repository,
+    take tree: PushedTree,
+    next: Option[object.Id],
+    committer: scoped fn() -> Result[Signature, String],
+) -> Result[Option[String], String] waits {
+    if starts_hooks(peer, "push", ["push-to-checkout"])? {
+        let place = hook_place(peer)
+        let id = match next {
+            Some(id) => clone(id),
+            None => object.zero(peer.format),
+        }
+        let event = PushCheckout(take id, clone(tree.git_dir), clone(tree.top))
+        if !run_hook(mut peer, "push", event, place)? {
+            return Ok(Some("push-to-checkout hook declined"))
+        }
+        return Ok(None)
+    }
+    let who = committer()?
+    let PushedTree(git_dir, repo: take opened, ..) = take tree
+    let moved = match take opened {
+        Ok(take repo) => switch_pushed(take repo, next, who),
+        Error(take why) => Error(take why),
+    }
+    let blocks = match moved {
+        Ok(Switched(_)) => return Ok(None),
+        Ok(Unresolved(_)) => return Ok(Some(UNSTAGED)),
+        Ok(Blocked(take blocks)) => take blocks,
+        Error("Git index locked") => {
+            fatal_line(
+                peer, "Unable to create '\(git_dir)/index.lock': File exists.\n\n\(LOCK_ADVICE)",
+            )
+            return Ok(Some(NOT_UPDATED))
+        },
+        Error(why) => {
+            fatal_line(peer, why)
+            return Ok(Some(NOT_UPDATED))
+        },
+    }
+    // As in Git, only the first of them is named.
+    if !list.is_empty(blocks) {
+        let mut line = string.into_bytes("error: ")
+        if blocks[0].loss == UntrackedFile {
+            list.append(mut line, b"Untracked working tree file '")
+            list.append(mut line, blocks[0].path)
+            list.append(mut line, b"' would be overwritten by merge.\n")
+            pass_on(peer, take line)
+        } else if blocks[0].loss == UntrackedDirectory {
+            list.append(mut line, b"Updating '")
+            list.append(mut line, blocks[0].path)
+            list.append(mut line, b"' would lose untracked files in it\n")
+            pass_on(peer, take line)
+        }
+    }
+    Ok(Some(NOT_UPDATED))
+}
+
+fn switch_pushed(
+    take opened: Repository,
+    next: Option[object.Id],
+    who: Signature,
+) -> Result[SwitchOutcome, String] waits {
+    let mut repo = take opened
+    let (Some(worktree), Some(id)) = (own_worktree(mut repo)?, next) else {
+        return Error("this operation must be run in a work tree")
+    }
+    let target = pinned(mut repo, id)?
+    let request = SwitchRequest(
+        branch: None,
+        make: Stay,
+        target: Some(take target),
+        shown: object.hex(id),
+        force: false,
+        keep_ignored: false,
+        merge: false,
+        conflict_style: TwoSides,
+        tree: true,
+        writes_index: true,
+        track: None,
+        log: false,
+        here: ".",
+        note: None,
+    )
+    switch_files(repo, worktree, request, who, false)
+}
+
+// The receiver's reason to turn a change down, with the text it shows first.
+fn receiver_objection(
+    mut repo: Repository,
+    how: ReceiveRules,
+    seen: Welcome,
+    command: protocol.Command,
+    mut notes: String,
+) -> Result[Option[String], String] waits {
+    let name = view command.name
+    if !sound_place(name, command.new == None) {
+        string.push(mut notes, "error: refusing to update funny ref '\(name)' remotely\n")
+        return Ok(Some("funny refname"))
+    }
+    if map.contains(seen.used, name) {
+        match how.deny_current {
+            Allowed | UpdateInstead => (),
+            Warned => string.push(mut notes, "warning: updating the current branch\n"),
+            Denied | Unset => {
+                string.push(mut notes, "error: refusing to update checked out branch: \(name)\n")
+                if how.deny_current == Unset {
+                    string.push(
+                        mut notes,
+                        "error: By default, updating the current branch in a non-bare repository\nis denied, because the index and the files there would stay as they are\nand no longer match HEAD. Only 'git reset --hard' would bring them in line.\n\nTo allow it, set 'receive.denyCurrentBranch' in the remote repository to\n'ignore' or 'warn'. Do so only if something else there brings the files\nup to date after a push.\n\nTo deny it without this message, set 'receive.denyCurrentBranch'\nto 'refuse'.\n",
+                    )
+                }
+                return Ok(Some("branch is currently checked out"))
+            },
+        }
+    }
+    let Some(new) = command.new else {
+        if string.starts_with(name, "refs/heads/") && option.is_some(command.old) {
+            if how.deny_deletes {
+                string.push(mut notes, "error: denying ref deletion for \(name)\n")
+                return Ok(Some("deletion prohibited"))
+            }
+            if map.contains(seen.used, name) || seen.head == Some(clone(name)) {
+                match how.deny_delete_current {
+                    Allowed => (),
+                    Warned => string.push(mut notes, "warning: deleting the current branch\n"),
+                    Denied | Unset | UpdateInstead => {
+                        if how.deny_delete_current == Unset {
+                            string.push(
+                                mut notes,
+                                "error: By default, deleting the current branch is denied, because the next\n'git clone' would then have no branch to check out.\n\nTo allow it, set 'receive.denyDeleteCurrent' in the remote repository\nto 'warn' (which tells you each time) or 'ignore'.\n\nTo deny it without this message, set it to 'refuse'.\n",
+                            )
+                        }
+                        string.push(
+                            mut notes, "error: refusing to delete the current branch: \(name)\n",
+                        )
+                        return Ok(Some("deletion of the current branch prohibited"))
+                    },
+                }
+            }
+        }
+        return Ok(None)
+    }
+    if let Some(old) = command.old && how.deny_rewinds && string.starts_with(name, "refs/heads/") {
+        if !is_ancestor(mut repo, object.hex(old), object.hex(new))? {
+            string.push(
+                mut notes, "error: denying non-fast-forward \(name) (you should pull first)\n",
+            )
+            return Ok(Some("non-fast-forward"))
+        }
+    }
+    Ok(None)
+}
+
+// A branch can only hold a commit.
+fn unfit(mut repo: Repository, change: RefChange) -> Result[bool, String] waits {
+    let Some(id) = change.next else {
+        return Ok(false)
+    }
+    Ok(string.starts_with(change.name, "refs/heads/") && object_kind(mut repo, id)? != Some(Commit))
+}
+
+fn check_incoming(
+    mut source: Repository,
+    mut peer: Repository,
+    wants: List[object.Id],
+    reach: FetchReach,
+    moves: List[HookMove],
+    options: List[String],
+    place: HookPlace,
+) -> Result[bool, String] waits {
+    if !starts_hooks(peer, "push", ["pre-receive"])? {
+        return Ok(true)
+    }
+    let objects = if string.is_empty(peer.base) {
+        peer.store
+    } else {
+        open_child(peer.common, "objects")?
+    }
+    let mut name = string.with_capacity(32 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, "tmp_objdir-incoming-")
+    let dir = std.dir.create_temp(objects, mut name) ?=> |_| "cannot create object quarantine"
+    let original = stores(peer)
+    peer.store = dir
+    peer.base = ""
+    read_first(mut peer, dir)
+    let copied = copy_objects(mut source, mut peer, [], wants, false, reach)
+    use_stores(mut peer, take original)
+    let result = match copied {
+        Error(take why) => Error(take why),
+        Ok(_) => {
+            let site = option.unwrap(clone(peer.hook_site))
+            let base = "\(site.whole_git_dir)/./objects"
+            let incoming = Some(("\(base)/\(name)", clone(base)))
+            run_hook(
+                mut peer,
+                "push",
+                PreReceive(clone(moves), clone(options), take incoming),
+                place,
+            )
+        },
+    }
+    host.remove_tree(objects, name) ?=> |_| "cannot remove object quarantine"
+    take result
+}
+
+/// Moves objects from `repo` into a receiver on this machine and changes its refs. `notes` gets
+/// what the receiver has to say. Nothing it refuses is changed. `open_tree` opens the worktree that
+/// `receive.denyCurrentBranch=updateInstead` updates: the main one, or the one whose record it names.
+pub fn push_into(
+    mut repo: Repository,
+    mut peer: Repository,
+    how: ReceiveRules,
+    commands: List[protocol.Command],
+    options: List[String],
+    atomic: bool,
+    committer: Signature,
+    open_tree: scoped fn(Option[String]) -> Result[PushedTree, String] waits,
+    mut notes: String,
+) -> Result[protocol.Pushed, String] waits {
+    if repo.format != peer.format {
+        return Error(OTHER_HASH)
+    }
+    if !list.is_empty(commands) {
+        peer.warn = warner(repo)
+    }
+    let moves = before_push(peer, how, commands)?
+    let place = hook_place(peer)
+    let wants = new_ids(commands)
+    let edge = boundary(peer)?
+    let mut whole = true
+    if !list.is_empty(wants) {
+        let mut reach = FetchReach(
+            promised: None,
+            depth: Unchanged,
+            since: None,
+            without: [],
+            tips: None,
+            filter: None,
+            again: false,
+            progress: false,
+            shallow_ok: false,
+            // Only a pack has a size to compare with the limit.
+            unpack: if how.most == NO_LIMIT {
+                how.unpack
+            } else {
+                0
+            },
+            limits: wire.local_limits(how.most),
+        )
+        // As in Git, the pusher's setting stops the packing and the receiver's the indexing.
+        if let Error(why) = index_form(repo, None) {
+            pass_on(repo, string.into_bytes("fatal: \(why)\n"))
+            return Ok(all_refused(
+                commands,
+                Some("eof before pack header was fully read"),
+                "unpacker error",
+            ))
+        }
+        let accepted = match check_incoming(
+            mut repo,
+            mut peer,
+            wants,
+            reach,
+            moves,
+            options,
+            place,
+        ) {
+            Ok(accepted) => accepted,
+            Error(why) => return unindexed(peer, commands, why, mut notes),
+        }
+        if !accepted {
+            return Ok(all_refused(commands, None, "pre-receive hook declined"))
+        }
+        reach.progress = option.is_some(repo.measure)
+        let copied = match copy_objects(mut repo, mut peer, [], wants, false, reach) {
+            Ok(copied) => copied,
+            Error(why) => return unindexed(peer, commands, why, mut notes),
+        }
+        whole = result.is_ok(complete(mut peer, wants, [], edge, edge, copied.arrived))
+    } else if !list.is_empty(commands)
+        && !run_hook(mut peer, "push", PreReceive(clone(moves), clone(options), None), place)? {
+        return Ok(all_refused(commands, None, "pre-receive hook declined"))
+    }
+    let mut accepted: Map[String, ProcResult] = map.new()
+    let done = receive_changes(
+        options,
+        mut accepted,
+        mut peer,
+        how,
+        commands,
+        atomic,
+        false,
+        scoped fn() -> Result[Signature, String] {
+            Ok(clone(committer))
+        },
+        open_tree,
+        mut notes,
+        whole,
+        map.len(boundary(repo)?) > 0,
+        "",
+        place,
+    )?
+    after_push(mut peer, done, moves, options, place, accepted)?
+    Ok(take done)
+}
+
+fn all_refused(
+    commands: List[protocol.Command],
+    unpack: Option[String],
+    reason: String,
+) -> protocol.Pushed {
+    let mut refused: Map[String, String] = map.new()
+    for command in commands {
+        map.insert(mut refused, clone(command.name), clone(reason))
+    }
+    protocol.Pushed(unpack: clone(unpack), refused: take refused, silent: [], end: Closed)
+}
+
+// What a push ends in when the receiver could not index the pack for the reason `why`.
+fn unindexed(
+    peer: Repository,
+    commands: List[protocol.Command],
+    why: String,
+    mut notes: String,
+) -> Result[protocol.Pushed, String] {
+    if let Error(bad) = index_form(peer, None) && why == "fatal: \(bad)\(NO_INDEX)" {
+        string.push(mut notes, "fatal: \(bad)\n")
+        return Ok(all_refused(commands, Some(UNINDEXED), "unpacker error"))
+    }
+    Error(clone(why))
+}
+
+fn after_push(
+    mut peer: Repository,
+    done: protocol.Pushed,
+    moves: List[HookMove],
+    options: List[String],
+    place: HookPlace,
+    accepted: Map[String, ProcResult],
+) -> Result[(), String] waits {
+    let mut applied: List[HookMove] = []
+    let mut names: List[String] = []
+    for change in moves {
+        if map.get(done.refused, change.name) == None
+            && (change.old != None || change.new != None) {
+            list.push(mut names, clone(change.name))
+            if let Some(result) = map.get(accepted, change.name) {
+                for row in result.reports {
+                    list.push(
+                        mut applied,
+                        HookMove(
+                            name: option.unwrap_or(clone(row.name), clone(change.name)),
+                            old: reported_id(row.old, change.old),
+                            new: reported_id(row.new, change.new),
+                        ),
+                    )
+                }
+            } else {
+                list.push(mut applied, clone(change))
+            }
+        }
+    }
+    if !list.is_empty(applied) {
+        let _ = run_hook(mut peer, "push", PostReceive(take applied, clone(options)), place)?
+        let _ = run_hook(mut peer, "push", PostUpdate(take names), place)?
+    }
+    Ok(())
+}
+
+// Only the non-atomic update phase runs deletions first. The batch hooks
+// still see the sender's command order.
+fn update_order(commands: List[protocol.Command], atomic: bool) -> List[u64] {
+    let mut order: List[u64] = list.with_capacity(list.len(commands))
+    if !atomic {
+        for i in 0 .. list.len(commands) {
+            if commands[i].new == None {
+                list.push(mut order, i)
+            }
+        }
+    }
+    for i in 0 .. list.len(commands) {
+        if atomic || commands[i].new != None {
+            list.push(mut order, i)
+        }
+    }
+    take order
+}
+
+fn receive_changes(
+    options: List[String],
+    mut accepted: Map[String, ProcResult],
+    mut peer: Repository,
+    how: ReceiveRules,
+    commands: List[protocol.Command],
+    atomic: bool,
+    sideband: bool,
+    committer: scoped fn() -> Result[Signature, String],
+    open_tree: scoped fn(Option[String]) -> Result[PushedTree, String] waits,
+    mut notes: String,
+    whole: bool,
+    shallow: bool,
+    prefix: String,
+    place: HookPlace,
+) -> Result[protocol.Pushed, String] waits {
+    let mut known: Option[Signature] = None
+    let sign = scoped fn() -> Result[Signature, String] {
+        if let Some(who) = known {
+            return Ok(clone(who))
+        }
+        let who = committer()?
+        known = Some(clone(who))
+        Ok(take who)
+    }
+    let mut out = protocol.Pushed(unpack: None, refused: map.new(), silent: [], end: Closed)
+    let edge = boundary(peer)?
+    let mut used: Map[String, Option[String]] = map.new()
+    for (name, record) in pushed_over(peer)? {
+        if let Some(short) = string.strip_prefix(name, prefix) {
+            map.insert(mut used, clone(short), clone(record))
+        }
+    }
+    let mut head: Option[String] = None
+    if let Some(target) = symbolic_target(mut peer, "HEAD", false)? {
+        if let Some(short) = string.strip_prefix(target, prefix) {
+            head = Some(clone(short))
+        }
+    }
+    let seen = Welcome(prefix: clone(prefix), used: take used, head: take head)
+    let mut trees: Map[String, PushedTree] = map.new()
+    let mut changes: List[RefChange] = []
+    // A hidden reference is turned down apart from the others, even in an atomic push.
+    let mut apart = 0u64
+    let order = update_order(commands, atomic)
+    for i in order {
+        let command = view commands[i]
+        if hidden_name(how.hidden, prefix, command.name) {
+            let why = if command.new == None {
+                "deny deleting a hidden ref"
+            } else {
+                "deny updating a hidden ref"
+            }
+            map.insert(mut out.refused, clone(command.name), clone(why))
+            apart += 1
+            continue
+        }
+        if atomic && map.len(out.refused) > apart {
+            map.insert(mut out.refused, clone(command.name), "atomic push failure")
+            continue
+        }
+        // A broken reference keeps its file, whatever the pusher took it to hold.
+        let full = in_namespace(prefix, command.name)
+        if ref_broken(mut peer, full) {
+            if names_other(peer, full) {
+                string.push(
+                    mut notes, "error: refusing update to broken symref '\(command.name)'\n",
+                )
+                map.insert(mut out.refused, clone(command.name), "broken symref")
+                apart += 1
+                continue
+            }
+            let why = if command.new == None {
+                "failed to update refs"
+            } else {
+                "missing necessary objects"
+            }
+            map.insert(mut out.refused, clone(command.name), clone(why))
+            continue
+        }
+        if let Some(id) = command.new && !whole {
+            if result.is_err(complete(mut peer, [clone(id)], [], edge, edge, None)) {
+                let why = if shallow {
+                    "shallow update not allowed"
+                } else {
+                    "missing necessary objects"
+                }
+                map.insert(mut out.refused, clone(command.name), clone(why))
+                continue
+            }
+        }
+    }
+    run_proc_receive(
+        mut peer,
+        commands,
+        options,
+        atomic,
+        sideband,
+        mut accepted,
+        mut out.refused,
+        mut notes,
+    )?
+    for i in order {
+        let command = view commands[i]
+        if map.get(out.refused, command.name) != None {
+            continue
+        }
+        if let Some(row) = map.get(accepted, command.name) && !row.forward {
+            continue
+        }
+        if atomic && map.len(out.refused) > apart {
+            map.insert(mut out.refused, clone(command.name), "atomic push failure")
+            continue
+        }
+        if let Some(take why) = receiver_objection(mut peer, how, seen, command, mut notes)? {
+            map.insert(mut out.refused, clone(command.name), take why)
+            continue
+        }
+        let movement = HookMove(
+            name: clone(command.name),
+            old: clone(command.old),
+            new: clone(command.new),
+        )
+        if !run_hook(mut peer, "push", Update(take movement), place)? {
+            string.push(mut notes, "error: hook declined to update \(command.name)\n")
+            map.insert(mut out.refused, clone(command.name), "hook declined")
+            continue
+        }
+        if command.new == None && command.old == None {
+            string.push(mut notes, "warning: deleting a non-existent ref\n")
+            continue
+        }
+        if how.deny_current == UpdateInstead {
+            // Stock Git misses a branch pushed to by another name, and leaves its files behind.
+            let full = in_namespace(prefix, command.name)
+            let leaf = option.unwrap_or(symbolic_target(mut peer, full, true)?, full)
+            let name = if let Some(short) = string.strip_prefix(leaf, prefix) {
+                clone(short)
+            } else {
+                clone(leaf)
+            }
+            if let Some(record) = map.get(seen.used, name) {
+                let found = match open_tree(record) {
+                    Ok(take tree) => {
+                        let mut opened = take tree
+                        let found = tree_objection(mut peer, mut opened, command.new)?
+                        map.insert(mut trees, clone(name), take opened)
+                        take found
+                    },
+                    Error(why) => {
+                        fatal_line(peer, why)
+                        Some(UNCHECKED)
+                    },
+                }
+                if let Some(why) = found {
+                    map.insert(mut out.refused, clone(command.name), clone(why))
+                    continue
+                }
+            }
+        }
+        list.push(
+            mut changes,
+            RefChange(
+                name: clone(command.name),
+                old: clone(command.old),
+                next: clone(command.new),
+                note: "push",
+                log: false,
+            ),
+        )
+    }
+    let links = through_links(mut peer, prefix, mut changes, mut out, mut notes)?
+    if atomic && map.len(out.refused) > apart {
+        for change in changes {
+            map.insert(mut out.refused, clone(change.name), "atomic push failure")
+        }
+        return Ok(name_links(take out, links))
+    }
+    if list.is_empty(changes) {
+        return Ok(take out)
+    }
+    // A log that cannot be signed has to stop the push before anything moves.
+    let who = if logs_links(peer, prefix, links) {
+        signature_line(sign()?)?
+    } else {
+        ""
+    }
+    let mut done = move_all(mut peer, mut trees, seen, changes, atomic, sign, mut notes, take out)?
+    log_links(mut peer, prefix, links, done, who)?
+    Ok(name_links(take done, links))
+}
+
+// A symbolic reference that a push names, with the change to what it stands for.
+type PushedLink {
+    names: List[String],
+    change: RefChange,
+}
+
+// Whether the file of a reference names another one, whatever that name is worth.
+fn names_other(repo: Repository, name: String) -> bool waits {
+    let mut packed = Searched(0)
+    let mut real = ref_places(repo)
+    if let Ok(Some(raw)) = value_at(repo, repo.head, "", name, mut real, mut packed) {
+        return string.starts_with(raw, "ref: ")
+    }
+    false
+}
+
+// Turns the changes of symbolic references into changes of what they stand for, as Git does. Both
+// of a pair that disagrees are turned down, and one that agrees is made once.
+fn through_links(
+    mut repo: Repository,
+    prefix: String,
+    mut changes: List[RefChange],
+    mut out: protocol.Pushed,
+    mut notes: String,
+) -> Result[List[PushedLink], String] waits {
+    let mut links: List[PushedLink] = []
+    let mut at: Map[String, u64] = map.new()
+    for i in 0 .. list.len(changes) {
+        map.insert(mut at, clone(changes[i].name), i)
+    }
+    let mut drop_rows: Map[u64, ()] = map.new()
+    for i in 0 .. list.len(changes) {
+        let mut names: List[String] = []
+        let mut name = clone(changes[i].name)
+        for _ in 0u64 .. 16 {
+            let Some(next) = symbolic_target(mut repo, in_namespace(prefix, name), false)? else {
+                break
+            }
+            let Some(target) = string.strip_prefix(next, prefix) else {
+                return Error("symbolic ref outside namespace")
+            }
+            list.push(mut names, take name)
+            name = clone(target)
+        }
+        if list.is_empty(names) {
+            continue
+        }
+        if let Some(j) = map.get(at, name) {
+            map.insert(mut drop_rows, i, ())
+            if changes[j].old == changes[i].old && changes[j].next == changes[i].next {
+                continue
+            }
+            string.push(
+                mut notes, "error: refusing inconsistent update between symref '\(changes[i].name)' (\(span(mut repo, changes[i])?)) and its target '\(name)' (\(span(mut repo, changes[j])?))\n",
+            )
+            map.insert(mut drop_rows, j, ())
+            for k in [i, j] {
+                map.insert(mut out.refused, clone(changes[k].name), "inconsistent aliased update")
+            }
+            continue
+        }
+        map.insert(mut at, clone(name), i)
+        changes[i].name = take name
+        list.push(mut links, PushedLink(names: take names, change: clone(changes[i])))
+    }
+    let mut kept: List[RefChange] = []
+    for i in 0 .. list.len(changes) {
+        if !map.contains(drop_rows, i) {
+            list.push(mut kept, clone(changes[i]))
+        }
+    }
+    changes = take kept
+    Ok(take links)
+}
+
+fn span(mut repo: Repository, change: RefChange) -> Result[String, String] waits {
+    let mut out = string.new()
+    for id in [clone(change.old), clone(change.next)] {
+        if !string.is_empty(out) {
+            string.push(mut out, "..")
+        }
+        match id {
+            Some(known) => string.push(mut out, abbreviate(mut repo, known)?),
+            None => string.push(mut out, "0000000"),
+        }
+    }
+    Ok(take out)
+}
+
+fn logs_links(repo: Repository, prefix: String, links: List[PushedLink]) -> bool waits {
+    if list.is_empty(links) {
+        return false
+    }
+    let rule = log_rule(repo)
+    let mut real = ref_places(repo)
+    for link in links {
+        for short in link.names {
+            if keeps_log(repo, mut real, rule, in_namespace(prefix, short)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn log_links(
+    mut repo: Repository,
+    prefix: String,
+    links: List[PushedLink],
+    done: protocol.Pushed,
+    who: String,
+) -> Result[(), String] waits {
+    let rule = log_rule(repo)
+    let mut real = ref_places(repo)
+    for link in links {
+        let change = view link.change
+        if map.contains(done.refused, change.name) {
+            continue
+        }
+        for short in link.names {
+            let name = in_namespace(prefix, short)
+            if keeps_log(repo, mut real, rule, name) {
+                add_log(mut repo, mut real, name, change.old, change.next, who, change.note)?
+            }
+        }
+    }
+    Ok(())
+}
+
+// Answers for the names the push gave.
+fn name_links(take out: protocol.Pushed, links: List[PushedLink]) -> protocol.Pushed {
+    let mut out = take out
+    for link in links {
+        if let Some(take why) = map.remove(mut out.refused, link.change.name) {
+            map.insert(mut out.refused, clone(link.names[0]), take why)
+        }
+    }
+    take out
+}
+
+fn commit_push(
+    mut peer: Repository,
+    prefix: String,
+    changes: List[RefChange],
+    committer: scoped fn() -> Result[Signature, String],
+    atomic: bool,
+) -> Result[List[Option[RefFault]], String] waits {
+    let signed = scoped fn() -> Result[String, String] {
+        signature_line(committer()?)
+    }
+    if string.is_empty(prefix) {
+        return move_refs(mut peer, changes, signed, atomic)
+    }
+    let mut full = clone(changes)
+    for i in 0 .. list.len(full) {
+        full[i].name = in_namespace(prefix, changes[i].name)
+    }
+    move_refs(mut peer, full, signed, atomic)
+}
+
+fn move_all(
+    mut peer: Repository,
+    mut trees: Map[String, PushedTree],
+    seen: Welcome,
+    changes: List[RefChange],
+    atomic: bool,
+    committer: scoped fn() -> Result[Signature, String],
+    mut notes: String,
+    take done: protocol.Pushed,
+) -> Result[protocol.Pushed, String] waits {
+    let mut out = take done
+    if !atomic {
+        let mut gone: List[RefChange] = []
+        let mut kept: List[RefChange] = []
+        for change in changes {
+            if unfit(mut peer, change)? {
+                map.insert(mut out.refused, clone(change.name), "invalid new value provided")
+                continue
+            }
+            if let Some(take tree) = map.remove(mut trees, change.name) {
+                if let Some(take why) = update_tree(mut peer, take tree, change.next, committer)? {
+                    map.insert(mut out.refused, clone(change.name), take why)
+                    continue
+                }
+            }
+            if change.next == None {
+                list.push(mut gone, clone(change))
+            } else {
+                list.push(mut kept, clone(change))
+            }
+        }
+        // Removals come first, since they can make room for new names.
+        for part in [take gone, take kept] {
+            if list.is_empty(part) {
+                continue
+            }
+            let faults = commit_push(mut peer, seen.prefix, part, committer, false)?
+            for i in 0 .. list.len(part) {
+                let Some(fault) = faults[i] else {
+                    continue
+                }
+                let why = match fault {
+                    Locked | HeadLocked => "reference already exists",
+                    Moved => "incorrect old value provided",
+                    Blocked(_) => "refname conflict",
+                }
+                map.insert(mut out.refused, clone(part[i].name), clone(why))
+            }
+        }
+        return Ok(take out)
+    }
+    let mut objection: Option[String] = None
+    for change in changes {
+        if objection != None || !unfit(mut peer, change)? {
+            continue
+        }
+        if let Some(id) = change.next {
+            objection = Some(
+                "cannot update ref '\(change.name)': trying to write non-commit object \(object.hex(id)) to branch '\(change.name)'",
+            )
+        }
+    }
+    if objection == None {
+        for change in changes {
+            if let Some(take tree) = map.remove(mut trees, change.name) {
+                if let Some(take why) = update_tree(mut peer, take tree, change.next, committer)? {
+                    map.insert(mut out.refused, clone(change.name), take why)
+                    for other in changes {
+                        if other.name != change.name {
+                            map.insert(mut out.refused, clone(other.name), "atomic push failure")
+                        }
+                    }
+                    return Ok(take out)
+                }
+            }
+        }
+    }
+    if objection == None {
+        let faults = commit_push(mut peer, seen.prefix, changes, committer, true)?
+        for i in 0 .. list.len(changes) {
+            let Some(fault) = faults[i] else {
+                continue
+            }
+            let name = view changes[i].name
+            let file = if fault == HeadLocked {
+                "HEAD"
+            } else {
+                clone(name)
+            }
+            let what = match fault {
+                Locked
+                    | HeadLocked => "Unable to create './\(file).lock': File exists.\n\n\(LOCK_ADVICE)",
+                Moved => "it changed during the push",
+                Blocked(other) => {
+                    let mut beside = false
+                    for change in changes {
+                        beside = beside || change.name == other && change.old == None
+                    }
+                    if beside {
+                        objection = Some("cannot process '\(name)' and '\(other)' at the same time")
+                        break
+                    }
+                    "'\(other)' exists; cannot create '\(name)'"
+                },
+            }
+            objection = Some("cannot lock ref '\(name)': \(what)")
+            break
+        }
+    }
+    if let Some(why) = objection {
+        string.push(mut notes, "error: \(why)\n")
+        for change in changes {
+            map.insert(mut out.refused, clone(change.name), "atomic transaction failed")
+        }
+    }
+    Ok(take out)
+}
+
+fn before_push(
+    peer: Repository,
+    how: ReceiveRules,
+    commands: List[protocol.Command],
+) -> Result[List[HookMove], String] waits {
+    if !list.is_empty(commands) {
+        let mut hook_names: List[
+            String,
+        ] = ["pre-receive", "update", "reference-transaction", "post-receive", "post-update"]
+        if how.deny_current == UpdateInstead {
+            list.push(mut hook_names, "push-to-checkout")
+        }
+        check_or_start(peer, "push to the repository", hook_names)?
+        let patterns = config_values(peer, "receive.procreceiverefs")
+        if !list.is_empty(patterns) {
+            for command in commands {
+                if proc_matches(patterns, command) {
+                    check_or_start(peer, "push to the repository", ["proc-receive"])?
+                    break
+                }
+            }
+        }
+    }
+    let mut moves: List[HookMove] = []
+    for command in commands {
+        list.push(
+            mut moves,
+            HookMove(name: clone(command.name), old: clone(command.old), new: clone(command.new)),
+        )
+    }
+    Ok(take moves)
+}

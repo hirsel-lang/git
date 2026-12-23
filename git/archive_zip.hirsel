@@ -1,0 +1,380 @@
+fn zip_short(mut data: Bytes, n: u64) {
+    list.put_word_le(mut data, int.narrow::[u64, u16](n))
+}
+
+fn zip_wide(mut data: Bytes, n: u64) {
+    list.put_word_le(mut data, n)
+}
+
+fn zip_long(mut data: Bytes, n: u64) {
+    list.put_word_le(mut data, int.narrow::[u64, u32](n))
+}
+
+// ZIP's DOS fields show the producer's wall clock. The extra fields retain Unix seconds.
+fn zip_date(stamp: u64, here: dates.Here) -> Result[u32, String] {
+    let seconds = int.narrow::[u64, i64](stamp)
+    let Some(time) = std.time.from_unix(seconds + dates.east(here, seconds), 0) else {
+        return Error("invalid ZIP timestamp")
+    }
+    let Some(civil) = std.time.civil(time, 0) else {
+        return Error("invalid ZIP date")
+    }
+    let date = std.time.date_of(civil)
+    let y: u32 = int.widen(std.time.year(date))
+    let m: u32 = int.widen(std.time.month(date))
+    let d: u32 = int.widen(std.time.day(date))
+    let hour: u32 = int.widen(std.time.hour(civil))
+    let minute: u32 = int.widen(std.time.minute(civil))
+    let second: u32 = int.widen(std.time.second(civil))
+    Ok(
+        ((order.max(y, 1980u32) - 1980) << 25)
+            | (m << 21)
+            | (d << 16)
+            | (hour << 11)
+            | (minute << 5)
+            | (second / 2),
+    )
+}
+
+// Sizes and offsets from here on go to a field of their own, and this stands in their place.
+const ZIP_WIDE: u64 = 4294967295
+
+type ZipFacts {
+    flags: u16,
+    packed: bool,
+    date: u32,
+    crc: u32,
+    stored: u64,
+    size: u64,
+}
+
+fn zip_facts(mut out: Bytes, f: ZipFacts, wide: bool, name: u64, extra: u64) {
+    zip_short(
+        mut out,
+        if wide {
+            45
+        } else {
+            10
+        },
+    )
+    list.put_word_le(mut out, f.flags)
+    zip_short(
+        mut out,
+        if f.packed {
+            8
+        } else {
+            0
+        },
+    )
+    list.put_word_le(mut out, f.date)
+    list.put_word_le(mut out, f.crc)
+    zip_long(mut out, order.min(f.stored, ZIP_WIDE))
+    zip_long(mut out, order.min(f.size, ZIP_WIDE))
+    zip_short(mut out, name)
+    zip_short(mut out, extra)
+}
+
+fn zip_local(mut out: Bytes, path: Bytes, f: ZipFacts, stamp: u64, wide: bool) {
+    list.append(mut out, b"PK\x03\x04")
+    if wide {
+        let hidden = ZipFacts(
+            flags: f.flags,
+            packed: f.packed,
+            date: f.date,
+            crc: f.crc,
+            stored: ZIP_WIDE,
+            size: ZIP_WIDE,
+        )
+        zip_facts(mut out, hidden, true, list.len(path), 29)
+        list.append(mut out, path)
+        list.append(mut out, b"UT\x05\0\x01")
+        zip_long(mut out, stamp)
+        zip_short(mut out, 1)
+        zip_short(mut out, 16)
+        zip_wide(mut out, f.size)
+        zip_wide(mut out, f.stored)
+    } else {
+        zip_facts(mut out, f, false, list.len(path), 9)
+        list.append(mut out, path)
+        list.append(mut out, b"UT\x05\0\x01")
+        zip_long(mut out, stamp)
+    }
+}
+
+// Leave one quarter of the 32-bit size range for expansion before the
+// local header commits a deflate stream to narrow sizes.
+const ZIP_STREAM_LIMIT: u64 = 3221225472
+
+fn zip_entry(
+    mut a: Packing,
+    take entry: ArchiveEntry,
+    told: scoped fn(bool, Bytes) waits,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[Option[Bytes], String] waits {
+    let ArchiveEntry(
+        name: take path,
+        mode: take mode,
+        id: _,
+        content: take content,
+        size: size,
+        long: long,
+        diff: take diff,
+    ) = take entry
+    if list.len(path) > 65535 {
+        return Error("path too long for ZIP archive")
+    }
+    let mut flags = 0u16
+    for ch in path {
+        if ch >= 128 {
+            if string.is_utf8(path) {
+                flags = 2048
+            } else {
+                let mut warning: Bytes = b"warning: path is not valid UTF-8: "
+                list.append(mut warning, path)
+                list.push(mut warning, b'\n')
+                told(true, warning)
+            }
+            break
+        }
+    }
+    let compress = size != 0 && mode != Link && Some(a.level) != std.flate.checked_level(0)
+    let offset = a.sent + list.len(a.out)
+    let mut f = ZipFacts(flags, packed: compress, date: a.date, crc: 0, stored: size, size)
+    let mut text = mode != Directory && mode != Submodule && diff != Binary
+    let mut spare: Option[Bytes] = None
+    let mut wide = size >= ZIP_WIDE
+    if long {
+        f.flags |= 8
+        if compress {
+            f.stored = 0
+            wide = size >= ZIP_STREAM_LIMIT
+            std.flate.reset(mut a.coder, Raw, a.level)
+        }
+        zip_local(mut a.out, path, f, a.stamp, wide)
+        let start = a.sent + list.len(a.out)
+        let mut part: Bytes = list.with_capacity(65536)
+        let mut stream = match take content {
+            Long(take blob) => Some(take blob),
+            Held(Object(kind: _, body: take body)) => {
+                part = take body
+                None
+            },
+        }
+        let mut done = false
+        let mut seen = 0u64
+        while !done {
+            if let Some(mut blob) = take stream {
+                list.clear(mut part)
+                done = next_content(mut blob, mut part)?
+                stream = Some(take blob)
+            } else {
+                done = true
+                stream = None
+            }
+            if seen == 0 && diff == Guessed {
+                text = !is_binary(part)
+            }
+            seen += list.len(part)
+            if compress {
+                deflate_part(mut a, part, mut f.crc, put)?
+            } else {
+                f.crc = std.crc32.update(f.crc, part, 0, list.len(part))
+                add_bytes(mut a, part, put)?
+            }
+        }
+        if seen != size {
+            return Error("incorrect ZIP entry length")
+        }
+        if compress {
+            loop {
+                list.reserve(mut a.out, 65536)
+                if std.flate.finish_step(mut a.coder, mut a.out).stop == Done {
+                    break
+                }
+                send_archive(mut a, put)?
+            }
+        }
+        f.stored = a.sent + list.len(a.out) - start
+        list.append(mut a.out, b"PK\x07\x08")
+        list.put_word_le(mut a.out, f.crc)
+        if wide {
+            zip_wide(mut a.out, f.stored)
+            zip_wide(mut a.out, size)
+        } else {
+            zip_long(mut a.out, f.stored)
+            zip_long(mut a.out, size)
+        }
+    } else {
+        let body = held_body(take content)?
+        if diff == Guessed && is_binary(body) {
+            text = false
+        }
+        f.crc = std.crc32.hash(body)
+        if compress {
+            list.clear(mut a.compressed)
+            deflate_whole(mut a.coder, mut a.compressed, body, a.level)
+            f.packed = list.len(a.compressed) < size
+            if f.packed {
+                f.stored = list.len(a.compressed)
+            }
+        }
+        zip_local(mut a.out, path, f, a.stamp, wide)
+        if f.packed {
+            list.append(mut a.out, a.compressed)
+        } else {
+            add_bytes(mut a, body, put)?
+        }
+        spare = Some(take body)
+    }
+    zip_row(mut a.directory, path, mode, f, a.stamp, offset, text, wide)
+    Ok(take spare)
+}
+
+fn deflate_whole(
+    mut coder: std.flate.Encoder,
+    mut out: Bytes,
+    body: Bytes,
+    level: std.flate.Level,
+) {
+    std.flate.reset(mut coder, Raw, level)
+    let n = list.len(body)
+    let mut at = 0u64
+    while at < n {
+        list.reserve(mut out, 1)
+        at += std.flate.encode_step(mut coder, mut out, body, at, n).consumed
+    }
+    loop {
+        list.reserve(mut out, 1)
+        if let Done = std.flate.finish_step(mut coder, mut out).stop {
+            return
+        }
+    }
+}
+
+fn deflate_part(
+    mut a: Packing,
+    part: Bytes,
+    mut crc: u32,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let n = list.len(part)
+    crc = std.crc32.update(crc, part, 0, n)
+    let mut at = 0u64
+    while at < n {
+        list.reserve(mut a.out, 4096)
+        at += std.flate.encode_step(mut a.coder, mut a.out, part, at, n).consumed
+        if list.len(a.out) >= SPAN {
+            send_archive(mut a, put)?
+        }
+    }
+    Ok(())
+}
+
+fn zip_row(
+    mut directory: Bytes,
+    path: Bytes,
+    mode: tree.Mode,
+    f: ZipFacts,
+    stamp: u64,
+    offset: u64,
+    text: bool,
+    unsure: bool,
+) {
+    let mut wide_count = 0u64
+    if f.size >= ZIP_WIDE {
+        wide_count += 1
+    }
+    if f.stored >= ZIP_WIDE {
+        wide_count += 1
+    }
+    if offset >= ZIP_WIDE {
+        wide_count += 1
+    }
+    let extra_len = if wide_count > 0 {
+        13 + wide_count * 8
+    } else {
+        9
+    }
+    list.append(mut directory, b"PK\x01\x02")
+    zip_short(
+        mut directory,
+        if mode == Executable || mode == Link {
+            791
+        } else {
+            0
+        },
+    )
+    zip_facts(
+        mut directory,
+        f,
+        unsure || f.size >= ZIP_WIDE || f.stored >= ZIP_WIDE,
+        list.len(path),
+        extra_len,
+    )
+    // No comment, on the first disk.
+    zip_long(mut directory, 0)
+    zip_short(
+        mut directory,
+        if text {
+            1
+        } else {
+            0
+        },
+    )
+    zip_long(
+        mut directory,
+        match mode {
+            Executable => 0x81ed0000u64,
+            Link => 0xa1ff0000u64,
+            Directory | Submodule => 16u64,
+            _ => 0u64,
+        },
+    )
+    zip_long(mut directory, order.min(offset, ZIP_WIDE))
+    list.append(mut directory, path)
+    list.append(mut directory, b"UT\x05\0\x01")
+    zip_long(mut directory, stamp)
+    if wide_count > 0 {
+        zip_short(mut directory, 1)
+        zip_short(mut directory, wide_count * 8)
+        if f.size >= ZIP_WIDE {
+            zip_wide(mut directory, f.size)
+        }
+        if f.stored >= ZIP_WIDE {
+            zip_wide(mut directory, f.stored)
+        }
+        if offset >= ZIP_WIDE {
+            zip_wide(mut directory, offset)
+        }
+    }
+}
+
+fn end_zip(mut a: Packing, id: String) {
+    let start = a.sent + list.len(a.out)
+    let size = list.len(a.directory)
+    let mut end: Bytes = []
+    if a.count > 65535 || start > ZIP_WIDE || size > ZIP_WIDE {
+        list.append(mut end, b"PK\x06\x06")
+        zip_wide(mut end, 44)
+        zip_short(mut end, 0)
+        zip_short(mut end, 45)
+        zip_wide(mut end, 0)
+        zip_wide(mut end, a.count)
+        zip_wide(mut end, a.count)
+        zip_wide(mut end, size)
+        zip_wide(mut end, start)
+        list.append(mut end, b"PK\x06\x07")
+        zip_long(mut end, 0)
+        zip_wide(mut end, start + size)
+        zip_long(mut end, 1)
+    }
+    list.append(mut end, b"PK\x05\x06\0\0\0\0")
+    zip_short(mut end, order.min(a.count, 65535))
+    zip_short(mut end, order.min(a.count, 65535))
+    zip_long(mut end, order.min(size, ZIP_WIDE))
+    zip_long(mut end, order.min(start, ZIP_WIDE))
+    zip_short(mut end, string.byte_len(id))
+    list.append(mut end, string.as_bytes(id))
+    list.append(mut a.out, a.directory)
+    list.append(mut a.out, end)
+}

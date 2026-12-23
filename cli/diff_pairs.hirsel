@@ -1,0 +1,281 @@
+pkg const USAGE: String = "usage: git diff-pairs -z [<diff-options>]\n"
+
+type Header {
+    before: Option[(git.tree.Mode, git.object.Id)],
+    after: Option[(git.tree.Mode, git.object.Id)],
+    status: git.repository.Status,
+    movement: Option[(u64, bool)],
+}
+
+type Batch {
+    changes: List[git.repository.Change],
+    moves: Map[u64, git.repository.Similarity],
+    skipped: Map[u64, ()],
+}
+
+fn empty() -> Batch {
+    Batch(changes: [], moves: map.new(), skipped: map.new())
+}
+
+fn side(bits: String, id: git.object.Id) -> Result[Option[(git.tree.Mode, git.object.Id)], String] {
+    if bits == "000000" {
+        return Ok(None)
+    }
+    let mode = git.tree.parse_mode(string.as_bytes(bits)) ?=> |_| "invalid raw diff input"
+    if mode == Directory {
+        return Error("tree objects not supported")
+    }
+    Ok(Some((mode, clone(id))))
+}
+
+fn header(format: git.object.Format, raw: Bytes) -> Result[Header, String] {
+    let bad = "invalid raw diff input"
+    let Some(text) = string.view_utf8(raw) else {
+        return Error(bad)
+    }
+    let Some(fields) = string.strip_prefix(text, ":") else {
+        return Error(bad)
+    }
+    let Some((old, rest)) = string.split_once(fields, " ") else {
+        return Error(bad)
+    }
+    let Some((new, ids)) = string.split_once(rest, " ") else {
+        return Error(bad)
+    }
+    let Some((left, tail)) = string.split_once(ids, " ") else {
+        return Error(bad)
+    }
+    let Some(first) = git.object.parse(format, left) else {
+        return Error("unable to parse object id: \(ids)")
+    }
+    let Some((right, code)) = string.split_once(tail, " ") else {
+        return Error(bad)
+    }
+    let Some(last) = git.object.parse(format, right) else {
+        return Error("unable to parse object id: \(tail)")
+    }
+    let before = side(old, first)?
+    let after = side(new, last)?
+    if string.is_empty(code) {
+        return Error(bad)
+    }
+    let mut movement: Option[(u64, bool)] = None
+    let status: git.repository.Status = match string.as_bytes(code)[0] {
+        b'A' => Added,
+        b'D' => Deleted,
+        b'M' => Modified,
+        b'T' => TypeChanged,
+        b'R' | b'C' => {
+            let digits = string.slice(code, 1, string.byte_len(code))
+            let score = int.parse::[u64](digits)
+                ?=> |_| "unable to parse rename/copy score: \(digits)"
+            movement = Some((score, string.starts_with(code, "C")))
+            Added
+        },
+        _ => return Error("unknown diff status: \(code)"),
+    }
+    if (before == None) != (status == Added && movement == None)
+        || (after == None) != (status == Deleted) {
+        return Error(bad)
+    }
+    Ok(Header(before: take before, after: take after, status, movement))
+}
+
+fn add(mut batch: Batch, row: Header, from: git.object.Path, to: git.object.Path, reverse: bool) {
+    if let Some((score, is_copy)) = row.movement {
+        let source = list.len(batch.changes)
+        let (old, new) = if reverse {
+            (clone(to), clone(from))
+        } else {
+            (clone(from), clone(to))
+        }
+        let (before, after) = if reverse {
+            (clone(row.after), clone(row.before))
+        } else {
+            (clone(row.before), clone(row.after))
+        }
+        list.push(
+            mut batch.changes,
+            git.repository.Change(
+                path: take old,
+                status: Deleted,
+                before: take before,
+                after: None,
+            ),
+        )
+        list.push(
+            mut batch.changes,
+            git.repository.Change(path: take new, status: Added, before: None, after: take after),
+        )
+        map.insert(mut batch.skipped, source, ())
+        map.insert(mut batch.moves, source + 1, git.repository.Similarity(source, score, is_copy))
+    } else {
+        let change = git.repository.Change(
+            path: clone(from),
+            status: row.status,
+            before: clone(row.before),
+            after: clone(row.after),
+        )
+        if reverse {
+            list.push(mut batch.changes, git.repository.reversed(change))
+        } else {
+            list.push(mut batch.changes, take change)
+        }
+    }
+}
+
+fn flush(
+    mut repo: git.repository.Repository,
+    batch: Batch,
+    o: cmd_diff.Options,
+    delimiter: bool,
+    streams: Option[(Stdin, Stdout)],
+    mut out: Bytes,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut rendered: Bytes = []
+    if !list.is_empty(batch.changes) {
+        let mut ending = support_patch.unended()
+        rendered = support_patch.render_paired(
+            mut repo,
+            batch.changes,
+            batch.moves,
+            batch.skipped,
+            map.new(),
+            o,
+            o.details,
+            mut ending,
+        )?
+        if let Some(reason) = view ending.stopped {
+            list.append(mut diagnostics.output, out)
+            list.append(mut diagnostics.output, rendered)
+            return Error(
+                match reason {
+                    Failed(why) => clone(why),
+                    Unread(
+                        path,
+                    ) => "cannot read \(git.repository.raw_text(git.object.path_bytes(path)))",
+                },
+            )
+        }
+        if (o.exit_code || o.quiet)
+            && (!list.is_empty(rendered) || o.silent && !cmd_diff.seeks(o)) {
+            diagnostics.difference = true
+        }
+        if o.check && !list.is_empty(rendered) {
+            diagnostics.faults = true
+        }
+        if o.silent || o.quiet {
+            list.clear(mut rendered)
+        }
+    }
+    if delimiter {
+        list.push(mut rendered, 0)
+    }
+    if let Some((_, sink)) = streams {
+        stdout.write_bytes(sink, rendered) ?=> |_| "cannot write diff output"
+    } else {
+        list.append(mut out, rendered)
+    }
+    Ok(())
+}
+
+pkg fn pairs(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    data: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut o = match cmd_diff.options(mut repo, d, words, mut diagnostics) {
+        Ok(take asked) => take asked,
+        Error(why) => return cmd_diff.refused(why, mut diagnostics),
+    }
+    if !o.nul {
+        return support_errors.stop(
+            mut diagnostics,
+            129,
+            "usage: working without -z is not supported\n",
+        )
+    }
+    if !list.is_empty(o.paths) {
+        return support_errors.stop(
+            mut diagnostics,
+            129,
+            "usage: pathspec arguments not supported\n",
+        )
+    }
+    if !list.is_empty(o.ends) || o.cached || o.misused || o.combined != "" {
+        return support_errors.stop(mut diagnostics, 129, USAGE)
+    }
+    if o.external {
+        return Error("unsupported diff-pairs option --ext-diff")
+    }
+    if o.textconv {
+        return Error("unsupported diff-pairs option --textconv")
+    }
+    cmd_diff.stat_settings(mut o, git.repository.repository_settings(repo), get)?
+    let mut out: Bytes = []
+    let mut batch = empty()
+    let mut pending: Option[Header] = None
+    let mut source: Option[git.object.Path] = None
+    let mut field: Bytes = []
+    let mut chunk: Bytes = list.with_capacity(8192)
+    if option.is_none(streams) {
+        list.append(mut chunk, data)
+    }
+    loop {
+        if let Some((input, _)) = streams {
+            list.clear(mut chunk)
+            let _ = stdin.read(input, mut chunk, Never) ?=> |_| "cannot read standard input"
+        }
+        let eof = list.is_empty(chunk)
+        let mut at = 0u64
+        while at < list.len(chunk) || eof && !list.is_empty(field) {
+            let end = option.unwrap_or(
+                std.list.find_byte(chunk, at, list.len(chunk), 0),
+                list.len(chunk),
+            )
+            list.append(mut field, list.slice(chunk, at, end))
+            if !eof && end == list.len(chunk) {
+                break
+            }
+            at = end + 1
+            if let Some(row) = view pending {
+                let Some(path) = git.object.path(field) else {
+                    return Error("invalid raw diff path")
+                }
+                if let Some(take old) = replace(mut source, None) {
+                    add(mut batch, row, old, path, o.reverse)
+                } else if row.movement != None {
+                    source = Some(take path)
+                    list.clear(mut field)
+                    continue
+                } else {
+                    add(mut batch, row, path, path, o.reverse)
+                }
+                pending = None
+            } else if list.is_empty(field) {
+                flush(mut repo, batch, o, true, streams, mut out, mut diagnostics)?
+                batch = empty()
+            } else {
+                pending = Some(header(git.repository.format(repo), field)?)
+            }
+            list.clear(mut field)
+        }
+        if eof {
+            break
+        }
+        list.clear(mut chunk)
+    }
+    if option.is_some(source) {
+        return Error("got EOF while reading destination path")
+    }
+    if option.is_some(pending) {
+        return Error("got EOF while reading path")
+    }
+    flush(mut repo, batch, o, false, streams, mut out, mut diagnostics)?
+    Ok(take out)
+}

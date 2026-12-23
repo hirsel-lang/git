@@ -1,0 +1,634 @@
+fn usage() -> List[String] {
+    [
+        "git archive [<options>] <tree-ish> [<path>...]",
+        "git archive --list",
+        "git archive --remote <repo> [--exec <cmd>] [<options>] <tree-ish> [<path>...]",
+        "git archive --remote <repo> [--exec <cmd>] --list",
+    ]
+}
+
+fn options() -> List[String] {
+    [
+        "format=fmt archive format",
+        "prefix=prefix prepend prefix to each pathname in the archive",
+        "add-file=file add untracked file to archive",
+        "add-virtual-file=path:content add untracked file to archive",
+        "o,output=file write the archive to this file",
+        "worktree-attributes read .gitattributes in working directory",
+        "v,verbose report archived files on stderr",
+        "mtime=!time set modification time of archive entries",
+        "NUM set compression level",
+        "",
+        "l,list list supported archive formats",
+        "",
+        "remote=repo retrieve the archive from remote repository <repo>",
+        "exec=command path to the remote git-upload-archive command",
+    ]
+}
+
+type Request {
+    format: Option[String],
+    prefix: String,
+    added: List[git.repository.AddedFile],
+    output: String,
+    worktree_rules: bool,
+    verbose: bool,
+    stamp: Option[u64],
+    level: Option[String],
+    list: bool,
+    remote: bool,
+}
+
+fn read_added(
+    grant: Dir,
+    cwd: String,
+    prefix: String,
+    path: String,
+) -> Result[git.repository.AddedFile, String] waits {
+    if path == "" {
+        return Error("File not found: ")
+    }
+    let place = support_location.physical(grant, cwd, path)?
+    if support_location.is_directory(grant, place) {
+        return Error("Not a regular file: \(path)")
+    }
+    match host.stat(grant, place) {
+        Ok(Stat(kind: File, ..)) => (),
+        Ok(_) => return Error("Not a regular file: \(path)"),
+        Error(_) => return Error("File not found: \(path)"),
+    }
+    let mut file = host.open(grant, place, Read) ?=> |_| "cannot read '\(path)'"
+    let executable = host.classify_executable(mut file) ?=> |_| "cannot read '\(path)'"
+    let mut body: Bytes = []
+    git.repository.read_whole(grant, mut body, place) ?=> |_| "cannot read '\(path)'"
+    let leaf = if let Some((_, tail)) = string.rsplit_once(path, "/") {
+        string.as_bytes(tail)
+    } else {
+        string.as_bytes(path)
+    }
+    let mut full = clone(string.as_bytes(prefix))
+    list.append(mut full, leaf)
+    Ok(git.repository.AddedFile(name: take full, body: take body, executable))
+}
+
+fn read_virtual(text: String) -> Result[git.repository.AddedFile, String] {
+    let raw = string.as_bytes(text)
+    let mut name: Bytes = []
+    let mut at = 0u64
+    if string.starts_with(text, "\"") {
+        let Some((take found, end)) = git.rules.unquote(raw, 0) else {
+            return Error("unclosed quote: '\(text)'")
+        }
+        name = take found
+        at = end
+    } else {
+        at = option.unwrap_or(list.find_byte(raw, 0, list.len(raw), b':'), list.len(raw))
+        name = clone(list.slice(raw, 0, at))
+    }
+    if at >= list.len(raw) || raw[at] != b':' {
+        return Error("missing colon: '\(text)'")
+    }
+    if list.is_empty(name) {
+        return Error("empty file name: '\(text)'")
+    }
+    Ok(git.repository.AddedFile(
+        name: take name,
+        body: clone(list.slice(raw, at + 1, list.len(raw))),
+        executable: false,
+    ))
+}
+
+fn read_request(
+    grant: Dir,
+    cwd: String,
+    words: List[String],
+    serving: bool,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(Request, List[String]), String] waits {
+    let mut out = Request(
+        format: None,
+        prefix: "",
+        added: [],
+        output: "",
+        worktree_rules: false,
+        verbose: false,
+        stamp: None,
+        level: None,
+        list: false,
+        remote: false,
+    )
+    let (
+        given,
+        take rest,
+    ) = support_parse_options.command(usage(), options(), words, mut diagnostics)?
+    for item in given {
+        let value = option.unwrap_or(clone(item.value), "")
+        match item.name {
+            "format" => {
+                out.format = clone(item.value)
+            },
+            "prefix" => {
+                out.prefix = take value
+            },
+            "add-file" | "add-virtual-file" if item.off => {
+                out.added = []
+            },
+            "add-file" | "add-virtual-file" if serving => {
+                return Error("options '--add-file' and '--remote' cannot be used together")
+            },
+            "output" | "remote" if serving => return Error("Unexpected option --\(item.name)"),
+            "exec" => return Error("the option '--exec' requires '--remote'"),
+            "add-file" => list.push(mut out.added, read_added(grant, cwd, out.prefix, value)?),
+            "add-virtual-file" => list.push(mut out.added, read_virtual(value)?),
+            "output" => {
+                out.output = take value
+            },
+            "worktree-attributes" => {
+                out.worktree_rules = !item.off
+            },
+            "verbose" => {
+                out.verbose = !item.off
+            },
+            "mtime" => {
+                let stamp = git.dates.approximate(value, support_identity.here(get)?)
+                out.stamp = Some(int.narrow::[i64, u64](order.max(stamp, 0)))
+            },
+            "NUM" => {
+                out.level = Some(take value)
+            },
+            "list" => {
+                out.list = !item.off
+            },
+            "remote" => {
+                out.remote = !item.off
+            },
+            _ => (),
+        }
+    }
+    Ok((take out, take rest))
+}
+
+// The formats by name, and for each the program that a setting has it go through.
+fn known_formats(from: git.settings.Settings) -> List[(String, String)] {
+    let mut out: List[(String, String)] = [("tar", ""), ("tgz", INTERNAL), ("tar.gz", INTERNAL)]
+    for row in from.rows {
+        let Some(rest) = string.strip_prefix(row.key, "tar.") else {
+            continue
+        }
+        let Some(name) = string.strip_suffix(rest, ".command") else {
+            continue
+        }
+        if name == "tar" {
+            continue
+        }
+        let program = option.unwrap_or(clone(row.value), "")
+        let mut known = false
+        for i in 0u64 .. list.len(out) {
+            if out[i].0 == name {
+                out[i] = (clone(name), clone(program))
+                known = true
+            }
+        }
+        if !known {
+            list.push(mut out, (clone(name), take program))
+        }
+    }
+    list.push(mut out, ("zip", ""))
+    take out
+}
+
+// The gzip that Git has built in, by the name its settings give it.
+const INTERNAL: String = "git archive gzip"
+
+fn chosen_format(
+    request: Request,
+    known: List[(String, String)],
+) -> Result[(git.repository.ArchiveFormat, String), String] {
+    let mut wanted = "tar"
+    if let Some(name) = view request.format {
+        wanted = clone(name)
+    } else {
+        for (name, _) in known {
+            if string.ends_with(request.output, ".\(name)") {
+                wanted = clone(name)
+                break
+            }
+        }
+    }
+    for (name, program) in known {
+        if name != wanted {
+            continue
+        }
+        if name == "tar" {
+            return Ok((Tar, take wanted))
+        }
+        if name == "zip" && string.is_empty(program) {
+            return Ok((Zip, take wanted))
+        }
+        if program != INTERNAL {
+            return Error("unsupported program '\(program)' in tar.\(name).command")
+        }
+        return Ok((TarGz, take wanted))
+    }
+    Error("Unknown archive format '\(wanted)'")
+}
+
+fn compression(
+    format: git.repository.ArchiveFormat,
+    name: String,
+    given: Option[String],
+) -> Result[std.flate.Level, String] {
+    let mut level = 6u8
+    if let Some(digits) = given {
+        let found = result.unwrap_or(int.parse::[u8](digits), 10)
+        if format == Tar || found > 9 {
+            return Error("Argument not supported for format '\(name)': -\(digits)")
+        }
+        level = found
+    }
+    Ok(option.unwrap(std.flate.checked_level(level)))
+}
+
+fn configured_mask(grant: Dir, from: git.settings.Settings) -> Result[u64, String] waits {
+    let Some(row) = git.settings.last(from, "tar.umask") else {
+        return Ok(2)
+    }
+    let text = option.unwrap_or(clone(row.value), "")
+    if text == "user" {
+        let mut raw: Bytes = []
+        if let Ok(path) = support_location.physical(grant, ".", "/proc/self/status") {
+            let _ = std.file.read(grant, mut raw, path)
+        }
+        if let Some(at) = list.find_slice(raw, b"\nUmask:\t") {
+            let end = option.unwrap_or(
+                list.find_byte(raw, at + 8, list.len(raw), b'\n'),
+                list.len(raw),
+            )
+            let digits = string.lossy_utf8(list.slice(raw, at + 8, end))
+            if let Ok(mask) = git.settings.number(digits) {
+                return Ok(int.narrow::[i64, u64](mask))
+            }
+        }
+        return Error("unsupported tar.umask 'user': the system doesn't show this program's umask")
+    }
+    match git.settings.number(text) {
+        Ok(mask) => Ok(int.narrow::[i64, u64](mask & 511)),
+        Error(why) => {
+            let origin = git.settings.origin(from, row)
+            let problem = git.settings.number_problem(text, "tar.umask", origin, why)
+            Error(clone(problem.why))
+        },
+    }
+}
+
+// How the text between `$Format:` and `$` is filled in, and what it has cost so far.
+type Filling {
+    look: support_pretty.Look,
+    labelled: bool,
+    // Git describes a commit only once in an archive, and leaves later requests as they are.
+    described: bool,
+    warnings: List[String],
+}
+
+fn describe(
+    mut repo: git.repository.Repository,
+    mut fill: Filling,
+    id: git.object.Id,
+    text: String,
+) -> Result[Option[String], String] waits {
+    let mut how = git.repository.describe_options()
+    let mut tags = false
+    if let Some(rest) = string.strip_prefix(text, "describe:") {
+        for (key, value) in support_pretty.options(rest) {
+            match key {
+                "tags" => {
+                    let Some(on) = git.settings.boolean(
+                        if value == None {
+                            Some("true")
+                        } else {
+                            clone(value)
+                        },
+                    ) else {
+                        return Ok(None)
+                    }
+                    tags = on
+                },
+                "abbrev" if value != None => {
+                    let Some(count) = cmd_describe.digits(option.unwrap(clone(value))) else {
+                        return Ok(None)
+                    }
+                    how.digits = Some(count)
+                },
+                "match" if value != None => list.push(mut how.wanted, option.unwrap(clone(value))),
+                "exclude" if value
+                    != None => list.push(mut how.unwanted, option.unwrap(clone(value))),
+                _ => return Ok(None),
+            }
+        }
+    } else if text != "describe" {
+        return Ok(None)
+    }
+    how.names = if tags {
+        EveryTag
+    } else {
+        AnnotatedTags
+    }
+    let mut names = git.repository.describer(mut repo, take how)?
+    let found = git.repository.describe_commit(mut repo, mut names, id)?
+    for warning in git.repository.take_name_warnings(mut names) {
+        list.push(mut fill.warnings, clone(warning))
+    }
+    if let Described(take name) = take found {
+        return Ok(Some(take name))
+    }
+    Ok(Some(""))
+}
+
+// The pattern with what `log` has no say in filled in or marked as text.
+fn settled(
+    mut repo: git.repository.Repository,
+    mut fill: Filling,
+    id: git.object.Id,
+    pattern: Bytes,
+) -> Result[Bytes, String] waits {
+    let mut out: Bytes = []
+    let n = list.len(pattern)
+    let mut at = 0u64
+    while at < n {
+        if pattern[at] != b'%' || at + 1 == n {
+            list.push(mut out, pattern[at])
+            at += 1
+            continue
+        }
+        let rest = list.slice(pattern, at + 1, n)
+        if rest[0] == b'S' {
+            list.append(mut out, b"%%S")
+            at += 2
+            continue
+        }
+        if list.starts_with(rest, b"+(describe")
+            || list.starts_with(rest, b"-(describe")
+            || list.starts_with(rest, b" (describe") {
+            at += 2
+            continue
+        }
+        if list.starts_with(rest, b"(describe") {
+            let end = option.unwrap_or(list.find_byte(rest, 0, list.len(rest), b')'), 0)
+            if !fill.described && end > 0 {
+                fill.described = true
+                let text = string.lossy_utf8(list.slice(rest, 1, end))
+                if let Some(name) = describe(mut repo, mut fill, id, text)? {
+                    for byte in git.repository.raw_bytes(name) {
+                        list.push(mut out, byte)
+                        if byte == b'%' {
+                            list.push(mut out, byte)
+                        }
+                    }
+                    at += end + 2
+                    continue
+                }
+            }
+            list.append(mut out, b"%%")
+            at += 1
+            continue
+        }
+        list.append(mut out, list.slice(pattern, at, at + 2))
+        at += 2
+    }
+    Ok(take out)
+}
+
+fn fill_in(
+    mut repo: git.repository.Repository,
+    mut fill: Filling,
+    id: git.object.Id,
+    pattern: Bytes,
+) -> Result[Bytes, String] waits {
+    let chosen = settled(mut repo, mut fill, id, pattern)?
+    fill.look.style = User(take chosen)
+    if !fill.labelled && support_pretty.needs_labels(fill.look.style) {
+        fill.labelled = true
+        cmd_log.load_labels(mut repo, mut fill.look, [], [], false)?
+    }
+    let git.repository.Object(body: take raw, ..) = git.repository.read_walked(mut repo, id)?
+    let parents = support_select.listed_parents(repo, raw)?
+    let (take body, take encoding) = support_pretty.unicode(take raw)
+    let mut row = support_pretty
+        .shown(git.repository.walk_commit(clone(id), take parents, take body))
+    row.encoding = take encoding
+    let mut out: Bytes = []
+    support_pretty.render(mut repo, mut out, fill.look, row)?
+    Ok(take out)
+}
+
+fn reason(why: IoError) -> String {
+    match why {
+        NotFound => "No such file or directory",
+        Denied => "Permission denied",
+        Other(20) => "Not a directory",
+        Other(21) => "Is a directory",
+        Other(26) => "Text file busy",
+        Other(30) => "Read-only file system",
+        _ => "Input/output error",
+    }
+}
+
+pkg fn archive(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    here: cmd_bundle.Here,
+    words: List[String],
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let (request, rest) = read_request(grant, here.cwd, words, false, get, mut diagnostics)?
+    if request.remote {
+        return Error("unsupported archive option --remote")
+    }
+    let mut raw: Bytes = []
+    let mut out: Option[HostFile] = None
+    let done = render(
+        mut repo,
+        grant,
+        d,
+        here.prefix,
+        request,
+        rest,
+        false,
+        get,
+        mut diagnostics,
+        scoped fn(part: Bytes) -> Result[(), String] waits {
+            write_part(grant, here.cwd, request.output, streams, mut out, mut raw, part)
+        },
+    )
+    if let Some(take file) = out {
+        host.close(take file) ?=> |_| "cannot write '\(request.output)'"
+    }
+    done?
+    Ok(take raw)
+}
+
+pkg fn offered(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    words: List[String],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if list.len(words) > cmd_upload_archive.MAX_ARGUMENTS + 1 {
+        return Error("Too many options (>63)")
+    }
+    let (request, rest) = read_request(grant, ".", words, true, get, mut diagnostics)?
+    render(mut repo, grant, d, ".", request, rest, true, get, mut diagnostics, put)
+}
+
+fn render(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    prefix: String,
+    request: Request,
+    rest: List[String],
+    serving: bool,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let restricted = serving
+        && git.repository.config_switch(repo, "uploadarchive.allowunreachable")? != Some(true)
+    let settings = clone(git.repository.repository_settings(repo))
+    let mut known: List[(String, String)] = []
+    for (name, program) in known_formats(settings) {
+        if serving && name != "tar" && name != "zip" {
+            let enabled = git.repository.config_switch(repo, "tar.\(name).remote")?
+            if !option.unwrap_or(enabled, name == "tgz" || name == "tar.gz") {
+                continue
+            }
+        }
+        list.push(mut known, (clone(name), clone(program)))
+    }
+    if request.list {
+        if !list.is_empty(rest) {
+            return Error("extra command line parameter '\(rest[0])'")
+        }
+        let mut names = ""
+        for (name, _) in known {
+            string.push(mut names, "\(name)\n")
+        }
+        return put(string.as_bytes(names))
+    }
+    if list.is_empty(rest) {
+        return support_parse_options.misuse(usage(), options(), "", mut diagnostics)
+    }
+    let (format, name) = chosen_format(request, known)?
+    let revision = if restricted {
+        ref_revision(mut repo, rest[0])?
+    } else {
+        clone(rest[0])
+    }
+    let now = support_identity.here(get)?
+    if serving && format == Zip {
+        git.repository.set_time(mut repo, clone(now))
+    }
+    let mut paths: List[String] = []
+    for i in 1u64 .. list.len(rest) {
+        list.push(mut paths, clone(rest[i]))
+    }
+    let mut base: Bytes = []
+    if prefix != "." {
+        list.append(mut base, string.as_bytes(prefix))
+        list.push(mut base, b'/')
+    }
+    let how = git.repository.Archiving(
+        format: clone(format),
+        level: compression(format, name, request.level)?,
+        prefix: clone(string.as_bytes(request.prefix)),
+        base: take base,
+        paths: support_pathspec.pathspecs(repo, paths, 0)?,
+        now: int.narrow::[i64, u64](now.now),
+        stamp: request.stamp,
+        mask: if format == Zip {
+            0
+        } else {
+            configured_mask(grant, settings)?
+        },
+        worktree_rules: request.worktree_rules,
+        added: clone(request.added),
+    )
+    let mut look = support_pretty.plain_look(Medium, now)
+    look.digits = support_ref_listing.configured_digits(settings, 64, mut diagnostics)?
+    let mut mailmap: Bytes = []
+    if result.is_ok(std.file.read(d, mut mailmap, ".mailmap")) {
+        look.names = support_mailmap.read(mailmap)
+    }
+    let mut fill = Filling(look: take look, labelled: false, described: false, warnings: [])
+    git.repository.archive(
+        mut repo,
+        revision,
+        how,
+        scoped fn(warning: bool, text: Bytes) waits {
+            if warning {
+                support_errors.show(mut diagnostics, git.repository.raw_text(text))
+            } else if request.verbose {
+                support_errors.show(mut diagnostics, "\(git.repository.raw_text(text))\n")
+            }
+        },
+        scoped fn(
+            mut repo: git.repository.Repository,
+            id: git.object.Id,
+            pattern: Bytes,
+        ) -> Result[Bytes, String] waits {
+            fill_in(mut repo, mut fill, id, pattern)
+        },
+        put,
+    )
+        ?=> |why| {
+            if restricted && why == "not a valid object name: \(revision)" {
+                "not a valid object name: \(rest[0])"
+            } else {
+                clone(why)
+            }
+        }
+    for warning in fill.warnings {
+        string.push(mut diagnostics.stderr, "warning: \(warning)\n")
+    }
+    Ok(())
+}
+
+fn write_part(
+    grant: Dir,
+    cwd: String,
+    path: String,
+    streams: Option[(Stdin, Stdout)],
+    mut out: Option[HostFile],
+    mut raw: Bytes,
+    part: Bytes,
+) -> Result[(), String] waits {
+    if path != "" {
+        if option.is_none(out) {
+            let opened = match support_location.physical(grant, cwd, path) {
+                Ok(place) => {
+                    if let Ok(Stat(kind: Other, ..)) = host.stat(grant, place) {
+                        return Error("unsupported archive output '\(path)': not a file")
+                    }
+                    host.open(grant, place, Write)
+                },
+                Error(why) => return Error(clone(why)),
+            }
+            out = Some(opened ?=> |why| "could not open '\(path)' for writing: \(reason(why))")
+        }
+        if let Some(mut file) = out {
+            host.write(mut file, part) ?=> |_| "cannot write '\(path)'"
+        }
+    } else if let Some((_, sink)) = streams {
+        stdout.write_bytes(sink, part) ?=> |_| "cannot write archive"
+    } else {
+        list.append(mut raw, part)
+    }
+    Ok(())
+}

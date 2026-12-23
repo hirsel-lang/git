@@ -1,0 +1,1376 @@
+const WANTED: u8 = 1
+
+const HELD: u8 = 2
+
+const QUEUED: u8 = 4
+
+const SHOWN: u8 = 8
+
+// Commits met by a walk from what one side wants and what the other side holds, by their place
+// in the history.
+type Past {
+    history: History,
+    // The date and tree of each commit the commit-graph lacks, once it has been read.
+    facts: List[Option[(u64, object.Id)]],
+    marks: Bytes,
+    // A binary heap of dates and commits, newest first.
+    queue: List[(u64, u64)],
+    // Queued commits that may still lead to some that only one side has.
+    live: u64,
+    // Where the holder's history and the new history stop.
+    old: Map[u64, ()],
+    new: Map[u64, ()],
+}
+
+fn open_past(
+    mut repo: Repository,
+    old: Map[object.Id, ()],
+    new: Map[object.Id, ()],
+) -> Result[Past, String] waits {
+    let mut history = open_history(mut repo)?
+    // The caller says where each side stops, which may differ from what this repository records.
+    history.roots = map.new()
+    let mut p = Past(
+        history: take history,
+        facts: [],
+        marks: [],
+        queue: [],
+        live: 0,
+        old: map.new(),
+        new: map.new(),
+    )
+    for (id, _) in old {
+        let pos = history_add(mut p.history, id)?
+        map.insert(mut p.old, pos, ())
+    }
+    for (id, _) in new {
+        let pos = history_add(mut p.history, id)?
+        map.insert(mut p.new, pos, ())
+    }
+    cover(mut p.marks, p.history)
+    Ok(take p)
+}
+
+fn newer(a: (u64, u64), b: (u64, u64)) -> bool noalloc {
+    a.0 > b.0 || a.0 == b.0 && a.1 < b.1
+}
+
+fn push_row(mut queue: List[(u64, u64)], row: (u64, u64)) {
+    list.push(mut queue, row)
+    let mut i = list.len(queue) - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !newer(row, queue[up]) {
+            break
+        }
+        queue[i] = queue[up]
+        i = up
+    }
+    queue[i] = row
+}
+
+fn pop_row(mut queue: List[(u64, u64)]) -> u64 {
+    let top = queue[0].1
+    let last = option.unwrap(list.pop(mut queue))
+    let n = list.len(queue)
+    if n == 0 {
+        return top
+    }
+    let mut i = 0u64
+    loop {
+        let mut child = 2 * i + 1
+        if child >= n {
+            break
+        }
+        if child + 1 < n && newer(queue[child + 1], queue[child]) {
+            child += 1
+        }
+        if !newer(queue[child], last) {
+            break
+        }
+        queue[i] = queue[child]
+        i = child
+    }
+    queue[i] = last
+    top
+}
+
+fn leads(p: Past, pos: u64) -> bool {
+    let bits = p.marks[pos]
+    bits & WANTED != 0 && (bits & HELD == 0 || map.contains(p.old, pos))
+}
+
+fn known(p: Past, pos: u64) -> bool noalloc {
+    if pos < p.history.graph.count {
+        return true
+    }
+    let at = pos - p.history.graph.count
+    at < list.len(p.facts) && option.is_some(p.facts[at])
+}
+
+// Reads a commit the graph lacks.
+fn learn(mut repo: Repository, mut p: Past, pos: u64) -> Result[(), String] waits {
+    if known(p, pos) {
+        return Ok(())
+    }
+    let at = pos - p.history.graph.count
+    let id = history_missing_id(p.history, at)
+    let obj = load_walked(mut repo, id)?
+    learn_from(repo, mut p, pos, id, obj)
+}
+
+fn learn_from(
+    repo: Repository,
+    mut p: Past,
+    pos: u64,
+    id: object.Id,
+    obj: Object,
+) -> Result[(), String] waits {
+    if known(p, pos) {
+        return Ok(())
+    }
+    if obj.kind != Commit {
+        return Error("object \(object.hex(id)) is a \(object.name(obj.kind)), not a commit")
+    }
+    let at = pos - p.history.graph.count
+    let Some(take top) = object.parse(repo.format, field(obj.body, "tree ", 1)?) else {
+        return Error("invalid Git commit tree")
+    }
+    add_edges(repo, mut p.history, at, id, obj)?
+    while list.len(p.facts) < history_missing_count(p.history) {
+        list.push(mut p.facts, None)
+    }
+    p.facts[at] = Some((p.history.dates[at], take top))
+    cover(mut p.marks, p.history)
+    Ok(())
+}
+
+fn date_at(mut p: Past, pos: u64) -> Result[u64, String] waits {
+    if pos < p.history.graph.count {
+        return graph_date(mut p.history.graph, pos)
+    }
+    let Some((date, _)) = view p.facts[pos - p.history.graph.count] else {
+        return Error("unread Git commit")
+    }
+    Ok(date)
+}
+
+fn tree_at(mut p: Past, pos: u64) -> Result[object.Id, String] waits {
+    if pos < p.history.graph.count {
+        return graph_tree(mut p.history.graph, pos)
+    }
+    let Some((_, top)) = view p.facts[pos - p.history.graph.count] else {
+        return Error("unread Git commit")
+    }
+    Ok(clone(top))
+}
+
+fn mark(mut p: Past, pos: u64, bits: u8) -> Result[(), String] waits {
+    let before = p.marks[pos]
+    if before & bits == bits {
+        return Ok(())
+    }
+    let queued = before & QUEUED != 0
+    if queued && leads(p, pos) {
+        p.live -= 1
+    }
+    p.marks[pos] = before | bits | QUEUED
+    if leads(p, pos) {
+        p.live += 1
+    }
+    if !queued {
+        let date = date_at(mut p, pos)?
+        push_row(mut p.queue, (date, pos))
+    }
+    Ok(())
+}
+
+fn boundary(repo: Repository) -> Result[Map[object.Id, ()], String] waits {
+    let mut out: Map[object.Id, ()] = map.new()
+    for (hex, _) in shallow_roots(repo)? {
+        map.insert(mut out, option.unwrap(object.parse(repo.format, hex)), ())
+    }
+    Ok(take out)
+}
+
+/// Whether an object is stored here. Nothing is read or checked beyond its name.
+pub fn has(mut repo: Repository, id: object.Id) -> Result[bool, String] waits {
+    if has_now(mut repo, id)? {
+        return Ok(true)
+    }
+    // Another process may have packed the object since the indexes were read.
+    repo.indexes = None
+    has_now(mut repo, id)
+}
+
+/// As `has`, for a name that may well be unknown. An object packed by another process since the
+/// indexes were read counts as absent.
+pub fn has_now(mut repo: Repository, id: object.Id) -> Result[bool, String] waits {
+    if object.format(id) != repo.format {
+        return Error("wrong Git object format")
+    }
+    ensure_indexes(mut repo) ?=> |fault| load_error(fault)
+    match locate(mut repo, id) {
+        Ok(_) => return Ok(true),
+        Error(MissingObject(_)) => (),
+        Error(fault) => return Error(load_error(fault)),
+    }
+    let hex = object.hex(id)
+    let path = "\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, string.byte_len(hex)))"
+    for (db, base) in repo.databases {
+        if let Ok(Stat(kind: File, ..)) = host.stat(db, "\(base)\(path)") {
+            return Ok(true)
+        }
+    }
+    Ok(object.matches(id, Tree, b""))
+}
+
+/// What a transfer must hold: everything `wants` reaches, less what `holds` reach.
+pub type Span {
+    wants: List[object.Id],
+    // Tips the receiver has. Names unknown here are ignored.
+    holds: List[object.Id],
+    // Commits whose parents the receiver lacks.
+    old: Map[object.Id, ()],
+    // Commits whose parents the receiver will lack.
+    new: Map[object.Id, ()],
+    // Accept objects that are missing here, as a partial clone does.
+    partial: bool,
+    // Return the objects. Without it the walk only checks that they are here.
+    listed: bool,
+    // Return what the receiver has at the paths of new objects.
+    thin: bool,
+}
+
+/// An object the receiver has, at a path where it gets a new one.
+pub type Replaced {
+    id: object.Id,
+    kind: object.Kind,
+    hint: u32,
+}
+
+/// The objects of a span, each with the hint of the first path that led to it.
+pub type Selection {
+    ids: List[object.Id],
+    hints: List[u32],
+    held: List[Replaced],
+    // How many of the objects are trees.
+    trees: u64,
+    // What the objects name that the receiver has. Only a copy between repositories asks for it.
+    outside: Outside,
+    // Trees of a partial clone that are missing here.
+    lost: List[object.Id],
+    // Files of a partial clone that are missing here. Empty unless `listed`.
+    lost_files: List[object.Id],
+}
+
+/// Objects that others name without being among them. One that several trees name may be here more
+/// than once, and so may one that is among them if the receiver has it too.
+pub type Outside {
+    // Commits, and whatever tags name.
+    tips: List[object.Id],
+    trees: List[object.Id],
+    blobs: List[object.Id],
+}
+
+/// A pack that has just been stored.
+pub type Arrived {
+    // Its checksum, which names its files.
+    pack: String,
+    trees: u64,
+    outside: Outside,
+}
+
+pkg fn nothing_outside() -> Outside {
+    Outside(tips: [], trees: [], blobs: [])
+}
+
+const MET_HELD: u8 = 1
+
+const MET_CHOSEN: u8 = 2
+
+// Held, and named by a chosen object.
+const MET_OUTSIDE: u8 = 3
+
+// The objects of one pack that were met: a mark for each row of its index.
+type PackMarks {
+    path: String,
+    rows: Bytes,
+}
+
+type Picked {
+    packed: List[PackMarks],
+    // The objects met that no pack here holds.
+    other: Map[object.Id, u8],
+    // What held trees name. Most of it never comes up again, so it is not looked up in the packs.
+    aside: NameSet,
+    // Empty unless `listed`.
+    out: List[object.Id],
+    hints: List[u32],
+    places: List[u64],
+    keep_places: bool,
+    held: List[Replaced],
+    trees: u64,
+    outside: Outside,
+    // Whether to fill `outside`.
+    apart: bool,
+    // Trees that are missing here, as they may be in a partial clone.
+    lost: List[object.Id],
+    lost_files: List[object.Id],
+    listed: bool,
+    partial: bool,
+    thin: bool,
+}
+
+// `Named` is the first time that a chosen object names a held one.
+type Met: key = Before | Named | Packed(u64, u64) | Unpacked
+
+fn meet_id(
+    mut repo: Repository,
+    mut s: Picked,
+    id: object.Id,
+    side: u8,
+) -> Result[Met, String] waits {
+    ensure_indexes(mut repo) ?=> |fault| load_error(fault)
+    let Some((pack, row)) = locate_row(mut repo, id) ?=> |fault| load_error(fault) else {
+        let was = match map.get(s.other, id) {
+            Some(side) => clone(side),
+            None => 0u8,
+        }
+        if was != 0 {
+            if was == MET_HELD && side == MET_CHOSEN {
+                map.insert(mut s.other, clone(id), MET_OUTSIDE)
+                return Ok(Named)
+            }
+            return Ok(Before)
+        }
+        map.insert(mut s.other, clone(id), side)
+        return Ok(Unpacked)
+    }
+    for i in list.len(s.packed) .. pack + 1 {
+        list.push(mut s.packed, new_marks(repo, i))
+    }
+    if !is_pack(repo, pack, s.packed[pack].path) {
+        // The indexes were read again and the packs have changed.
+        meet_id_again(mut repo, mut s)?
+        return meet_id(mut repo, mut s, id, side)
+    }
+    let was = s.packed[pack].rows[row]
+    if was == MET_HELD && side == MET_CHOSEN {
+        s.packed[pack].rows[row] = MET_OUTSIDE
+        return Ok(Named)
+    }
+    if was != 0 {
+        return Ok(Before)
+    }
+    s.packed[pack].rows[row] = side
+    Ok(Packed(pack, row))
+}
+
+fn meet_id_again(mut repo: Repository, mut s: Picked) -> Result[(), String] waits {
+    s.packed = []
+    s.places = []
+    s.keep_places = false
+    for i in 0u64 .. list.len(s.out) {
+        let id = clone(s.out[i])
+        let _ = meet_id(mut repo, mut s, id, MET_CHOSEN)?
+    }
+    Ok(())
+}
+
+fn note_outside(mut s: Picked, id: object.Id, kind: object.Kind) {
+    if s.apart {
+        match kind {
+            Tree => list.push(mut s.outside.trees, clone(id)),
+            Blob => list.push(mut s.outside.blobs, clone(id)),
+            _ => list.push(mut s.outside.tips, clone(id)),
+        }
+    }
+}
+
+fn choose(
+    mut repo: Repository,
+    mut s: Picked,
+    id: object.Id,
+    kind: object.Kind,
+    hint: u32,
+) -> Result[bool, String] waits {
+    if has_name(s.aside, list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id))) {
+        if !s.apart {
+            return Ok(false)
+        }
+        let _ = meet_id(mut repo, mut s, id, MET_HELD)?
+    }
+    let mut place = NO_PLACE
+    match meet_id(mut repo, mut s, id, MET_CHOSEN)? {
+        Before => return Ok(false),
+        Named => {
+            note_outside(mut s, id, kind)
+            return Ok(false)
+        },
+        Packed(pack, row) => if pack < 0xffffffff && row < 0xffffffff {
+            place = (pack << 32) | row
+        },
+        Unpacked => if !has_now(mut repo, id)? {
+            if s.partial {
+                if kind == Tree {
+                    list.push(mut s.lost, clone(id))
+                } else if kind == Blob && s.listed {
+                    list.push(mut s.lost_files, clone(id))
+                }
+                return Ok(false)
+            }
+            // Another process may have packed the object since the indexes were read.
+            repo.indexes = None
+            meet_id_again(mut repo, mut s)?
+            let _ = meet_id(mut repo, mut s, id, MET_CHOSEN)?
+            if !has_now(mut repo, id)? {
+                return Error("missing object \(object.hex(id))")
+            }
+        },
+    }
+    if kind == Tree {
+        s.trees += 1
+    }
+    if s.listed {
+        list.push(mut s.out, clone(id))
+        list.push(mut s.hints, hint)
+        if s.keep_places {
+            list.push(mut s.places, place)
+        }
+    }
+    Ok(true)
+}
+
+// Holds everything below a tree that was itself named, at whatever path it comes up again.
+fn hold_below(mut repo: Repository, mut s: Picked, root: object.Id) -> Result[(), String] waits {
+    let mut queue: List[object.Id] = [clone(root)]
+    while let Some(id) = list.pop(mut queue) {
+        // Reading what is only here to skip things is not worth a fetch.
+        if option.is_some(repo.promised) && !has_now(mut repo, id)? {
+            continue
+        }
+        let Ok(obj) = load_walked(mut repo, id) else {
+            continue
+        }
+        for entry in tree.decode(repo.format, obj.body) ?=> |_| "invalid Git tree" {
+            if entry.mode != Submodule
+                && meet_id(mut repo, mut s, entry.id, MET_HELD)? != Before
+                && entry.mode == Directory {
+                list.push(mut queue, clone(entry.id))
+            }
+        }
+    }
+    Ok(())
+}
+
+// Checks the blobs that a pack leaves out, and looks for the trees it leaves out below `held`,
+// the trees it builds on. Returns the ones that are not there.
+fn choose_rest(
+    mut repo: Repository,
+    mut s: Picked,
+    take held: List[object.Id],
+    pack: Arrived,
+) -> Result[List[object.Id], String] waits {
+    for id in pack.outside.blobs {
+        let _ = choose(mut repo, mut s, id, Blob, 0)?
+    }
+    let mut open: Map[object.Id, ()] = map.new()
+    for id in pack.outside.trees {
+        map.insert(mut open, clone(id), ())
+    }
+    for id in held {
+        let _ = map.remove(mut open, id)
+    }
+    let mut queue = take held
+    let mut at = 0u64
+    while at < list.len(queue) && map.len(open) > 0 {
+        // Walking the pack's own trees reads each with the one it replaces, so that is quicker
+        // from here on.
+        if at >= 2 * pack.trees {
+            return Error("too many trees")
+        }
+        let id = clone(queue[at])
+        at += 1
+        let obj = match load_walked(mut repo, id) {
+            Ok(take value) => take value,
+            Error(_) => continue,
+        }
+        for entry in tree.decode(repo.format, obj.body) ?=> |_| "invalid Git tree" {
+            if entry.mode == Directory && meet_id(mut repo, mut s, entry.id, MET_HELD)? != Before {
+                let _ = map.remove(mut open, entry.id)
+                list.push(mut queue, clone(entry.id))
+            }
+        }
+    }
+    let mut out: List[object.Id] = []
+    for (id, _) in open {
+        if choose(mut repo, mut s, id, Tree, 0)? {
+            list.push(mut out, clone(id))
+        }
+    }
+    Ok(take out)
+}
+
+// What both sides have at one path.
+type Branch {
+    held: List[object.Id],
+    files: List[object.Id],
+    chosen: List[object.Id],
+    hint: u32,
+}
+
+fn common_prefix(a: Bytes, a_at: u64, b: Bytes, b_at: u64) -> u64 noalloc {
+    let rem_a = list.len(a) - a_at
+    let rem_b = list.len(b) - b_at
+    let limit = order.min(rem_a, rem_b)
+    if rem_a == rem_b
+        && limit >= 64
+        && list.compare_bytes(list.slice(a, a_at, a_at + limit), list.slice(b, b_at, b_at + limit))
+            == Equal {
+        return limit
+    }
+    let mut n = 0u64
+    while n + 256 <= limit
+        && list.compare_bytes(
+            list.slice(a, a_at + n, a_at + n + 256),
+            list.slice(b, b_at + n, b_at + n + 256),
+        )
+            == Equal {
+        n += 256
+    }
+    while n + 8 <= limit && list.word_le::[u64](a, a_at + n) == list.word_le::[u64](b, b_at + n) {
+        n += 8
+    }
+    while n < limit && a[a_at + n] == b[b_at + n] {
+        n += 1
+    }
+    n
+}
+
+fn ends_within(ends: List[u64], start: u64, limit: u64) -> u64 noalloc {
+    let n = list.len(ends)
+    if start >= n || ends[start] > limit {
+        return start
+    }
+    let mut lo = start + 1
+    let mut hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ends[mid] <= limit {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// A tree with the end of each row.
+type RowedTree {
+    body: Bytes,
+    ends: List[u64],
+}
+
+fn held_row(held: RowedTree, name: Bytes, folder: bool, width: u64) -> Option[tree.Row] noalloc {
+    let mut low = 0u64
+    let mut high = list.len(held.ends)
+    while low < high {
+        let mid = low + (high - low) / 2
+        let start = if mid == 0 {
+            0
+        } else {
+            held.ends[mid - 1]
+        }
+        let row = tree.row_at(held.body, start, width)?
+        match tree.name_order(
+            tree.row_name(held.body, row),
+            tree.row_folder(held.body, row),
+            name,
+            folder,
+        ) {
+            Less => {
+                low = mid + 1
+            },
+            Greater => {
+                high = mid
+            },
+            Equal => return Some(row),
+        }
+    }
+    None
+}
+
+// Notes what the receiver has at the path of a branch.
+fn hold_row(
+    repo: Repository,
+    mut branch: Branch,
+    body: Bytes,
+    row: tree.Row,
+    thin: bool,
+) -> Result[(), String] {
+    let (mode, id) = tree.row_version(repo.format, body, row) ?=> |_| "invalid Git tree"
+    if mode == Directory {
+        if !list.contains(branch.held, id) {
+            list.push(mut branch.held, take id)
+        }
+    } else if thin && mode != Submodule && !list.contains(branch.files, id) {
+        list.push(mut branch.files, take id)
+    }
+    Ok(())
+}
+
+// Reads the trees at one path on both sides together, so an unchanged directory is not opened.
+// Most rows are the same from one tree to the next, and those are not looked at again. Of the
+// first held tree, only the rows that another tree changes are.
+fn choose_trees(
+    mut repo: Repository,
+    mut s: Picked,
+    take first: Branch,
+    tick: scoped fn() -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut walked = 0u64
+    let mut pending: List[Branch] = [take first]
+    let mut prior_ends: List[u64] = []
+    let mut next_ends: List[u64] = []
+    while let Some(group) = list.pop(mut pending) {
+        if list.is_empty(group.chosen) {
+            continue
+        }
+        let mut below: List[Branch] = []
+        let mut names: Map[Bytes, u64] = map.new()
+        let start = if group.hint == 0 {
+            0u32
+        } else {
+            path_hint(group.hint, b"/")
+        }
+        // The first held tree, and the last one if there are more.
+        let mut theirs: List[RowedTree] = []
+        for id in group.held {
+            walked += 1
+            if walked % 256 == 0 {
+                tick()?
+            }
+            // Reading what is only here to skip things is not worth a fetch.
+            if option.is_some(repo.promised) && !has_now(mut repo, id)? {
+                continue
+            }
+            let Ok(Object(body: take body, ..)) = load_walked(mut repo, id) else {
+                continue
+            }
+            if s.thin {
+                list.push(mut s.held, Replaced(id: clone(id), kind: Tree, hint: group.hint))
+            }
+            let mut held = RowedTree(body: take body, ends: [])
+            let size = list.len(held.body)
+            let known = list.len(theirs)
+            if known == 0 {
+                list.reserve(mut held.ends, size / 32)
+                let mut pos = 0u64
+                while pos < size {
+                    let Some(row) = tree.row_at(held.body, pos, repo.width) else {
+                        return Error("invalid Git tree")
+                    }
+                    pos = tree.row_end(row)
+                    list.push(mut held.ends, pos)
+                    let _ = add_name(mut s.aside, list.slice(held.body, pos - repo.width, pos))
+                }
+                list.push(mut theirs, take held)
+                continue
+            }
+            let last = known - 1
+            let mut pos = 0u64
+            let mut again = 0u64
+            let mut again_i = 0u64
+            while pos < size {
+                if again < list.len(theirs[last].body)
+                    && held.body[pos] == theirs[last].body[again] {
+                    let matched = common_prefix(held.body, pos, theirs[last].body, again)
+                    let stop = ends_within(theirs[last].ends, again_i, again + matched)
+                    if stop > again_i {
+                        let e = theirs[last].ends[stop - 1]
+                        list.reserve(mut held.ends, stop - again_i)
+                        for j in again_i .. stop {
+                            list.push(mut held.ends, pos + (theirs[last].ends[j] - again))
+                        }
+                        pos += e - again
+                        again = e
+                        again_i = stop
+                        continue
+                    }
+                }
+                let Some(row) = tree.row_at(held.body, pos, repo.width) else {
+                    return Error("invalid Git tree")
+                }
+                pos = tree.row_end(row)
+                list.push(mut held.ends, pos)
+                let repeated = tree.row_repeats(
+                    theirs[last].body,
+                    mut again,
+                    held.body,
+                    row,
+                    repo.width,
+                )
+                while again_i < list.len(theirs[last].ends) && theirs[last].ends[again_i] <= again {
+                    again_i += 1
+                }
+                if repeated {
+                    continue
+                }
+                let _ = add_name(mut s.aside, list.slice(held.body, pos - repo.width, pos))
+                if s.thin || tree.row_folder(held.body, row) {
+                    let name = tree.row_name(held.body, row)
+                    let at = slot(repo, mut names, mut below, name, start, theirs, s.thin)?
+                    hold_row(repo, mut below[at], held.body, row, s.thin)?
+                }
+            }
+            if known == 2 {
+                theirs[1] = take held
+            } else {
+                list.push(mut theirs, take held)
+            }
+        }
+        let mut ours: Bytes = []
+        list.clear(mut prior_ends)
+        let chosen_count = list.len(group.chosen)
+        for idx in 0u64 .. chosen_count {
+            walked += 1
+            if walked % 256 == 0 {
+                tick()?
+            }
+            let id = group.chosen[idx]
+            let obj = load_walked(mut repo, id)?
+            if obj.kind != Tree {
+                return Error("object \(object.hex(id)) is not a tree")
+            }
+            let keep_ends = idx + 1 < chosen_count
+            list.clear(mut next_ends)
+            let mut pos = 0u64
+            let mut again = 0u64
+            let mut again_i = 0u64
+            let mut beside = 0u64
+            // Later trees change little, and a held object is known by its name.
+            let compared = !list.is_empty(theirs) && (idx == 0 || s.apart)
+            let last = if compared {
+                list.len(theirs) - 1
+            } else {
+                0
+            }
+            let body_len = list.len(obj.body)
+            let ours_len = list.len(ours)
+            while pos < body_len {
+                if again < ours_len && obj.body[pos] == ours[again] {
+                    let matched = common_prefix(obj.body, pos, ours, again)
+                    let stop = ends_within(prior_ends, again_i, again + matched)
+                    if stop > again_i {
+                        let e = prior_ends[stop - 1]
+                        if keep_ends {
+                            list.reserve(mut next_ends, stop - again_i)
+                            for j in again_i .. stop {
+                                list.push(mut next_ends, pos + (prior_ends[j] - again))
+                            }
+                        }
+                        pos += e - again
+                        again = e
+                        again_i = stop
+                        continue
+                    }
+                }
+                let Some(row) = tree.row_at(obj.body, pos, repo.width) else {
+                    return Error("invalid Git tree")
+                }
+                pos = tree.row_end(row)
+                if keep_ends {
+                    list.push(mut next_ends, pos)
+                }
+                let _ = tree.row_repeats(ours, mut again, obj.body, row, repo.width)
+                while again_i < list.len(prior_ends) && prior_ends[again_i] <= again {
+                    again_i += 1
+                }
+                let same = compared
+                    && tree.row_repeats(theirs[last].body, mut beside, obj.body, row, repo.width)
+                if same && !s.apart {
+                    continue
+                }
+                let (
+                    mode,
+                    id,
+                ) = tree.row_version(repo.format, obj.body, row) ?=> |_| "invalid Git tree"
+                if mode == Submodule {
+                    continue
+                }
+                if same {
+                    note_outside(mut s, id, tree.kind(mode))
+                    continue
+                }
+                let name = tree.row_name(obj.body, row)
+                if !choose(mut repo, mut s, id, tree.kind(mode), path_hint(start, name))? {
+                    continue
+                }
+                if mode == Directory {
+                    let at = slot(repo, mut names, mut below, name, start, theirs, s.thin)?
+                    list.push(mut below[at].chosen, clone(id))
+                } else if s.thin {
+                    let at = slot(repo, mut names, mut below, name, start, theirs, s.thin)?
+                    let files = replace(mut below[at].files, [])
+                    for take id in files {
+                        if has_now(mut repo, id)? {
+                            list.push(
+                                mut s.held,
+                                Replaced(id: take id, kind: Blob, hint: below[at].hint),
+                            )
+                        }
+                    }
+                }
+            }
+            let Object(body: take body, ..) = take obj
+            ours = take body
+            if keep_ends {
+                let prev = replace(mut prior_ends, [])
+                prior_ends = replace(mut next_ends, take prev)
+            }
+        }
+        for take branch in below {
+            list.push(mut pending, take branch)
+        }
+    }
+    Ok(())
+}
+
+// The branch of a name, which starts with what the first held tree has there.
+fn slot(
+    repo: Repository,
+    mut names: Map[Bytes, u64],
+    mut below: List[Branch],
+    name: Bytes,
+    start: u32,
+    theirs: List[RowedTree],
+    thin: bool,
+) -> Result[u64, String] {
+    if let Some(at) = map.get(names, name) {
+        return Ok(at)
+    }
+    let mut branch = Branch(held: [], files: [], chosen: [], hint: path_hint(start, name))
+    if !list.is_empty(theirs) {
+        for folder in [true, false] {
+            if let Some(row) = held_row(theirs[0], name, folder, repo.width) {
+                hold_row(repo, mut branch, theirs[0].body, row, thin)?
+            }
+        }
+    }
+    let at = list.len(below)
+    list.push(mut below, take branch)
+    map.insert(mut names, clone(name), at)
+    Ok(at)
+}
+
+// The tags that packed-refs records with the object each finally leads to.
+fn packed_peels(repo: Repository) -> Result[Map[object.Id, object.Id], String] waits {
+    let mut out: Map[object.Id, object.Id] = map.new()
+    let rows = packed_refs(repo)?
+    for row in 0u64 .. list.len(rows.entries) {
+        let id = option.unwrap(object.parse(repo.format, packed_hex(rows, repo.width, row)))
+        match packed_peel(repo.format, rows, false, packed_name(rows, row), id) {
+            Peeled(target) => map.insert(mut out, clone(id), clone(target)),
+            _ => (),
+        }
+    }
+    Ok(take out)
+}
+
+// What a tip names once its tags are followed: a commit by its place, or another object.
+type Tip = Reaches(u64) | Holds(object.Id, object.Kind)
+
+// The commit-graph answers for its own commits without reading them.
+fn follow_tip(
+    mut repo: Repository,
+    mut p: Past,
+    peels: Map[object.Id, object.Id],
+    id: object.Id,
+    mut tags: List[object.Id],
+) -> Result[Tip, String] waits {
+    let mut at = clone(id)
+    if let Some(target) = map.get(peels, id) {
+        list.push(mut tags, clone(id))
+        at = clone(target)
+    }
+    loop {
+        if let Some(
+            pos,
+        ) = position(
+            mut p.history.graph,
+            list.slice(inline.as_list(object.raw_bytes(at)), 0, object.size(at)),
+        )? {
+            return Ok(Reaches(pos))
+        }
+        let obj = load_walked(mut repo, at)?
+        match obj.kind {
+            Commit => {
+                let pos = history_add(mut p.history, at)?
+                learn_from(repo, mut p, pos, at, obj)?
+                return Ok(Reaches(pos))
+            },
+            Tag => (),
+            _ => return Ok(Holds(take at, clone(obj.kind))),
+        }
+        list.push(mut tags, clone(at))
+        let Some(take next) = object.parse(repo.format, field(obj.body, "object ", 1)?) else {
+            return Error("invalid Git tag target")
+        }
+        at = take next
+    }
+}
+
+/// The objects in a span, commits first. Fails if one is missing.
+pub fn select_objects(mut repo: Repository, ask: Span) -> Result[Selection, String] waits {
+    select_within(mut repo, ask, None)
+}
+
+/// As `select_objects`, also returning each listed object's `(pack << 32) | index_row` when
+/// known, along with `repo.scans` so the caller can skip re-searching pack indexes.
+fn select_with_places(
+    mut repo: Repository,
+    ask: Span,
+) -> Result[(Selection, List[u64], u64), String] waits {
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[(Selection, List[u64], u64), String] waits {
+            let mut p = open_past(mut repo, ask.old, ask.new)?
+            let outcome = select_from(mut repo, mut p, ask, None, None, true, ask.listed, no_tick)
+            let scan = repo.scans
+            let Past(history: History(graph: take graph, ..), ..) = take p
+            repo.graph = Some(take graph)
+            let (take chosen, take places) = take outcome?
+            Ok((take chosen, take places, scan))
+        },
+    )
+}
+
+/// As `select_objects`, but fails after meeting more than `most` commits.
+fn select_within(
+    mut repo: Repository,
+    ask: Span,
+    most: Option[u64],
+) -> Result[Selection, String] waits {
+    select_beside(mut repo, ask, most, None)
+}
+
+/// As `select_within`. With `rest`, the wants are what the objects of a pack name, and so are its
+/// trees and blobs, which must be here too with all they hold.
+fn select_beside(
+    mut repo: Repository,
+    ask: Span,
+    most: Option[u64],
+    rest: Option[View[Arrived]],
+) -> Result[Selection, String] waits {
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[Selection, String] waits {
+            let mut p = open_past(mut repo, ask.old, ask.new)?
+            let outcome = select_from(mut repo, mut p, ask, most, rest, false, false, no_tick)
+            let Past(history: History(graph: take graph, ..), ..) = take p
+            repo.graph = Some(take graph)
+            let (take chosen, _) = take outcome?
+            Ok(take chosen)
+        },
+    )
+}
+
+fn no_tick() -> Result[(), String] waits {
+    Ok(())
+}
+
+fn select_from(
+    mut repo: Repository,
+    mut p: Past,
+    ask: Span,
+    most: Option[u64],
+    rest: Option[View[Arrived]],
+    keep_places: bool,
+    apart: bool,
+    tick: scoped fn() -> Result[(), String] waits,
+) -> Result[(Selection, List[u64]), String] waits {
+    let mut s = Picked(
+        packed: [],
+        other: map.new(),
+        aside: new_names(repo.width),
+        out: [],
+        hints: [],
+        places: [],
+        keep_places: keep_places && ask.listed,
+        held: [],
+        trees: 0,
+        outside: nothing_outside(),
+        apart,
+        lost: [],
+        lost_files: [],
+        listed: ask.listed,
+        partial: ask.partial,
+        thin: ask.thin,
+    )
+    // Reading a few tags is cheaper than reading every packed reference.
+    let peels = if list.len(ask.holds) < 16 {
+        map.new()
+    } else {
+        packed_peels(repo)?
+    }
+    for id in ask.holds {
+        if !has_now(mut repo, id)? {
+            continue
+        }
+        let mut tags: List[object.Id] = []
+        let Ok(tip) = follow_tip(mut repo, mut p, peels, id, mut tags) else {
+            continue
+        }
+        for tag in tags {
+            let _ = meet_id(mut repo, mut s, tag, MET_HELD)?
+        }
+        match tip {
+            Reaches(pos) => mark(mut p, pos, HELD)?,
+            Holds(
+                target,
+                kind,
+            ) => if meet_id(mut repo, mut s, target, MET_HELD)? != Before && kind == Tree {
+                hold_below(mut repo, mut s, target)?
+            },
+        }
+    }
+    let mut top = Branch(held: [], files: [], chosen: [], hint: 0)
+    let mut asked: List[u64] = []
+    for id in ask.wants {
+        let mut tags: List[object.Id] = []
+        let tip = follow_tip(mut repo, mut p, map.new(), id, mut tags)?
+        for tag in tags {
+            let _ = choose(mut repo, mut s, tag, Tag, 0)?
+        }
+        match tip {
+            Reaches(pos) => {
+                mark(mut p, pos, WANTED)?
+                if option.is_some(rest) || !list.is_empty(tags) {
+                    list.push(mut asked, pos)
+                }
+            },
+            Holds(target, kind) => if choose(mut repo, mut s, target, kind, 0)? && kind == Tree {
+                list.push(mut top.chosen, clone(target))
+            },
+        }
+    }
+    let mut met: List[u64] = []
+    let mut parents: List[u64] = []
+    while p.live > 0 {
+        if list.len(met) % 512 == 0 {
+            tick()?
+        }
+        let pos = pop_row(mut p.queue)
+        if leads(p, pos) {
+            p.live -= 1
+        }
+        if p.marks[pos] & SHOWN == 0 {
+            list.push(mut met, pos)
+            if let Some(limit) = most && list.len(met) > limit {
+                return Error("too many commits")
+            }
+        }
+        p.marks[pos] = p.marks[pos] & (WANTED | HELD) | SHOWN
+        let mut give = p.marks[pos] & (WANTED | HELD)
+        if map.contains(p.old, pos) {
+            give = give & WANTED
+        }
+        if map.contains(p.new, pos) {
+            give = give & HELD
+        }
+        if give == 0 {
+            continue
+        }
+        history_links(mut repo, mut p.history, pos, mut parents)?
+        cover(mut p.marks, p.history)
+        for parent in parents {
+            // What the receiver holds need not be complete here.
+            if give == HELD
+                && !known(p, parent)
+                && !has_now(
+                    mut repo,
+                    history_missing_id(p.history, parent - p.history.graph.count),
+                )? {
+                continue
+            }
+            learn(mut repo, mut p, parent)?
+            mark(mut p, parent, give)?
+        }
+    }
+    // A commit marked held after it was met is held.
+    let mut edges: Map[u64, ()] = map.new()
+    for pos in met {
+        if p.marks[pos] & (WANTED | HELD) != WANTED || map.contains(p.new, pos) {
+            continue
+        }
+        history_links(mut repo, mut p.history, pos, mut parents)?
+        for parent in parents {
+            if p.marks[parent] & HELD != 0 {
+                map.insert(mut edges, parent, ())
+            }
+        }
+    }
+    // Commits at the old boundary are held, and so is what they contain.
+    for (pos, _) in p.old {
+        if known(p, pos) && p.marks[pos] & HELD != 0 {
+            map.insert(mut edges, pos, ())
+        }
+    }
+    // Held commits that were asked for: a tag may name them, and a pack's objects build on them.
+    let mut named: Map[u64, ()] = map.new()
+    for pos in asked {
+        if p.marks[pos] & HELD != 0 {
+            if option.is_some(rest) {
+                map.insert(mut edges, pos, ())
+            } else if apart && !map.contains(edges, pos) {
+                map.insert(mut named, pos, ())
+            }
+        }
+    }
+    for (pos, _) in named {
+        list.push(mut s.outside.tips, history_id(mut p.history, pos)?)
+    }
+    for (pos, _) in edges {
+        if apart {
+            list.push(mut s.outside.tips, history_id(mut p.history, pos)?)
+        }
+        let id = tree_at(mut p, pos)?
+        if meet_id(mut repo, mut s, id, MET_HELD)? != Before {
+            list.push(mut top.held, take id)
+        }
+    }
+    if let Some(pack) = rest {
+        let held = replace(mut top.held, [])
+        top.chosen = choose_rest(mut repo, mut s, take held, pack)?
+    }
+    for pos in met {
+        if p.marks[pos] & (WANTED | HELD) == WANTED {
+            if s.listed {
+                list.push(mut s.out, history_id(mut p.history, pos)?)
+                list.push(mut s.hints, 0)
+                if s.keep_places {
+                    list.push(mut s.places, NO_PLACE)
+                }
+            }
+            let id = tree_at(mut p, pos)?
+            if choose(mut repo, mut s, id, Tree, 0)? {
+                list.push(mut top.chosen, take id)
+            }
+        }
+    }
+    // Commit walk state is no longer needed once root trees are queued; free it before walking trees.
+    p.history.names = []
+    p.history.slots = []
+    p.history.spans = []
+    p.history.edges = []
+    p.history.dates = []
+    p.facts = []
+    p.marks = []
+    p.queue = []
+    p.old = map.new()
+    p.new = map.new()
+    met = []
+    edges = map.new()
+    named = map.new()
+    choose_trees(mut repo, mut s, take top, tick)?
+    let Picked(
+        take out,
+        take hints,
+        take places,
+        take held,
+        trees,
+        take outside,
+        take lost,
+        take lost_files,
+        ..,
+    ) = take s
+    Ok((
+        Selection(
+            ids: take out,
+            hints: take hints,
+            held: take held,
+            trees,
+            outside: take outside,
+            lost: take lost,
+            lost_files: take lost_files,
+        ),
+        take places,
+    ))
+}
+
+pub opaque type Haves {
+    history: History,
+    pending: List[(u64, u64)],
+    stride: Map[u64, (u64, u64)],
+    sent: Map[object.Id, u64],
+    expanded: Map[u64, ()],
+    stopped: Map[u64, ()],
+    advertised: Map[object.Id, ()],
+    sample: bool,
+}
+
+fn schedule_offer(
+    mut repo: Repository,
+    mut h: Haves,
+    pos: u64,
+    delay: u64,
+    gap: u64,
+) -> Result[(), String] waits {
+    if map.contains(h.stride, pos) || map.contains(h.stopped, pos) {
+        return Ok(())
+    }
+    let date = if pos < h.history.graph.count {
+        graph_date(mut h.history.graph, pos)?
+    } else {
+        let at = pos - h.history.graph.count
+        read_missing(mut repo, mut h.history, at)?
+        h.history.dates[at]
+    }
+    push_row(mut h.pending, (date, pos))
+    map.insert(mut h.stride, pos, (delay, gap))
+    Ok(())
+}
+
+pub fn haves(
+    mut repo: Repository,
+    theirs: List[protocol.Ref],
+    tips: Option[List[object.Id]],
+) -> Result[Haves, String] waits {
+    let mut mode = option.unwrap_or(config_value(repo, "fetch.negotiationalgorithm"), "default")
+    string.make_ascii_lower(mut mode)
+    let sample = match mode {
+        "default" => option.unwrap_or(config_switch(repo, "feature.experimental")?, false),
+        "skipping" => true,
+        "consecutive" | "noop" => false,
+        _ => return Error("unknown fetch negotiation algorithm '\(mode)'"),
+    }
+    let mut h = Haves(
+        history: open_history(mut repo)?,
+        pending: [],
+        stride: map.new(),
+        sent: map.new(),
+        expanded: map.new(),
+        stopped: map.new(),
+        advertised: protocol.advertised_ids(theirs),
+        sample,
+    )
+    if mode != "noop" {
+        let roots = match tips {
+            Some(ids) => clone(ids),
+            None => ref_tips(mut repo)?,
+        }
+        for id in roots {
+            if let Some(pos) = history_ref(mut repo, mut h.history, id)? {
+                schedule_offer(mut repo, mut h, pos, 0, 2)?
+            }
+        }
+    }
+    Ok(take h)
+}
+
+// Do not read past the explored part of an acknowledged history.
+fn stop_offers(
+    mut repo: Repository,
+    mut h: Haves,
+    common: List[object.Id],
+) -> Result[(), String] waits {
+    let mut todo: List[u64] = []
+    for id in common {
+        if let Some(pos) = map.get(h.sent, id) {
+            list.push(mut todo, pos)
+        }
+    }
+    let mut parents: List[u64] = []
+    while let Some(pos) = list.pop(mut todo) {
+        if map.contains(h.stopped, pos) {
+            continue
+        }
+        map.insert(mut h.stopped, pos, ())
+        if !map.contains(h.expanded, pos) {
+            continue
+        }
+        history_links(mut repo, mut h.history, pos, mut parents)?
+        for parent in parents {
+            list.push(mut todo, parent)
+        }
+    }
+    Ok(())
+}
+
+pub fn next_haves(
+    mut repo: Repository,
+    mut h: Haves,
+    common: List[object.Id],
+    count: u64,
+) -> Result[List[object.Id], String] waits {
+    stop_offers(mut repo, mut h, common)?
+    let mut batch: List[object.Id] = []
+    let mut parents: List[u64] = []
+    while list.len(batch) < count && !list.is_empty(h.pending) {
+        let pos = pop_row(mut h.pending)
+        if map.contains(h.stopped, pos) {
+            continue
+        }
+        let id = history_id(mut h.history, pos)?
+        let named = map.contains(h.advertised, id)
+        let (delay, gap) = clone(option.unwrap(map.get(h.stride, pos)))
+        list.clear(mut parents)
+        if !named {
+            map.insert(mut h.expanded, pos, ())
+            history_links(mut repo, mut h.history, pos, mut parents)?
+        }
+        let emit = delay == 0 || list.is_empty(parents)
+        if emit {
+            map.insert(mut h.sent, clone(id), pos)
+            list.push(mut batch, take id)
+        }
+        for parent in parents {
+            if !h.sample {
+                schedule_offer(mut repo, mut h, parent, 0, 0)?
+            } else if emit {
+                schedule_offer(mut repo, mut h, parent, gap - 1, gap + (gap + 1) / 2)?
+            } else {
+                schedule_offer(mut repo, mut h, parent, delay - 1, gap)?
+            }
+        }
+    }
+    Ok(take batch)
+}
+
+/// The objects that HEAD and every ref name.
+pub fn ref_tips(mut repo: Repository) -> Result[List[object.Id], String] waits {
+    let mut out = own_tips(mut repo)?
+    let mut seen: Map[object.Id, ()] = map.new()
+    for id in out {
+        map.insert(mut seen, clone(id), ())
+    }
+    for id in repo.borrowed {
+        if !map.contains(seen, id) {
+            map.insert(mut seen, clone(id), ())
+            list.push(mut out, clone(id))
+        }
+    }
+    Ok(take out)
+}
+
+// What this repository's own references name.
+fn own_tips(mut repo: Repository) -> Result[List[object.Id], String] waits {
+    let mut out: List[object.Id] = []
+    let mut seen: Map[object.Id, ()] = map.new()
+    let mut none = Searched(0)
+    if let Some(hex) = ref_id(repo, "HEAD", mut none)? {
+        let Some(take id) = object.parse(repo.format, hex) else {
+            return Error("invalid Git HEAD")
+        }
+        map.insert(mut seen, clone(id), ())
+        list.push(mut out, take id)
+    }
+    for entry in readable_refs(mut repo, AllRefs, None, "", false, [])?.entries {
+        if !map.contains(seen, entry.id) {
+            map.insert(mut seen, clone(entry.id), ())
+            list.push(mut out, clone(entry.id))
+        }
+    }
+    Ok(take out)
+}

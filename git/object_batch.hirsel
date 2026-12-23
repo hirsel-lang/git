@@ -1,0 +1,192 @@
+// Objects a command saves together. A few become loose objects and many become one pack, so
+// saving thousands of files does not sync each of them.
+type ObjectBatch {
+    waiting: List[(object.Id, object.Kind, Bytes)],
+    known: Map[object.Id, ()],
+    raw: Bytes,
+    set: PackSet,
+    coder: Coder,
+    form: wire.IndexForm,
+}
+
+const BATCH_LOOSE: u64 = 16
+
+const BATCH_BYTES: u64 = 67108864
+
+fn object_batch(repo: Repository) -> Result[ObjectBatch, String] {
+    Ok(ObjectBatch(
+        waiting: [],
+        known: map.new(),
+        raw: [],
+        set: new_set(repo.width),
+        coder: new_coder(work_level(repo)?),
+        form: wire.USUAL_FORM,
+    ))
+}
+
+fn batch_object(
+    mut batch: ObjectBatch,
+    mut repo: Repository,
+    kind: object.Kind,
+    take body: Bytes,
+) -> Result[object.Id, String] waits {
+    let id = object.identify(repo.format, kind, body)
+    if map.contains(batch.known, id) {
+        return Ok(take id)
+    }
+    if holds(mut repo, id)? {
+        map.insert(mut batch.known, clone(id), ())
+        return Ok(take id)
+    }
+    map.insert(mut batch.known, clone(id), ())
+    if list.is_empty(batch.raw) && list.len(batch.waiting) < BATCH_LOOSE {
+        list.push(mut batch.waiting, (clone(id), clone(kind), take body))
+        return Ok(take id)
+    }
+    let held = replace(mut batch.waiting, [])
+    for take (old, old_kind, old_body) in held {
+        pack_waiting(mut batch, mut repo, old, old_kind, take old_body)?
+    }
+    pack_waiting(mut batch, mut repo, id, kind, take body)?
+    Ok(take id)
+}
+
+fn pack_waiting(
+    mut batch: ObjectBatch,
+    mut repo: Repository,
+    id: object.Id,
+    kind: object.Kind,
+    take body: Bytes,
+) -> Result[(), String] waits {
+    if !list.is_empty(batch.raw) && list.len(batch.raw) + list.len(body) > BATCH_BYTES {
+        let _ = install_batch(mut batch, mut repo)?
+    }
+    batch_record(mut batch, id, kind, body)
+}
+
+fn batch_record(
+    mut batch: ObjectBatch,
+    id: object.Id,
+    kind: object.Kind,
+    body: Bytes,
+) -> Result[(), String] {
+    batch_open(mut batch)
+    let start = list.len(batch.raw)
+    put_record_head(mut batch.raw, kind_number(kind), list.len(body))
+    compress_into(mut batch.raw, body, mut batch.coder)
+    batch_close(mut batch, id, start)
+}
+
+fn batch_open(mut batch: ObjectBatch) {
+    if list.is_empty(batch.raw) {
+        list.append(mut batch.raw, b"PACK\0\0\0\x02\0\0\0\0")
+    }
+}
+
+// Enters the record that begins at `start` and ends the pack so far.
+fn batch_close(mut batch: ObjectBatch, id: object.Id, start: u64) -> Result[(), String] {
+    let (
+        row,
+        _,
+    ) = add_entry(
+        mut batch.set,
+        list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+    )?
+    batch.set.entries[row].out = start
+    set_crc(mut batch.set, row, std.crc32.update(0, batch.raw, start, list.len(batch.raw)))
+    Ok(())
+}
+
+fn install_batch(mut batch: ObjectBatch, mut repo: Repository) -> Result[String, String] waits {
+    if list.is_empty(batch.raw) {
+        return Ok("")
+    }
+    check_writable(repo)?
+    let mut raw = replace(mut batch.raw, [])
+    let set = replace(mut batch.set, new_set(repo.width))
+    list.set_word_be(mut raw, 8, int.narrow::[u64, u32](list.len(set.entries)))
+    let dir = new_pack_dir(mut repo)?
+    let mut staged: List[lockfile.Held] = []
+    let outcome = stage_batch(mut repo, dir, mut staged, set, raw, batch.form)
+    finish_staged(take staged, take outcome)
+}
+
+fn stage_batch(
+    mut repo: Repository,
+    dir: Dir,
+    mut staged: List[lockfile.Held],
+    set: PackSet,
+    raw: Bytes,
+    form: wire.IndexForm,
+) -> Result[String, String] waits {
+    let sum = result.unwrap(std.hex.decode_string(object.checksum(repo.format, raw)))
+    let mut path = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut path, "tmp_pack_")
+    let mut file = wire.create_unused(dir, mut path) ?=> |e| pack_file_error(e)
+    list.push(mut staged, held_temporary(dir, path)?)
+    host.write(mut file, raw) ?=> |e| pack_file_error(e.error)
+    host.write(mut file, sum) ?=> |e| pack_file_error(e.error)
+    let mut index = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut index, "tmp_idx_")
+    let mut rows = wire.create_unused(dir, mut index) ?=> |e| pack_file_error(e)
+    list.push(mut staged, held_temporary(dir, index)?)
+    emit_index(
+        set,
+        name_order(set),
+        repo.format,
+        sum,
+        form,
+        scoped fn(part: Bytes) -> Result[(), String] waits {
+            host.write(mut rows, part) ?=> |e| pack_file_error(e.error)
+            Ok(())
+        },
+    )?
+    place_pack(mut repo, dir, "pack-", path, index, None, None, std.hex.encode(sum), None)
+}
+
+// Stores everything in the batch. Nothing in it can be read before.
+fn finish_batch(mut batch: ObjectBatch, mut repo: Repository) -> Result[(), String] waits {
+    let held = replace(mut batch.waiting, [])
+    for (_, kind, body) in held {
+        let _ = write_cached(mut repo, kind, body)?
+    }
+    let _ = install_batch(mut batch, mut repo)?
+    Ok(())
+}
+
+// Writes the trees of the rows, except those in `known`, which hold for them by path. Rows that
+// only announce a file are left out.
+fn batch_rows(
+    mut batch: ObjectBatch,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    known: Map[Bytes, object.Id],
+) -> Result[object.Id, String] waits {
+    let mut entries: List[index.Entry] = []
+    let mut whole: Map[Bytes, object.Id] = map.new()
+    let mut inside: Bytes = []
+    for row in rows {
+        if row.stage != 0 {
+            return Error("unmerged Git index")
+        }
+        let name = object.path_bytes(row.path)
+        if row.intent_to_add || !list.is_empty(inside) && list.starts_with(name, inside) {
+            continue
+        }
+        let _ = is_covered(mut repo, known, mut whole, mut inside, name)?
+        list.push(mut entries, clone(row))
+    }
+    let mut at = 0u64
+    write_directory(
+        mut repo,
+        entries,
+        mut at,
+        [],
+        0,
+        whole,
+        scoped fn(mut repo: Repository, rows: List[tree.Entry]) -> Result[object.Id, String] waits {
+            let body = tree.encode(repo.format, rows) ?=> |_| "invalid Git tree"
+            batch_object(mut batch, mut repo, Tree, take body)
+        },
+    )
+}

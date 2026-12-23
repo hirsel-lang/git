@@ -1,0 +1,1320 @@
+type Base = Full(object.Kind) | Back(u64) | ById(object.Id)
+
+// Reads the type code and size, and returns where the base or the stream starts.
+fn record_head(b: Bytes, start: u64) -> Result[(u8, u64, u64), String] {
+    if start >= list.len(b) {
+        return Error("empty Git pack record")
+    }
+    let kind = (b[start] / 16) % 8
+    let mut size: u64 = int.widen(b[start] % 16)
+    let mut at = start + 1
+    let mut factor = 16u64
+    while b[at - 1] >= 128 {
+        if at == list.len(b) || factor > 1u64 << 53 {
+            return Error("invalid Git record size")
+        }
+        size += int.widen::[u8, u64](b[at] % 128) * factor
+        at += 1
+        factor *= 128
+    }
+    Ok((kind, size, at))
+}
+
+fn pack_header(b: Bytes, pos: u64, width: u64) -> Result[(Base, u64, u64), String] {
+    let (kind, size, start) = record_head(b, 0)?
+    let mut at = start
+    let base = match kind {
+        1 => Full(Commit),
+        2 => Full(Tree),
+        3 => Full(Blob),
+        4 => Full(Tag),
+        6 => {
+            let Some((distance, next)) = object.decode_offset(b, at, pos) else {
+                return Error("invalid Git back reference")
+            }
+            if distance == 0 {
+                return Error("invalid Git back reference")
+            }
+            at = next
+            Back(pos - distance)
+        }
+        7 => {
+            if at + width > list.len(b) {
+                return Error("truncated Git base id")
+            }
+            at += width
+            let format: object.Format = if width == 20 {
+                Sha1
+            } else {
+                Sha256
+            }
+            ById(option.unwrap(object.from_bytes(format, list.slice(b, at - width, at))))
+        }
+        _ => return Error("unsupported Git record type"),
+    }
+    Ok((take base, size, at))
+}
+
+type PackPage {
+    input: Bytes,
+    start: u64,
+    last: bool,
+    // When the reader last used it.
+    used: u64,
+}
+
+// An object kept for the deltas against it: a range of the part with this number. It is gone once
+// that part is, and then says that it was here.
+type KeptBase {
+    pos: u64,
+    part: u64,
+    start: u64,
+    size: u64,
+    height: u64,
+    kind: object.Kind,
+    // For a tree whose body is in the ring of recent trees, the lap that wrote it. Otherwise 0.
+    lap: u64,
+}
+
+// The commit stored right after the last one read, which is usually the next that a walk asks for.
+type NextCommit {
+    // Where that record starts, or 0 before a commit was read.
+    at: u64,
+    // Whether the last commit found through the index was the one stored after the one before it.
+    runs: bool,
+    // Whether the record was read. It has a name unless it is a delta, damaged or no commit.
+    tried: bool,
+    name: Option[object.Id],
+    body: Bytes,
+    end: u64,
+}
+
+type PackReader {
+    file: HostFile,
+    next: NextCommit,
+    // Where the record read last ends.
+    ended: u64,
+    scan: u64,
+    pack: u64,
+    pages: List[PackPage],
+    // The page used last, and a count that orders the uses.
+    recent: u64,
+    uses: u64,
+    limit: u64,
+    size: u64,
+    // Unless 0, the first page has this size, for long records and for reads that go on after a page.
+    long: u64,
+    // Delta bases, each in the one slot its position selects.
+    bases: List[KeptBase],
+    // Their bytes, in parts that are dropped oldest first. A list for each base would leave holes
+    // that nothing else fits. The first part's number, and that of the part being filled.
+    parts: List[Bytes],
+    first: u64,
+    filling: u64,
+    held: u64,
+    most: u64,
+    // What `most` may grow to now, and what the readers share for growing.
+    cap: u64,
+    allowed: u64,
+    // Emptied lists for the next deltas, and larger ones for long records and bodies.
+    spare: List[Bytes],
+    wide: List[Bytes],
+    chain: List[(u64, Bytes)],
+    // How many objects a held reader has given.
+    reads: u64,
+    // Where the records end, once the pack is known to match its index.
+    end: u64,
+    head: PackPage,
+    // Types that header reads found: a position times eight plus its type code, in the one slot
+    // the position selects.
+    kinds: List[u64],
+    headers: u64,
+    head_buf: Bytes,
+    head_places: List[u64],
+    // The slots of `bases` in use.
+    base_count: u64,
+}
+
+const PACK_PAGE: u64 = 262144
+
+const RECORD_SPARE: u64 = 278
+
+const BASE_CACHE: u64 = 4194304
+
+const FEW_BASE_SLOTS: u64 = 256
+
+const BASE_SLOTS: u64 = 4096
+
+const MORE_SLOTS: u64 = 16384
+
+const FEW_BASE_PART: u64 = 16384
+
+const BASE_PART: u64 = 262144
+
+// Parts of one size, once the cache has grown: a dropped one always fits the next.
+const GROWN_PART: u64 = 1048576
+
+fn open_pack(repo: Repository, pack: u64, pages: u64) -> Result[PackReader, LoadFault] waits {
+    let Some(available) = view repo.indexes else {
+        return Error(PackGone)
+    }
+    let source = view available[pack]
+    let file = match host.open(source.db, clone(source.path), Read) {
+        Ok(take handle) => take handle,
+        Error(NotFound) => return Error(PackGone),
+        Error(_) => return Error(Invalid("cannot open Git pack")),
+    }
+    Ok(PackReader(
+        file: take file,
+        next: NextCommit(at: 0, runs: false, tried: false, name: None, body: [], end: 0),
+        ended: 0,
+        scan: repo.scans,
+        pack,
+        pages: [],
+        recent: 0,
+        uses: 0,
+        limit: pages,
+        size: PACK_PAGE,
+        long: 0,
+        bases: [],
+        parts: [],
+        first: 1,
+        filling: 0,
+        held: 0,
+        most: BASE_CACHE,
+        cap: BASE_CACHE,
+        allowed: BASE_CACHE,
+        spare: [],
+        wide: [],
+        chain: [],
+        reads: 0,
+        end: 0,
+        head: PackPage(input: [], start: 0, last: false, used: 0),
+        kinds: [],
+        headers: 0,
+        head_buf: [],
+        head_places: [],
+        base_count: 0,
+    ))
+}
+
+const HELD_PACKS: u64 = 16
+
+// A few reads cost less than the memory for more pages and bases.
+const FEW_READS: u64 = 2
+
+// Three quarters of the records take less than 400 bytes, and most deltas lie close behind their
+// base, so a short page around the position serves better than a long one after it.
+const HELD_PAGE: u64 = 2048
+
+const LONG_PAGE: u64 = 8192
+
+// A held pack starts with a long page and a short one. After `FEW_READS` it has one more, and
+// another after each `PAGE_READS` objects up to this many.
+const HELD_PAGES: u64 = 13
+
+const FEW_HELD_PAGES: u64 = 2
+
+const PAGE_READS: u64 = 16
+
+// Ensures the pack has an open reader in `repo.held` and returns its slot.
+fn ensure_held(mut repo: Repository, pack: u64) -> Result[u64, LoadFault] waits {
+    let last = list.len(repo.held)
+    if last > 0 && repo.held[last - 1].pack == pack {
+        return Ok(last - 1)
+    }
+    for i in 0u64 .. last {
+        if repo.held[i].pack == pack {
+            if last == HELD_PACKS {
+                let reader = std.list.remove(mut repo.held, i)
+                list.push(mut repo.held, take reader)
+                return Ok(last - 1)
+            }
+            return Ok(i)
+        }
+    }
+    let mut reader = open_pack(repo, pack, FEW_HELD_PAGES)?
+    reader.size = HELD_PAGE
+    reader.long = LONG_PAGE
+    reader.most = 0
+    if last == HELD_PACKS {
+        let _ = std.list.remove(mut repo.held, 0)
+    }
+    list.push(mut repo.held, take reader)
+    Ok(list.len(repo.held) - 1)
+}
+
+// Takes the pack's reader out of the held ones, or opens it. `keep_reader` puts it back.
+fn held_reader(mut repo: Repository, pack: u64) -> Result[PackReader, LoadFault] waits {
+    let last = list.len(repo.held)
+    if last > 0 && repo.held[last - 1].pack == pack {
+        return Ok(option.unwrap(list.pop(mut repo.held)))
+    }
+    for i in 0u64 .. last {
+        if repo.held[i].pack == pack {
+            return Ok(std.list.remove(mut repo.held, i))
+        }
+    }
+    let mut reader = open_pack(repo, pack, FEW_HELD_PAGES)?
+    reader.size = HELD_PAGE
+    reader.long = LONG_PAGE
+    reader.most = 0
+    Ok(take reader)
+}
+
+const KIND_SLOTS: u64 = 65536
+
+fn kind_slot(pos: u64) -> u64 noalloc {
+    int.wrapping_mul(pos, 11400714819323198485) >> 48
+}
+
+fn known_kind(reader: PackReader, pos: u64) -> Option[u8] noalloc {
+    if list.is_empty(reader.kinds) {
+        return None
+    }
+    let kept = reader.kinds[kind_slot(pos)]
+    if kept >> 3 != pos {
+        return None
+    }
+    Some(int.narrow(kept & 7))
+}
+
+fn learn_kinds(mut reader: PackReader, places: List[u64], code: u8) {
+    reader.headers += 1
+    if reader.headers < 64 {
+        return
+    }
+    if list.is_empty(reader.kinds) {
+        list.fill(mut reader.kinds, KIND_SLOTS, 0)
+    }
+    for pos in places {
+        reader.kinds[kind_slot(pos)] = pos << 3 | int.widen(code)
+    }
+}
+
+fn keep_reader(mut repo: Repository, take reader: PackReader) {
+    if list.len(repo.held) == HELD_PACKS {
+        let _ = std.list.remove(mut repo.held, 0)
+    }
+    list.push(mut repo.held, take reader)
+}
+
+fn base_slot(slots: u64, pos: u64) -> u64 noalloc {
+    int.wrapping_mul(pos, 11400714819323198485) >> 50 & (slots - 1)
+}
+
+fn find_base(reader: PackReader, recent: Recent, at: u64) -> Option[u64] noalloc {
+    if list.is_empty(reader.bases) {
+        return None
+    }
+    let slot = base_slot(list.len(reader.bases), at)
+    let kept = view reader.bases[slot]
+    if kept.pos != at {
+        return None
+    }
+    let there = if kept.lap == 0 {
+        kept.part >= reader.first
+    } else {
+        ring_holds(recent, kept.lap, kept.start)
+    }
+    if there {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+fn apply_to_base(
+    reader: PackReader,
+    recent: Recent,
+    slot: u64,
+    data: Bytes,
+    mut out: Bytes,
+) -> Result[(), LoadFault] {
+    if reader.bases[slot].lap == 0 {
+        apply_delta_into(base_body(reader, slot), data, mut out)
+    } else {
+        apply_delta_into(ring_body(reader, recent, slot), data, mut out)
+    }
+}
+
+fn ring_body(reader: PackReader, recent: Recent, slot: u64) -> View[Bytes] in recent noalloc {
+    let kept = view reader.bases[slot]
+    list.slice(recent.folder_ring, kept.start, kept.start + kept.size)
+}
+
+fn base_body(reader: PackReader, slot: u64) -> View[Bytes] in reader noalloc {
+    let kept = view reader.bases[slot]
+    list.slice(reader.parts[kept.part - reader.first], kept.start, kept.start + kept.size)
+}
+
+fn no_bases(slots: u64) -> List[KeptBase] {
+    list.filled(slots, KeptBase(pos: 0, part: 0, start: 0, size: 0, height: 0, kind: Blob, lap: 0))
+}
+
+// Slots that differ before still differ after, so every base keeps a slot of its own.
+fn spread_bases(mut reader: PackReader, slots: u64) {
+    let bases = replace(mut reader.bases, no_bases(slots))
+    for kept in bases {
+        if kept.pos != 0 {
+            reader.bases[base_slot(slots, kept.pos)] = clone(kept)
+        }
+    }
+}
+
+// Finds a part with room for this many bytes, dropping the oldest ones if needed.
+fn room_for(mut reader: PackReader, size: u64) -> u64 {
+    if reader.filling >= reader.first {
+        let part = view reader.parts[reader.filling - reader.first]
+        if list.capacity(part) - list.len(part) >= size {
+            return reader.filling
+        }
+    }
+    let grown = reader.most > BASE_CACHE
+    // A long base has a part of its own, and the one being filled stays.
+    let long = size
+        > (
+            if grown {
+                GROWN_PART
+            } else {
+                BASE_PART / 4
+            }
+        )
+    let room = if long {
+        size
+    } else if grown {
+        GROWN_PART
+    } else {
+        let want = order.max(
+            size,
+            order.min(BASE_PART, order.max(FEW_BASE_PART, reader.held + FEW_BASE_PART)),
+        )
+        order.min(want, reader.most)
+    }
+    while reader.held + room > reader.most && !list.is_empty(reader.parts) {
+        let gone = std.list.remove(mut reader.parts, 0)
+        reader.first += 1
+        reader.held -= list.capacity(gone)
+        keep_spare(mut reader, take gone)
+    }
+    let mut part = if room > SPARE_SIZE {
+        option.unwrap_or(take_wide(mut reader, room), [])
+    } else {
+        []
+    }
+    if reader.held + list.capacity(part) > reader.most {
+        keep_spare(mut reader, replace(mut part, []))
+    }
+    list.clear(mut part)
+    list.reserve(mut part, room)
+    reader.held += list.capacity(part)
+    list.push(mut reader.parts, take part)
+    let number = reader.first + list.len(reader.parts) - 1
+    if !long {
+        reader.filling = number
+    }
+    number
+}
+
+// Room grows only for bases that had to be read again, so a walk in pack order stays small.
+fn keep_base(
+    mut reader: PackReader,
+    recent: Recent,
+    at: u64,
+    kind: object.Kind,
+    body: Bytes,
+    height: u64,
+) {
+    if reader.most == 0 || option.is_some(find_base(reader, recent, at)) {
+        return
+    }
+    widen_bases(mut reader)
+    let size = list.len(body)
+    if reader.bases[base_slot(list.len(reader.bases), at)].pos == at && reader.most < reader.cap {
+        let more = order.max(4 * (size + 128), BASE_PART)
+        reader.most += order.min(more, reader.cap - reader.most)
+    }
+    let slot = base_slot(list.len(reader.bases), at)
+    if reader.bases[slot].pos == 0 {
+        reader.base_count += 1
+    }
+    let mut kept = KeptBase(pos: at, part: 0, start: 0, size, height, kind: clone(kind), lap: 0)
+    if size <= reader.most {
+        kept.part = room_for(mut reader, size)
+        let part = kept.part - reader.first
+        kept.start = list.len(reader.parts[part])
+        list.append(mut reader.parts[part], body)
+    }
+    reader.bases[slot] = take kept
+}
+
+fn widen_bases(mut reader: PackReader) {
+    let slots = list.len(reader.bases)
+    if slots == 0 {
+        reader.bases = no_bases(FEW_BASE_SLOTS)
+    } else if slots < MORE_SLOTS && reader.base_count * 2 >= slots {
+        spread_bases(
+            mut reader,
+            if slots < BASE_SLOTS {
+                BASE_SLOTS
+            } else {
+                MORE_SLOTS
+            },
+        )
+    }
+}
+
+// Makes a tree a base where it is in the ring of recent trees, instead of keeping a second copy.
+fn keep_ring_base(mut reader: PackReader, tree: PackedTree, lap: u64, start: u64, size: u64) {
+    widen_bases(mut reader)
+    let slot = base_slot(list.len(reader.bases), tree.pos)
+    if reader.bases[slot].pos == 0 {
+        reader.base_count += 1
+    }
+    reader.bases[
+        slot
+    ] = KeptBase(pos: tree.pos, part: 0, start, size, height: tree.height, kind: Tree, lap)
+}
+
+// For when another ring takes the place of the one these trees are in.
+fn drop_ring_bases(mut held: List[PackReader]) noalloc {
+    for i in 0u64 .. list.len(held) {
+        for slot in 0u64 .. list.len(held[i].bases) {
+            if held[i].bases[slot].lap != 0 {
+                held[i].bases[slot].pos = 0
+            }
+        }
+    }
+}
+
+// A tree just read whose body goes into the ring: the slot of its reader, where its record is, and
+// how many deltas led to it.
+type PackedTree {
+    held: u64,
+    pos: u64,
+    height: u64,
+}
+
+fn covers(page: PackPage, pos: u64) -> bool noalloc {
+    // Leave room for the variable-length size and the longest base object ID.
+    let need = if page.last {
+        1u64
+    } else {
+        48
+    }
+    pos >= page.start && pos - page.start + need <= list.len(page.input)
+}
+
+fn fill_page(mut file: HostFile, mut page: PackPage, start: u64) -> Result[(), String] waits {
+    page.start = start
+    list.clear(mut page.input)
+    let n = host.read_at(mut file, start, mut page.input) ?=> |_| "cannot read Git pack"
+    page.last = n < list.capacity(page.input)
+    Ok(())
+}
+
+// The page that holds pos, read in place of the one unused for longest.
+fn page_at(mut reader: PackReader, pos: u64) -> Result[u64, String] waits {
+    reader.uses += 1
+    let count = list.len(reader.pages)
+    if reader.recent < count && covers(reader.pages[reader.recent], pos) {
+        reader.pages[reader.recent].used = reader.uses
+        return Ok(reader.recent)
+    }
+    for i in 0u64 .. count {
+        if covers(reader.pages[i], pos) {
+            reader.recent = i
+            reader.pages[i].used = reader.uses
+            return Ok(i)
+        }
+    }
+    let first = order.min(reader.long, 1)
+    if first > 0 && reader.recent < count {
+        let start = reader.pages[reader.recent].start
+        let end = start + list.len(reader.pages[reader.recent].input)
+        if pos >= start && pos <= end + reader.size {
+            long_page(mut reader, pos)?
+            return Ok(0)
+        }
+    }
+    let mut last = first
+    for i in first + 1 .. count {
+        if reader.pages[i].used < reader.pages[last].used {
+            last = i
+        }
+    }
+    if count < order.max(reader.limit, first + 1) {
+        if count < first {
+            list.push(mut reader.pages, PackPage(input: [], start: 0, last: false, used: 0))
+        }
+        last = list.len(reader.pages)
+        list.push(
+            mut reader.pages,
+            PackPage(input: list.with_capacity(reader.size), start: 0, last: false, used: 0),
+        )
+    }
+    reader.recent = last
+    reader.pages[last].used = reader.uses
+    if reader.limit > 1 {
+        let start = if reader.long > 0 {
+            pos - order.min(pos, reader.size / 2)
+        } else {
+            pos - pos % (reader.size / 2)
+        }
+        fill_page(mut reader.file, mut reader.pages[last], start)?
+        if covers(reader.pages[last], pos) {
+            return Ok(last)
+        }
+    }
+    fill_page(mut reader.file, mut reader.pages[last], pos)?
+    Ok(last)
+}
+
+// Reads the long page from this position.
+fn long_page(mut reader: PackReader, pos: u64) -> Result[(), String] waits {
+    if list.capacity(reader.pages[0].input) == 0 {
+        reader.pages[0].input = list.with_capacity(reader.long)
+    }
+    reader.recent = 0
+    reader.pages[0].used = reader.uses
+    fill_page(mut reader.file, mut reader.pages[0], pos)
+}
+
+// A record's header, and where the record and its stream start in a page.
+type RecordStart {
+    page: u64,
+    at: u64,
+    start: u64,
+    base: Base,
+    size: u64,
+}
+
+fn record_start(mut reader: PackReader, pos: u64, width: u64) -> Result[RecordStart, String] waits {
+    if pos < 12 || pos > 0x7fffffffffffffffu64 {
+        return Error("invalid Git pack offset")
+    }
+    let page = page_at(mut reader, pos)?
+    let input = view reader.pages[page].input
+    let at = pos - reader.pages[page].start
+    let (take base, size, start) = pack_header(list.slice(input, at, list.len(input)), pos, width)?
+    Ok(RecordStart(page, at, start, base: take base, size))
+}
+
+// Whether the first block of a record uses the fixed code. Its type follows two bytes of header.
+// Inflates the record at pos into a list, in place of what that held.
+fn read_record(
+    mut reader: PackReader,
+    pos: u64,
+    head: RecordStart,
+    mut decoder: std.flate.Decoder,
+    mut out: Bytes,
+) -> Result[(), String] waits {
+    let mut page = head.page
+    let size = head.size
+    let mut at = head.at
+    let mut have = list.len(reader.pages[page].input)
+    let most = head.start + size + 64
+    if !reader.pages[page].last && at + most > have {
+        if reader.long > 0 && (page > 0 || most <= reader.long) {
+            page = 0
+            long_page(mut reader, pos)?
+            at = 0
+        } else if reader.long == 0 && most <= reader.size {
+            fill_page(mut reader.file, mut reader.pages[page], pos)?
+            at = 0
+        }
+        have = list.len(reader.pages[page].input)
+    }
+    let mut from = at + head.start
+    // The decoder copies in wide steps only while the output has this much spare room.
+    list.clear(mut out)
+    list.try_reserve(mut out, size + RECORD_SPARE) ?=> |_| "not enough memory for a Git object"
+    loop {
+        let step = std.flate.decode_step(mut decoder, mut out, reader.pages[page].input, from, have)
+            ?=> |_| "invalid Git pack stream"
+        match step.stop {
+            Done => {
+                reader.ended = reader.pages[page].start + from + step.consumed
+                break
+            },
+            NeedOutput => return Error("excess Git pack data"),
+            NeedInput => {
+                let next = reader.pages[page].start + from + step.consumed
+                from = 0
+                fill_page(mut reader.file, mut reader.pages[page], next)?
+                have = list.len(reader.pages[page].input)
+                if have == 0 {
+                    return Error("truncated Git pack stream")
+                }
+            }
+        }
+    }
+    if list.len(out) != size {
+        return Error("wrong Git pack record size")
+    }
+    Ok(())
+}
+
+const SPARE_LISTS: u64 = 8
+
+const SPARE_SIZE: u64 = 65536
+
+// For each size between two powers of two.
+const WIDE_LISTS: u64 = 2
+
+const WIDE_SIZE: u64 = 1048576
+
+fn keep_spare(mut reader: PackReader, take data: Bytes) {
+    let size = list.capacity(data)
+    if size <= SPARE_SIZE {
+        if list.len(reader.spare) < SPARE_LISTS {
+            list.push(mut reader.spare, take data)
+        }
+        return
+    }
+    if size >= 2 * WIDE_SIZE {
+        return
+    }
+    let mut alike = 0u64
+    for held in reader.wide {
+        if int.leading_zeros(list.capacity(held)) == int.leading_zeros(size) {
+            alike += 1
+        }
+    }
+    if alike < WIDE_LISTS {
+        list.push(mut reader.wide, take data)
+    }
+}
+
+// Takes the smallest wide list with room for this size, when there is one.
+fn take_wide(mut reader: PackReader, size: u64) -> Option[Bytes] {
+    let mut best: Option[u64] = None
+    let mut least = 2 * WIDE_SIZE
+    for i in 0u64 .. list.len(reader.wide) {
+        let room = list.capacity(reader.wide[i])
+        if room >= size && room < least {
+            best = Some(i)
+            least = room
+        }
+    }
+    Some(std.list.remove(mut reader.wide, best?))
+}
+
+// A list that a body of this size fits in, when one is held.
+fn spare_for(mut reader: PackReader, size: u64) -> Bytes {
+    if size + RECORD_SPARE <= SPARE_SIZE {
+        return take_spare(mut reader)
+    }
+    option.unwrap_or(take_wide(mut reader, size + RECORD_SPARE), [])
+}
+
+// Puts a list with room for this size in place of one that lacks it, when one is held.
+fn widen(mut reader: PackReader, size: u64, mut out: Bytes) {
+    if size + RECORD_SPARE > SPARE_SIZE && list.capacity(out) < size + RECORD_SPARE {
+        if let Some(take wider) = take_wide(mut reader, size + RECORD_SPARE) {
+            keep_spare(mut reader, replace(mut out, take wider))
+        }
+    }
+}
+
+// How long the result of a delta says it is, or 0 for a damaged one, which fails when applied.
+fn result_size(data: Bytes) -> u64 noalloc {
+    let mut at = 0u64
+    match delta.sizes(data, mut at) {
+        Ok((_, size)) => size,
+        Error(_) => 0,
+    }
+}
+
+fn recycle_pack_buffer(mut repo: Repository, take data: Bytes) {
+    if !list.is_empty(repo.held) {
+        keep_spare(mut repo.held[0], take data)
+    }
+}
+
+fn record_at_local(
+    width: u64,
+    mut decoder: Option[std.flate.Decoder],
+    mut reader: PackReader,
+    at: u64,
+    longest: u64,
+) -> Result[(Base, Bytes), LoadFault] waits {
+    let head = record_start(mut reader, at, width) ?=> |why| Invalid(clone(why))
+    if longest < NO_LIMIT {
+        if let Full(Blob) = head.base && head.size > longest {
+            return Error(TooLong)
+        }
+    }
+    let mut out = take_spare(mut reader)
+    record_with(mut decoder, mut reader, at, head, mut out)?
+    let RecordStart(base: take base, ..) = take head
+    Ok((take base, take out))
+}
+
+fn record_at(
+    mut repo: Repository,
+    mut reader: PackReader,
+    at: u64,
+    longest: u64,
+) -> Result[(Base, Bytes), LoadFault] waits {
+    record_at_local(repo.width, mut repo.decoder, mut reader, at, longest)
+}
+
+// The decoder stays in place, because it is large to move.
+fn record_with(
+    mut cached: Option[std.flate.Decoder],
+    mut reader: PackReader,
+    at: u64,
+    head: RecordStart,
+    mut out: Bytes,
+) -> Result[(), LoadFault] waits {
+    if option.is_none(cached) {
+        cached = Some(std.flate.decoder(Zlib))
+    }
+    let mut fault = ""
+    if let Some(mut decoder) = cached {
+        match read_record(mut reader, at, head, mut decoder, mut out) {
+            Ok(_) => {
+                std.flate.next_member(mut decoder)
+                return Ok(())
+            },
+            Error(why) => {
+                fault = clone(why)
+            },
+        }
+    }
+    cached = None
+    Error(Invalid(fault))
+}
+
+// The most deltas between an object and the whole one it starts from, as `git index-pack`
+// allows in one pack.
+const CHAIN: u64 = 4095
+
+fn unpack(
+    mut repo: Repository,
+    mut reader: PackReader,
+    pos: u64,
+    depth: u64,
+    longest: u64,
+    check: Check,
+) -> Result[(Object, u64), LoadFault] waits {
+    if depth > 128 {
+        return Error(Invalid("Git delta chain too deep"))
+    }
+    let (first, take body) = record_at(mut repo, mut reader, pos, longest)?
+    if let Full(kind) = first {
+        return Ok((Object(kind: clone(kind), body: take body), 0))
+    }
+    let mut base = take first
+    let mut data = take body
+    let mut chain = replace(mut reader.chain, [])
+    let mut at = pos
+    let (mut obj, mut height, mut own) = loop {
+        let next = match base {
+            Full(kind) => break (Object(kind: clone(kind), body: take data), 0u64, true),
+            Back(offset) => offset,
+            ById(id) => match locate(mut repo, id) {
+                Ok((pack, offset)) if pack == reader.pack => offset,
+                _ => {
+                    list.push(mut chain, (at, take data))
+                    break (load_once(mut repo, id, depth + 1, NO_LIMIT, check)?, 0u64, false)
+                },
+            },
+        }
+        list.push(mut chain, (at, take data))
+        if list.len(chain) > CHAIN {
+            return Error(Invalid("Git delta chain too deep"))
+        }
+        at = next
+        if let Some(slot) = find_base(reader, repo.recent, at) {
+            let height = reader.bases[slot].height
+            if list.len(chain) + height > CHAIN {
+                return Error(Invalid("Git delta chain too deep"))
+            }
+            let (place, take data) = option.unwrap(list.pop(mut chain))
+            let kind = clone(reader.bases[slot].kind)
+            let mut body: Bytes = []
+            apply_to_base(reader, repo.recent, slot, data, mut body)?
+            keep_spare(mut reader, take data)
+            at = place
+            break (Object(kind: take kind, body: take body), height + 1, true)
+        }
+        let (take parent, take read) = record_at(mut repo, mut reader, at, NO_LIMIT)?
+        base = take parent
+        data = take read
+    }
+    if list.len(chain) + height > CHAIN {
+        return Error(Invalid("Git delta chain too deep"))
+    }
+    while let Some((place, take data)) = list.pop(mut chain) {
+        let next = apply_delta(obj.body, data)?
+        keep_spare(mut reader, take data)
+        let source = replace(mut obj.body, take next)
+        if own {
+            keep_base(mut reader, repo.recent, at, obj.kind, source, height)
+        }
+        keep_spare(mut reader, take source)
+        own = true
+        at = place
+        height += 1
+    }
+    reader.chain = take chain
+    Ok((take obj, height))
+}
+
+type LocalUnpack = ReadyKind(object.Kind, u64) | NeedRef
+
+// Longer commits are left to the index.
+const NEXT_COMMIT: u64 = 65536
+
+// Notes a commit that the index found at this position and that was just read.
+fn note_commit(mut reader: PackReader, pos: u64) {
+    reader.next.runs = reader.next.at == pos
+    reader.next.at = reader.ended
+    reader.next.tried = false
+    reader.next.name = None
+}
+
+fn read_next_commit(
+    format: object.Format,
+    mut decoder: Option[std.flate.Decoder],
+    mut reader: PackReader,
+) -> Result[(), LoadFault] waits {
+    let at = reader.next.at
+    let head = record_start(mut reader, at, object.width(format)) ?=> |why| Invalid(clone(why))
+    let Full(Commit) = view head.base else {
+        return Ok(())
+    }
+    if head.size > NEXT_COMMIT {
+        return Ok(())
+    }
+    let mut body = replace(mut reader.next.body, [])
+    record_with(mut decoder, mut reader, at, head, mut body)?
+    reader.next.name = Some(object.identify(format, Commit, body))
+    reader.next.body = take body
+    reader.next.end = reader.ended
+    Ok(())
+}
+
+// Whether the object is the commit stored after the last one, whose content then goes into `out`.
+// Its hash is the name asked for, so the index has nothing to add. An index in memory is cheaper
+// to ask than a commit is to hash.
+fn take_next_commit(mut repo: Repository, key: object.Id, mut out: Bytes) -> bool waits {
+    for slot in 0u64 .. list.len(repo.held) {
+        if !repo.held[slot].next.runs {
+            continue
+        }
+        if !repo.held[slot].next.tried {
+            if index_in_memory(repo, repo.held[slot].pack) {
+                continue
+            }
+            repo.held[slot].next.tried = true
+            // What is wrong with a damaged record shows when it is asked for.
+            let _ = read_next_commit(repo.format, mut repo.decoder, mut repo.held[slot])
+        }
+        if repo.held[slot].next.name == Some(key) {
+            let spent = replace(mut out, replace(mut repo.held[slot].next.body, []))
+            repo.held[slot].next.body = take spent
+            repo.held[slot].next.at = repo.held[slot].next.end
+            repo.held[slot].next.tried = false
+            repo.held[slot].next.name = None
+            return true
+        }
+    }
+    false
+}
+
+fn index_in_memory(repo: Repository, pack: u64) -> bool {
+    let Some(available) = view repo.indexes else {
+        return false
+    }
+    available[pack].table.whole
+}
+
+fn take_spare(mut reader: PackReader) -> Bytes {
+    if let Some(take spare) = list.pop(mut reader.spare) {
+        return take spare
+    }
+    []
+}
+
+fn record_at_into(
+    width: u64,
+    mut decoder: Option[std.flate.Decoder],
+    mut reader: PackReader,
+    at: u64,
+    mut out: Bytes,
+) -> Result[Base, LoadFault] waits {
+    let head = record_start(mut reader, at, width) ?=> |why| Invalid(clone(why))
+    widen(mut reader, head.size, mut out)
+    record_with(mut decoder, mut reader, at, head, mut out)?
+    let RecordStart(base: take base, ..) = take head
+    Ok(take base)
+}
+
+// Unpacks an object whose delta chain stays within this pack into `out`, borrowing the reader in place.
+fn unpack_local_into(
+    width: u64,
+    mut decoder: Option[std.flate.Decoder],
+    recent: Recent,
+    mut reader: PackReader,
+    pos: u64,
+    depth: u64,
+    longest: u64,
+    mut out: Bytes,
+) -> Result[LocalUnpack, LoadFault] waits {
+    if depth > 128 {
+        return Error(Invalid("Git delta chain too deep"))
+    }
+    let head = record_start(mut reader, pos, width) ?=> |why| Invalid(clone(why))
+    if let Full(kind) = view head.base {
+        if longest < NO_LIMIT && kind == Blob && head.size > longest {
+            return Error(TooLong)
+        }
+        let kind = clone(kind)
+        widen(mut reader, head.size, mut out)
+        record_with(mut decoder, mut reader, pos, head, mut out)?
+        if kind == Commit {
+            note_commit(mut reader, pos)
+        }
+        return Ok(ReadyKind(take kind, 0))
+    }
+    if let ById(_) = view head.base {
+        return Ok(NeedRef)
+    }
+    let mut data = take_spare(mut reader)
+    record_with(mut decoder, mut reader, pos, head, mut data)?
+    let RecordStart(base: take first, ..) = take head
+    let mut base = take first
+    let mut chain = replace(mut reader.chain, [])
+    let mut at = pos
+    let mut cur: Bytes = []
+    let (kind, mut height) = loop {
+        let next = match base {
+            Full(kind) => {
+                cur = take data
+                break (clone(kind), 0u64)
+            },
+            Back(offset) => offset,
+            ById(_) => {
+                keep_spare(mut reader, take data)
+                while let Some((_, take item)) = list.pop(mut chain) {
+                    keep_spare(mut reader, take item)
+                }
+                reader.chain = take chain
+                return Ok(NeedRef)
+            },
+        }
+        list.push(mut chain, (at, take data))
+        if list.len(chain) > CHAIN {
+            return Error(Invalid("Git delta chain too deep"))
+        }
+        at = next
+        if let Some(slot) = find_base(reader, recent, at) {
+            let base_height = reader.bases[slot].height
+            if list.len(chain) + base_height > CHAIN {
+                return Error(Invalid("Git delta chain too deep"))
+            }
+            let (place, take delta_data) = option.unwrap(list.pop(mut chain))
+            let k = clone(reader.bases[slot].kind)
+            let size = result_size(delta_data)
+            if list.is_empty(chain) {
+                widen(mut reader, size, mut out)
+                apply_to_base(reader, recent, slot, delta_data, mut out)?
+                keep_spare(mut reader, take delta_data)
+                reader.chain = take chain
+                return Ok(ReadyKind(take k, base_height + 1))
+            }
+            cur = spare_for(mut reader, size)
+            apply_to_base(reader, recent, slot, delta_data, mut cur)?
+            keep_spare(mut reader, take delta_data)
+            at = place
+            break (take k, base_height + 1)
+        }
+        let mut read = take_spare(mut reader)
+        let parent = record_at_into(width, mut decoder, mut reader, at, mut read)?
+        base = take parent
+        data = take read
+    }
+    if list.len(chain) + height > CHAIN {
+        return Error(Invalid("Git delta chain too deep"))
+    }
+    while let Some((place, take delta_data)) = list.pop(mut chain) {
+        let size = result_size(delta_data)
+        if list.is_empty(chain) {
+            widen(mut reader, size, mut out)
+            apply_delta_into(cur, delta_data, mut out)?
+            keep_spare(mut reader, take delta_data)
+            keep_base(mut reader, recent, at, kind, cur, height)
+            keep_spare(mut reader, take cur)
+            height += 1
+            break
+        }
+        let mut next_body = spare_for(mut reader, size)
+        apply_delta_into(cur, delta_data, mut next_body)?
+        keep_spare(mut reader, take delta_data)
+        keep_base(mut reader, recent, at, kind, cur, height)
+        keep_spare(mut reader, take cur)
+        cur = take next_body
+        at = place
+        height += 1
+    }
+    reader.chain = take chain
+    Ok(ReadyKind(take kind, height))
+}
+
+fn update_cap(mut held: List[PackReader], at: u64) noalloc {
+    let mut free = held[at].allowed
+    for i in 0u64 .. list.len(held) {
+        if i != at {
+            free -= order.min(free, held[i].most)
+        }
+    }
+    held[at].cap = free
+}
+
+fn count_read_at(mut repo: Repository, at: u64) -> Result[(), LoadFault] {
+    repo.held[at].reads += 1
+    if repo.held[at].reads == FEW_READS + 1 {
+        let allowed = base_limit(repo) ?=> |why| Invalid(clone(why))
+        repo.held[at].allowed = allowed
+        repo.held[at].most = order.min(BASE_CACHE, allowed)
+    }
+    if repo.held[at].reads > FEW_READS {
+        repo.held[at]
+            .limit = order.min(HELD_PAGES, FEW_HELD_PAGES + 1 + repo.held[at].reads / PAGE_READS)
+    }
+    update_cap(mut repo.held, at)
+    Ok(())
+}
+
+// What a tree has under a name, when the tree is still held.
+fn base_child(
+    reader: PackReader,
+    recent: Recent,
+    at: u64,
+    format: object.Format,
+    name: Bytes,
+) -> Option[Result[Option[(tree.Mode, object.Id)], String]] {
+    let Some(slot) = find_base(reader, recent, at) else {
+        return None
+    }
+    if reader.bases[slot].kind != Tree {
+        return None
+    }
+    if reader.bases[slot].lap != 0 {
+        return Some(tree_child(format, ring_body(reader, recent, slot), name))
+    }
+    Some(tree_child(format, base_body(reader, slot), name))
+}
+
+// Finds a name in a packed tree without copying the tree out of the reader. None leaves the
+// lookup to a full read of the object, which also explains what is wrong with a damaged one.
+fn packed_child(
+    mut repo: Repository,
+    id: object.Id,
+    name: Bytes,
+) -> Result[Option[Option[(tree.Mode, object.Id)]], String] waits {
+    if walk_check(repo) != Unverified || option.is_none(repo.indexes) {
+        return Ok(None)
+    }
+    if let Never = view repo.replaced {
+        ()
+    } else if option.is_some(replacement(mut repo, id)?) {
+        return Ok(None)
+    }
+    if !list.is_empty(repo.unlent) {
+        report_unlent(mut repo)
+    }
+    let Ok((pack, pos)) = locate(mut repo, id) else {
+        return Ok(None)
+    }
+    let Ok(slot) = ensure_held(mut repo, pack) else {
+        return Ok(None)
+    }
+    if result.is_err(count_read_at(mut repo, slot)) {
+        return Ok(None)
+    }
+    if let Some(take found) = base_child(repo.held[slot], repo.recent, pos, repo.format, name) {
+        return Ok(Some(take found?))
+    }
+    let mut body = take_spare(mut repo.held[slot])
+    let Ok(
+        take unpacked,
+    ) = unpack_local_into(
+        repo.width,
+        mut repo.decoder,
+        repo.recent,
+        mut repo.held[slot],
+        pos,
+        0,
+        NO_LIMIT,
+        mut body,
+    ) else {
+        keep_spare(mut repo.held[slot], take body)
+        return Ok(None)
+    }
+    match take unpacked {
+        ReadyKind(kind, height) => {
+            if kind != Tree {
+                keep_spare(mut repo.held[slot], take body)
+                return Ok(None)
+            }
+            let found = tree_child(repo.format, body, name)
+            // The next tree a walk reads is usually a delta against this one.
+            if list.len(body) <= repo.held[slot].most {
+                keep_base(mut repo.held[slot], repo.recent, pos, kind, body, height)
+            }
+            keep_spare(mut repo.held[slot], take body)
+            Ok(Some(take found?))
+        },
+        NeedRef => {
+            keep_spare(mut repo.held[slot], take body)
+            let Ok(take opened) = held_reader(mut repo, pack) else {
+                return Ok(None)
+            }
+            let mut reader = take opened
+            let Ok(
+                (take obj, height),
+            ) = unpack(mut repo, mut reader, pos, 0, NO_LIMIT, Unverified) else {
+                return Ok(None)
+            }
+            let found = tree_child(repo.format, obj.body, name)
+            if obj.kind == Tree && list.len(obj.body) <= reader.most {
+                keep_base(mut reader, repo.recent, pos, obj.kind, obj.body, height)
+            }
+            keep_reader(mut repo, take reader)
+            Ok(Some(take found?))
+        },
+    }
+}
+
+fn load_packed_into(
+    mut repo: Repository,
+    key: object.Id,
+    depth: u64,
+    longest: u64,
+    check: Check,
+    mut out: Bytes,
+) -> Result[object.Kind, LoadFault] waits {
+    ensure_indexes(mut repo)?
+    // A place that is known already costs less than the hash that names the next commit.
+    let stored = object.raw_bytes(key)
+    let known = expected_spot(repo, list.slice(inline.as_list(stored), 0, object.size(key)))
+    if option.is_none(known) && take_next_commit(mut repo, key, mut out) {
+        return Ok(Commit)
+    }
+    let (pack, pos) = match known {
+        Some(spot) => spot,
+        None => locate(mut repo, key)?,
+    }
+    let slot = ensure_held(mut repo, pack)?
+    count_read_at(mut repo, slot)?
+    let kind = if let Some(base) = find_base(repo.held[slot], repo.recent, pos) {
+        if longest < NO_LIMIT
+            && repo.held[slot].bases[base].kind == Blob
+            && repo.held[slot].bases[base].size > longest {
+            return Error(TooLong)
+        }
+        list.clear(mut out)
+        if repo.held[slot].bases[base].lap == 0 {
+            list.append(mut out, base_body(repo.held[slot], base))
+        } else {
+            list.append(mut out, ring_body(repo.held[slot], repo.recent, base))
+        }
+        clone(repo.held[slot].bases[base].kind)
+    } else {
+        match unpack_local_into(
+            repo.width,
+            mut repo.decoder,
+            repo.recent,
+            mut repo.held[slot],
+            pos,
+            depth,
+            longest,
+            mut out,
+        )? {
+            ReadyKind(kind, height) => {
+                // The next tree a walk reads is usually a delta against this one.
+                if kind == Tree && list.len(out) <= repo.held[slot].most {
+                    if repo.recent.placing {
+                        repo.recent.placed = Some(PackedTree(held: slot, pos, height))
+                    } else {
+                        keep_base(mut repo.held[slot], repo.recent, pos, kind, out, height)
+                    }
+                }
+                kind
+            },
+            NeedRef => {
+                let mut reader = held_reader(mut repo, pack)?
+                let unpacked = unpack(mut repo, mut reader, pos, depth, longest, check)
+                let (take obj, height) = match take unpacked {
+                    Ok(take found) => take found,
+                    Error(TooLong) => {
+                        keep_reader(mut repo, take reader)
+                        return Error(TooLong)
+                    },
+                    Error(take fault) => return Error(take fault),
+                }
+                if obj.kind == Tree && list.len(obj.body) <= reader.most {
+                    keep_base(mut reader, repo.recent, pos, obj.kind, obj.body, height)
+                }
+                keep_reader(mut repo, take reader)
+                let Object(kind: take kind, body: take body) = take obj
+                out = take body
+                take kind
+            },
+        }
+    }
+    if check == Named && !object.matches(key, kind, out) {
+        return Error(Invalid(MISNAMED))
+    }
+    Ok(take kind)
+}
+
+fn load_packed(
+    mut repo: Repository,
+    key: object.Id,
+    depth: u64,
+    longest: u64,
+    check: Check,
+) -> Result[Object, LoadFault] waits {
+    let mut body: Bytes = if !list.is_empty(repo.held) {
+        take_spare(mut repo.held[0])
+    } else {
+        []
+    }
+    match load_packed_into(mut repo, key, depth, longest, check, mut body) {
+        Ok(take kind) => Ok(Object(kind: take kind, body: take body)),
+        Error(take fault) => {
+            recycle_pack_buffer(mut repo, take body)
+            Error(take fault)
+        },
+    }
+}
+
+fn delta_fault(why: delta.Fault) -> LoadFault {
+    Invalid(
+        match why {
+            Size => "invalid Git delta size",
+            Base => "wrong Git delta base",
+            Insertion => "invalid Git delta insertion",
+            Truncated => "truncated Git delta",
+            Copy => "invalid Git delta copy",
+            Short => "short Git delta",
+            Memory => "not enough memory for a Git delta",
+        },
+    )
+}
+
+fn apply_delta_into(source: Bytes, data: Bytes, mut out: Bytes) -> Result[(), LoadFault] {
+    delta.apply_into(source, data, NO_LIMIT, mut out) ?=> |why| delta_fault(why)
+    Ok(())
+}
+
+fn apply_delta(source: Bytes, data: Bytes) -> Result[Bytes, LoadFault] {
+    let mut body: Bytes = []
+    apply_delta_into(source, data, mut body)?
+    Ok(take body)
+}

@@ -1,0 +1,1119 @@
+/// What a transfer asks of the other side besides the objects it wants.
+pub type FetchReach {
+    depth: protocol.Depth,
+    // The oldest date to keep, in seconds.
+    since: Option[u64],
+    without: List[String],
+    // What to offer the history of, in place of every ref.
+    tips: Option[List[object.Id]],
+    filter: Option[String],
+    // What to note about the pack when the other side promises to keep what its objects name.
+    promised: Option[String],
+    // Take everything again, offering nothing.
+    again: bool,
+    progress: bool,
+    // Whether our history may end where the other side's does.
+    shallow_ok: bool,
+    // Smaller packs become loose objects.
+    unpack: u64,
+    limits: wire.Limits,
+}
+
+/// The commits whose parents the other side left out, and those it completed.
+pub type Boundary {
+    shallow: List[object.Id],
+    unshallow: List[object.Id],
+    // The pack that arrived, if what its objects name is known.
+    arrived: Option[Arrived],
+}
+
+pub type InstalledPack {
+    checksum: String,
+    made_keep: bool,
+}
+
+type PackRequest {
+    thin: bool,
+    keep: bool,
+    installed: Option[InstalledPack],
+}
+
+/// Runs one transfer with the requested delta and retention policy. A loose
+/// transfer or one with nothing to fetch has no installed pack.
+pub fn fetch_pack(
+    mut repo: Repository,
+    thin: bool,
+    keep: bool,
+    receive: scoped fn(mut Repository) -> Result[Boundary, String] waits,
+) -> Result[(Boundary, Option[InstalledPack]), String] waits {
+    let saved = replace(mut repo.pack_request, Some(PackRequest(thin, keep, installed: None)))
+    let result = receive(mut repo)
+    let request = option.unwrap(replace(mut repo.pack_request, take saved))
+    let PackRequest(installed: take installed, ..) = take request
+    Ok((take result?, take installed))
+}
+
+/// Refuses a source that names its objects by another hash.
+pub fn check_format(repo: Repository, theirs: object.Format) -> Result[(), String] {
+    if theirs != repo.format {
+        return Error(
+            "mismatched algorithms: client \(wire.format_name(repo.format)); server \(wire.format_name(theirs))",
+        )
+    }
+    Ok(())
+}
+
+/// The newest commits in the history of `tips` that the other side has, without fetching any.
+/// `ask` returns which of some commits it has.
+fn agreed(
+    mut repo: Repository,
+    tips: List[object.Id],
+    most: u64,
+    ask: scoped fn(batch: List[object.Id]) -> Result[List[object.Id], String] waits,
+) -> Result[List[object.Id], String] waits {
+    let mut offer = haves(mut repo, [], Some(clone(tips)))?
+    let mut out: List[object.Id] = []
+    let mut open = clone(tips)
+    let mut common: List[object.Id] = []
+    while !list.is_empty(open) {
+        let batch = next_haves(mut repo, mut offer, common, most)?
+        if list.is_empty(batch) {
+            return Error(protocol.NO_ANSWER)
+        }
+        common = ask(batch)?
+        let mut left: List[object.Id] = []
+        for tip in open {
+            let mut met = false
+            for id in common {
+                met = met || is_ancestor(mut repo, object.hex(id), object.hex(tip))?
+            }
+            if !met {
+                list.push(mut left, clone(tip))
+            }
+        }
+        open = take left
+        for id in common {
+            list.push(mut out, clone(id))
+        }
+    }
+    Ok(take out)
+}
+
+pub fn agree_with_server(
+    talk: scoped fn(step: protocol.Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: protocol.Session,
+    mut repo: Repository,
+    tips: List[object.Id],
+) -> Result[List[object.Id], String] waits {
+    check_format(repo, protocol.format(s))?
+    agreed(
+        mut repo,
+        tips,
+        protocol.FIRST_OFFER,
+        scoped fn(batch: List[object.Id]) -> Result[List[object.Id], String] waits {
+            let ids = protocol.acknowledged(talk, mut s, batch)?
+            for id in ids {
+                if !list.contains(batch, id) {
+                    return Error("protocol error: acknowledgment for an unoffered commit")
+                }
+            }
+            Ok(take ids)
+        },
+    )
+}
+
+/// As `agreed`, with a repository on this machine.
+pub fn agree_with_peer(
+    mut peer: Repository,
+    mut repo: Repository,
+    tips: List[object.Id],
+) -> Result[List[object.Id], String] waits {
+    check_format(repo, peer.format)?
+    // One at a time, so that nothing is asked for that a commit found earlier reaches.
+    agreed(
+        mut repo,
+        tips,
+        1,
+        scoped fn(batch: List[object.Id]) -> Result[List[object.Id], String] waits {
+            let mut out: List[object.Id] = []
+            for id in batch {
+                if has_now(mut peer, id)? {
+                    list.push(mut out, clone(id))
+                }
+            }
+            Ok(take out)
+        },
+    )
+}
+
+/// Fetches objects from a server and stores them here.
+pub fn receive(
+    talk: scoped fn(step: protocol.Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: protocol.Session,
+    mut repo: Repository,
+    wants: List[object.Id],
+    tags: bool,
+    reach: FetchReach,
+) -> Result[Boundary, String] waits {
+    check_writable(repo)?
+    check_format(repo, protocol.format(s))?
+    let dir = new_pack_dir(mut repo)?
+    let mut path = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut path, "tmp_pack_")
+    let store = wire.spool(dir, mut path)?
+    let mut staged: List[lockfile.Held] = [held_temporary(dir, path)?]
+    let outcome = receive_into(
+        talk,
+        mut s,
+        mut repo,
+        wants,
+        tags,
+        reach,
+        dir,
+        mut staged,
+        take store,
+    )
+    drop_staged(mut staged)?
+    take outcome
+}
+
+fn check_fetch_objects(repo: Repository) -> Result[bool, String] {
+    if let Some(value) = switch_value(repo.settings, "fetch.fsckobjects")? {
+        return Ok(value)
+    }
+    Ok(option.unwrap_or(switch_value(repo.settings, "transfer.fsckobjects")?, false))
+}
+
+fn checked_fetch_object(
+    mut log: FsckLog,
+    format: object.Format,
+    id: object.Id,
+    kind: object.Kind,
+    body: Bytes,
+    mut files: Map[(object.Id, SpecialFile), ()],
+) -> Result[(), String] {
+    let mut special: List[(u64, SpecialFile)] = []
+    inspect_strict_object(mut log, format, id, kind, body, mut special)
+    for (at, file) in special {
+        let blob = option
+            .unwrap(object.from_bytes(format, list.slice(body, at, at + object.width(format))))
+        map.insert(mut files, (take blob, file), ())
+    }
+    fetch_verdict(log)
+}
+
+fn fetch_verdict(log: FsckLog) -> Result[(), String] {
+    if log.report.status != 0 {
+        return Error(clone(string.trim_ascii(string.lossy_utf8(log.report.err))))
+    }
+    Ok(())
+}
+
+fn checked_fetch_file(
+    mut log: FsckLog,
+    id: object.Id,
+    file: SpecialFile,
+    obj: Object,
+) -> Result[(), String] {
+    if obj.kind != Blob {
+        return Error("expected blob for \(object.hex(id))")
+    }
+    check_special(mut log, id, file, obj.body)
+    fetch_verdict(log)
+}
+
+fn check_fetch_pack(mut repo: Repository, mut pack: wire.Pack) -> Result[(), String] waits {
+    let mut log = strict_object_log()
+    let mut files: Map[(object.Id, SpecialFile), ()] = map.new()
+    for i in 0 .. wire.count(pack) {
+        let row = wire.record(pack, i)
+        if row.kind != Blob {
+            let body = wire.object(
+                mut pack,
+                list.slice(inline.as_list(object.raw_bytes(row.id)), 0, object.size(row.id)),
+                row.kind,
+            )?
+            checked_fetch_object(mut log, repo.format, row.id, row.kind, body, mut files)?
+        }
+    }
+    for ((id, file), _) in files {
+        let digest = object.raw_bytes(id)
+        let raw = list.slice(inline.as_list(digest), 0, object.size(id))
+        let obj = if let Some(kind) = wire.metadata(pack, raw) {
+            Object(kind: kind, body: wire.object(mut pack, raw, kind)?)
+        } else {
+            read(mut repo, id)?
+        }
+        checked_fetch_file(mut log, id, file, obj)?
+    }
+    Ok(())
+}
+
+fn check_fetch_copy(mut peer: Repository, ids: List[object.Id]) -> Result[(), String] waits {
+    let mut log = strict_object_log()
+    let mut files: Map[(object.Id, SpecialFile), ()] = map.new()
+    for id in ids {
+        let obj = read(mut peer, id)?
+        checked_fetch_object(mut log, peer.format, id, obj.kind, obj.body, mut files)?
+    }
+    for ((id, file), _) in files {
+        checked_fetch_file(mut log, id, file, read(mut peer, id)?)?
+    }
+    Ok(())
+}
+
+fn receive_into(
+    talk: scoped fn(step: protocol.Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: protocol.Session,
+    mut repo: Repository,
+    wants: List[object.Id],
+    tags: bool,
+    reach: FetchReach,
+    dir: Dir,
+    mut staged: List[lockfile.Held],
+    take store: HostFile,
+) -> Result[Boundary, String] waits {
+    let mut edge: List[object.Id] = []
+    // A fresh start says nothing about what is here.
+    if !reach.again {
+        for (id, _) in boundary(repo)? {
+            list.push(mut edge, clone(id))
+        }
+    }
+    let mut offer = haves(mut repo, protocol.refs(s), reach.tips)?
+    let lacking = if bounded(reach) || reach.again {
+        clone(wants)
+    } else {
+        unheld(mut repo, wants)?
+    }
+    let ask = protocol.Fetch(
+        wants: take lacking,
+        depth: clone(reach.depth),
+        since: reach.since,
+        without: clone(reach.without),
+        filter: clone(reach.filter),
+        tags,
+        progress: reach.progress,
+        watch: !bounded(reach) && reach.filter == None && list.is_empty(edge),
+        unpack: if option.is_some(reach.promised) {
+            0
+        } else {
+            reach.unpack
+        },
+        measure: wire.same_sender(repo.measure),
+        help: index_help(repo, dir, lockfile.place(staged[0])),
+        shallow: take edge,
+    )
+    // A partial history can advertise a commit whose delta bases are absent.
+    let mut thin = reach.again || list.is_empty(offer.pending) || !is_partial(repo)
+    if let Some(request) = view repo.pack_request {
+        thin = thin && request.thin
+    }
+    let (
+        take stream,
+        take cut,
+        take unshallow,
+    ) = protocol.fetch_stream(
+        talk,
+        mut s,
+        ask,
+        scoped fn(common: List[object.Id], count: u64) -> Result[List[object.Id], String] waits {
+            if reach.again {
+                return Ok([])
+            }
+            next_haves(mut repo, mut offer, common, count)
+        },
+        reach.limits,
+        take store,
+        thin,
+    )?
+    let mut shallow = take cut
+    let received = wire.received_count(stream)
+    let loose = option.is_none(reach.promised) && received < reach.unpack
+    let mut pack = if thin {
+        let level = if loose {
+            option.unwrap(std.flate.checked_level(0))
+        } else {
+            work_level(repo)?
+        }
+        let mut coder = new_coder(level)
+        wire.complete_pack(
+            take stream,
+            scoped fn(raw: Bytes) -> Result[Option[wire.Lent], String] waits {
+                lend(mut repo, raw, mut coder)
+            },
+        )?
+    } else {
+        wire.close_pack(take stream)?
+    }
+    wire.refuse_copies(mut pack)?
+    if check_fetch_objects(repo)? {
+        check_fetch_pack(mut repo, mut pack)?
+    }
+    let mut arrived: Option[Arrived] = None
+    if loose {
+        let level = receive_level(repo)?
+        store_received(mut repo, mut pack, received, level)?
+    } else {
+        let path = lockfile.place(staged[0])
+        let name = install_spooled(
+            mut repo,
+            dir,
+            path,
+            mut staged,
+            mut pack,
+            None,
+            None,
+            reach.promised,
+        )?
+        if let Some(take outside) = wire.outside(pack) {
+            arrived = Some(Arrived(pack: take name, trees: wire.trees(pack), outside: take outside))
+        }
+    }
+    repo.indexes = None
+    for id in protocol.roots(s) {
+        // With a depth, the answer to it names every boundary but those of older tips.
+        if bounded(reach) && !has_now(mut repo, id)? {
+            continue
+        }
+        if reach.shallow_ok || !parents_here(mut repo, id)? {
+            list.push(mut shallow, clone(id))
+        }
+    }
+    Ok(Boundary(shallow: take shallow, unshallow: take unshallow, arrived: take arrived))
+}
+
+// The wanted objects that no ref here vouches for, as the server need not think about the others.
+// When every one is held, something they reach is missing, so all are asked for.
+fn unheld(mut repo: Repository, wants: List[object.Id]) -> Result[List[object.Id], String] waits {
+    let mut held: Map[object.Id, ()] = map.new()
+    for id in ref_tips(mut repo)? {
+        map.insert(mut held, take id, ())
+    }
+    let mut out: List[object.Id] = []
+    for id in wants {
+        if !map.contains(held, id) || !has_now(mut repo, id)? {
+            list.push(mut out, clone(id))
+        }
+    }
+    if list.is_empty(out) {
+        return Ok(clone(wants))
+    }
+    Ok(take out)
+}
+
+// Adds the tags whose targets are among the objects, as servers do.
+fn include_tags(
+    mut peer: Repository,
+    refs: List[protocol.Ref],
+    mut ids: List[object.Id],
+) -> Result[(), String] waits {
+    let mut names = new_names(peer.width)
+    for id in ids {
+        let _ = add_name(
+            mut names,
+            list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+        )
+    }
+    for row in refs {
+        let Some(target) = view row.peeled else {
+            continue
+        }
+        if !string.starts_with(row.name, "refs/tags/")
+            || !has_name(
+                names,
+                list.slice(inline.as_list(object.raw_bytes(target)), 0, object.size(target)),
+            ) {
+            continue
+        }
+        let mut at = clone(row.id)
+        loop {
+            let (
+                _,
+                new,
+            ) = add_name(
+                mut names,
+                list.slice(inline.as_list(object.raw_bytes(at)), 0, object.size(at)),
+            )
+            if !new {
+                break
+            }
+            list.push(mut ids, clone(at))
+            let obj = read(mut peer, at)?
+            let Some(take next) = object.parse(peer.format, field(obj.body, "object ", 1)?) else {
+                return Error("invalid Git tag target")
+            }
+            at = take next
+        }
+    }
+    Ok(())
+}
+
+/// Whether an error of `copy_objects` says that the source did not have an object it should.
+pub fn source_lacks(why: String) -> bool {
+    string.starts_with(why, "bad object ")
+        || string.starts_with(why, "missing blob object '")
+        || string.starts_with(why, "missing object ")
+}
+
+// Names the first of these objects whose loose file holds another object's content. Git gives up
+// sooner on a pack with that fault.
+fn misnamed(
+    mut peer: Repository,
+    wants: List[object.Id],
+    ids: List[object.Id],
+) -> Result[String, String] waits {
+    for id in ids {
+        let Error(why) = read(mut peer, id) else {
+            continue
+        }
+        if why != MISNAMED {
+            continue
+        }
+        if let Absent = loose_file(peer, object.hex(id))? {
+            continue
+        }
+        for want in wants {
+            if want == id {
+                return Ok("bad object \(object.hex(id))")
+            }
+        }
+        return Ok("missing blob object '\(object.hex(id))'")
+    }
+    Ok(clone(MISNAMED))
+}
+
+// As `misnamed`, reading IDs from a `PackSet` so `copy_stored` can drop `ids` before packing.
+fn misnamed_set(
+    mut peer: Repository,
+    wants: List[object.Id],
+    set: PackSet,
+) -> Result[String, String] waits {
+    let n = name_count(set.names)
+    for i in 0u64 .. n {
+        let id = entry_oid(set, n - 1 - i)
+        let Error(why) = read(mut peer, id) else {
+            continue
+        }
+        if why != MISNAMED {
+            continue
+        }
+        if let Absent = loose_file(peer, object.hex(id))? {
+            continue
+        }
+        for want in wants {
+            if want == id {
+                return Ok("bad object \(object.hex(id))")
+            }
+        }
+        return Ok("missing blob object '\(object.hex(id))'")
+    }
+    Ok(clone(MISNAMED))
+}
+
+/// Copies objects from another repository on this machine. `refs` is what it advertises.
+pub fn copy_objects(
+    mut peer: Repository,
+    mut repo: Repository,
+    refs: List[protocol.Ref],
+    wants: List[object.Id],
+    tags: bool,
+    reach: FetchReach,
+) -> Result[Boundary, String] waits {
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[Boundary, String] waits {
+            on_originals(
+                mut peer,
+                scoped fn(mut peer: Repository) -> Result[Boundary, String] waits {
+                    copy_stored(mut peer, mut repo, refs, wants, tags, reach)
+                },
+            )
+        },
+    )
+}
+
+fn transfer_edges(
+    bounds: Boundary,
+    wants: List[object.Id],
+    old: Map[object.Id, ()],
+    reach: FetchReach,
+) -> (List[object.Id], Map[object.Id, ()]) {
+    let mut edge: Map[object.Id, ()] = map.new()
+    for id in bounds.shallow {
+        map.insert(mut edge, clone(id), ())
+    }
+    if !bounded(reach) {
+        // The receiver's boundary stays, so what lies behind it is not sent.
+        for (id, _) in old {
+            map.insert(mut edge, clone(id), ())
+        }
+    }
+    let mut starts = clone(wants)
+    for id in bounds.unshallow {
+        list.push(mut starts, clone(id))
+    }
+    (take starts, take edge)
+}
+
+fn copy_stored(
+    mut peer: Repository,
+    mut repo: Repository,
+    refs: List[protocol.Ref],
+    wants: List[object.Id],
+    tags: bool,
+    reach: FetchReach,
+) -> Result[Boundary, String] waits {
+    check_writable(repo)?
+    check_format(repo, peer.format)?
+    for id in wants {
+        if !has(mut peer, id)? {
+            return Error("remote error: upload-pack: not our ref \(object.hex(id))")
+        }
+    }
+    let mut held: List[object.Id] = []
+    if !reach.again {
+        for id in ref_tips(mut repo)? {
+            if has_now(mut repo, id)? {
+                list.push(mut held, clone(id))
+            }
+        }
+    }
+    let old = if reach.again {
+        map.new()
+    } else {
+        boundary(repo)?
+    }
+    let mut bounds = choose_boundary(mut peer, wants, old, reach)?
+    let (take starts, take edge) = transfer_edges(bounds, wants, old, reach)
+    let partial = is_partial(peer)
+    // A cut or filtered pack leaves out more than what the receiver holds.
+    let plain = !bounded(reach)
+        && !partial
+        && reach.filter == None
+        && map.len(old) == 0
+        && map.len(edge) == 0
+    let verify = check_fetch_objects(repo)?
+    let mut loose_pack: Option[(u64, u64)] = None
+    if plain && !verify && list.is_empty(held) {
+        if let Some(
+            take got,
+        ) = copy_bitmapped_pack(mut peer, mut repo, refs, starts, tags, reach, mut loose_pack)? {
+            repo.indexes = None
+            bounds.arrived = Some(take got)
+            return Ok(take bounds)
+        }
+    }
+    let (
+        Selection(ids: take picked, hints: take picked_hints, trees, outside: take outside, ..),
+        take picked_places,
+        scan,
+    ) = select_with_places(
+        mut peer,
+        Span(
+            wants: take starts,
+            holds: take held,
+            old: take old,
+            new: take edge,
+            partial,
+            listed: true,
+            thin: false,
+        ),
+    )?
+    // Release walk readers before allocating the pack set.
+    peer.held = []
+    let mut ids = take picked
+    let mut hints = take picked_hints
+    let mut places = take picked_places
+    if let Some(spec) = reach.filter {
+        let Sifted(take kept, ..) = sifted(mut peer, ids, [], wants, parse_filter(spec)?)?
+        ids = take kept
+        hints = []
+        places = []
+    }
+    if tags {
+        include_tags(mut peer, refs, mut ids)?
+    }
+    let sending = reach.progress && option.is_some(peer.measure)
+    let progress = if sending {
+        warner(peer)
+    } else if reach.progress && option.is_some(repo.pack_request) {
+        warner(repo)
+    } else {
+        None
+    }
+    let mut arrived: Option[Arrived] = None
+    if verify {
+        check_fetch_copy(mut peer, ids)?
+    }
+    if reach.promised == None && list.len(ids) < reach.unpack {
+        if let Some((count, size)) = loose_pack && count == list.len(ids) {
+            whole_pack_progress(peer, repo, count, size)
+        } else if option.is_some(progress) {
+            // Small transfers write loose objects directly. Plan the same selection for
+            // the report, encoding it only when the sender needs the byte count.
+            let mut set = chosen_set(mut peer, ids, false, false)?
+            set.progress = take progress
+            set.sending = sending
+            let rules = pack_rules(peer, All, usual_effort())?
+            if sending {
+                let _ = emit_pack(
+                    mut peer,
+                    mut set,
+                    rules,
+                    false,
+                    false,
+                    scoped fn(_part: Bytes) -> Result[(), String] waits {
+                        Ok(())
+                    },
+                )?
+            } else {
+                let writing = start_writing(mut peer, mut set, rules, no_tick)?
+                pack_totals(set, writing.left)
+            }
+        }
+        let mut meter = wire.meter(repo.measure, Unpacking, list.len(ids))
+        for i in 0u64 .. list.len(ids) {
+            let id = view ids[i]
+            let got = read(mut peer, id)
+            if let Error(why) = got && why == MISNAMED {
+                return Error(misnamed(mut peer, wants, [clone(id)])?)
+            }
+            let obj = take got?
+            if write_cached(mut repo, obj.kind, obj.body)? != id {
+                return Error("Git object ID mismatch")
+            }
+            wire.step_meter(mut meter, i + 1, 0)
+        }
+        wire.finish_meter(meter, 0)
+    } else {
+        let n = list.len(ids)
+        let use_hints = reach.filter == None && !tags && list.len(hints) == n
+        let use_places = !list.is_empty(places)
+        let mut set = new_set(peer.width)
+        set.progress = take progress
+        set.sending = sending
+        widen_names(mut set.names, n)
+        set.named = use_hints
+        if use_places {
+            set.scan = scan
+            list.reserve(mut set.places, n)
+        }
+        let mut entry_hints: List[u32] = if use_hints {
+            list.with_capacity(n)
+        } else {
+            []
+        }
+        for i in 0u64 .. n {
+            let k = n - 1 - i
+            let id = view ids[k]
+            if object.format(id) != peer.format {
+                return Error("wrong Git object format")
+            }
+            let (
+                _,
+                new,
+            ) = add_name(
+                mut set.names,
+                list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+            )
+            if new {
+                if use_hints {
+                    list.push(mut entry_hints, hints[k])
+                }
+                if use_places {
+                    let place = if k < list.len(places) {
+                        places[k]
+                    } else {
+                        NO_PLACE
+                    }
+                    list.push(mut set.places, place)
+                }
+            }
+        }
+        // Free walk lists before allocating `set.entries`.
+        ids = []
+        hints = []
+        places = []
+        fill_entries(mut set, entry_hints)?
+        let carried = carry_objects(mut peer, mut repo, mut set, reach.limits.pack, reach.promised)
+        if let Error(why) = carried && why == MISNAMED {
+            return Error(misnamed_set(mut peer, wants, set)?)
+        }
+        let name = take carried?
+        if plain {
+            arrived = Some(Arrived(pack: take name, trees, outside: take outside))
+        }
+    }
+    repo.indexes = None
+    bounds.arrived = take arrived
+    Ok(take bounds)
+}
+
+fn has_own_pack(mut repo: Repository) -> Result[bool, String] waits {
+    ensure_indexes(mut repo) ?=> |fault| load_error(fault)
+    if let Some(mut available) = repo.indexes {
+        for i in 0u64 .. list.len(available) {
+            if available[i].store == 0 {
+                let mut file: Option[HostFile] = None
+                open_index(mut available[i], mut file, repo.width, repo.trust)
+                    ?=> |fault| load_error(fault)
+                if available[i].count > 0 {
+                    return Ok(true)
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+// The objects that this pack lacks.
+fn not_in_pack(
+    mut repo: Repository,
+    ids: List[object.Id],
+    pack: String,
+) -> Result[List[object.Id], LoadFault] waits {
+    ensure_indexes(mut repo)?
+    if let Some(mut available) = repo.indexes {
+        for i in 0u64 .. list.len(available) {
+            if !string.ends_with(available[i].path, pack) {
+                continue
+            }
+            let mut file: Option[HostFile] = None
+            open_index(mut available[i], mut file, repo.width, repo.trust)?
+            let mut out: List[object.Id] = []
+            for id in ids {
+                let stored = object.raw_bytes(id)
+                let raw = list.slice(inline.as_list(stored), 0, object.size(id))
+                if find_position(mut available[i], mut file, repo.width, raw)? == None {
+                    list.push(mut out, clone(id))
+                }
+            }
+            return Ok(take out)
+        }
+    }
+    Ok(clone(ids))
+}
+
+/// Checks that everything these objects reach is here, trusting what references name. `old` and
+/// `new` are the commits whose parents are left out before and after the transfer. `arrived` is
+/// the pack that brought them: its objects need not be read again, only what they name outside
+/// it. `near` are references that these objects probably build on,
+/// such as the old values of the branches that move; they only make the check quicker.
+pub fn complete(
+    mut repo: Repository,
+    ids: List[object.Id],
+    near: List[object.Id],
+    old: Map[object.Id, ()],
+    new: Map[object.Id, ()],
+    arrived: Option[Arrived],
+) -> Result[(), String] waits {
+    // A repository whose objects are borrowed must have what its references name.
+    for id in clone(repo.borrowed) {
+        if !has_now(mut repo, id)? {
+            return Error("missing Git object \(object.hex(id))")
+        }
+    }
+    let mut lacking: List[object.Id] = []
+    if let Some(got) = view arrived {
+        lacking = not_in_pack(mut repo, ids, "pack-\(got.pack).pack") ?=> |fault| load_error(fault)
+        if list.is_empty(lacking)
+            && list.is_empty(got.outside.tips)
+            && list.is_empty(got.outside.trees)
+            && list.is_empty(got.outside.blobs) {
+            return Ok(())
+        }
+    }
+    let partial = is_partial(repo)
+    // Its history may have gaps that nobody promised to fill, so a partial clone with objects of
+    // its own reads it.
+    let held = if partial && !list.is_empty(repo.borrowed) && has_own_pack(mut repo)? {
+        own_tips(mut repo)?
+    } else {
+        ref_tips(mut repo)?
+    }
+    let mut named: Map[object.Id, ()] = map.new()
+    let mut still = map.len(old) == map.len(new)
+    for (id, _) in new {
+        still = still && map.contains(old, id)
+    }
+    if still {
+        for id in held {
+            map.insert(mut named, clone(id), ())
+        }
+    }
+    let mut wants: List[object.Id] = []
+    for id in ids {
+        // A reference may name an object that is gone.
+        if map.contains(named, id) && !has_now(mut repo, id)? {
+            let _ = map.remove(mut named, id)
+        }
+        if !map.contains(named, id) {
+            list.push(mut wants, clone(id))
+        }
+    }
+    if list.is_empty(wants) {
+        return Ok(())
+    }
+    let mut ask = Span(
+        wants: take wants,
+        holds: [],
+        old: clone(old),
+        new: clone(new),
+        partial,
+        listed: false,
+        thin: false,
+    )
+    for id in near {
+        if map.contains(named, id) {
+            list.push(mut ask.holds, clone(id))
+        }
+    }
+    // Every object in the pack is sound, so what they reach is here if what they name outside it
+    // is. A failure proves nothing, as the pack may hold more than these objects need.
+    if let Some(got) = view arrived && !partial && map.len(old) == 0 && map.len(new) == 0 {
+        let mut tips: List[object.Id] = []
+        for id in lacking {
+            if !map.contains(named, id) {
+                list.push(mut tips, clone(id))
+            }
+        }
+        for id in got.outside.tips {
+            list.push(mut tips, clone(id))
+        }
+        let wanted = replace(mut ask.wants, take tips)
+        if result.is_ok(vouched(mut repo, mut ask, held, Some(got))) {
+            return Ok(())
+        }
+        ask.wants = take wanted
+    }
+    vouched(mut repo, mut ask, held, None)
+}
+
+// Checks a span whose holds are a guess first with those, then with all that is `held`.
+fn vouched(
+    mut repo: Repository,
+    mut ask: Span,
+    held: List[object.Id],
+    rest: Option[View[Arrived]],
+) -> Result[(), String] waits {
+    // Trusting fewer references checks more objects, so success here is proof. A failure is not:
+    // another reference may vouch for what is missing.
+    let most = list.len(held)
+    if !list.is_empty(ask.holds)
+        && list.len(ask.holds) < most / 2
+        && result.is_ok(covered(mut repo, ask, Some(most), rest)) {
+        return Ok(())
+    }
+    let guess = replace(mut ask.holds, clone(held))
+    let outcome = covered(mut repo, ask, None, rest)
+    ask.holds = take guess
+    take outcome
+}
+
+fn covered(
+    mut repo: Repository,
+    ask: Span,
+    most: Option[u64],
+    rest: Option[View[Arrived]],
+) -> Result[(), String] waits {
+    let Selection(take lost, ..) = select_beside(mut repo, ask, most, rest)?
+    if list.is_empty(repo.borrowed) || !has_own_pack(mut repo)? {
+        return Ok(())
+    }
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            check_lent(mut repo, lost)
+        },
+    )
+}
+
+/// Whether these objects are here, whatever they refer to.
+pub fn all_present(mut repo: Repository, ids: List[object.Id]) -> Result[bool, String] waits {
+    for id in ids {
+        if !has_now(mut repo, id)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// Whether nothing needs to be transferred for these objects.
+pub fn all_here(mut repo: Repository, ids: List[object.Id]) -> Result[bool, String] waits {
+    if !all_present(mut repo, ids)? {
+        return Ok(false)
+    }
+    let edge = boundary(repo)?
+    Ok(result.is_ok(complete(mut repo, ids, [], edge, edge, None)))
+}
+
+/// The commits whose parents are left out here.
+pub fn shallow_edge(repo: Repository) -> Result[Map[object.Id, ()], String] waits {
+    boundary(repo)
+}
+
+/// The boundary after a transfer. If the user asked for less than the whole history, it is what
+/// the other side said. If not, a commit joins it only if it is here and the refs here did not
+/// already lead to its parents. Call this before any ref moves.
+pub fn next_edge(
+    mut repo: Repository,
+    got: Boundary,
+    asked: bool,
+) -> Result[Map[object.Id, ()], String] waits {
+    let mut out = boundary(repo)?
+    let roots: Map[String, ()] = map.new()
+    for id in got.shallow {
+        if map.contains(out, id) || !asked && !has_now(mut repo, id)? {
+            continue
+        }
+        let mut cut = asked
+        if !cut {
+            let obj = read(mut repo, id)?
+            for parent in parents(repo, roots, object.hex(id), obj)? {
+                let above = option.unwrap(object.parse(repo.format, parent))
+                cut = cut || !led_to(mut repo, above)?
+            }
+        }
+        if cut {
+            map.insert(mut out, clone(id), ())
+        }
+    }
+    for id in got.unshallow {
+        let _ = map.remove(mut out, id)
+    }
+    Ok(take out)
+}
+
+fn parents_here(mut repo: Repository, id: object.Id) -> Result[bool, String] waits {
+    if !has_now(mut repo, id)? {
+        return Ok(true)
+    }
+    let obj = read(mut repo, id)?
+    for parent in parents(repo, map.new(), object.hex(id), obj)? {
+        let above = option.unwrap(object.parse(repo.format, parent))
+        if !has_now(mut repo, above)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// Says of each update whether it leads to a commit that is in `after` but not in `before`. It goes
+/// no further than the refs here, whose history was whole before the transfer.
+pub fn beyond_edge(
+    mut repo: Repository,
+    updates: List[Update],
+    before: Map[object.Id, ()],
+    after: Map[object.Id, ()],
+) -> Result[List[bool], String] waits {
+    let mut clear: Map[object.Id, ()] = map.new()
+    for id in ref_tips(mut repo)? {
+        map.insert(mut clear, clone(id), ())
+    }
+    let mut out: List[bool] = []
+    for update in updates {
+        let mut seen: Map[object.Id, ()] = map.new()
+        let mut todo: List[object.Id] = [clone(update.id)]
+        let mut beyond = false
+        while let Some(take id) = list.pop(mut todo) {
+            if map.contains(clear, id) || map.contains(seen, id) {
+                continue
+            }
+            map.insert(mut seen, clone(id), ())
+            if map.contains(after, id) {
+                if !map.contains(before, id) {
+                    beyond = true
+                    break
+                }
+                continue
+            }
+            let obj = read(mut repo, id)?
+            let mut at = 0u64
+            match obj.kind {
+                Commit => while let Some(value) = next_header(obj.body, "parent ", mut at)? {
+                    let name = parent_name(repo, value)?
+                    list.push(mut todo, option.unwrap(object.parse(repo.format, name)))
+                },
+                Tag => if let Some(value) = next_header(obj.body, "object ", mut at)? {
+                    let name = parent_name(repo, value)?
+                    list.push(mut todo, option.unwrap(object.parse(repo.format, name)))
+                },
+                _ => (),
+            }
+        }
+        if !beyond {
+            for (id, _) in seen {
+                map.insert(mut clear, clone(id), ())
+            }
+        }
+        list.push(mut out, beyond)
+    }
+    Ok(take out)
+}
+
+fn led_to(mut repo: Repository, id: object.Id) -> Result[bool, String] waits {
+    if !has_now(mut repo, id)? {
+        return Ok(false)
+    }
+    for tip in ref_tips(mut repo)? {
+        if object_kind(mut repo, tip)? == Some(Commit)
+            && is_ancestor(mut repo, object.hex(id), object.hex(tip))? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// Replaces the list of commits whose parents are left out, if it is still `before`.
+pub fn move_edge(
+    mut repo: Repository,
+    before: Map[object.Id, ()],
+    after: Map[object.Id, ()],
+) -> Result[(), String] waits {
+    check_writable(repo)?
+    if same_ids(before, after) {
+        return Ok(())
+    }
+    let mut names: List[String] = []
+    for (id, _) in after {
+        list.push(mut names, object.hex(id))
+    }
+    list.sort_stable(
+        mut names,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut text = string.new()
+    for name in names {
+        string.push(mut text, "\(name)\n")
+    }
+    let mut lock = lockfile.open(repo.common, "shallow.lock")
+        ?=> |_| "Unable to create 'shallow.lock': File exists."
+    let staged: Result[Publication, String] = match boundary(repo) {
+        Ok(now) if same_ids(now, before) => {
+            match host.write(mut lock.file, string.as_bytes(text)) {
+                Ok(_) => Ok(Applied),
+                Error(_) => Error("cannot write Git shallow file"),
+            }
+        },
+        _ => Error("shallow file has changed since we read it"),
+    }
+    let empty = list.is_empty(names)
+    let _ = finish_ref("shallow", take lock, take staged, empty)?
+    repo.graph = None
+    Ok(())
+}
+
+fn same_ids(a: Map[object.Id, ()], b: Map[object.Id, ()]) -> bool {
+    if map.len(a) != map.len(b) {
+        return false
+    }
+    for (id, _) in a {
+        if !map.contains(b, id) {
+            return false
+        }
+    }
+    true
+}

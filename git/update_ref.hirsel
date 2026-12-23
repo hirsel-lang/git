@@ -1,0 +1,1197 @@
+/// What a reference must hold for a change to go ahead.
+pub type RefExpectation = Unconditional | Absent | At(object.Id) | LinkTo(String)
+
+/// What a reference gets: an object, the name of another reference, nothing, which deletes it, or
+/// what it already holds, which only checks it.
+pub type RefTarget = Object(object.Id) | Link(String) | Gone | Kept
+
+/// A change to any reference of any checkout.
+pub type RefEdit {
+    name: String,
+    // Whether a symbolic reference hands the change on to the one it names.
+    through: bool,
+    old: RefExpectation,
+    next: RefTarget,
+    // The reflog message.
+    note: String,
+    // Starts a log even where the settings keep none.
+    log: bool,
+}
+
+/// The Git directory that keeps a reference: the shared one, that of this checkout, or that of the
+/// linked worktree named.
+pub type RefHome: key = Shared | Here | Linked(String)
+
+/// Why a reference was left alone. References carry their full names and objects their digits.
+pub type EditFault: key =
+    BadName(String)
+    // Another process holds the lock of this file.
+    | FileHeld(RefHome, String)
+    | PackedHeld
+    | Unresolved
+    | Damaged
+    | AlreadyThere
+    // What the reference holds, and what it should have held.
+    | Differs(String, String)
+    // The name, and a reference that is a directory of it or below it.
+    | InTheWay(String, String)
+    // The name, and the symbolic reference that led back to it.
+    | Twice(String, String)
+    // A symbolic reference and what it names, where both are to change.
+    | TwiceBelow(String, String)
+    | Repeated(String)
+    // Two names of one transaction, of which one is a directory of the other. The last field tells
+    // whether the shorter name came later.
+    | Clash(String, String, bool)
+    // What a symbolic reference should have named.
+    | NotLink(String)
+    // What a symbolic reference names, and what it should have named.
+    | LinkDiffers(String, String)
+    | DanglingLink
+    | NoObject(String, String)
+    | NotCommit(String, String)
+    | LogsBelow(String)
+
+type RefPlace {
+    dir: Dir,
+    home: RefHome,
+    path: String,
+}
+
+/// A change that cannot go ahead: its place among the changes, the reference that stopped it, and
+/// why.
+pub type RefRejection {
+    edit: u64,
+    name: String,
+    why: EditFault,
+}
+
+// A change whose locks are held and whose expectations are met.
+type StagedEdit {
+    edit: u64,
+    // Its first lock, the one after its last, and that of the reference that changes.
+    first: u64,
+    end: u64,
+    last: u64,
+    old: Option[object.Id],
+    next: Option[object.Id],
+    // What the reference holds, and what it gets.
+    raw: Option[String],
+    loose: bool,
+    line: Option[String],
+}
+
+/// Reference changes that hold every lock and only wait for `commit_edits` or `end_edits`.
+pub opaque type HeldEdits {
+    edits: List[RefEdit],
+    held: List[HeldRef],
+    staged: List[StagedEdit],
+    lines: Bytes,
+    packed: Option[lockfile.Lock],
+    kinds: Map[object.Id, object.Kind],
+}
+
+type StoredRef = Loose(String) | Packed(String) | NoValue | Garbage
+
+type HeldRef {
+    place: RefPlace,
+    name: String,
+    held: lockfile.Held,
+    links: Folders,
+    // Whether it hands the change on and only logs it.
+    link: bool,
+    // HEAD, where it reaches the reference through another one.
+    aside: bool,
+    // Whether folders were made for the lock, or a deletion may have emptied some.
+    prune: bool,
+}
+
+fn cached_target_kind(
+    mut repo: Repository,
+    mut kinds: Map[object.Id, object.Kind],
+    id: object.Id,
+) -> Result[object.Kind, String] waits {
+    if let Some(kind) = map.get(kinds, id) {
+        return Ok(kind)
+    }
+    let kind = ref_target_kind(mut repo, clone(id))?
+    map.insert(mut kinds, clone(id), kind)
+    Ok(kind)
+}
+
+fn ref_target_kind(mut repo: Repository, id: object.Id) -> Result[object.Kind, String] waits {
+    if object.format(id) != repo.format {
+        return Error("wrong Git object format")
+    }
+    check_saved(repo, id)?
+    for (key, kind) in repo.ref_targets {
+        if key == id {
+            return Ok(kind)
+        }
+    }
+    let check = walk_check(repo)
+    let kind = if let Whole(take compressed) = loose_file(repo, object.hex(id))? {
+        let checked = decode_loose(mut repo.decoder, id, compressed, NO_LIMIT, check)
+            ?=> |fault| load_error(fault)
+        checked.kind
+    } else {
+        let first = load_once(mut repo, id, 0, NO_LIMIT, check)
+        let target = retry_load(mut repo, id, take first, NO_LIMIT, check)
+            ?=> |error| load_error(error)
+        target.kind
+    }
+    if list.len(repo.ref_targets) == 8 {
+        list.clear(mut repo.ref_targets)
+    }
+    list.push(mut repo.ref_targets, (clone(id), kind))
+    Ok(kind)
+}
+
+/// Accepts a nonempty name of ASCII capitals and underscores. Allow dashes
+/// for worktree storage (A-B is local), but not for symbolic-ref or show-ref verification.
+pub fn root_ref_spelling(name: String, allow_dash: bool) -> bool {
+    let mut at: u64 = 0
+    while let Some((letter, next)) = string.next_scalar(name, at) {
+        if letter != '_' && !(allow_dash && letter == '-') && (letter < 'A' || letter > 'Z') {
+            return false
+        }
+        at = next
+    }
+    at != 0
+}
+
+fn per_checkout(name: String) -> bool {
+    root_ref_spelling(name, true) || private_ref(name)
+}
+
+// Where a reference is kept, or None for a name that Git does not allow.
+fn ref_place(repo: Repository, name: String) -> Result[Option[RefPlace], String] waits {
+    if name == "@" || !valid_ref("refs/\(name)") {
+        return Ok(None)
+    }
+    if let Some(path) = string.strip_prefix(name, "main-worktree/") && per_checkout(path) {
+        return Ok(Some(RefPlace(dir: repo.common, home: Shared, path: clone(path))))
+    }
+    if let Some(rest) = string.strip_prefix(name, "worktrees/") {
+        let Some((id, path)) = string.split_once(rest, "/") else {
+            return Ok(None)
+        }
+        if !per_checkout(path) || !worktree_name(id) {
+            return Ok(None)
+        }
+        let Some(take found) = linked_record(repo, id)? else {
+            return Ok(None)
+        }
+        let dir = opened_record(found)?
+        return Ok(Some(RefPlace(dir, home: Linked(clone(id)), path: clone(path))))
+    }
+    if per_checkout(name) {
+        return Ok(Some(RefPlace(dir: repo.head, home: Here, path: clone(name))))
+    }
+    Ok(Some(RefPlace(dir: repo.common, home: Shared, path: clone(name))))
+}
+
+// Folders for paths in the directory of a place. Links are known only in what all checkouts share.
+fn place_folders(repo: Repository, place: RefPlace) -> Folders {
+    match place.home {
+        Linked(_) => folders(),
+        _ => ref_places(repo),
+    }
+}
+
+// Where `path`, of a reference or log of that place, is.
+fn place_spot(repo: Repository, place: RefPlace, path: String) -> (Dir, String) {
+    let real = place_folders(repo, place)
+    option.unwrap_or(led(real, path), (place.dir, clone(path)))
+}
+
+// Whether every checkout sees the reference, which may then be packed.
+fn is_shared(place: RefPlace) -> bool {
+    place.home == Shared && string.starts_with(place.path, "refs/") && !private_ref(place.path)
+}
+
+fn stored_at(mut repo: Repository, place: RefPlace) -> Result[StoredRef, String] waits {
+    let (dir, at) = place_spot(repo, place, place.path)
+    let own = folders()
+    match host.stat(dir, at) {
+        Ok(Stat(kind: File, ..)) => {
+            if let Ok(Some(take raw)) = text(dir, at) {
+                if oid(repo.width, raw) || string.starts_with(raw, "ref: ") {
+                    return Ok(Loose(take raw))
+                }
+            }
+            return Ok(Garbage)
+        },
+        Ok(Stat(kind: Directory, ..)) | Error(NotFound) => (),
+        Ok(Stat(kind: Symlink, ..)) if leads_to_folder(dir, own, at) => (),
+        Ok(_) => return Ok(Garbage),
+        Error(Denied) if below_file(dir, own, at) => (),
+        Error(_) => return Error("cannot inspect Git reference \(place.path)"),
+    }
+    if is_shared(place) {
+        let mut packed = cached_refs(mut repo)
+        let found = packed_value(repo, place.path, mut packed)
+        repo.packed = take packed
+        if let Some(take id) = found? {
+            return Ok(Packed(take id))
+        }
+    }
+    Ok(NoValue)
+}
+
+// The object that a reference leads to, if it gets to one.
+fn object_through(mut repo: Repository, name: String) -> Result[Option[object.Id], String] waits {
+    let mut at = clone(name)
+    for _ in 0u64 .. 16 {
+        let Some(place) = ref_place(repo, at)? else {
+            return Ok(None)
+        }
+        let raw = match stored_at(mut repo, place)? {
+            Loose(take raw) | Packed(take raw) => take raw,
+            _ => return Ok(None),
+        }
+        let Some(next) = string.strip_prefix(raw, "ref: ") else {
+            return Ok(object.parse(repo.format, raw))
+        }
+        at = clone(next)
+    }
+    Ok(None)
+}
+
+// The reference or directory that keeps a new one from its place. Empty directories make way,
+// except those that Git needs to know its own directory by.
+fn place_taken(
+    mut repo: Repository,
+    mut real: Folders,
+    known_dirs: Map[String, ()],
+    place: RefPlace,
+) -> Result[Option[String], String] waits {
+    if is_shared(place) && !list.contains(["refs/heads", "refs/remotes", "refs/tags"], place.path) {
+        let rows = match cached_refs(mut repo) {
+            Rows(take rows) => take rows,
+            Searched(_) | Text(_) => packed_refs(repo)?,
+        }
+        let other = ref_in_way_known(repo, mut real, rows, known_dirs, place.path)
+        repo.packed = Rows(take rows)
+        return Ok(take other)
+    }
+    let mut own = place_folders(repo, place)
+    if let Ok(Stat(kind: Directory, ..)) = ref_stat(place.dir, mut own, place.path) {
+        return Ok(Some(option.unwrap_or(
+            loose_below(place.dir, mut own, place.path), "\(place.path)/",
+        )))
+    }
+    Ok(None)
+}
+
+fn note_parent_dirs(mut known_dirs: Map[String, ()], path: String) {
+    let mut at = 0u64
+    while let Some(end) = string.find(path, at, "/") {
+        let dir = string.slice(path, 0, end)
+        if !map.contains(known_dirs, dir) {
+            map.insert(mut known_dirs, clone(dir), ())
+        }
+        at = end + 1
+    }
+}
+
+// Locks the file of a reference. Returns None if another process holds it.
+fn hold_place(
+    repo: Repository,
+    mut known_dirs: Map[String, ()],
+    place: RefPlace,
+    name: String,
+    aside: bool,
+    mut held: List[HeldRef],
+) -> Result[Option[HostFile], String] waits {
+    let mut real = place_folders(repo, place)
+    let mut opened = ref_lock(place.dir, mut real, place.path)
+    let mut prune = false
+    if let Error(NotFound) = opened {
+        prune = true
+        ref_folders(place.dir, mut real, place.path)?
+        opened = ref_lock(place.dir, mut real, place.path)
+    }
+    match take opened {
+        Ok(take made) => {
+            if is_shared(place) {
+                note_parent_dirs(mut known_dirs, place.path)
+            }
+            let lockfile.Lock(held: take guard, file: take file) = take made
+            list.push(
+                mut held,
+                HeldRef(
+                    place: clone(place),
+                    links: folders_like(real),
+                    name: clone(name),
+                    held: take guard,
+                    link: false,
+                    aside,
+                    prune,
+                ),
+            )
+            Ok(Some(take file))
+        },
+        Error(Exists) => Ok(None),
+        Error(_) => Error("cannot lock ref '\(name)'"),
+    }
+}
+
+// Whether HEAD of this checkout is among the references that one change locked, under whatever
+// name.
+fn holds_head(repo: Repository, held: List[HeldRef], first: u64) -> Result[bool, String] waits {
+    for i in first .. list.len(held) {
+        if held[i].place.path == "HEAD"
+            && any_text(held[i].place.dir, "gitdir")? == any_text(repo.head, "gitdir")? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn logs_change(repo: Repository, rule: LogRule, one: HeldRef, asked: bool) -> bool waits {
+    let path = view one.place.path
+    let mut real = place_folders(repo, one.place)
+    asked && !one.aside && (path != "HEAD" || !one.link)
+        || log_by_rule(rule, path)
+        || result.is_ok(ref_stat(one.place.dir, mut real, "logs/\(path)"))
+}
+
+/// Changes one reference, or tells why it was left alone.
+pub fn edit_ref(
+    mut repo: Repository,
+    edit: RefEdit,
+    committer: Signature,
+) -> Result[Option[EditFault], String] waits {
+    let mut none: Option[List[RefRejection]] = None
+    match hold_edits(mut repo, [clone(edit)], mut none)? {
+        Ok(take held) => commit_edits(mut repo, take held, committer),
+        Error(take fault) => Ok(Some(clone(fault.why))),
+    }
+}
+
+/// Locks everything that some changes touch and checks what they expect, or tells which one cannot
+/// go ahead. Everything is locked before it is read, so an expected value cannot change before the
+/// new one is in place. Where there is a list for them, changes that cannot go ahead are put there
+/// and the others are held.
+pub fn hold_edits(
+    mut repo: Repository,
+    take edits: List[RefEdit],
+    mut rejected: Option[List[RefRejection]],
+) -> Result[Result[HeldEdits, RefRejection], String] waits {
+    check_writable(repo)?
+    let hints = if list.is_empty(edits) {
+        []
+    } else {
+        if starts_hooks(repo, "update Git references", ["reference-transaction"])? {
+            []
+        } else {
+            idle_hooks(repo, "update Git references", ["reference-transaction"])?
+        }
+    }
+    let mut group = HeldEdits(
+        edits: take edits,
+        held: [],
+        staged: [],
+        lines: [],
+        packed: None,
+        kinds: map.new(),
+    )
+    match stage_edits(mut repo, mut group, mut rejected) {
+        Ok(None) => {
+            // Git says nothing of a hook where the changes cannot go ahead.
+            for hint in hints {
+                say(repo, hint, [], "")
+            }
+            if let Error(take why) = prepare_edit_hooks(mut repo, mut group) {
+                end_edits(take group)?
+                return Error(take why)
+            }
+            Ok(Ok(take group))
+        },
+        Ok(Some(take fault)) => {
+            end_edits(take group)?
+            Ok(Error(take fault))
+        },
+        Error(take why) => {
+            end_edits(take group)?
+            Error(take why)
+        },
+    }
+}
+
+fn prepare_edit_hooks(mut repo: Repository, mut group: HeldEdits) -> Result[(), String] waits {
+    if !starts_hooks(repo, "update Git references", ["reference-transaction"])? {
+        return Ok(())
+    }
+    let zero = zero_id(repo)
+    let mut lines = string.new()
+    let mut packed = string.new()
+    for row in group.staged {
+        let edit = view group.edits[row.edit]
+        let name = view group.held[row.last].name
+        let old = match edit.old {
+            At(id) => object.hex(id),
+            LinkTo(target) => "ref:\(target)",
+            _ => clone(zero),
+        }
+        let next = match edit.next {
+            Object(id) => object.hex(id),
+            Link(target) => "ref:\(target)",
+            Gone => {
+                if is_shared(group.held[row.last].place) {
+                    string.push(mut packed, "\(zero) \(zero) \(name)\n")
+                }
+                clone(zero)
+            },
+            Kept => clone(zero),
+        }
+        string.push(mut lines, "\(old) \(next) \(name)\n")
+    }
+    transaction_hook(mut repo, Aborted, string.as_bytes(packed))?
+    group.lines = string.into_bytes(take lines)
+    transaction_hook(mut repo, Prepared, group.lines)
+}
+
+pub fn abort_edits(mut repo: Repository, take group: HeldEdits) -> Result[(), String] waits {
+    let lines = clone(group.lines)
+    end_edits(take group)?
+    transaction_hook(mut repo, Aborted, lines)
+}
+
+/// Lets go of held changes without making them.
+pub fn end_edits(take group: HeldEdits) -> Result[(), String] waits {
+    let HeldEdits(held: take held, packed: take packed, ..) = take group
+    let mut held = take held
+    release_places(mut held, 0)
+    if let Some(take lock) = take packed {
+        release_guard(take lock)?
+    }
+    Ok(())
+}
+
+fn release_places(mut held: List[HeldRef], first: u64) waits {
+    let mut seen: Map[(RefHome, String), ()] = map.new()
+    let mut to_prune: List[(Dir, Folders, String)] = []
+    for i in first .. list.len(held) {
+        if lockfile.holds(held[i].held) {
+            let _ = lockfile.release(mut held[i].held)
+            // Another process may lose sight of its own lock in a folder that is being removed, so
+            // folders that this one neither made nor emptied stay.
+            if held[i].prune {
+                if let Some(parent) = std.path.parent(held[i].place.path) {
+                    let key = (clone(held[i].place.home), clone(parent))
+                    if !map.contains(seen, key) {
+                        map.insert(mut seen, take key, ())
+                        list.push(
+                            mut to_prune,
+                            (held[i].place.dir, clone(held[i].links), clone(held[i].place.path)),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    for take (dir, take links, path) in to_prune {
+        let mut real = take links
+        let _ = prune_ref_parents(dir, mut real, path)
+    }
+}
+
+fn removes(edit: RefEdit) -> bool {
+    match edit.next {
+        Gone => true,
+        _ => false,
+    }
+}
+
+// What keeps a whole batch from going ahead rather than one of its changes.
+fn stops_all(fault: EditFault) -> bool {
+    match fault {
+        BadName(_) | PackedHeld | Damaged | Repeated(_) | TwiceBelow(..) | LogsBelow(_) => true,
+        _ => false,
+    }
+}
+
+// The longer names of a transaction by each of their directories, the first in order for each.
+fn names_above(names: List[String]) -> Map[String, String] {
+    let mut above: Map[String, String] = map.new()
+    for name in names {
+        let mut at = 0u64
+        while let Some(end) = string.find(name, at, "/") {
+            let dir = string.slice(name, 0, end)
+            let first = match map.get(above, dir) {
+                Some(other) => name < other,
+                None => true,
+            }
+            if first {
+                map.insert(mut above, clone(dir), clone(name))
+            }
+            at = end + 1
+        }
+    }
+    take above
+}
+
+fn stage_edits(
+    mut repo: Repository,
+    mut group: HeldEdits,
+    mut rejected: Option[List[RefRejection]],
+) -> Result[Option[RefRejection], String] waits {
+    let count = list.len(group.edits)
+    let mut names: Map[String, ()] = map.new()
+    let mut above: Map[String, String] = map.new()
+    if count > 1 {
+        let mut sorted: List[String] = list.with_capacity(count)
+        for edit in group.edits {
+            list.push(mut sorted, clone(edit.name))
+        }
+        list.sort_ordered(mut sorted)
+        for i in 1 .. count {
+            if sorted[i] == sorted[i - 1] {
+                return Ok(Some(RefRejection(
+                    edit: 0,
+                    name: clone(sorted[i]),
+                    why: Repeated(clone(sorted[i])),
+                )))
+            }
+        }
+        above = names_above(sorted)
+    }
+    for edit in group.edits {
+        map.insert(mut names, clone(edit.name), ())
+    }
+    let on = any_text(repo.head, "HEAD")?
+    let mut real = ref_places(repo)
+    let mut known_dirs: Map[String, ()] = map.new()
+    for i in 0 .. count {
+        let first = list.len(group.held)
+        let mut at = clone(group.edits[i].name)
+        let fault = stage_edit(
+            mut repo,
+            mut group,
+            mut real,
+            mut known_dirs,
+            i,
+            on,
+            above,
+            mut names,
+            mut at,
+        )?
+        let Some(take why) = fault else {
+            continue
+        }
+        let stopped = RefRejection(edit: i, name: take at, why: take why)
+        if !stops_all(stopped.why) {
+            if let Some(mut left) = rejected {
+                release_places(mut group.held, first)
+                list.push(mut left, take stopped)
+                continue
+            }
+        }
+        return Ok(Some(take stopped))
+    }
+    if count > 1 {
+        if let Some(take why) = final_clash(mut group, mut rejected)? {
+            return Ok(Some(take why))
+        }
+    }
+    let mut locks = 0u64
+    for one in group.staged {
+        // A deletion holds the packed names even where there is nothing to delete, as Git does.
+        if removes(group.edits[one.edit]) {
+            locks += 2
+        } else if one.line != None {
+            locks += 1
+        }
+    }
+    if locks > 1 {
+        // A concurrent pack-refs must not bring back what goes here.
+        group.packed = match hold_packed(repo) {
+            Ok(take lock) => Some(take lock),
+            Error(Exists) => {
+                return Ok(Some(RefRejection(edit: 0, name: "packed-refs", why: PackedHeld)))
+            },
+            Error(_) => return Error("cannot acquire Git packed reference lock"),
+        }
+    }
+    Ok(None)
+}
+
+// Finds a reference that does not exist and is a directory of another one of the transaction.
+fn final_clash(
+    mut group: HeldEdits,
+    mut rejected: Option[List[RefRejection]],
+) -> Result[Option[RefRejection], String] waits {
+    let mut finals: List[String] = list.with_capacity(list.len(group.staged))
+    for one in group.staged {
+        list.push(mut finals, clone(group.held[one.last].name))
+    }
+    let above = names_above(finals)
+    let mut kept: List[StagedEdit] = list.with_capacity(list.len(group.staged))
+    for one in replace(mut group.staged, []) {
+        let name = clone(group.held[one.last].name)
+        if one.raw != None || !map.contains(above, name) {
+            list.push(mut kept, clone(one))
+            continue
+        }
+        let why = Clash(clone(name), clone(option.unwrap(map.get(above, name))), false)
+        let stopped = RefRejection(edit: one.edit, name: take name, why: take why)
+        if let Some(mut left) = rejected {
+            for i in one.first .. one.end {
+                let _ = lockfile.release(mut group.held[i].held)
+            }
+            list.push(mut left, take stopped)
+            continue
+        }
+        return Ok(Some(take stopped))
+    }
+    group.staged = take kept
+    Ok(None)
+}
+
+// Whether a change may touch its name. Only a new value may go to one that is neither below `refs/`
+// nor written as those that a checkout keeps for itself.
+fn safe_name(edit: RefEdit) -> bool {
+    match edit.next {
+        Gone | Kept => {
+            string.starts_with(edit.name, "refs/")
+                || string.starts_with(edit.name, "worktrees/")
+                || string.starts_with(edit.name, "main-worktree/")
+                || per_checkout(edit.name)
+        },
+        _ => true,
+    }
+}
+
+// Locks and checks one change. `at` follows the reference that is looked at.
+fn stage_edit(
+    mut repo: Repository,
+    mut group: HeldEdits,
+    mut real: Folders,
+    mut known_dirs: Map[String, ()],
+    index: u64,
+    on: Option[String],
+    above: Map[String, String],
+    mut names: Map[String, ()],
+    mut at: String,
+) -> Result[Option[EditFault], String] waits {
+    let edit = clone(group.edits[index])
+    let first = list.len(group.held)
+    if !safe_name(edit) {
+        return Ok(Some(BadName(clone(edit.name))))
+    }
+    let mut last = first
+    let mut lock: Option[HostFile] = None
+    let mut current: Option[String] = None
+    let mut loose = false
+    loop {
+        let name = clone(at)
+        let Some(place) = ref_place(repo, name)? else {
+            return Ok(Some(BadName(clone(name))))
+        }
+        last = list.len(group.held)
+        lock = match hold_place(repo, mut known_dirs, place, name, false, mut group.held) {
+            Ok(Some(take file)) => Some(take file),
+            Ok(None) => return Ok(Some(FileHeld(clone(place.home), clone(place.path)))),
+            Error(take why) => {
+                // A shorter name may be a reference, which has no room for a lock below it.
+                if let Some(take other) = place_taken(mut repo, mut real, known_dirs, place)? {
+                    return Ok(Some(InTheWay(clone(name), take other)))
+                }
+                return Error(take why)
+            },
+        }
+        loose = false
+        current = match stored_at(mut repo, place)? {
+            Loose(take raw) => {
+                loose = true
+                Some(take raw)
+            },
+            Packed(take raw) => Some(take raw),
+            NoValue => {
+                if let Some(take other) = place_taken(mut repo, mut real, known_dirs, place)? {
+                    // Locks of this transaction alone keep a directory from being empty.
+                    if string.ends_with(other, "/") {
+                        if let Some(longer) = map.get(above, name) {
+                            return Ok(Some(Clash(clone(name), clone(longer), true)))
+                        }
+                    }
+                    return Ok(Some(InTheWay(clone(name), take other)))
+                }
+                None
+            },
+            Garbage => return Ok(Some(Damaged)),
+        }
+        let mut onward: Option[String] = None
+        if let Some(raw) = view current && edit.through {
+            if let Some(target) = string.strip_prefix(raw, "ref: ") {
+                onward = Some(clone(target))
+            }
+        }
+        if is_shared(place) && on == Some("ref: \(name)") && !holds_head(repo, group.held, first)? {
+            if list.len(group.edits) > 1 && map.contains(names, "HEAD") {
+                return Ok(Some(TwiceBelow("HEAD", clone(name))))
+            }
+            let head = RefPlace(dir: repo.head, home: Here, path: "HEAD")
+            let Some(
+                take file,
+            ) = hold_place(
+                repo,
+                mut known_dirs,
+                head,
+                "HEAD",
+                onward != None,
+                mut group.held,
+            )? else {
+                at = "HEAD"
+                return Ok(Some(FileHeld(Here, "HEAD")))
+            }
+            host.close(take file) ?=> |_| "cannot close Git reference lock"
+        }
+        let Some(take target) = onward else {
+            break
+        }
+        if map.contains(names, target) {
+            return Ok(Some(Twice(take target, clone(name))))
+        }
+        map.insert(mut names, clone(target), ())
+        if let Some(take file) = take lock {
+            host.close(take file) ?=> |_| "cannot close Git reference lock"
+        }
+        lock = None
+        group.held[last].link = true
+        at = take target
+    }
+    let Some(take opened) = take lock else {
+        return Error("cannot write Git reference lock")
+    }
+    let mut file = take opened
+    let checked = check_edit(mut repo, mut group.kinds, edit, current, group.held[last].place, at)
+    let mut line: Option[String] = None
+    let mut written: Result[(), String] = Ok(())
+    if let Ok(Ok(found)) = view checked {
+        line = clone(found.line)
+        if let Some(text) = view line {
+            written = write_ref_line(repo, mut file, text)
+        }
+    }
+    host.close(take file) ?=> |_| "cannot close Git reference lock"
+    written?
+    match checked? {
+        Ok(take found) => {
+            list.push(
+                mut group.staged,
+                StagedEdit(
+                    edit: index,
+                    first,
+                    end: list.len(group.held),
+                    last,
+                    old: clone(found.old),
+                    next: clone(found.next),
+                    raw: take current,
+                    loose,
+                    line: take line,
+                ),
+            )
+            Ok(None)
+        },
+        Error(take fault) => Ok(Some(take fault)),
+    }
+}
+
+type CheckedEdit {
+    old: Option[object.Id],
+    next: Option[object.Id],
+    line: Option[String],
+}
+
+// Compares what a locked reference holds with what a change expects, and finds what it gets.
+fn check_edit(
+    mut repo: Repository,
+    mut kinds: Map[object.Id, object.Kind],
+    edit: RefEdit,
+    current: Option[String],
+    place: RefPlace,
+    name: String,
+) -> Result[Result[CheckedEdit, EditFault], String] waits {
+    let mut link: Option[String] = None
+    let mut old: Option[object.Id] = None
+    if let Some(raw) = current {
+        if let Some(target) = string.strip_prefix(raw, "ref: ") {
+            link = Some(clone(target))
+            old = object_through(mut repo, target)?
+        } else {
+            old = object.parse(repo.format, raw)
+        }
+    }
+    match edit.old {
+        Unconditional => (),
+        Absent => {
+            if old != None {
+                return Ok(Error(AlreadyThere))
+            }
+            if link != None {
+                return Ok(Error(DanglingLink))
+            }
+        },
+        At(want) => {
+            let Some(found) = view old else {
+                return Ok(Error(Unresolved))
+            }
+            if found != want {
+                return Ok(Error(Differs(object.hex(found), object.hex(want))))
+            }
+        },
+        LinkTo(want) => {
+            if current == None {
+                return Ok(Error(Unresolved))
+            }
+            let Some(found) = view link else {
+                return Ok(Error(NotLink(clone(want))))
+            }
+            if found != want {
+                return Ok(Error(LinkDiffers(clone(found), clone(want))))
+            }
+        },
+    }
+    let mut next: Option[object.Id] = None
+    let mut line: Option[String] = None
+    match edit.next {
+        Object(id) => {
+            let kind = match cached_target_kind(mut repo, mut kinds, id) {
+                Ok(kind) => kind,
+                Error(take why) => {
+                    if object_kind(mut repo, id)? == None {
+                        return Ok(Error(NoObject(clone(name), object.hex(id))))
+                    }
+                    return Error(take why)
+                },
+            }
+            if kind != Commit
+                && (string.starts_with(place.path, "refs/heads/") || place.path == "HEAD") {
+                return Ok(Error(NotCommit(clone(name), object.hex(id))))
+            }
+            next = Some(clone(id))
+            if link != None || old != next {
+                line = Some(object.hex(id))
+            }
+        },
+        Link(target) => {
+            next = object_through(mut repo, target)?
+            line = Some("ref: \(target)")
+        },
+        Gone | Kept => (),
+    }
+    Ok(Ok(CheckedEdit(old: take old, next: take next, line: take line)))
+}
+
+/// Makes held changes and lets go of them, or tells why none was made. When several references
+/// that every checkout shares change, one replacement of packed-refs changes them all, so a
+/// command that is killed has changed all of them or none. Symbolic references and those that a
+/// checkout keeps for itself cannot be packed, and follow one by one.
+pub fn commit_edits(
+    mut repo: Repository,
+    take group: HeldEdits,
+    committer: Signature,
+) -> Result[Option[EditFault], String] waits {
+    let mut group = take group
+    let outcome = commit_held(mut repo, mut group, committer)
+    repo.packed = Searched(0)
+    let lines = replace(mut group.lines, [])
+    end_edits(take group)?
+    let phase: HookPhase = match outcome {
+        Ok(None) => Committed,
+        _ => Aborted,
+    }
+    transaction_hook(mut repo, phase, lines)?
+    outcome
+}
+
+fn commit_held(
+    mut repo: Repository,
+    mut group: HeldEdits,
+    committer: Signature,
+) -> Result[Option[EditFault], String] waits {
+    let mut real = ref_places(repo)
+    let mut linked = folders()
+    let rule = log_rule(repo)
+    let mut logs: List[(u64, u64)] = []
+    for row in 0 .. list.len(group.staged) {
+        let one = view group.staged[row]
+        let edit = view group.edits[one.edit]
+        if let Kept = edit.next {
+            continue
+        }
+        for i in one.first .. one.end {
+            let own = i == one.last
+            if own && (one.line == None || one.next == None)
+                || !logs_change(repo, rule, group.held[i], edit.log) {
+                continue
+            }
+            let root = group.held[i].place.dir
+            let path = "logs/\(group.held[i].place.path)"
+            let mut real = place_folders(repo, group.held[i].place)
+            if let Ok(Stat(kind: Directory, ..)) = ref_stat(root, mut real, path) {
+                if !vacate(root, mut real, path) {
+                    return Ok(Some(LogsBelow(clone(group.held[i].name))))
+                }
+            }
+            list.push(mut logs, (row, i))
+        }
+    }
+    let who = if list.is_empty(logs) {
+        ""
+    } else {
+        signature_line(committer)?
+    }
+    let mut shared_logs: Map[String, ()] = map.new()
+    let mut own_logs: Map[String, ()] = map.new()
+    for (row, i) in logs {
+        let one = view group.staged[row]
+        let edit = view group.edits[one.edit]
+        let before = if group.held[i].aside {
+            None
+        } else {
+            clone(one.old)
+        }
+        // HEAD follows its branch no further once that is symbolic.
+        let mut after = clone(one.next)
+        if let Link(_) = edit.next && i != one.last && !group.held[i].link {
+            after = None
+        }
+        let line = log_line(hex_or_zero(repo, before), hex_or_zero(repo, after), who, edit.note)
+        let place = view group.held[i].place
+        match place.home {
+            Shared => append_line_known(
+                place.dir,
+                mut real,
+                mut shared_logs, "logs/\(place.path)",
+                line,
+            )?,
+            Here => append_line_known(
+                place.dir,
+                mut real,
+                mut own_logs, "logs/\(place.path)",
+                line,
+            )?,
+            Linked(_) => append_line(place.dir, mut linked, "logs/\(place.path)", line)?,
+        }
+    }
+    let together = switch_packed(mut repo, mut group)?
+    let mut log_seen: Map[(RefHome, String), ()] = map.new()
+    let mut log_prune: List[(RefPlace, String)] = []
+    for row in 0 .. list.len(group.staged) {
+        let one = view group.staged[row]
+        let last = one.last
+        let place = clone(group.held[last].place)
+        if removes(group.edits[one.edit]) {
+            group.held[last].prune = true
+            if together[row] {
+                let log = "logs/\(place.path)"
+                let (dir, at) = place_spot(repo, place, log)
+                let _ = host.remove(dir, at)
+                if let Some(parent) = std.path.parent(log) {
+                    let key = (clone(place.home), clone(parent))
+                    if !map.contains(log_seen, key) {
+                        map.insert(mut log_seen, take key, ())
+                        list.push(mut log_prune, (clone(place), clone(log)))
+                    }
+                }
+            } else {
+                remove_held(repo, place)?
+            }
+        } else if one.line != None && !together[row] {
+            let mut own = place_folders(repo, place)
+            if result
+                .is_err(ref_publish(mut group.held[last].held, place.dir, mut own, place.path)) {
+                // An empty directory may stand where a packed reference gets its loose value.
+                let _ = vacate(place.dir, mut own, place.path)
+                ref_publish(mut group.held[last].held, place.dir, mut own, place.path)
+                    ?=> |_| "cannot rename Git reference"
+            }
+        }
+    }
+    for (place, log) in log_prune {
+        let mut own = place_folders(repo, place)
+        prune_log_parents(place.dir, mut own, log)
+    }
+    Ok(None)
+}
+
+// The packed row of a reference, with what its tag leads to.
+fn packed_row(
+    mut repo: Repository,
+    mut kinds: Map[object.Id, object.Kind],
+    name: String,
+    id: object.Id,
+) -> Result[String, String] waits {
+    let hex = object.hex(id)
+    if cached_target_kind(mut repo, mut kinds, id)? != Tag {
+        return Ok("\(hex) \(name)\n")
+    }
+    let obj = read(mut repo, id)?
+    let (
+        target,
+        _,
+    ) = peel(mut repo, clone(hex), take obj, Untagged, name) ?=> |why| resolution_error(why)
+    Ok("\(hex) \(name)\n^\(target)\n")
+}
+
+// Changes all references of a transaction that can be packed with one replacement of packed-refs,
+// if there are several, and tells which those are. What they hold now goes there first, so that
+// their own files can go without changing them.
+fn switch_packed(mut repo: Repository, mut group: HeldEdits) -> Result[List[bool], String] waits {
+    let mut together: List[bool] = []
+    list.fill(mut together, list.len(group.staged), false)
+    let mut settled: List[(String, Option[String])] = []
+    let mut after: List[(String, Option[String])] = []
+    let mut loose: List[u64] = []
+    if option.is_none(group.packed) {
+        return Ok(take together)
+    }
+    let mut rows = packed_refs(repo)?
+    for i in 0 .. list.len(group.staged) {
+        let one = view group.staged[i]
+        let place = view group.held[one.last].place
+        let mut row: Option[String] = None
+        match group.edits[one.edit].next {
+            Kept | Link(_) => continue,
+            Gone => if one.raw == None {
+                continue
+            },
+            Object(id) => {
+                if one.line == None {
+                    continue
+                }
+                row = Some(packed_row(mut repo, mut group.kinds, place.path, id)?)
+            },
+        }
+        if !is_shared(place) || !valid_ref(place.path) {
+            continue
+        }
+        if one.loose {
+            if let Some(raw) = one.raw {
+                let Some(old) = object.parse(repo.format, raw) else {
+                    continue
+                }
+                let (dir, own) = place_spot(repo, place, place.path)
+                if let Ok(Stat(kind: File, ..)) = host.stat(dir, own) {
+                    let at = packed_start(rows, place.path)
+                    if at == list.len(rows.entries)
+                        || packed_name(rows, at) != place.path
+                        || packed_hex(rows, repo.width, at) != object.hex(old) {
+                        // The packed file cannot tell what a lost object is.
+                        let Ok(
+                            take now,
+                        ) = packed_row(mut repo, mut group.kinds, place.path, old) else {
+                            continue
+                        }
+                        list.push(mut settled, (clone(place.path), Some(take now)))
+                    }
+                    list.push(mut loose, i)
+                }
+            }
+        }
+        list.push(mut after, (clone(place.path), take row))
+        together[i] = true
+    }
+    if list.len(after) < 2 {
+        list.clear(mut together)
+        list.fill(mut together, list.len(group.staged), false)
+        return Ok(take together)
+    }
+    if !list.is_empty(settled) {
+        rewrite_packed(repo, rows, take settled)?
+        rows = packed_refs(repo)?
+    }
+    for i in loose {
+        let path = view group.held[group.staged[i].last].place.path
+        let (dir, at) = ref_spot(repo, path)
+        host.remove(dir, at) ?=> |_| "cannot delete Git reference \(path)"
+    }
+    rewrite_packed(repo, rows, take after)?
+    Ok(take together)
+}
+
+fn hex_or_zero(repo: Repository, id: Option[object.Id]) -> String {
+    match id {
+        Some(id) => object.hex(id),
+        None => zero_id(repo),
+    }
+}
+
+// Deletes a locked reference and its log. The packed value goes before the loose one, so that a
+// crash cannot bring back an old one.
+fn remove_held(repo: Repository, place: RefPlace) -> Result[(), String] waits {
+    if is_shared(place) {
+        drop_packed(repo, packed_refs(repo)?, [clone(place.path)])?
+    }
+    let (dir, at) = place_spot(repo, place, place.path)
+    if let Ok(Stat(kind: File, ..)) = host.stat(dir, at) {
+        host.remove(dir, at) ?=> |_| "cannot delete Git reference \(place.path)"
+    }
+    drop_ref_log(repo, place)
+    Ok(())
+}
+
+fn drop_ref_log(repo: Repository, place: RefPlace) waits {
+    let mut real = place_folders(repo, place)
+    let log = "logs/\(place.path)"
+    let _ = ref_remove(place.dir, mut real, log)
+    prune_log_parents(place.dir, mut real, log)
+}
+
+fn prune_ref_parents(root: Dir, mut real: Folders, name: String) -> Result[(), String] waits {
+    prune_parents_below(root, mut real, "", name)
+}
+
+// As `prune_ref_parents`, for a checkout whose own files lie below `at`.
+fn prune_parents_below(
+    root: Dir,
+    mut real: Folders,
+    at: String,
+    name: String,
+) -> Result[(), String] waits {
+    let mut end = string.byte_len(name)
+    while let Some(path) = std.path.parent(string.slice(name, 0, end)) {
+        if list.contains(["refs", "refs/heads", "refs/remotes", "refs/tags"], path) {
+            break
+        }
+        // Protect the directory from becoming a loose ref between stat and remove.
+        let folder = "\(at)\(path)"
+        let Ok(take guard) = ref_lock(root, mut real, folder) else {
+            break
+        }
+        let removed = if let Ok(Stat(kind: Directory, ..)) = ref_stat(root, mut real, folder) {
+            drop_ref_folder(root, mut real, folder)
+        } else {
+            false
+        }
+        release_guard(take guard)?
+        if !removed {
+            break
+        }
+        end = string.byte_len(path)
+    }
+    Ok(())
+}
+
+fn packed_for_edit(repo: Repository, name: String) -> Result[PackedRefs, String] waits {
+    let rows = packed_refs(repo)?
+    let mut at = 0u64
+    while let Some((_, next)) = string.next_split(name, at, "/") {
+        let path = string.slice(name, 0, next - 1)
+        let pos = packed_start(rows, path)
+        if path != name && pos < list.len(rows.entries) && packed_name(rows, pos) == path {
+            return Error("cannot change packed Git reference \(path)")
+        }
+        at = next
+    }
+    let prefix = "\(name)/"
+    let pos = packed_start(rows, prefix)
+    if pos < list.len(rows.entries) && string.starts_with(packed_name(rows, pos), prefix) {
+        return Error("packed Git reference below \(name)")
+    }
+    Ok(take rows)
+}

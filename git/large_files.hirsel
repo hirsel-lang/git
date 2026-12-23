@@ -1,0 +1,840 @@
+// Content up to this size is held in memory. Longer content is read in parts.
+const SHORT: u64 = 4194304
+
+const PART: u64 = 131072
+
+const CHANGED: String = "worktree file changed while reading"
+
+// A worktree path's content as its blob holds it, left in its file when it is long and Git
+// changes nothing in it.
+type Staged {
+    mode: tree.Mode,
+    id: object.Id,
+    size: u64,
+    body: Option[Bytes],
+    converted: bool,
+}
+
+// A blob to store. Without a body its content is still in the named file.
+type NewBlob {
+    name: Bytes,
+    id: object.Id,
+    size: u64,
+    body: Option[Bytes],
+    converted: bool,
+}
+
+fn read_sized(mut file: HostFile, size: u64) -> Result[Bytes, String] waits {
+    let mut body: Bytes = []
+    read_into(mut file, size, mut body)?
+    Ok(take body)
+}
+
+// As `read_sized`, in place of what `body` held.
+fn read_into(mut file: HostFile, size: u64, mut body: Bytes) -> Result[(), String] waits {
+    list.clear(mut body)
+    list.try_reserve(mut body, size + 1) ?=> |_| "not enough memory for worktree file"
+    while list.len(body) <= size {
+        let n = host.read(mut file, mut body) ?=> |_| "cannot read worktree file"
+        if n == 0 || list.len(body) == size {
+            break
+        }
+    }
+    if list.len(body) != size {
+        return Error(CHANGED)
+    }
+    Ok(())
+}
+
+// Names what an open file holds once it is in Git. `old` is the path's blob in the index.
+fn name_file(
+    mut repo: Repository,
+    mut real: Folders,
+    mut file: HostFile,
+    size: u64,
+    name: Bytes,
+    old: Option[object.Id],
+    care: Care,
+) -> Result[Staged, String] waits {
+    let rule = conversion_in(mut repo, mut real, name, false)?
+    if !converts(rule) {
+        return name_content(repo.format, mut file, size)
+    }
+    let body = into_git(mut repo, rule, name, read_sized(mut file, size)?, old, care)?
+    let id = object.identify(repo.format, Blob, body)
+    let size = list.len(body)
+    Ok(Staged(mode: File, id: take id, size, body: Some(take body), converted: true))
+}
+
+// Names what an open file holds, and keeps the content when it is short.
+fn name_content(
+    format: object.Format,
+    mut file: HostFile,
+    size: u64,
+) -> Result[Staged, String] waits {
+    if size <= SHORT {
+        let body = read_sized(mut file, size)?
+        let id = object.identify(format, Blob, body)
+        return Ok(Staged(mode: File, id: take id, size, body: Some(take body), converted: false))
+    }
+    let id = name_long(format, Blob, mut file, [], size)?
+    Ok(Staged(mode: File, id: take id, size, body: None, converted: false))
+}
+
+// Names `held` and the rest of an open file, which are `size` bytes together.
+fn name_long(
+    format: object.Format,
+    kind: object.Kind,
+    mut file: HostFile,
+    held: Bytes,
+    size: u64,
+) -> Result[object.Id, String] waits {
+    let mut sum = start_name(format, kind, size)
+    let mut at = list.len(held)
+    wire.add_sum(mut sum, held, at)
+    let mut part: Bytes = list.with_capacity(PART)
+    loop {
+        list.clear(mut part)
+        let n = host.read(mut file, mut part) ?=> |_| "cannot read worktree file"
+        at += n
+        if n == 0 || at > size {
+            break
+        }
+        wire.add_sum(mut sum, part, n)
+    }
+    if at != size {
+        return Error(CHANGED)
+    }
+    Ok(finished_name(format, sum))
+}
+
+/// Names all that is left to read in an open file. `expected` only hints at its size: a short file
+/// is named by what it holds, and a long one that has another size at its end is an error.
+pub fn hash_open(
+    format: object.Format,
+    kind: object.Kind,
+    mut file: HostFile,
+    expected: u64,
+) -> Result[object.Id, String] waits {
+    if expected > SHORT {
+        return name_long(format, kind, mut file, [], expected)
+    }
+    let mut body: Bytes = []
+    let mut room = expected + 1
+    while list.len(body) <= SHORT {
+        list.try_reserve(mut body, room) ?=> |_| "not enough memory for worktree file"
+        let n = host.read(mut file, mut body) ?=> |_| "cannot read worktree file"
+        // With a spare byte, a read that stops at the expected size stopped at the end.
+        if n == 0 || n == expected && list.len(body) == expected {
+            return Ok(object.identify(format, kind, body))
+        }
+        room = PART
+    }
+    let info = host.stat_file(mut file) ?=> |_| "cannot read worktree file"
+    name_long(format, kind, mut file, body, info.size)
+}
+
+fn start_name(format: object.Format, kind: object.Kind, size: u64) -> wire.PackSum {
+    let mut sum = wire.new_sum(format)
+    let header = "\(object.name(kind)) \(size)\0"
+    wire.add_sum(mut sum, string.as_bytes(header), string.byte_len(header))
+    take sum
+}
+
+fn finished_name(format: object.Format, sum: wire.PackSum) -> object.Id {
+    option.unwrap(object.from_bytes(format, wire.sum_of(sum)))
+}
+
+// A file to read by its handle, or the whole of something that has no size of its own.
+type FileSource = Regular(HostFile) | Whole(Bytes)
+
+fn file_source(d: Dir, path: String, name: String) -> Result[FileSource, String] waits {
+    // The host opens nothing but regular files, so only a refusal needs a look at the kind.
+    if let Ok(take file) = host.open(d, path, Read) {
+        return Ok(Regular(take file))
+    }
+    let info = host.stat(d, path) ?=> |_| "cannot read \(name)"
+    if let File = info.kind {
+        return Error("cannot read \(name)")
+    }
+    let mut body: Bytes = []
+    read_whole(d, mut body, path) ?=> |_| "cannot read \(path)"
+    Ok(Whole(take body))
+}
+
+/// Names a file's content without holding a large file in memory.
+pub fn hash_file(
+    format: object.Format,
+    kind: object.Kind,
+    d: Dir,
+    path: String,
+) -> Result[object.Id, String] waits {
+    let mut file = match file_source(d, path, path)? {
+        Regular(take file) => take file,
+        Whole(body) => return Ok(object.identify(format, kind, body)),
+    }
+    let info = host.stat_file(mut file) ?=> |_| "cannot read \(path)"
+    let id = hash_open(format, kind, mut file, info.size)
+        ?=> |why| if why == CHANGED {
+            "file '\(path)' changed while it was read"
+        } else {
+            "cannot read \(path)"
+        }
+    Ok(take id)
+}
+
+/// Names a file's content as the blob of the worktree path `name`, or with `write` stores it.
+/// `path` is where in `d` the file lies.
+pub fn worktree_blob(
+    mut repo: Repository,
+    d: Dir,
+    path: String,
+    name: String,
+    write: bool,
+) -> Result[object.Id, String] waits {
+    let care: Care = if write {
+        check_writable(repo)?
+        Enforce
+    } else {
+        Quiet
+    }
+    let mut file = match file_source(d, path, name)? {
+        Regular(take file) => take file,
+        Whole(take body) => return converted_blob(mut repo, name, take body, write),
+    }
+    let info = host.stat_file(mut file) ?=> |_| "cannot read \(name)"
+    let mut real = folders()
+    let found = name_file(
+        mut repo,
+        mut real,
+        mut file,
+        info.size,
+        string.as_bytes(name),
+        None,
+        care,
+    )?
+    let id = clone(found.id)
+    if write {
+        store_blobs(mut repo, d, [new_blob(string.as_bytes(path), take found)])?
+    }
+    Ok(take id)
+}
+
+/// Names content as the blob of a worktree path, or with `write` stores it.
+pub fn converted_blob(
+    mut repo: Repository,
+    path: String,
+    take body: Bytes,
+    write: bool,
+) -> Result[object.Id, String] waits {
+    let care: Care = if write {
+        check_writable(repo)?
+        Enforce
+    } else {
+        Quiet
+    }
+    let name = string.as_bytes(path)
+    let rule = conversion(mut repo, name, false)?
+    let content = into_git(mut repo, rule, name, take body, None, care)?
+    if write {
+        write_cached(mut repo, Blob, content)
+    } else {
+        Ok(object.identify(repo.format, Blob, content))
+    }
+}
+
+/// Stores a file's own bytes as a blob without holding a large file in memory.
+pub fn write_file(mut repo: Repository, d: Dir, path: String) -> Result[object.Id, String] waits {
+    check_writable(repo)?
+    let mut file = match file_source(d, path, path)? {
+        Regular(take file) => take file,
+        Whole(body) => return write_cached(mut repo, Blob, body),
+    }
+    let info = host.stat_file(mut file) ?=> |_| "cannot read \(path)"
+    let found = name_content(repo.format, mut file, info.size)?
+    let id = clone(found.id)
+    store_blobs(mut repo, d, [new_blob(string.as_bytes(path), take found)])?
+    Ok(take id)
+}
+
+/// Content whose size is only known at its end.
+pub opaque type Parts {
+    parts: List[Bytes],
+    size: u64,
+}
+
+/// Reads all of an input. `next` adds what comes next to a chunk, or nothing at the end.
+pub fn read_parts(
+    next: scoped fn(mut Bytes) -> Result[(), String] waits,
+) -> Result[Parts, String] waits {
+    let mut held = Parts(parts: [], size: 0)
+    loop {
+        let mut part: Bytes = list.with_capacity(PART)
+        let mut more = true
+        while more && list.len(part) < PART {
+            let had = list.len(part)
+            next(mut part)?
+            more = list.len(part) > had
+        }
+        held.size += list.len(part)
+        list.push(mut held.parts, take part)
+        if !more {
+            return Ok(take held)
+        }
+    }
+}
+
+pub fn name_parts(format: object.Format, kind: object.Kind, held: Parts) -> object.Id {
+    let mut name = start_name(format, kind, held.size)
+    for part in held.parts {
+        wire.add_sum(mut name, part, list.len(part))
+    }
+    finished_name(format, name)
+}
+
+/// The content as one piece.
+pub fn joined_parts(held: Parts) -> Bytes {
+    let mut body: Bytes = list.with_capacity(held.size)
+    for part in held.parts {
+        list.append(mut body, part)
+    }
+    take body
+}
+
+/// Stores an object that `object_faults` finds nothing wrong with.
+pub fn write_sound(
+    mut repo: Repository,
+    kind: object.Kind,
+    body: Bytes,
+) -> Result[object.Id, String] waits {
+    check_writable(repo)?
+    write_cached(mut repo, kind, body)
+}
+
+/// Stores a blob, always in a file of its own.
+pub fn write_parts(mut repo: Repository, held: Parts) -> Result[object.Id, String] waits {
+    check_writable(repo)?
+    if held.size <= SHORT {
+        return write_cached(mut repo, Blob, joined_parts(held))
+    }
+    let id = name_parts(repo.format, Blob, held)
+    if holds(mut repo, id)? {
+        return Ok(take id)
+    }
+    ready_fan_out(mut repo, id)?
+    let mut i = 0u64
+    write_loose(
+        repo.store,
+        repo.base,
+        id,
+        Blob,
+        held.size,
+        repo.hardens.loose,
+        regular_level(),
+        scoped fn(at: u64, mut part: Bytes) -> Result[(), String] waits {
+            list.append(mut part, held.parts[i])
+            i += 1
+            Ok(())
+        },
+    )
+        ?=> |why| not_placed(repo, id, why)
+    Ok(take id)
+}
+
+// Blobs above this size go to a pack whole, and others to files of their own.
+pub fn big_file_threshold(repo: Repository) -> Result[u64, String] {
+    big_file_setting(repo.settings)
+}
+
+pub fn big_file_setting(from: settings.Settings) -> Result[u64, String] {
+    setting_number(from, "core.bigfilethreshold", 536870912)
+}
+
+/// The size and name of a file too long to compare by its lines, in place of its content.
+pub type Outline {
+    size: u64,
+    id: object.Id,
+}
+
+/// A blob's content, or its outline when it is longer than asked for.
+pub type Sized = Whole(Object) | Over(Outline)
+
+/// Reads an object to show it, as `read_unverified`, without the content of a blob over `most`.
+pub fn read_up_to(mut repo: Repository, id: object.Id, most: u64) -> Result[Sized, String] waits {
+    load_up_to(mut repo, id, most, Unverified)
+}
+
+fn load_up_to(
+    mut repo: Repository,
+    id: object.Id,
+    most: u64,
+    check: Check,
+) -> Result[Sized, String] waits {
+    if object.format(id) != repo.format {
+        return Error("wrong Git object format")
+    }
+    let held = option.unwrap_or(replacement(mut repo, id)?, clone(id))
+    let first = load_once(mut repo, held, 0, most, check)
+    match retry_load(mut repo, held, take first, most, check) {
+        Ok(take obj) => Ok(Whole(take obj)),
+        Error(TooLong) => {
+            let (_, size) = unverified_header(mut repo, id)?
+            Ok(Over(Outline(size, id: clone(id))))
+        },
+        Error(MissingObject(name)) if held != id && name == object.hex(held) => {
+            Error(unfound(id, held))
+        },
+        Error(fault) => {
+            let why = explained(mut repo, held, fault)
+            // As in Git, only what is no object at all ends in words of its own.
+            Error(
+                if list.contains(["invalid object type", NO_MAP], why) {
+                    why
+                } else {
+                    "unable to read \(object.hex(held))"
+                },
+            )
+        },
+    }
+}
+
+/// Names a file over `most` that is compared outside a repository. Nothing for any other path.
+pub fn outline_file(
+    worktree: Dir,
+    name: String,
+    format: object.Format,
+    most: u64,
+) -> Result[Option[(tree.Mode, Outline)], String] waits {
+    let mode = result.is_ok(host.restrict(worktree, [host.ClassifyExecutable]))
+    let mut real = folders()
+    let place = string.as_bytes(name)
+    match look(worktree, mut real, place)? {
+        Some(Stat(kind: File, size, ..)) if size > most => {
+            outline_path(worktree, mut real, place, None, mode, format, most)
+        },
+        _ => Ok(None),
+    }
+}
+
+fn outline_path(
+    worktree: Dir,
+    mut real: Folders,
+    name: Bytes,
+    previous: Option[tree.Mode],
+    trust_filemode: bool,
+    format: object.Format,
+    most: u64,
+) -> Result[Option[(tree.Mode, Outline)], String] waits {
+    let opened = open_path(worktree, mut real, name, previous, trust_filemode)?
+    if let Some(Regular(mode, take file, meta)) = take opened && meta.size > most {
+        let mut source = take file
+        let found = name_content(format, mut source, meta.size)?
+        close_unchanged(take source, meta)?
+        return Ok(Some((mode, Outline(size: found.size, id: clone(found.id)))))
+    }
+    Ok(None)
+}
+
+// The outline of a changed file, unless comparing it takes its content: it is short, Git changes
+// it on the way in, or its attributes say that it is text.
+fn outline_changed(
+    mut repo: Repository,
+    worktree: Dir,
+    mut real: Folders,
+    row: index.Entry,
+    most: u64,
+) -> Result[Option[(tree.Mode, Outline)], String] waits {
+    let name = object.path_bytes(row.path)
+    if diff_kind(mut repo, name)? == Text
+        || converts(conversion_in(mut repo, mut real, name, false)?) {
+        return Ok(None)
+    }
+    outline_path(worktree, mut real, name, Some(row.mode), repo.trust_filemode, repo.format, most)
+}
+
+// How many bytes of delta bases are kept in memory.
+fn base_limit(repo: Repository) -> Result[u64, String] {
+    config_number(repo, "core.deltabasecachelimit", 100663296)
+}
+
+fn config_number(repo: Repository, key: String, standard: u64) -> Result[u64, String] {
+    setting_number(repo.settings, key, standard)
+}
+
+fn setting_number(from: settings.Settings, key: String, standard: u64) -> Result[u64, String] {
+    let Some(row) = settings.last(from, key) else {
+        return Ok(standard)
+    }
+    let value = option.unwrap_or(clone(row.value), "")
+    let why = match settings.number(value) {
+        Ok(n) if n >= 0 => return Ok(int.narrow::[i64, u64](n)),
+        Ok(_) => settings.Unit,
+        Error(why) => why,
+    }
+    Error(clone(settings.number_problem(value, key, settings.origin(from, row), why).why))
+}
+
+// Whether a new copy would add nothing. Its content isn't read. A copy that pruning could take by
+// its age is renewed, or doesn't count.
+fn holds(mut repo: Repository, id: object.Id) -> Result[bool, String] waits {
+    let path = own_path(repo.base, id)
+    match host.stat(repo.store, path) {
+        Ok(_) => {
+            ready_fan_out(mut repo, id)?
+            if renew_loose(repo.store, repo.base, id, repo.hardens.loose)? {
+                return Ok(true)
+            }
+        },
+        Error(NotFound) => (),
+        Error(_) => return Error("cannot read Git object \(object.hex(id))"),
+    }
+    for i in 1u64 .. list.len(repo.databases) {
+        let (db, base) = view repo.databases[i]
+        match host.stat(db, "\(base)\(loose_path(id))") {
+            Ok(_) => return Ok(true),
+            Error(NotFound) => (),
+            Error(_) => return Error("cannot read Git object \(object.hex(id))"),
+        }
+    }
+    ensure_indexes(mut repo) ?=> |fault| load_error(fault)
+    let (at, _) = match locate(mut repo, id) {
+        Ok(place) => place,
+        Error(MissingObject(_)) => return Ok(false),
+        Error(fault) => return Error(load_error(fault)),
+    }
+    let Some(indexes) = view repo.indexes else {
+        return Ok(true)
+    }
+    let (dir, times) = side_file(indexes[at], "mtimes")
+    match host.stat(dir, times) {
+        Ok(_) => Ok(false),
+        Error(NotFound) => Ok(true),
+        Error(_) => Error("cannot inspect \(times)"),
+    }
+}
+
+// Stores new blobs whose files are below `root`.
+fn store_blobs(
+    mut repo: Repository,
+    root: Dir,
+    take blobs: List[NewBlob],
+) -> Result[(), String] waits {
+    let most = big_file_threshold(repo)?
+    let mut big: List[NewBlob] = []
+    let mut known: Map[object.Id, ()] = map.new()
+    let mut waiting = take blobs
+    let mut real = folders()
+    for i in 0u64 .. list.len(waiting) {
+        let blob = NewBlob(
+            name: clone(waiting[i].name),
+            id: clone(waiting[i].id),
+            size: waiting[i].size,
+            body: replace(mut waiting[i].body, None),
+            converted: waiting[i].converted,
+        )
+        if blob.size <= most || blob.converted {
+            if let Some(body) = view blob.body {
+                let _ = write_cached(mut repo, Blob, body) ?=> |why| not_stored(blob.name, why)
+                continue
+            }
+        }
+        if map.contains(known, blob.id) {
+            continue
+        }
+        if holds(mut repo, blob.id) ?=> |why| not_stored(blob.name, why) {
+            continue
+        }
+        map.insert(mut known, clone(blob.id), ())
+        if blob.size > most {
+            list.push(mut big, take blob)
+            continue
+        }
+        ready_fan_out(mut repo, blob.id) ?=> |why| not_stored(blob.name, why)
+        let mut file = read_path_file(root, mut real, blob.name)
+            ?=> |_| "cannot read '\(string.lossy_utf8(blob.name))'"
+        write_loose(
+            repo.store,
+            repo.base,
+            blob.id,
+            Blob,
+            blob.size,
+            repo.hardens.loose,
+            regular_level(),
+            scoped fn(at: u64, mut part: Bytes) -> Result[(), String] waits {
+                file_part(mut file, at, mut part)
+            },
+        )
+            ?=> |why| not_stored(blob.name, not_placed(repo, blob.id, why))
+    }
+    if list.is_empty(big) {
+        return Ok(())
+    }
+    let dir = new_pack_dir(mut repo)?
+    let mut staged: List[lockfile.Held] = []
+    let outcome = pack_blobs(mut repo, dir, mut staged, root, mut real, big)
+    let _ = finish_staged(take staged, take outcome)?
+    Ok(())
+}
+
+// Adds the file whose content the repository had no permission to take.
+fn not_stored(name: Bytes, why: String) -> String {
+    if !unpermitted(why) {
+        return clone(why)
+    }
+    "\(why)\nerror: \(raw_text(name)): failed to insert into database"
+}
+
+fn file_part(mut file: HostFile, at: u64, mut part: Bytes) -> Result[(), String] waits {
+    let _ = host.read_at(mut file, at, mut part) ?=> |_| "cannot read worktree file"
+    Ok(())
+}
+
+fn body_part(body: Bytes, at: u64, mut part: Bytes) {
+    list.append(mut part, list.slice(body, at, order.min(at + PART, list.len(body))))
+}
+
+// Compresses content one part at a time.
+type Squeeze {
+    encoder: std.flate.Encoder,
+    // What the encoder has yet to take starts at `used`.
+    part: Bytes,
+    used: u64,
+    at: u64,
+    size: u64,
+}
+
+fn squeeze(size: u64, level: std.flate.Level) -> Squeeze {
+    Squeeze(
+        encoder: std.flate.encoder(Zlib, level),
+        part: list.with_capacity(PART),
+        used: 0,
+        at: 0,
+        size,
+    )
+}
+
+// Fills the spare room of `out`. `next` adds the content at a position to an empty part. True at the end of the compressed stream. `name` sees the
+// content on its way.
+fn squeeze_part(
+    mut s: Squeeze,
+    next: scoped fn(u64, mut Bytes) -> Result[(), String] waits,
+    mut name: Option[wire.PackSum],
+    mut out: Bytes,
+) -> Result[bool, String] waits {
+    while list.len(out) < list.capacity(out) {
+        if s.used < list.len(s.part) {
+            let end = list.len(s.part)
+            s.used += std.flate.encode_step(mut s.encoder, mut out, s.part, s.used, end).consumed
+            continue
+        }
+        if s.at == s.size {
+            if let Done = std.flate.finish_step(mut s.encoder, mut out).stop {
+                return Ok(true)
+            }
+            continue
+        }
+        list.clear(mut s.part)
+        s.used = 0
+        next(s.at, mut s.part)?
+        let n = list.len(s.part)
+        if n == 0 || n > s.size - s.at {
+            return Error(CHANGED)
+        }
+        s.at += n
+        if let Some(mut sum) = name {
+            wire.add_sum(mut sum, s.part, n)
+        }
+    }
+    Ok(false)
+}
+
+// Replaces an object's own file with a copy that has a new file time, because Git prunes by age what
+// nothing refers to yet. False if there is none. As in Git, its content isn't checked and a file that
+// can't be renewed is left as it is.
+fn renew_loose(store: Dir, base: String, id: object.Id, hard: bool) -> Result[bool, String] waits {
+    let path = own_path(base, id)
+    match host.stat(store, path) {
+        Ok(_) => (),
+        Error(NotFound) => return Ok(false),
+        Error(_) => return Error("cannot read Git object \(object.hex(id))"),
+    }
+    let mut old = match host.open(store, path, Read) {
+        Ok(take file) => file,
+        Error(NotFound) => return Ok(false),
+        Error(_) => return Ok(true),
+    }
+    let Ok((take temp, take created)) = create_loose(store, base, id) else {
+        return Ok(true)
+    }
+    let mut file = take created
+    let copied = result.is_ok(copy_file(mut old, mut file)) && harden(mut file, hard)
+    let closed = result.is_ok(host.close(take file))
+    if !copied || !closed || result.is_err(host.rename(store, temp, path)) {
+        host.remove(store, temp) ?=> |_| "cannot remove \(temp)"
+    }
+    Ok(true)
+}
+
+fn copy_file(mut from: HostFile, mut into: HostFile) -> Result[(), String] waits {
+    let mut part: Bytes = list.with_capacity(PART)
+    let mut at = 0u64
+    loop {
+        list.clear(mut part)
+        let n = host.read_at(mut from, at, mut part) ?=> |_| "cannot read Git object"
+        if n == 0 {
+            break
+        }
+        host.write(mut into, part) ?=> |_| "cannot write Git object"
+        at += n
+    }
+    Ok(())
+}
+
+// Writes an object to a file of its own, which appears only when it is complete.
+fn write_loose(
+    store: Dir,
+    base: String,
+    id: object.Id,
+    kind: object.Kind,
+    size: u64,
+    hard: bool,
+    level: std.flate.Level,
+    next: scoped fn(u64, mut Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let failed = "cannot install Git object \(object.hex(id))"
+    let (take temp, take created) = create_loose(store, base, id) ?=> |_| clone(failed)
+    let mut file = take created
+    let mut outcome = fill_loose(mut file, id, kind, size, level, next)
+    if result.is_err(host.close(take file)) && result.is_ok(outcome) {
+        outcome = Error(clone(failed))
+    }
+    if result.is_ok(outcome) && !settle(store, temp, own_path(base, id), hard) {
+        outcome = Error(clone(failed))
+    }
+    if let Error(take why) = take outcome {
+        host.remove(store, temp) ?=> |_| "\(why), and cannot remove \(temp)"
+        return Error(take why)
+    }
+    Ok(())
+}
+
+fn fill_loose(
+    mut file: HostFile,
+    id: object.Id,
+    kind: object.Kind,
+    size: u64,
+    level: std.flate.Level,
+    next: scoped fn(u64, mut Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut name = Some(start_name(object.format(id), kind, size))
+    let mut s = squeeze(size, level)
+    list.append(mut s.part, string.as_bytes("\(object.name(kind)) \(size)\0"))
+    let mut out: Bytes = list.with_capacity(PART)
+    loop {
+        list.clear(mut out)
+        let done = squeeze_part(mut s, next, mut name, mut out)?
+        host.write(mut file, out) ?=> |_| "cannot write Git object \(object.hex(id))"
+        if done {
+            break
+        }
+    }
+    if finished_name(object.format(id), option.unwrap(take name)) != id {
+        return Error(CHANGED)
+    }
+    Ok(())
+}
+
+// Writes whole blobs to a new pack.
+fn pack_blobs(
+    mut repo: Repository,
+    dir: Dir,
+    mut staged: List[lockfile.Held],
+    root: Dir,
+    mut real: Folders,
+    blobs: List[NewBlob],
+) -> Result[String, String] waits {
+    let failed = "cannot store the pack"
+    let mut path = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut path, "tmp_pack_")
+    let mut pack = wire.create_unused(dir, mut path) ?=> |_| clone(failed)
+    list.push(mut staged, held_temporary(dir, path)?)
+    let mut out: Bytes = list.with_capacity(PART)
+    list.append(mut out, b"PACK\0\0\0\x02")
+    list.put_word_be(mut out, int.narrow::[u64, u32](list.len(blobs)))
+    let mut offset = list.len(out)
+    let mut sum = wire.new_sum(repo.format)
+    wire.add_sum(mut sum, out, offset)
+    host.write(mut pack, out) ?=> |_| clone(failed)
+    let mut set = new_set(repo.width)
+    for blob in blobs {
+        let mut file: Option[HostFile] = None
+        if option.is_none(blob.body) {
+            let source = read_path_file(root, mut real, blob.name)
+                ?=> |_| "cannot read '\(string.lossy_utf8(blob.name))'"
+            file = Some(take source)
+        }
+        let mut name = Some(start_name(repo.format, Blob, blob.size))
+        let mut s = squeeze(blob.size, regular_level())
+        let start = offset
+        let mut crc = 0u32
+        list.clear(mut out)
+        put_record_head(mut out, 3, blob.size)
+        loop {
+            let done = squeeze_part(
+                mut s,
+                scoped fn(at: u64, mut part: Bytes) -> Result[(), String] waits {
+                    if let Some(mut source) = file {
+                        return file_part(mut source, at, mut part)
+                    }
+                    if let Some(body) = blob.body {
+                        body_part(body, at, mut part)
+                    }
+                    Ok(())
+                },
+                mut name,
+                mut out,
+            )?
+            let n = list.len(out)
+            wire.add_sum(mut sum, out, n)
+            crc = std.crc32.update(crc, out, 0, n)
+            host.write(mut pack, out) ?=> |_| clone(failed)
+            offset += n
+            list.clear(mut out)
+            if done {
+                break
+            }
+        }
+        if finished_name(repo.format, option.unwrap(take name)) != blob.id {
+            return Error(CHANGED)
+        }
+        let (
+            row,
+            _,
+        ) = add_entry(
+            mut set,
+            list.slice(inline.as_list(object.raw_bytes(blob.id)), 0, object.size(blob.id)),
+        )?
+        set.entries[row].out = start
+        set_crc(mut set, row, crc)
+    }
+    let trailer = wire.sum_of(sum)
+    host.write(mut pack, trailer) ?=> |_| clone(failed)
+    host.close(take pack) ?=> |_| clone(failed)
+    let mut index = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut index, "tmp_idx_")
+    let mut listed = wire.create_unused(dir, mut index) ?=> |_| "cannot store the pack index"
+    list.push(mut staged, held_temporary(dir, index)?)
+    emit_index(
+        set,
+        name_order(set),
+        repo.format,
+        trailer,
+        wire.USUAL_FORM,
+        scoped fn(part: Bytes) -> Result[(), String] waits {
+            host.write(mut listed, part) ?=> |_| "cannot store the pack index"
+            Ok(())
+        },
+    )?
+    host.close(take listed) ?=> |_| "cannot store the pack index"
+    place_pack(mut repo, dir, "pack-", path, index, None, None, std.hex.encode(trailer), None)
+}

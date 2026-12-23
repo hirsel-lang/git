@@ -1,0 +1,1404 @@
+pkg type Syntax: key + cross = Basic | Extended | Perl | Fixed
+
+/// Why a pattern was refused: Git refuses it too, or only this client does.
+pkg type Fault: key = Invalid(String) | Unsupported(String)
+
+pkg fn explain(fault: Fault) -> String {
+    match fault {
+        Invalid(why) => clone(why),
+        Unsupported(what) => "unsupported \(what)",
+    }
+}
+
+/// `Tracked` is for what linear time cannot match, with the pattern as written. Its search has a
+/// limit, as Git's own has.
+pkg type Compiled =
+    Literal(Bytes)
+    // The same without regard to case, in a locale of bytes.
+    | Folded(Bytes, regex.Charset)
+    | Expression(Machine)
+    | Tracked(Hard)
+
+// `Whole` reads UTF-8, where a stray byte matches nothing. `Raw` is for a pattern or a locale of
+// bytes.
+type Machine = Whole(regex.Regex) | Raw(regex.ByteRegex)
+
+type Hard {
+    text: Bytes,
+    needed: Bytes,
+    // In a locale of bytes and without regard to case, the text is needed in any case.
+    fold: bool,
+    re: regex.backtrack.ByteRegex,
+    rest: Rest,
+}
+
+// How the rest of a line shows a look-behind where its text starts.
+type Rest =
+// Nothing looks.
+    Blank
+    // By a byte that no text has.
+    | Stray
+    // Every byte is text, so the rest is searched by itself, with the second pattern if there is
+    // one: there `^` does not hold where the search starts.
+    | Alone(Option[regex.backtrack.ByteRegex])
+
+/// A compiled pattern with room to search.
+pkg type Pattern {
+    needle: Option[Needle],
+    engine: Option[Engine],
+    tracker: Option[Tracker],
+}
+
+// `left` and `right` are where its two rarest bytes are. A search looks for those first. Each byte
+// of a line counts with the bits of `mask` set, which makes a letter of either case a small one.
+type Needle {
+    text: Bytes,
+    // Empty where case counts.
+    mask: Bytes,
+    left: u64,
+    right: u64,
+}
+
+type Engine {
+    re: Machine,
+    cache: regex.Cache,
+}
+
+type Tracker {
+    text: Bytes,
+    needed: Needle,
+    re: regex.backtrack.ByteRegex,
+    scratch: regex.backtrack.Scratch,
+    rest: Rest,
+    // For the second pattern of `rest`.
+    spare: Option[regex.backtrack.Scratch],
+    // Whether the text is the rest of a line.
+    inside: bool,
+    // The steps that costly searches may still take.
+    left: u64,
+    // Whether the last search was within the steps that count as cheap in a line of any size.
+    brief: bool,
+}
+
+/// `lines` lets `^` and `$` match at every line, and keeps `.` within one.
+pkg fn prepare(
+    locale: git.settings.Locale,
+    text: Bytes,
+    syntax: Syntax,
+    fold: bool,
+    lines: bool,
+) -> Result[Compiled, Fault] {
+    let charset = charset(locale, text, syntax, fold) ?=> |why| Unsupported(clone(why))
+    prepare_bytes(text, syntax, fold, lines, charset, false)
+}
+
+/// The pattern once more for its first group, where the quick search for bytes finds no groups.
+pkg fn prepare_group(
+    locale: git.settings.Locale,
+    text: Bytes,
+    syntax: Syntax,
+) -> Result[Option[Compiled], Fault] {
+    let charset = charset(locale, text, syntax, false) ?=> |why| Unsupported(clone(why))
+    if !list.contains(text, b'(') || charset == Utf8 && string.view_utf8(text) != None {
+        return Ok(None)
+    }
+    let posix: regex.backtrack.Syntax = if syntax == Basic {
+        Basic
+    } else {
+        Extended
+    }
+    Ok(Some(tracked(text, posix, false, true, charset)?))
+}
+
+/// How to read a pattern in a locale, or why this client cannot tell.
+pkg fn charset(
+    locale: git.settings.Locale,
+    text: Bytes,
+    syntax: Syntax,
+    fold: bool,
+) -> Result[regex.Charset, String] {
+    git.settings.charset(locale, text, syntax == Perl || syntax == Fixed || is_plain(text), fold)
+}
+
+/// `prepare` in a known set of characters. With `perl`, Git gives a plain pattern without regard
+/// to case to its Perl library, which refuses one that is not UTF-8.
+pkg fn prepare_bytes(
+    text: Bytes,
+    syntax: Syntax,
+    fold: bool,
+    lines: bool,
+    charset: regex.Charset,
+    perl: bool,
+) -> Result[Compiled, Fault] {
+    let plain = is_plain(text)
+    if !fold && (syntax == Fixed || plain) {
+        return Ok(Literal(clone(text)))
+    }
+    if charset != Utf8 && (syntax == Fixed || plain) {
+        return Ok(Folded(clone(text), charset))
+    }
+    let whole = string.view_utf8(text)
+    if perl && charset == Utf8 && whole == None && (syntax == Perl || syntax == Fixed || plain) {
+        let shown = if syntax == Fixed && !plain {
+            quoted(text)
+        } else {
+            clone(text)
+        }
+        return Error(Invalid("UTF-8 error: \(utf8_mistake(shown))"))
+    }
+    if syntax == Perl {
+        return tracked(text, Pcre, fold, lines, charset)
+    }
+    let mut source: Bytes = []
+    if syntax == Fixed {
+        for b in text {
+            if is_special(b) {
+                list.push(mut source, b'\\')
+            }
+            list.push(mut source, b)
+        }
+    } else if fold {
+        source = without_dead(text, charset)
+    } else {
+        source = clone(text)
+    }
+    if charset != Utf8 && !fold && starts_high(source) {
+        // The other engine finds such a byte much sooner.
+        let posix: regex.backtrack.Syntax = if syntax == Basic {
+            Basic
+        } else {
+            Extended
+        }
+        return tracked(source, posix, fold, lines, charset)
+    }
+    let mut options = regex.Options(
+        syntax: if syntax == Basic {
+            Basic
+        } else {
+            Extended
+        },
+        longest: true,
+        ignore_case: fold,
+        newline: lines,
+    )
+    let built = if let Some(known) = string.view_utf8(source) && charset == Utf8 {
+        if syntax == Fixed {
+            options.syntax = Perl
+            options.longest = false
+        }
+        match regex.new_with(known, options) {
+            Ok(take re) => Ok(Whole(take re)),
+            Error(take why) => Error(take why),
+        }
+    } else {
+        match regex.new_bytes(source, options, charset) {
+            Ok(take re) => Ok(Raw(take re)),
+            Error(take why) => Error(take why),
+        }
+    }
+    match built {
+        Ok(take machine) => Ok(Expression(take machine)),
+        Error(TooBig(_)) => Error(Unsupported("pattern of this size")),
+        Error(
+            Syntax(e),
+        ) if e.kind == UnsupportedBackreference => tracked(
+            source,
+            if syntax == Basic {
+                Basic
+            } else {
+                Extended
+            },
+            fold,
+            lines,
+            charset,
+        ),
+        Error(Syntax(e)) => Error(posix_fault(source, e)),
+    }
+}
+
+/// A fixed text as Git gives it to its Perl library.
+pkg fn quoted(text: Bytes) -> Bytes {
+    let mut out: Bytes = b"\\Q"
+    list.append(mut out, text)
+    list.append(mut out, b"\\E")
+    out
+}
+
+// Whether a POSIX pattern is a set without ASCII, and then only text and sets, so that each search
+// takes few steps.
+fn starts_high(text: Bytes) -> bool {
+    if byte_at(text, 0) != b'[' {
+        return false
+    }
+    let end = after_bracket(text, 0)
+    let not = byte_at(text, 1) == b'^'
+    let mut high = !not
+    for i in 1u64 .. end - 1 {
+        if !not {
+            high = high && (text[i] >= 128 || text[i] == b'-' && i > 1)
+        } else if text[i] == b'-' && text[i - 1] <= b' ' && list.contains(b"~\x7f", text[i + 1]) {
+            high = true
+        }
+    }
+    let mut i = end
+    while high && i < list.len(text) {
+        if text[i] == b'[' {
+            i = after_bracket(text, i)
+        } else if is_special(text[i]) {
+            return false
+        } else {
+            i += 1
+        }
+    }
+    high && text[end - 1] == b']'
+}
+
+// To Git's library, `\` before a small letter matches nothing without regard to case, unless the
+// two have a meaning of their own.
+fn without_dead(text: Bytes, charset: regex.Charset) -> Bytes {
+    let mut out: Bytes = []
+    let size = list.len(text)
+    let mut i = 0u64
+    while i < size {
+        let from = i
+        if text[i] == b'[' {
+            i = after_bracket(text, i)
+        } else if text[i] == b'\\' && i + 1 < size {
+            let c = text[i + 1]
+            i += 2
+            let small = c >= b'a' && c <= b'z' && !list.contains(b"wsb", c)
+            if small || charset == Latin1 && c >= 0xe0 && c != 0xf7 && c != 0xff {
+                list.append(
+                    mut out,
+                    if charset == Utf8 {
+                        b"[^\x00-\xf4\x8f\xbf\xbf]"
+                    } else {
+                        b"[^\x00-\xff]"
+                    },
+                )
+                continue
+            }
+        } else {
+            i += 1
+        }
+        list.append(mut out, list.slice(text, from, i))
+    }
+    out
+}
+
+// Where a bracket expression that starts at `at` ends.
+fn after_bracket(text: Bytes, at: u64) -> u64 {
+    let size = list.len(text)
+    let mut i = at + 1
+    if byte_at(text, i) == b'^' {
+        i += 1
+    }
+    if byte_at(text, i) == b']' {
+        i += 1
+    }
+    while i < size && text[i] != b']' {
+        let kind = byte_at(text, i + 1)
+        if text[i] == b'[' && list.contains(b".:=", kind) {
+            i += 2
+            while i < size && (text[i] != kind || byte_at(text, i + 1) != b']') {
+                i += 1
+            }
+            i += 1
+        }
+        i += 1
+    }
+    order.min(i + 1, size)
+}
+
+// What Git says about the first bytes that are no character.
+fn utf8_mistake(text: Bytes) -> String {
+    let at = if let Error(broken) = std.utf8.validate(text) {
+        broken.valid_up_to
+    } else {
+        0
+    }
+    let first = text[at]
+    if first < 0xc0 {
+        return "isolated byte with 0x80 bit set"
+    }
+    if first >= 0xfe {
+        return "illegal byte (0xfe or 0xff)"
+    }
+    let more: u64 = int.widen(int.leading_zeros(first ^ 0xff)) - 1
+    let left = list.len(text) - at - 1
+    if left < more {
+        return if more - left == 1 {
+            "1 byte missing at end"
+        } else {
+            "\(more - left) bytes missing at end"
+        }
+    }
+    for i in 1u64 .. more + 1 {
+        if text[at + i] & 0xc0 != 0x80 {
+            return "byte \(i + 1) top bits not 0x80"
+        }
+    }
+    let low: u64 = int.widen(text[at + 1] & 0x3f)
+    if first == 0xc0
+        || first == 0xc1
+        || list.contains(b"\xe0\xf0\xf8\xfc", first) && low >> (7 - more) == 0 {
+        "overlong \(more + 1)-byte sequence"
+    } else if more > 3 {
+        "\(more + 1)-byte character is not allowed (RFC 3629)"
+    } else if first == 0xed {
+        "code points 0xd800-0xdfff are not defined"
+    } else {
+        "code points greater than 0x10ffff are not defined"
+    }
+}
+
+fn tracked(
+    text: Bytes,
+    syntax: regex.backtrack.Syntax,
+    fold: bool,
+    lines: bool,
+    charset: regex.Charset,
+) -> Result[Compiled, Fault] {
+    let options = regex.backtrack.Options(syntax, ignore_case: fold, newline: lines)
+    let source = if syntax == Pcre {
+        restarting(text)
+    } else {
+        clone(text)
+    }
+    match regex.backtrack.new_bytes(source, options, charset) {
+        Ok(take re) => {
+            let mut needed: Bytes = []
+            if (!fold || charset != Utf8) && syntax != Basic {
+                needed = needed_text(text)
+            }
+            let rest: Rest = if syntax != Pcre || !looks_behind(text) {
+                Blank
+            } else if charset == Utf8 {
+                Stray
+            } else if let Some(inner) = within_line(source) {
+                match regex.backtrack.new_bytes(inner, options, charset) {
+                    Ok(take other) => Alone(Some(take other)),
+                    Error(_) => return Error(Unsupported("look-behind beside '^'")),
+                }
+            } else {
+                Alone(None)
+            }
+            Ok(Tracked(Hard(text: clone(text), needed: take needed, fold, re: take re, rest)))
+        },
+        Error(TooBig(_)) => Error(Unsupported("pattern of this size")),
+        Error(Pattern(at, kind)) if syntax == Pcre => Error(perl_fault(text, at, kind)),
+        Error(Pattern(kind: UnknownGroup, ..)) => Error(Invalid("Invalid back reference")),
+        Error(Pattern(..)) => Error(other_fault(text, syntax, charset)),
+    }
+}
+
+// A Perl pattern for the rest of a line, where `^` does not hold at the start of the search. None if
+// the pattern has no `^`.
+fn within_line(text: Bytes) -> Option[Bytes] {
+    let mut out: Bytes = []
+    let mut found = false
+    let size = list.len(text)
+    let mut i = 0u64
+    while i < size {
+        let from = i
+        if text[i] == b'\\' && byte_at(text, i + 1) == b'Q' {
+            while i < size && !(text[i] == b'\\' && byte_at(text, i + 1) == b'E') {
+                i += 1
+            }
+            i = order.min(i + 2, size)
+        } else if text[i] == b'\\' {
+            i = order.min(i + 2, size)
+        } else if text[i] == b'[' {
+            i += 1
+            if byte_at(text, i) == b'^' {
+                i += 1
+            }
+            let first = i
+            while i < size && (text[i] != b']' || i == first) {
+                i += if text[i] == b'\\' {
+                    2
+                } else {
+                    1
+                }
+            }
+            i = order.min(i + 1, size)
+        } else if text[i] == b'(' && byte_at(text, i + 1) == b'?' && byte_at(text, i + 2) == b'^' {
+            i += 3
+        } else {
+            i += 1
+            if text[from] == b'^' {
+                found = true
+                list.append(mut out, b"(?:(?!\\G)^)")
+                continue
+            }
+        }
+        list.append(mut out, list.slice(text, from, i))
+    }
+    if found {
+        Some(take out)
+    } else {
+        None
+    }
+}
+
+// Git takes the rest of a line, after a match, for a text of its own. So `\A` holds wherever a
+// search begins, and that is `\G`.
+fn restarting(raw: Bytes) -> Bytes {
+    let mut out: Bytes = clone(raw)
+    let mut quoted = false
+    let mut i = 0u64
+    while i + 1 < list.len(raw) {
+        if raw[i] != b'\\' {
+            i += 1
+            continue
+        }
+        let c = raw[i + 1]
+        if quoted {
+            quoted = c != b'E'
+            i += if quoted {
+                1
+            } else {
+                2
+            }
+            continue
+        }
+        quoted = c == b'Q'
+        if c == b'A' {
+            out[i + 1] = b'G'
+        }
+        i += if c == b'c' {
+            3
+        } else {
+            2
+        }
+    }
+    out
+}
+
+// The longest text found that every match has to hold, or nothing. A line without it needs no
+// search, which could take long.
+fn needed_text(raw: Bytes) -> Bytes {
+    let size = list.len(raw)
+    let mut known: Bytes = []
+    let mut last: Bytes = []
+    let mut depth = 0u64
+    let mut i = 0u64
+    while i < size {
+        let c = raw[i]
+        let next = byte_at(raw, i + 1)
+        i += 1
+        if c == b'\\' && next < 0x80 && !word_byte(next) && !list.contains(b"<>`'", next) {
+            i += 1
+            if depth == 0 {
+                list.push(mut last, next)
+            }
+            continue
+        }
+        if c < 0x80 && !list.contains(b"\\*?{+[()|^$.", c) {
+            if depth == 0 {
+                list.push(mut last, c)
+            }
+            continue
+        }
+        if list.contains(b"*?{", c) || c == b'+' && list.contains(b"*?{", next) {
+            let _ = list.pop(mut last)
+        }
+        if list.len(last) > list.len(known) {
+            known = clone(last)
+        }
+        list.clear(mut last)
+        match c {
+            b'\\' => {
+                i += 1
+                if !list.contains(b"<>`'dDwWsSbBAzZGhHvVRK123456789", next)
+                    || int.is_ascii_digit(next) && int.is_ascii_digit(byte_at(raw, i)) {
+                    return []
+                }
+            },
+            b'{' => {
+                while i < size && raw[i - 1] != b'}' {
+                    if !int.is_ascii_digit(raw[i]) && raw[i] != b',' && raw[i] != b'}' {
+                        return []
+                    }
+                    i += 1
+                }
+            },
+            b'[' => {
+                if byte_at(raw, i) == b'^' {
+                    i += 1
+                }
+                let start = i
+                loop {
+                    let b = byte_at(raw, i)
+                    if b == 0 || b == b'[' || b == b'\\' {
+                        return []
+                    }
+                    i += 1
+                    if b == b']' && i > start + 1 {
+                        break
+                    }
+                }
+            },
+            b'(' => {
+                depth += 1
+                if next == b'*' {
+                    return []
+                }
+                if next == b'?' {
+                    let kind = byte_at(raw, i + 1)
+                    let behind = kind == b'<' && list.contains(b"=!", byte_at(raw, i + 2))
+                    if !behind && !list.contains(b":=!>", kind) {
+                        return []
+                    }
+                    i += if behind {
+                        3
+                    } else {
+                        2
+                    }
+                }
+            },
+            b')' => {
+                depth -= order.min(depth, 1)
+            },
+            b'|' if depth == 0 => return [],
+            _ => (),
+        }
+    }
+    if list.len(last) > list.len(known) {
+        last
+    } else {
+        known
+    }
+}
+
+fn word_byte(b: u8) -> bool noalloc {
+    int.is_ascii_alpha(b) || int.is_ascii_digit(b)
+}
+
+// The mistake that a pattern has besides its back-references.
+fn other_fault(text: Bytes, syntax: regex.backtrack.Syntax, charset: regex.Charset) -> Fault {
+    let options = regex.Options(
+        syntax: if syntax == Basic {
+            Basic
+        } else {
+            Extended
+        },
+        longest: true,
+        ignore_case: false,
+        newline: true,
+    )
+    let mut left = clone(text)
+    while let Error(Syntax(e)) = regex.new_bytes(left, options, charset) {
+        if e.kind != UnsupportedBackreference {
+            return posix_fault(left, e)
+        }
+        left[e.at] = b'x'
+        left[e.at + 1] = b'x'
+    }
+    Unsupported("back-reference")
+}
+
+pkg fn is_plain(text: Bytes) -> bool noalloc {
+    for b in text {
+        if is_special(b) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_special(b: u8) -> bool noalloc {
+    list.contains(b"\\^$.[*+?(){|", b)
+}
+
+// A search may take this many steps, or a share for every so many bytes of a long line.
+const STEPS: u64 = 10 * regex.backtrack.DEFAULT_STEPS
+
+const STEP_SPAN: u64 = 10240
+
+// A search within this many steps, and this many more for every byte, counts as cheap.
+const CHEAP_STEPS: u64 = 4096
+
+const CHEAP_BYTE_STEPS: u64 = 256
+
+// All the costly searches of a pattern may take this many steps together, and this many more for
+// every byte searched. Lines that each stay within their own limit then cannot go on for ever.
+const WHOLE_STEPS: u64 = 40 * STEPS
+
+const WHOLE_BYTE_STEPS: u64 = 1000
+
+pkg fn start(compiled: Compiled) -> Pattern {
+    match compiled {
+        Literal(
+            text,
+        ) => Pattern(needle: Some(needle(clone(text), None)), engine: None, tracker: None),
+        Folded(
+            text,
+            charset,
+        ) => Pattern(needle: Some(needle(clone(text), Some(charset))), engine: None, tracker: None),
+        Expression(re) => {
+            let cache = match re {
+                Whole(one) => regex.cache(one),
+                Raw(one) => regex.byte_cache(one),
+            }
+            Pattern(
+                needle: None,
+                engine: Some(Engine(re: clone(re), cache: take cache)),
+                tracker: None,
+            )
+        },
+        Tracked(hard) => {
+            let scratch = regex.backtrack.byte_scratch(hard.re, regex.backtrack.DEFAULT_BYTES)
+            Pattern(
+                needle: None,
+                engine: None,
+                tracker: Some(Tracker(
+                    text: clone(hard.text),
+                    needed: needle(
+                        clone(hard.needed),
+                        if hard.fold {
+                            Some(Ascii)
+                        } else {
+                            None
+                        },
+                    ),
+                    re: clone(hard.re),
+                    scratch: take scratch,
+                    rest: clone(hard.rest),
+                    spare: match hard.rest {
+                        Alone(
+                            Some(other),
+                        ) => Some(regex.backtrack.byte_scratch(
+                            other,
+                            regex.backtrack.DEFAULT_BYTES,
+                        )),
+                        _ => None,
+                    },
+                    inside: false,
+                    left: WHOLE_STEPS,
+                    brief: false,
+                )),
+            )
+        },
+    }
+}
+
+/// A pattern for single lines. `origin` is where Git says it came from: `command line`,
+/// `header` or `-e option`.
+pkg fn compile(
+    locale: git.settings.Locale,
+    text: String,
+    syntax: Syntax,
+    fold: bool,
+    origin: String,
+) -> Result[Pattern, String] {
+    let raw = string.as_bytes(text)
+    let charset = charset(locale, raw, syntax, fold)
+        ?=> |why| "\(origin), '\(git.repository.raw_text(raw))': \(why)"
+    compile_bytes(raw, syntax, fold, origin, charset)
+}
+
+/// `compile` for a pattern of any bytes.
+pkg fn compile_bytes(
+    text: Bytes,
+    syntax: Syntax,
+    fold: bool,
+    origin: String,
+    charset: regex.Charset,
+) -> Result[Pattern, String] {
+    match prepare_bytes(text, syntax, fold, true, charset, true) {
+        Ok(compiled) => Ok(start(compiled)),
+        Error(fault) => {
+            let shown = if syntax == Fixed && !is_plain(text) {
+                quoted(text)
+            } else {
+                clone(text)
+            }
+            Error("\(origin), '\(git.repository.raw_text(shown))': \(explain(fault))")
+        },
+    }
+}
+
+/// An extended pattern for a whole value, line breaks included.
+pkg fn value(locale: git.settings.Locale, text: Bytes) -> Result[Pattern, Fault] {
+    let compiled = prepare(locale, text, Extended, false, false)?
+    Ok(start(compiled))
+}
+
+fn posix_fault(text: Bytes, e: regex.SyntaxError) -> Fault {
+    let rest = list.slice(text, e.at, list.len(text))
+    match e.kind {
+        UnsupportedBackreference => Unsupported("back-reference"),
+        UnsupportedCollation => Unsupported("collating element"),
+        ClassUnclosed if rest == b"[" || rest == b"[^" => Invalid("Invalid regular expression"),
+        ClassUnclosed => Invalid("Unmatched [, [^, [:, [., or [="),
+        ClassNameInvalid => Invalid("Invalid character class name"),
+        ClassRangeInvalid => Invalid("Invalid range end"),
+        GroupUnclosed | GroupUnopened => Invalid("Unmatched ( or \\("),
+        RepetitionCountUnclosed => Invalid("Unmatched \\{"),
+        RepetitionCountInvalid
+            | RepetitionCountDecimalEmpty => Invalid("Invalid content of \\{\\}"),
+        DecimalInvalid => Invalid("Regular expression too big"),
+        RepetitionMissing => Invalid("Invalid preceding regular expression"),
+        EscapeUnexpectedEof => Invalid("Trailing backslash"),
+        InvalidUtf8 => Unsupported("pattern that is not UTF-8"),
+        NestLimitExceeded => Unsupported("nesting depth"),
+        _ => Invalid("Invalid regular expression"),
+    }
+}
+
+// What Git says about a Perl pattern, read off the text where the library stopped.
+fn perl_fault(raw: Bytes, at: u64, kind: regex.backtrack.ErrorKind) -> Fault {
+    // The mistakes are told by their ASCII, so any other byte stands for itself as one of these.
+    let mut masked: Bytes = clone(raw)
+    for i in 0u64 .. list.len(masked) {
+        if masked[i] >= 128 {
+            masked[i] = 127
+        }
+    }
+    let text = string.lossy_utf8(masked)
+    let rest = string.slice(text, at, string.byte_len(text))
+    match kind {
+        Unsupported => Unsupported(
+            "Perl syntax at '\(git.repository.raw_text(list.slice(raw, at, list.len(raw))))'",
+        ),
+        UnknownGroup => Invalid("reference to non-existent subpattern"),
+        UnboundedLookBehind => Invalid("length of lookbehind assertion is not limited"),
+        Invalid => Invalid(clone(perl_mistake(text, at, rest))),
+    }
+}
+
+fn perl_mistake(text: String, at: u64, rest: String) -> String {
+    let raw = string.as_bytes(rest)
+    let second = byte_at(raw, 1)
+    let before = string.slice(text, 0, at)
+    match byte_at(raw, 0) {
+        b'\\' => escape_mistake(rest, second),
+        b'{' => count_mistake(rest),
+        b'*' | b'+' | b'?' => "quantifier does not follow a repeatable item",
+        b')' => "unmatched closing parenthesis",
+        b'[' if second == b':' && string.contains(before, "[") => "unknown POSIX class name",
+        b'[' if second == b':'
+            && string.contains(
+                rest,
+                ":]",
+            ) => "POSIX named classes are supported only within a class",
+        b'[' => "missing terminating ] for character class",
+        b'(' if string.starts_with(rest, "(?#") => "missing ) after (?# comment",
+        b'(' if string.starts_with(rest, "(?<")
+            || string.starts_with(rest, "(?P<")
+            || string.starts_with(
+                rest,
+                "(?'",
+            ) => if string.contains(before, "<") || string.contains(before, "'") {
+            "two named subpatterns have the same name (PCRE2_DUPNAMES not set)"
+        } else {
+            "missing closing parenthesis"
+        },
+        b'(' if string.starts_with(rest, "(?P") => "unrecognized character after (?P",
+        b'(' => "missing closing parenthesis",
+        _ => middle_mistake(before, rest),
+    }
+}
+
+// A mistake within a group's name, its flags or a range in brackets.
+fn middle_mistake(before: String, rest: String) -> String {
+    let raw = string.as_bytes(before)
+    let mut i = list.len(raw)
+    while i > 0 && (int.is_ascii_alpha(raw[i - 1]) || raw[i - 1] == b'-' || raw[i - 1] == b'^') {
+        i -= 1
+    }
+    if string.ends_with(string.slice(before, 0, i), "(?") {
+        return "unrecognized character after (? or (?-"
+    }
+    let mut j = list.len(raw)
+    while j > 0
+        && (
+            int.is_ascii_alpha(raw[j - 1]) || int.is_ascii_digit(raw[j - 1]) || raw[j - 1] == b'_'
+        ) {
+        j -= 1
+    }
+    if j > 0 && list.contains(b"<'{=", raw[j - 1]) && !string.contains(before, "[") {
+        return if j < list.len(raw) {
+            "syntax error in subpattern name (missing terminator?)"
+        } else if int.is_ascii_digit(byte_at(string.as_bytes(rest), 0)) {
+            "subpattern name must start with a non-digit"
+        } else {
+            "subpattern name expected"
+        }
+    }
+    if string.starts_with(rest, "-")
+        || string.ends_with(before, "-") && string.starts_with(rest, "\\") {
+        "invalid range in character class"
+    } else {
+        "range out of order in character class"
+    }
+}
+
+fn count_mistake(rest: String) -> String {
+    let body = string.slice(rest, 1, option.unwrap_or(string.find(rest, 0, "}"), 1))
+    let comma = option.unwrap_or(string.find(body, 0, ","), string.byte_len(body))
+    let low = string.slice(body, 0, comma)
+    let high = string.slice(
+        body,
+        order.min(comma + 1, string.byte_len(body)),
+        string.byte_len(body),
+    )
+    if repeats(low) > 65535 || repeats(high) > 65535 {
+        "number too big in {} quantifier"
+    } else if repeats(high) < repeats(low) && !string.is_empty(string.trim(high)) {
+        "numbers out of order in {} quantifier"
+    } else {
+        "quantifier does not follow a repeatable item"
+    }
+}
+
+fn repeats(text: String) -> u64 {
+    if string.is_empty(string.trim(text)) {
+        return 0
+    }
+    option.unwrap_or(result.ok(int.parse::[u64](string.trim(text))), 65536)
+}
+
+fn escape_mistake(rest: String, letter: u8) -> String {
+    let raw = string.as_bytes(rest)
+    match letter {
+        0 => "\\ at end of pattern",
+        b'c' if list.len(raw) == 2 => "\\c at end of pattern",
+        b'c' => "\\c must be followed by a printable ASCII character",
+        b'p'
+            | b'P' if byte_at(raw, 2) == b'{'
+            && string.contains(rest, "}") => "unknown property after \\P or \\p",
+        b'p' | b'P' => "malformed \\P or \\p sequence",
+        b'K' => "\\K is not allowed in lookaround (but see PCRE2_EXTRA_ALLOW_LOOKAROUND_BSK)",
+        b'k' => "\\k is not followed by a braced, angle-bracketed, or quoted name",
+        b'g' => "a numbered reference must not be zero",
+        b'x' | b'o' => number_mistake(rest),
+        b'F'
+            | b'L'
+            | b'l'
+            | b'N'
+            | b'U'
+            | b'u' => "PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u",
+        _ => "unrecognized character follows \\",
+    }
+}
+
+fn number_mistake(rest: String) -> String {
+    let raw = string.as_bytes(rest)
+    let octal = raw[1] == b'o'
+    if byte_at(raw, 2) != b'{' {
+        return if octal {
+            "missing opening brace after \\o"
+        } else {
+            "digits missing after \\x or in \\x{} or \\o{} or \\N{U+}"
+        }
+    }
+    let base: u64 = if octal {
+        8
+    } else {
+        16
+    }
+    let mut at = 3u64
+    while byte_at(raw, at) == b' ' {
+        at += 1
+    }
+    let from = at
+    let mut code = 0u64
+    while at < list.len(raw) && int.is_ascii_hex(raw[at]) && (!octal || raw[at] < b'8') {
+        let low = raw[at] | 32
+        let digit: u64 = int.widen(
+            if low >= b'a' {
+                low - b'a' + 10
+            } else {
+                raw[at] - b'0'
+            },
+        )
+        code = order.min(code * base + digit, 0x110000)
+        at += 1
+    }
+    if code >= 0x110000 {
+        "character code point value in \\x{} or \\o{} is too large"
+    } else if byte_at(raw, at) == b'}' && at > from {
+        "disallowed Unicode code point (>= 0xd800 && <= 0xdfff)"
+    } else if byte_at(raw, at) == b'}' {
+        "digits missing after \\x or in \\x{} or \\o{} or \\N{U+}"
+    } else if octal {
+        "non-octal character in \\o{} (closing brace missing?)"
+    } else {
+        "non-hex character in \\x{} (closing brace missing?)"
+    }
+}
+
+fn byte_at(raw: Bytes, at: u64) -> u8 noalloc {
+    if at < list.len(raw) {
+        raw[at]
+    } else {
+        0
+    }
+}
+
+// The bytes that are common in source code and prose, the most common first.
+const COMMON: String = " etnaisrocldup\tm\n_fhg,.;()bvy-=xkw*0>/1\"ESTR"
+
+fn rarity(b: u8) -> u64 noalloc {
+    let common = string.as_bytes(COMMON)
+    option.unwrap_or(std.list.find_byte(common, 0, list.len(common), b), list.len(common))
+}
+
+// `fold` is the locale of bytes in which case does not count.
+fn needle(take given: Bytes, fold: Option[regex.Charset]) -> Needle {
+    let mut text = take given
+    let mut mask: Bytes = []
+    if let Some(charset) = fold {
+        for i in 0u64 .. list.len(text) {
+            let c = text[i] | 32
+            let letter = int.is_ascii_alpha(c)
+                || charset == Latin1 && c >= 0xe0 && c < 0xff && c != 0xf7
+            list.push(
+                mut mask,
+                if letter {
+                    32
+                } else {
+                    0
+                },
+            )
+            text[i] |= mask[i]
+        }
+    }
+    let mut left = 0u64
+    let mut right = 0u64
+    for i in 1u64 .. list.len(text) {
+        if rarity(text[i]) > rarity(text[left]) {
+            right = left
+            left = i
+        } else if text[i] != text[left]
+            && (text[right] == text[left] || rarity(text[i]) > rarity(text[right])) {
+            right = i
+        }
+    }
+    Needle(text: take text, mask: take mask, left, right)
+}
+
+fn stands_at(line: Bytes, needle: Needle, at: u64) -> bool noalloc {
+    let size = list.len(needle.text)
+    if list.is_empty(needle.mask) {
+        return list.slice(line, at, at + size) == needle.text
+    }
+    for i in 0u64 .. size {
+        if line[at + i] | needle.mask[i] != needle.text[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn first_of(line: Bytes, needle: Needle, base: u64, marks: u64) -> Option[u64] noalloc {
+    let mut left = marks
+    while left != 0 {
+        let offset: u64 = int.widen(int.trailing_zeros(left))
+        let at = base + offset
+        if stands_at(line, needle, at) {
+            return Some(at)
+        }
+        left &= left - 1
+    }
+    None
+}
+
+fn find_literal(line: Bytes, needle: Needle, from: u64) -> Option[u64] noalloc {
+    let text = view needle.text
+    let size = list.len(text)
+    if size == 0 {
+        return Some(from)
+    }
+    let folds = !list.is_empty(needle.mask)
+    if size == 1 && !folds {
+        return std.list.find_byte(line, from, list.len(line), text[0])
+    }
+    if list.len(line) < from + size {
+        return None
+    }
+    let a = needle.left
+    let b = needle.right
+    let lefts: Simd[u8, 32] = simd.splat(text[a])
+    let rights: Simd[u8, 32] = simd.splat(text[b])
+    let (one, two) = if folds {
+        (needle.mask[a], needle.mask[b])
+    } else {
+        (0u8, 0u8)
+    }
+    let ones: Simd[u8, 32] = simd.splat(one)
+    let twos: Simd[u8, 32] = simd.splat(two)
+    // One past the last place where it can start.
+    let end = list.len(line) - size + 1
+    let mut at = from
+    let mut wide = false
+    while end - at >= 32 {
+        let exact = wide && !folds
+        let caseless = wide && folds
+        // Matches are often close together, so the long steps start after a short one.
+        while exact && end - at >= 128 {
+            // Most blocks have no rarest byte, so its mate is read only for those that do.
+            let x = list.slice(line, at + a, at + a + 128)
+            let p = simd.eq(list.lanes(x, 0), lefts)
+            let q = simd.eq(list.lanes(x, 32), lefts)
+            let r = simd.eq(list.lanes(x, 64), lefts)
+            let s = simd.eq(list.lanes(x, 96), lefts)
+            if simd.bitmask(p | q | (r | s)) == 0 {
+                at += 128
+                continue
+            }
+            let y = list.slice(line, at + b, at + b + 128)
+            let seen = p & simd.eq(list.lanes(y, 0), rights)
+                | q & simd.eq(list.lanes(y, 32), rights)
+                | r & simd.eq(list.lanes(y, 64), rights)
+                | s & simd.eq(list.lanes(y, 96), rights)
+            if simd.bitmask(seen) != 0 {
+                break
+            }
+            at += 128
+        }
+        // The same with the mask, which alone would take an eighth of the search above.
+        while caseless && end - at >= 128 {
+            let x = list.slice(line, at + a, at + a + 128)
+            let p = simd.eq(list.lanes(x, 0) | ones, lefts)
+            let q = simd.eq(list.lanes(x, 32) | ones, lefts)
+            let r = simd.eq(list.lanes(x, 64) | ones, lefts)
+            let s = simd.eq(list.lanes(x, 96) | ones, lefts)
+            if simd.bitmask(p | q | (r | s)) == 0 {
+                at += 128
+                continue
+            }
+            let y = list.slice(line, at + b, at + b + 128)
+            let seen = p & simd.eq(list.lanes(y, 0) | twos, rights)
+                | q & simd.eq(list.lanes(y, 32) | twos, rights)
+                | r & simd.eq(list.lanes(y, 64) | twos, rights)
+                | s & simd.eq(list.lanes(y, 96) | twos, rights)
+            if simd.bitmask(seen) != 0 {
+                break
+            }
+            at += 128
+        }
+        for _ in 0u64 .. 4 {
+            if end - at < 32 {
+                break
+            }
+            let x: Simd[u8, 32] = list.lanes(line, at + a)
+            let y: Simd[u8, 32] = list.lanes(line, at + b)
+            let marks = simd.bitmask(simd.eq(x | ones, lefts) & simd.eq(y | twos, rights))
+            if marks != 0 {
+                let hit = first_of(line, needle, at, marks)
+                if hit != None {
+                    return hit
+                }
+            }
+            at += 32
+            if !wide {
+                break
+            }
+        }
+        wide = true
+    }
+    while at < end {
+        if line[at + a] | one == text[a] && stands_at(line, needle, at) {
+            return Some(at)
+        }
+        at += 1
+    }
+    None
+}
+
+/// The first match in a line at or after a byte position. An error says that the search reached its
+/// limit, so whether there is a match is not known.
+pkg fn find(mut pattern: Pattern, line: Bytes, from: u64) -> Result[Option[(u64, u64)], String] {
+    if let Some(needle) = view pattern.needle {
+        return Ok(find_needle(line, needle, from))
+    }
+    if let Some(found) = view pattern.tracker {
+        if find_literal(line, found.needed, from) == None {
+            return Ok(None)
+        }
+    }
+    search(mut pattern, line, from, STEPS * (1 + list.len(line) / STEP_SPAN))
+}
+
+/// Whether a Perl pattern has a look-behind.
+pkg fn looks_behind(text: Bytes) -> bool {
+    option.is_some(std.list.find_slice(text, b"(?<="))
+        || option.is_some(std.list.find_slice(text, b"(?<!"))
+}
+
+/// Whether the rest of a line must be searched as a text of its own, because no byte before it can
+/// hide that there was more. `enter` then says when the text is such a rest.
+pkg fn stands_alone(pattern: Pattern) -> bool noalloc {
+    if let Some(found) = view pattern.tracker {
+        match view found.rest {
+            Alone(_) => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Says whether the texts that follow are rests of lines, and gives what held before.
+pkg fn enter(mut pattern: Pattern, inside: bool) -> bool noalloc {
+    if let Some(mut found) = pattern.tracker {
+        let was = found.inside
+        found.inside = inside
+        return was
+    }
+    false
+}
+
+/// Makes a text look to a pattern as if it started at `at`, except that no line starts there.
+pkg fn hide(mut text: Bytes, at: u64, behind: bool) {
+    // A look-behind cannot pass a byte that no text has.
+    text[at - 1] = if behind {
+        0xff
+    } else {
+        b' '
+    }
+}
+
+/// The next match after one that ended at `at`. To Git the rest of a line is a text of its own,
+/// in the middle of a character too, but no line starts there. `spare` starts empty and is
+/// kept for the next search in the same line.
+pkg fn find_rest(
+    mut pattern: Pattern,
+    line: Bytes,
+    mut spare: Bytes,
+    at: u64,
+) -> Result[Option[(u64, u64)], String] {
+    if at == 0 || option.is_some(pattern.needle) {
+        return find(mut pattern, line, at)
+    }
+    if stands_alone(pattern) {
+        let was = enter(mut pattern, true)
+        let found = find(mut pattern, list.slice(line, at, list.len(line)), 0)
+        let _ = enter(mut pattern, was)
+        return Ok(
+            match found? {
+                Some((start, end)) => Some((start + at, end + at)),
+                None => None,
+            },
+        )
+    }
+    if list.is_empty(spare) {
+        list.append(mut spare, line)
+    }
+    let behind = if let Some(tracker) = view pattern.tracker {
+        match view tracker.rest {
+            Stray => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+    hide(mut spare, at, behind)
+    Ok(
+        match find(mut pattern, list.slice(spare, at - 1, list.len(spare)), 1)? {
+            Some((start, end)) => Some((start - 1 + at, end - 1 + at)),
+            None => None,
+        },
+    )
+}
+
+/// `find` in a whole file, which gives up soon where a line by itself would do.
+pkg fn glance(mut pattern: Pattern, data: Bytes, from: u64) -> Result[Option[(u64, u64)], String] {
+    if let Some(needle) = view pattern.needle {
+        return Ok(find_needle(data, needle, from))
+    }
+    search(mut pattern, data, from, regex.backtrack.DEFAULT_STEPS + 64 * list.len(data))
+}
+
+/// Whether a search of a line of `size` bytes by itself would match as well, and within its limit,
+/// where the last `glance` found a match inside that line. The pattern must not tell a line break
+/// from the end of the text.
+pkg fn settled(mut pattern: Pattern, size: u64) -> bool noalloc {
+    if let Some(mut found) = pattern.tracker {
+        if !found.brief {
+            return false
+        }
+        // As the search of the line would.
+        found.left = int.saturating_add(found.left, WHOLE_BYTE_STEPS * size)
+    }
+    true
+}
+
+/// Whether a pattern matches anywhere in a line.
+pkg fn matches(mut pattern: Pattern, line: Bytes) -> Result[bool, String] {
+    Ok(find(mut pattern, line, 0)? != None)
+}
+
+/// The text of a pattern that is one, where case counts.
+pkg fn exact_text(pattern: Pattern) -> Option[Bytes] {
+    if let Some(needle) = view pattern.needle && list.is_empty(needle.mask) {
+        Some(clone(needle.text))
+    } else {
+        None
+    }
+}
+
+/// `find` for a pattern with a needle.
+pkg fn find_plain(pattern: Pattern, data: Bytes, from: u64) -> Option[(u64, u64)] noalloc {
+    if let Some(needle) = view pattern.needle {
+        find_needle(data, needle, from)
+    } else {
+        None
+    }
+}
+
+fn find_needle(line: Bytes, needle: Needle, from: u64) -> Option[(u64, u64)] noalloc {
+    match find_literal(line, needle, from) {
+        Some(at) => Some((at, at + list.len(needle.text))),
+        None => None,
+    }
+}
+
+/// Where the text next stands that every match holds, or None where no match can follow.
+pkg fn next_needed(pattern: Pattern, data: Bytes, from: u64) -> Option[u64] noalloc {
+    if let Some(found) = view pattern.tracker {
+        find_literal(data, found.needed, from)
+    } else {
+        Some(from)
+    }
+}
+
+// Text this long with a byte this rare stands on few lines.
+const RARE_SIZE: u64 = 4
+
+const RARE_BYTE: u64 = 27
+
+// The same without regard to case, where the library cannot skip ahead by itself.
+const FOLDED_BYTE: u64 = 15
+
+/// Whether the lines with the text that every match holds are better searched one at a time than
+/// the whole file. The library skips ahead by itself, except in a pattern with a back-reference.
+pkg fn needs_text(pattern: Pattern) -> bool noalloc {
+    if let Some(found) = view pattern.tracker {
+        let text = view found.needed.text
+        if list.is_empty(text) {
+            return false
+        }
+        refers(found.text)
+            || list.len(text) >= RARE_SIZE
+                && rarity(text[found.needed.left])
+                    >= if list.is_empty(found.needed.mask) {
+                        RARE_BYTE
+                    } else {
+                        FOLDED_BYTE
+                    }
+    } else {
+        false
+    }
+}
+
+// Whether a pattern may have a back-reference.
+fn refers(raw: Bytes) -> bool noalloc {
+    for i in 1u64 .. list.len(raw) {
+        let c = raw[i]
+        if raw[i - 1] == b'\\' && (int.is_ascii_digit(c) || c == b'g' || c == b'k')
+            || raw[i - 1] == b'P' && c == b'=' {
+            return true
+        }
+    }
+    false
+}
+
+fn search(
+    mut pattern: Pattern,
+    line: Bytes,
+    from: u64,
+    steps: u64,
+) -> Result[Option[(u64, u64)], String] {
+    if let Some(mut found) = pattern.engine {
+        let hit = match view found.re {
+            Whole(re) => regex.find_bytes(re, mut found.cache, line, from),
+            Raw(re) => regex.byte_find(re, mut found.cache, line, from),
+        }
+        return Ok(
+            match hit {
+                Some(hit) => Some((hit.start, hit.end)),
+                None => None,
+            },
+        )
+    }
+    if let Some(mut found) = pattern.tracker {
+        let size = list.len(line) - from
+        if from == 0 {
+            found.left = int.saturating_add(found.left, WHOLE_BYTE_STEPS * size)
+        }
+        let cheap = order.min(steps, CHEAP_STEPS + CHEAP_BYTE_STEPS * size)
+        let limit = order.min(steps, cheap + found.left)
+        let mut outcome: regex.backtrack.Outcome = NotFound
+        let mut left = limit
+        let mut done = false
+        if found.inside {
+            if let Alone(Some(other)) = view found.rest {
+                if let Some(mut scratch) = found.spare {
+                    outcome = regex.backtrack.byte_find(other, mut scratch, line, from, limit)
+                    left = regex.backtrack.steps_left(scratch)
+                    done = true
+                }
+            }
+        }
+        if !done {
+            outcome = regex.backtrack.byte_find(found.re, mut found.scratch, line, from, limit)
+            left = regex.backtrack.steps_left(found.scratch)
+        }
+        let used = limit - left
+        found.left -= int.saturating_sub(used, cheap)
+        found.brief = used <= CHEAP_STEPS
+        return match outcome {
+            Found(hit) => Ok(Some((hit.start, hit.end))),
+            NotFound => Ok(None),
+            StepLimit => Error("'\(git.repository.raw_text(found.text))': match limit exceeded"),
+            MemoryLimit => Error(
+                "'\(git.repository.raw_text(found.text))': match memory limit reached",
+            ),
+        }
+    }
+    Ok(None)
+}
+
+/// The first group of the first match in a line, or the whole match where that group took no
+/// part.
+pkg fn find_group(mut pattern: Pattern, line: Bytes) -> Result[Option[(u64, u64)], String] {
+    let Some((start, end)) = find(mut pattern, line, 0)? else {
+        return Ok(None)
+    }
+    if let Some(found) = pattern.tracker {
+        if let Some(inner) = regex.backtrack.group(found.scratch, 1) {
+            return Ok(Some((inner.start, inner.end)))
+        }
+    }
+    if let Some(mut found) = pattern.engine {
+        let Whole(re) = view found.re else {
+            return Ok(Some((start, end)))
+        }
+        // Groups need text. A line break, like a stray byte, ends what `.` can match.
+        let mut patched: Bytes = []
+        let mut text = string.view_utf8(line)
+        if text == None {
+            patched = clone(line)
+            let mut at = 0u64
+            while let Error(
+                broken,
+            ) = std.utf8.validate(list.slice(patched, at, list.len(patched))) {
+                at += broken.valid_up_to
+                patched[at] = b'\n'
+            }
+            text = string.view_utf8(patched)
+        }
+        let mut groups = regex.groups(re)
+        if regex.captures(re, mut found.cache, option.unwrap(text), start, mut groups)
+            && regex.group(groups, 0) == Some(regex.Match(start, end)) {
+            if let Some(inner) = regex.group(groups, 1) {
+                return Ok(Some((inner.start, inner.end)))
+            }
+        }
+    }
+    Ok(Some((start, end)))
+}

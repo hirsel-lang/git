@@ -1,0 +1,276 @@
+type ProcReport {
+    name: Option[String],
+    old: Option[object.Id],
+    new: Option[object.Id],
+    forced: bool,
+}
+
+type ProcResult {
+    reports: List[ProcReport],
+    forward: bool,
+}
+
+fn proc_matches(patterns: List[String], command: protocol.Command) -> bool {
+    let action = if command.new == None {
+        "d"
+    } else if command.old == None {
+        "a"
+    } else {
+        "m"
+    }
+    for pattern in patterns {
+        let mut prefix = clone(pattern)
+        let mut invert = false
+        if let Some((modifiers, name)) = string.split_once(pattern, ":") {
+            if !string.contains(modifiers, action) {
+                continue
+            }
+            invert = string.contains(modifiers, "!")
+            prefix = clone(name)
+        }
+        while let Some(shorter) = string.strip_suffix(prefix, "/") {
+            prefix = clone(shorter)
+        }
+        let matches = command.name == prefix || string.starts_with(command.name, "\(prefix)/")
+        if matches != invert {
+            return true
+        }
+    }
+    false
+}
+
+fn proc_option(mut last: ProcResult, text: String, format: object.Format) {
+    let i = list.len(last.reports) - 1
+    if text == "fall-through" {
+        last.forward = true
+    } else if text == "forced-update" {
+        last.reports[i].forced = true
+    } else if let Some(name) = string.strip_prefix(text, "refname ") {
+        last.reports[i].name = Some(clone(name))
+    } else if let Some(oid) = string.strip_prefix(text, "old-oid ") {
+        last.reports[i].old = object.parse(format, oid)
+    } else if let Some(oid) = string.strip_prefix(text, "new-oid ") {
+        last.reports[i].new = object.parse(format, oid)
+    }
+}
+
+fn proc_lines(
+    format: object.Format,
+    lines: List[Bytes],
+    selected: Map[String, ()],
+    commands: List[protocol.Command],
+    mut accepted: Map[String, ProcResult],
+    mut refused: Map[String, String],
+    mut notes: String,
+) -> bool {
+    let mut previous: Option[String] = None
+    let mut failed = false
+    let mut unmatched = false
+    let start = string.byte_len(notes)
+    for raw in lines {
+        let prefix = if string.byte_len(notes) == start {
+            "error: "
+        } else {
+            ""
+        }
+        let text = raw_text(raw)
+        let line = if let Some(part) = string.strip_suffix(text, "\n") {
+            clone(part)
+        } else {
+            clone(text)
+        }
+        if string.contains(line, "\n") || string.contains(line, "\0") {
+            previous = None
+            failed = true
+            string.push(mut notes, "error: malformed proc-receive status\n")
+            continue
+        }
+        if let Some(option) = string.strip_prefix(line, "option ") {
+            if let Some(key) = view previous {
+                let _ = map.update(
+                    mut accepted,
+                    key,
+                    scoped fn(mut last: ProcResult) {
+                        proc_option(mut last, option, format)
+                    },
+                )
+            } else if !unmatched {
+                unmatched = true
+                failed = true
+                string.push(
+                    mut notes, "\(prefix)proc-receive reported 'option' without a matching 'ok/ng' directive\n",
+                )
+            }
+            continue
+        }
+        previous = None
+        let Some((status, rest)) = string.split_once(line, " ") else {
+            string.push(
+                mut notes, "\(prefix)proc-receive reported incomplete status line: '\(line)'\n",
+            )
+            failed = true
+            continue
+        }
+        let (name, reason) = if let Some((key, why)) = string.split_once(rest, " ") {
+            (clone(key), clone(why))
+        } else {
+            (clone(rest), "failed")
+        }
+        if map.get(selected, name) == None {
+            let mut kind = "unknown"
+            for cmd in commands {
+                if cmd.name == name {
+                    kind = "unexpected"
+                    break
+                }
+            }
+            string.push(
+                mut notes, "\(prefix)proc-receive reported status on \(kind) ref: \(name)\n",
+            )
+            failed = true
+        } else if status == "ng" {
+            map.insert(mut refused, clone(name), clone(reason))
+            failed = true
+        } else if status == "ok" {
+            let mut result = option.unwrap_or(
+                map.remove(mut accepted, name),
+                ProcResult(reports: [], forward: false),
+            )
+            list.push(
+                mut result.reports,
+                ProcReport(name: None, old: None, new: None, forced: false),
+            )
+            map.insert(mut accepted, clone(name), take result)
+            previous = Some(clone(name))
+        } else {
+            string.push(
+                mut notes, "\(prefix)proc-receive reported bad status '\(status)' on ref '\(name)'\n",
+            )
+            failed = true
+        }
+    }
+    failed
+}
+
+fn run_proc_receive(
+    mut repo: Repository,
+    commands: List[protocol.Command],
+    options: List[String],
+    atomic: bool,
+    sideband: bool,
+    mut accepted: Map[String, ProcResult],
+    mut refused: Map[String, String],
+    mut notes: String,
+) -> Result[(), String] waits {
+    let patterns = config_values(repo, "receive.procreceiverefs")
+    if list.is_empty(patterns) {
+        return Ok(())
+    }
+    let mut selected: Map[String, ()] = map.new()
+    let mut input: Bytes = []
+    for cmd in commands {
+        if map.get(refused, cmd.name) != None || !proc_matches(patterns, cmd) {
+            continue
+        }
+        let old = hook_id(repo.format, cmd.old)
+        let new = hook_id(repo.format, cmd.new)
+        let raw = raw_bytes("\(old) \(new) \(cmd.name)")
+        if list.len(raw) > 65516 {
+            return Error("proc-receive command too long")
+        }
+        wire.packet_header(mut input, list.len(raw) + 4)
+        list.append(mut input, raw)
+        map.insert(mut selected, clone(cmd.name), ())
+    }
+    if map.len(selected) == 0 {
+        return Ok(())
+    }
+    list.append(mut input, b"0000")
+    let (reply, result) = channel.new::[Result[List[Bytes], String]](1)
+    let request = ProcReceiveCall(atomic, sideband, push_options: clone(options), reply: take reply)
+    let call = HookCall(
+        name: "proc-receive",
+        args: [],
+        input: take input,
+        set: [("GIT_DIR", ".")],
+        in_git_dir: true,
+    )
+    let passed = start_hook(mut repo, "push to the repository", call, ProcReceive(take request))?
+    let mut failed = !passed
+    let mut missing = "fail to run proc-receive hook"
+    match channel.try_receive(result) {
+        Ok(Ok(lines)) => {
+            if proc_lines(
+                repo.format,
+                lines,
+                selected,
+                commands,
+                mut accepted,
+                mut refused,
+                mut notes,
+            ) {
+                failed = true
+            }
+            missing = "proc-receive failed to report status"
+        },
+        Ok(Error(why)) if string.starts_with(why, "protocol error:") => return Error(clone(why)),
+        Ok(Error(why)) => {
+            string.push(mut notes, "error: \(why)\n")
+            failed = true
+        },
+        Error(_) => {
+            if passed {
+                string.push(mut notes, "error: cannot find hook 'proc-receive'\n")
+            } else {
+                string.push(mut notes, "error: proc-receive exited abnormally\n")
+            }
+            failed = true
+        },
+    }
+    for cmd in commands {
+        if map.get(selected, cmd.name) != None
+            && map.get(refused, cmd.name) == None
+            && option.is_none(map.get(accepted, cmd.name)) {
+            map.insert(mut refused, clone(cmd.name), clone(missing))
+            failed = true
+        }
+    }
+    if atomic && failed {
+        for cmd in commands {
+            if let Some(row) = map.get(accepted, cmd.name) && !row.forward {
+                continue
+            }
+            if map.get(refused, cmd.name) == None {
+                map.insert(mut refused, clone(cmd.name), "fail to run proc-receive hook")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reported_id(given: Option[object.Id], original: Option[object.Id]) -> Option[object.Id] {
+    match given {
+        None => clone(original),
+        Some(id) if object.is_zero(id) => None,
+        Some(id) => Some(clone(id)),
+    }
+}
+
+fn proc_status(mut out: Bytes, name: String, result: ProcResult) -> Result[(), String] {
+    for row in result.reports {
+        upload_line(mut out, "ok \(name)")?
+        if let Some(other) = view row.name {
+            upload_line(mut out, "option refname \(other)")?
+        }
+        if let Some(id) = row.old {
+            upload_line(mut out, "option old-oid \(object.hex(id))")?
+        }
+        if let Some(id) = row.new {
+            upload_line(mut out, "option new-oid \(object.hex(id))")?
+        }
+        if row.forced {
+            upload_line(mut out, "option forced-update")?
+        }
+    }
+    Ok(())
+}

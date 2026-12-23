@@ -1,0 +1,876 @@
+/// Where a repository records its linked worktrees.
+pub type Registry {
+    grant: Dir,
+    // The absolute path of `grant`.
+    root: String,
+    // The absolute path of the shared Git directory.
+    shared: String,
+    // Whether paths that differ only in case lead to one place.
+    folds: bool,
+    // Whether `.git` files always hold relative paths, for a client that cannot follow others.
+}
+
+pub type Worktree {
+    // The name of its record. The main worktree has none. Names and paths here and in the
+    // functions below are as `raw_text` gives them.
+    name: Option[String],
+    path: String,
+    tip: Option[object.Id],
+    branch: Option[String],
+    bare: bool,
+    // HEAD holds neither a reference nor an object name.
+    broken: bool,
+    locked: Option[String],
+    // Why `prune` would remove the record.
+    stale: Option[String],
+}
+
+/// What a worktree's `.git` file says.
+pub type Pointer = Absent | NotFile | Malformed | Lost(String) | Names(String)
+
+fn worktree_name(name: String) -> bool {
+    std.path.is_name(name)
+        && !std.string.eq_ignore_ascii_case(name, ".git")
+        && !string.contains(name, "\n")
+        && !string.contains(name, "\r")
+        && string.trim_ascii(name) == name
+}
+
+/// The path of something below the directory grant, or `None` if it is elsewhere.
+pub fn below_grant(from: Registry, path: String) -> Option[String] {
+    let mut plain = string.new()
+    std.host_path.normalize(mut plain, path)
+    let Some(rest) = std.host_path.strip_prefix(plain, from.root) else {
+        return None
+    }
+    if string.is_empty(rest) {
+        return Some(".")
+    }
+    if !std.path.is_valid(rest) {
+        return None
+    }
+    Some(clone(rest))
+}
+
+fn joined_path(base: String, path: String) -> String {
+    let mut whole = string.new()
+    std.host_path.join(mut whole, base, path)
+    let mut plain = string.new()
+    std.host_path.normalize(mut plain, whole)
+    take plain
+}
+
+/// Whether two absolute paths lead to one place, as far as their text tells.
+pub fn same_place(from: Registry, a: String, b: String) -> bool {
+    let (one, two) = (joined_path("/", a), joined_path("/", b))
+    one == two || from.folds && lowered(string.as_bytes(one)) == lowered(string.as_bytes(two))
+}
+
+fn without_dot_git(path: String) -> String {
+    if let Some(top) = string.strip_suffix(path, "/.git") {
+        return clone(top)
+    }
+    clone(path)
+}
+
+// An absolute path is shown as recorded.
+// `shared` is the path of the common directory.
+fn recorded_path(shared: String, name: String, record: String) -> String {
+    if std.host_path.is_absolute(record) {
+        return without_dot_git(record)
+    }
+    without_dot_git(joined_path("\(shared)/worktrees/\(name)", record))
+}
+
+fn worktree_head(
+    mut repo: Repository,
+    dir: Dir,
+    base: String,
+    mut row: Worktree,
+) -> Result[(), String] waits {
+    let Some(value) = any_text(dir, "\(base)HEAD")? else {
+        return Ok(())
+    }
+    if let Some(target) = string.strip_prefix(value, "ref:") {
+        let full = string.trim_ascii(target)
+        if !valid_ref(full) {
+            row.broken = true
+            return Ok(())
+        }
+        if holds_strays(string.as_bytes(full)) {
+            row.tip = odd_ref(repo, full)?
+            row.branch = Some(clone(full))
+            return Ok(())
+        }
+        let last = option.unwrap_or(symbolic_target(mut repo, full, true)?, clone(full))
+        row.tip = direct(repo, last)?
+        row.branch = Some(take last)
+        return Ok(())
+    }
+    row.tip = object.parse(repo.format, value)
+    row.broken = row.tip == None
+    Ok(())
+}
+
+// What a reference with a name that is not UTF-8 holds.
+fn odd_ref(repo: Repository, name: String) -> Result[Option[object.Id], String] waits {
+    let mut real = folders()
+    let mut raw: Bytes = []
+    let read = read_file_at(repo.common, mut real, mut raw, raw_bytes(name), 4096)
+    if read == Error(Missing) {
+        let mut packed = Searched(0)
+        return Ok(
+            match packed_value(repo, name, mut packed)? {
+                Some(hex) => object.parse(repo.format, hex),
+                None => None,
+            },
+        )
+    }
+    let id = object.parse(repo.format, string.trim_ascii(raw_text(raw)))
+    if result.is_err(read) || id == None {
+        return Error("cannot read Git reference \(name)")
+    }
+    Ok(take id)
+}
+
+fn blank_worktree(name: Option[String], path: String) -> Worktree {
+    Worktree(
+        name: clone(name),
+        path: clone(path),
+        tip: None,
+        branch: None,
+        bare: false,
+        broken: false,
+        locked: None,
+        stale: None,
+    )
+}
+
+fn stale_record(
+    from: Registry,
+    row: LinkedRecord,
+    before: i64,
+) -> Result[Option[String], String] waits {
+    if !is_directory(row.kind) {
+        return Ok(Some("not a valid directory"))
+    }
+    let Error(NotFound) = host.stat(row.dir, "\(row.at)locked") else {
+        return Ok(None)
+    }
+    let file = "\(row.at)gitdir"
+    match host.stat(row.dir, file) {
+        Error(NotFound) => return Ok(Some("gitdir file does not exist")),
+        Ok(
+            Stat(kind: Directory, ..),
+        ) => return Ok(Some("unable to read gitdir file (Is a directory)")),
+        Ok(Stat(kind: Symlink, ..)) => {
+            let mut real = folders()
+            if let Some(
+                target,
+            ) = link_text(
+                row.dir,
+                mut real,
+                file,
+            ) && !string.is_empty(target) && !string.contains("/\(target)/", "/../") {
+                let path = joined_path("\(from.shared)/worktrees/\(row.name)", target)
+                if let Some(at) = below_grant(from, path) {
+                    let mut parents = folders()
+                    if let Error(NotFound) = stat_path(from.grant, mut parents, raw_bytes(at)) {
+                        return Ok(Some("gitdir file does not exist"))
+                    }
+                }
+            }
+            return Ok(None)
+        },
+        Ok(Stat(kind: File, ..)) => (),
+        _ => return Ok(None),
+    }
+    let Some(raw) = whole_file(row.dir, file)? else {
+        return Ok(None)
+    }
+    let mut end = list.len(raw)
+    while end > 0 && (raw[end - 1] == 10 || raw[end - 1] == 13) {
+        end -= 1
+    }
+    if end == 0 {
+        return Ok(Some("invalid gitdir file"))
+    }
+    let target = raw_text(list.slice(raw, 0, end))
+    let path = joined_path("\(from.shared)/worktrees/\(row.name)", target)
+    let Some(at) = below_grant(from, path) else {
+        return Ok(None)
+    }
+    let mut parents = folders()
+    let Error(NotFound) = stat_path(from.grant, mut parents, raw_bytes(at)) else {
+        return Ok(None)
+    }
+    match host.stat(row.dir, "\(row.at)index") {
+        Error(NotFound) => (),
+        Ok(stat) => {
+            if stat.modified_ns / 1000000000 > before {
+                return Ok(None)
+            }
+        },
+        _ => return Ok(None),
+    }
+    Ok(Some("gitdir file points to non-existent location"))
+}
+
+/// The main worktree and then the linked ones by path. `before` is the newest time at which the
+/// index of a missing worktree may have changed for the worktree to count as stale.
+pub fn worktrees(
+    mut repo: Repository,
+    from: Registry,
+    before: i64,
+) -> Result[List[Worktree], String] waits {
+    let mut first = blank_worktree(None, without_dot_git(from.shared))
+    first.bare = config_flag(config_value(repo, "core.bare")) == Some(true)
+    let main = repo.common
+    worktree_head(mut repo, main, "", mut first)?
+    let mut rows: List[Worktree] = []
+    for from_record in linked_records(repo)? {
+        let LinkedRecord(name, kind, dir, at) = view from_record
+        if !is_directory(kind) {
+            continue
+        }
+        let Some(record) = any_text(dir, "\(at)gitdir")? else {
+            continue
+        }
+        if string.is_empty(record) {
+            continue
+        }
+        let mut row = blank_worktree(Some(clone(name)), recorded_path(from.shared, name, record))
+        worktree_head(mut repo, dir, at, mut row)?
+        row.locked = any_text(dir, "\(at)locked")?
+        row.stale = stale_record(from, from_record, before)?
+        list.push(mut rows, take row)
+    }
+    list.sort_stable(
+        mut rows,
+        fn(a: Worktree, b: Worktree) -> Order {
+            list.compare_bytes(raw_bytes(a.path), raw_bytes(b.path))
+        },
+    )
+    let mut out: List[Worktree] = [take first]
+    for row in rows {
+        list.push(mut out, clone(row))
+    }
+    Ok(take out)
+}
+
+/// The worktree a path names, or the only one whose path ends in `word`. `here` is the directory
+/// that `word` starts from.
+pub fn find_worktree(
+    from: Registry,
+    rows: List[Worktree],
+    here: String,
+    word: String,
+) -> Option[Worktree] waits {
+    if string.is_empty(word) {
+        return None
+    }
+    let mut found: Option[u64] = None
+    let mut hits = 0u64
+    let mut ending = clone(string.as_bytes("/\(word)"))
+    if from.folds {
+        ending = lowered(ending)
+    }
+    for i in 0u64 .. list.len(rows) {
+        let ends = if from.folds {
+            list.ends_with(lowered(string.as_bytes(rows[i].path)), ending)
+        } else {
+            list.ends_with(string.as_bytes(rows[i].path), ending)
+        }
+        if rows[i].path == word || ends {
+            found = Some(i)
+            hits += 1
+        }
+    }
+    if hits != 1 {
+        found = None
+        let path = joined_path(here, word)
+        if let Some(parent) = std.host_path.parent(path) {
+            let at = option.unwrap_or(below_grant(from, parent), ".")
+            let mut real = folders()
+            if at != "." && result.is_err(stat_path(from.grant, mut real, raw_bytes(at))) {
+                return None
+            }
+        }
+        for i in 0u64 .. list.len(rows) {
+            if found == None && same_place(from, rows[i].path, path) {
+                found = Some(i)
+            }
+        }
+    }
+    let Some(i) = found else {
+        return None
+    }
+    Some(clone(rows[i]))
+}
+
+/// Reads the `.git` file of the worktree at an absolute path.
+pub fn worktree_pointer(from: Registry, path: String) -> Result[Pointer, String] waits {
+    let Some(at) = below_grant(from, "\(path)/.git") else {
+        return Error("'\(path)' is outside the directory grant")
+    }
+    let mut real = folders()
+    match stat_path(from.grant, mut real, raw_bytes(at)) {
+        Error(NotFound) => return Ok(Absent),
+        Ok(Stat(kind: File, ..)) => (),
+        Ok(_) => return Ok(NotFile),
+        Error(_) => return Error("cannot inspect '\(path)/.git'"),
+    }
+    let mut raw: Bytes = []
+    if result.is_err(read_file_at(from.grant, mut real, mut raw, raw_bytes(at), 8192)) {
+        return Ok(Malformed)
+    }
+    let body = raw_text(raw)
+    let Some(target) = string.strip_prefix(string.trim_ascii(body), "gitdir: ") else {
+        return Ok(Malformed)
+    }
+    let whole = joined_path(path, target)
+    if let Some(there) = below_grant(from, whole) {
+        if let Ok(Stat(kind: Directory, ..)) = stat_path(from.grant, mut real, raw_bytes(there)) {
+            return Ok(Names(whole))
+        }
+    }
+    Ok(Lost(whole))
+}
+
+// The name of a new record is the last part of the path, made fit for a reference name.
+fn record_name(path: String) -> String {
+    let mut plain = string.new()
+    std.host_path.normalize(mut plain, path)
+    let base = if let Some(last) = std.host_path.basename(plain) {
+        clone(last)
+    } else {
+        ""
+    }
+    let mut out: Bytes = []
+    let mut last = 0u8
+    for b in string.as_bytes(base) {
+        let before = last
+        last = b
+        if b == b'.' && before == b'.' {
+            continue
+        }
+        let odd = b <= b' '
+            || b == 127
+            || b == b'~'
+            || b == b'^'
+            || b == b':'
+            || b == b'?'
+            || b == b'*'
+            || b == b'['
+            || b == b'\\'
+            || b == b'{' && before == b'@'
+            || b == b'.' && list.is_empty(out)
+        list.push(
+            mut out,
+            if odd {
+                b'-'
+            } else {
+                b
+            },
+        )
+    }
+    let mut name = result.unwrap(string.from_utf8(take out))
+    loop {
+        let next = match string.strip_suffix(name, ".lock") {
+            Some(rest) => Some(clone(rest)),
+            None => None,
+        }
+        let Some(rest) = take next else {
+            break
+        }
+        name = rest
+    }
+    if name == "@" || string.is_empty(name) {
+        return "-"
+    }
+    take name
+}
+
+/// Makes the record of a new worktree, locked, and returns its name.
+pub fn claim_worktree(
+    repo: Repository,
+    path: String,
+    reason: String,
+) -> Result[String, String] waits {
+    ensure_child(repo.common, "worktrees")?
+    let base = record_name(path)
+    let mut name = clone(base)
+    let mut n = 0u64
+    loop {
+        match host.mkdir(repo.common, "worktrees/\(name)") {
+            Ok(()) => break,
+            Error(Exists) => {
+                n += 1
+                name = "\(base)\(n)"
+            },
+            Error(_) => return Error("could not create directory of 'worktrees/\(name)'"),
+        }
+    }
+    lock_worktree(repo, name, reason)?
+    Ok(take name)
+}
+
+/// Makes a record and the worktree at an absolute path name each other.
+pub fn link_worktree(
+    mut repo: Repository,
+    from: Registry,
+    name: String,
+    path: String,
+    relative: bool,
+) -> Result[(), String] waits {
+    if raw_bytes(path) != string.as_bytes(path) || raw_bytes(name) != string.as_bytes(name) {
+        return Error("cannot link the worktree '\(path)': its path is not UTF-8")
+    }
+    let own = "\(from.shared)/worktrees/\(name)"
+    let mut record = "\(path)/.git"
+    let mut target = clone(own)
+    if relative {
+        let mut raw = config_set(repo.config, "core.repositoryformatversion", "1", false)?
+        raw = config_set(raw, "extensions.relativeWorktrees", "true", false)?
+        write_config(mut repo, raw)?
+        record = string.new()
+        std.host_path.relative(mut record, own, "\(path)/.git")
+            ?=> |_| "cannot relate '\(path)' to its repository"
+    }
+    if relative {
+        target = string.new()
+        std.host_path.relative(mut target, path, own)
+            ?=> |_| "cannot relate '\(path)' to its repository"
+    }
+    let Some(at) = below_grant(from, path) else {
+        return Error("'\(path)' is outside the directory grant")
+    }
+    let dir = host.open_dir(from.grant, at) ?=> |_| "cannot open '\(path)'"
+    let admin = host.open_dir(repo.common, "worktrees/\(name)") ?=> |_| "cannot open Git worktree"
+    swap_file(admin, "gitdir", string.as_bytes("\(record)\n"))
+        ?=> |_| "could not write '\(own)/gitdir'"
+    swap_file(dir, ".git", string.as_bytes("gitdir: \(target)\n"))
+        ?=> |_| "could not write '\(path)/.git'"
+    Ok(())
+}
+
+// What a new worktree takes over from the one that `repo` was opened for.
+fn copy_worktree_settings(repo: Repository, admin: Dir) -> Result[(), String] waits {
+    if switch_value(repo.settings, "extensions.worktreeconfig")? == Some(true) {
+        let mut raw: Bytes = []
+        match std.file.read_bounded(repo.head, mut raw, "config.worktree", 1048576) {
+            Ok(()) => {
+                let mut own = settings.new()
+                let read = settings.add_text(
+                    mut own,
+                    clone(raw),
+                    "file:config.worktree",
+                    None,
+                    Worktree,
+                    None,
+                    0,
+                    scoped fn(_: String, _: settings.Want) -> Result[settings.Found, String] waits {
+                        Ok(Missing)
+                    },
+                )
+                if let Error(problem) = read {
+                    return Error(clone(problem.why))
+                }
+                let mut drop: List[String] = []
+                if settings.last(own, "core.worktree") != None {
+                    list.push(mut drop, "core.worktree")
+                }
+                if switch_value(own, "core.bare")? == Some(true) {
+                    list.push(mut drop, "core.bare")
+                }
+                for key in drop {
+                    raw = config_file.edit(
+                        raw,
+                        config_file.Edit(
+                            key: clone(key),
+                            value: None,
+                            comment: "",
+                            all: true,
+                            append: false,
+                        ),
+                        scoped fn(_: Option[Bytes]) -> bool {
+                            true
+                        },
+                    )
+                        ?=> |_| "cannot copy config.worktree"
+                }
+                swap_file(admin, "config.worktree", raw) ?=> |_| "cannot copy config.worktree"
+            },
+            Error(ReadError(Io(NotFound))) => (),
+            Error(_) => return Error("cannot read Git config.worktree"),
+        }
+    }
+    if switch_value(repo.settings, "core.sparsecheckout")? == Some(true) {
+        let mut raw: Bytes = []
+        match read_whole(repo.head, mut raw, "info/sparse-checkout") {
+            Ok(()) => {
+                ensure_child(admin, "info")?
+                swap_file(open_child(admin, "info")?, "sparse-checkout", raw)
+                    ?=> |_| "cannot copy sparse-checkout"
+            },
+            Error(Missing) => (),
+            Error(why) => return Error(read_error(why, "info/sparse-checkout")),
+        }
+    }
+    Ok(())
+}
+
+/// Fills the record of a new worktree. `head` is what its HEAD holds and `tip` its commit.
+pub fn start_worktree(
+    mut repo: Repository,
+    from: Registry,
+    name: String,
+    path: String,
+    relative: bool,
+    head: String,
+    tip: Option[object.Id],
+    committer: Signature,
+) -> Result[(), String] waits {
+    link_worktree(mut repo, from, name, path, relative)?
+    let admin = host.open_dir(repo.common, "worktrees/\(name)") ?=> |_| "cannot open Git worktree"
+    swap_file(admin, "commondir", b"../..\n") ?=> |_| "cannot write worktree commondir"
+    ensure_child(admin, "refs")?
+    copy_worktree_settings(repo, admin)?
+    if let Some(id) = tip {
+        log_worktree(repo, admin, id, false, committer)?
+    }
+    let lines = ref_line(repo, "HEAD", head)?
+    transaction_hook(mut repo, Prepared, lines)?
+    if result.is_err(swap_file(admin, "HEAD", string.as_bytes("\(head)\n"))) {
+        transaction_hook(mut repo, Aborted, lines)?
+        return Error("cannot write worktree HEAD")
+    }
+    transaction_hook(mut repo, Committed, lines)?
+    Ok(())
+}
+
+fn log_worktree(
+    repo: Repository,
+    admin: Dir,
+    tip: object.Id,
+    filled: bool,
+    committer: Signature,
+) -> Result[(), String] waits {
+    let started = log_by_rule(log_rule(repo), "HEAD")
+    if !started && !filled {
+        return Ok(())
+    }
+    let who = signature_line(committer)?
+    let id = object.hex(tip)
+    let mut zero = string.new()
+    string.push_repeat(mut zero, "0", repo.width * 2)
+    let mut lines = if started {
+        log_line(zero, id, who, "")
+    } else {
+        string.new()
+    }
+    if filled {
+        string.push(mut lines, log_line(id, id, who, reset_note(repo, "HEAD")))
+    }
+    ensure_child(admin, "logs")?
+    swap_file(open_child(admin, "logs")?, "HEAD", string.as_bytes(lines))
+        ?=> |_| "cannot write worktree reflog"
+    Ok(())
+}
+
+/// Records that the files of a new worktree are in place.
+pub fn settle_worktree(
+    repo: Repository,
+    linked: Repository,
+    name: String,
+    tip: object.Id,
+    on_branch: bool,
+    committer: Signature,
+) -> Result[(), String] waits {
+    let admin = host.open_dir(repo.common, "worktrees/\(name)") ?=> |_| "cannot open Git worktree"
+    swap_file(admin, "ORIG_HEAD", string.as_bytes("\(object.hex(tip))\n"))
+        ?=> |_| "cannot write worktree ORIG_HEAD"
+    if log_rule(linked) == Always {
+        let mut zero = string.new()
+        string.push_repeat(mut zero, "0", repo.width * 2)
+        let action = option.unwrap_or(clone(repo.log_action), "reset")
+        let line = log_line(
+            zero,
+            object.hex(tip),
+            signature_line(committer)?, "\(action): updating ORIG_HEAD",
+        )
+        ensure_child(admin, "logs")?
+        swap_file(open_child(admin, "logs")?, "ORIG_HEAD", string.as_bytes(line))
+            ?=> |_| "cannot write worktree reflog"
+    }
+    if !on_branch || !log_by_rule(log_rule(linked), "HEAD") {
+        return Ok(())
+    }
+    log_worktree(repo, admin, tip, true, committer)
+}
+
+/// Gives a worktree without a commit its index.
+pub fn write_empty_index(mut repo: Repository) -> Result[(), String] waits {
+    let held = index_lock(repo)?
+    let raw = index.write_rows(repo.format, index_data(mut repo)?, [], false)
+    finish_index(
+        mut repo,
+        take held,
+        match take raw {
+            Ok(take body) => Ok(Some(take body)),
+            Error(take why) => Error(take why),
+        },
+    )
+}
+
+pub fn lock_worktree(repo: Repository, name: String, reason: String) -> Result[(), String] waits {
+    let Some(row) = linked_record(repo, name)? else {
+        return Error("cannot open Git worktree")
+    }
+    let admin = opened_record(row)?
+    let body = if string.is_empty(reason) {
+        ""
+    } else {
+        "\(reason)\n"
+    }
+    swap_file(admin, "locked", string.as_bytes(body)) ?=> |_| "cannot lock worktree"
+    Ok(())
+}
+
+pub fn unlock_worktree(repo: Repository, name: String) -> Result[(), String] waits {
+    let Some(row) = linked_record(repo, name)? else {
+        return Error("cannot open Git worktree")
+    }
+    host.remove(row.dir, "\(row.at)locked") ?=> |_| "cannot unlock worktree"
+    Ok(())
+}
+
+/// Forgets a worktree. The lock goes first, so that `prune` finishes what a stop leaves.
+pub fn drop_record(repo: Repository, name: String) -> Result[(), String] waits {
+    let path = "worktrees/\(name)"
+    let raw = raw_bytes(path)
+    let mut real = folders()
+    match stat_path(repo.common, mut real, raw) {
+        Ok(Stat(kind: Directory, ..)) => {
+            match remove_path(repo.common, mut real, path_in(raw, b"locked")) {
+                Ok(()) | Error(NotFound) => (),
+                Error(_) => return Error("failed to delete '\(path)'"),
+            }
+            remove_path_tree(repo.common, mut real, raw) ?=> |_| "failed to delete '\(path)'"
+        },
+        Error(NotFound) => (),
+        _ => remove_path(repo.common, mut real, raw) ?=> |_| "failed to delete '\(path)'",
+    }
+    let _ = remove_empty(repo.common, mut real, b"worktrees")
+    Ok(())
+}
+
+/// Deletes the files of a worktree. Its `.git` file goes last, so that a stopped removal can be
+/// repeated.
+pub fn delete_worktree(from: Registry, path: String) -> Result[(), String] waits {
+    let Some(at) = below_grant(from, path) else {
+        return Error("'\(path)' is outside the directory grant")
+    }
+    if at == "." {
+        return Error("cannot remove the directory grant")
+    }
+    let mut rows: List[std.dir.Entry] = []
+    std.dir.list(from.grant, mut rows, Some(clone(at))) ?=> |_| "failed to delete '\(path)'"
+    for row in rows {
+        if row.name == ".git" {
+            continue
+        }
+        let name = "\(at)/\(row.name)"
+        let gone = if let Directory = row.kind {
+            std.dir.remove_all(from.grant, name)
+        } else {
+            host.remove(from.grant, name)
+        }
+        gone ?=> |_| "failed to delete '\(path)'"
+    }
+    std.dir.remove_all(from.grant, at) ?=> |_| "failed to delete '\(path)'"
+    Ok(())
+}
+
+/// The records that `prune` removes, each with the reason.
+pub fn stale_records(
+    repo: Repository,
+    from: Registry,
+    before: i64,
+) -> Result[List[(String, String)], String] waits {
+    let mut out: List[(String, String)] = []
+    let mut seen: Map[String, ()] = map.new()
+    map.insert(mut seen, joined_path("/", without_dot_git(from.shared)), ())
+    for row in linked_records(repo)? {
+        let name = view row.name
+        if let Some(take why) = stale_record(from, row, before)? {
+            list.push(mut out, (clone(name), take why))
+            continue
+        }
+        let Error(NotFound) = host.stat(row.dir, "\(row.at)locked") else {
+            continue
+        }
+        let record = option.unwrap_or(any_text(row.dir, "\(row.at)gitdir")?, "")
+        if string.is_empty(record) {
+            continue
+        }
+        let path = joined_path("/", recorded_path(from.shared, name, record))
+        if !map.contains(seen, path) {
+            map.insert(mut seen, take path, ())
+        } else if any_text(row.dir, "\(row.at)locked")? == None {
+            list.push(mut out, (clone(name), "duplicate entry"))
+        }
+    }
+    Ok(take out)
+}
+
+/// Whether a linked worktree has a submodule with a repository.
+pub fn holds_modules(
+    mut linked: Repository,
+    from: Registry,
+    path: String,
+) -> Result[bool, String] waits {
+    let mut inner: List[std.dir.Entry] = []
+    match std.dir.list(linked.head, mut inner, Some("modules")) {
+        Ok(()) if !list.is_empty(inner) => return Ok(true),
+        Ok(()) | Error(Io(NotFound)) => (),
+        Error(_) => return Error("cannot list submodules"),
+    }
+    for row in staged(mut linked)? {
+        if row.mode != Submodule {
+            continue
+        }
+        let name = tree.name_text(object.path_bytes(row.path))?
+        if let Some(
+            at,
+        ) = below_grant(from, "\(path)/\(name)/.git") && result.is_ok(host.stat(from.grant, at)) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// Rewrites the record of the worktree at a path, if it names another place.
+/// Returns what was repaired, or why it could not be.
+pub fn repair_record(
+    mut repo: Repository,
+    from: Registry,
+    path: String,
+    relative: bool,
+) -> Result[Option[String], String] waits {
+    if same_place(from, path, without_dot_git(from.shared)) {
+        return Ok(None)
+    }
+    let broken = "unable to locate repository; .git file broken: \(path)/.git"
+    let lost = "unable to locate repository; .git file does not reference a repository: \(path)/.git"
+    let target = match worktree_pointer(from, path)? {
+        NotFile => {
+            return Error("unable to locate repository; .git is not a file: \(path)/.git")
+        },
+        Absent | Malformed => return Error(broken),
+        Names(take target) | Lost(take target) => take target,
+    }
+    let Some((_, name)) = string.rsplit_once(target, "/worktrees/") else {
+        return Error(lost)
+    }
+    if !worktree_name(name) {
+        return Error(lost)
+    }
+    let own = "\(from.shared)/worktrees/\(name)"
+    let Some(row) = linked_record(repo, name)? else {
+        return Error(lost)
+    }
+    let mut why = "gitdir incorrect"
+    if let Some(record) = any_text(row.dir, "\(row.at)gitdir")? {
+        if std.host_path.is_absolute(record) == relative {
+            why = "gitdir absolute/relative path mismatch"
+        } else if same_place(from, recorded_path(from.shared, name, record), path) {
+            return Ok(None)
+        }
+    } else {
+        why = "gitdir unreadable"
+    }
+    link_worktree(mut repo, from, name, path, relative)?
+    Ok(Some("\(why): \(own)/gitdir"))
+}
+
+/// Rewrites the `.git` file of a recorded worktree, if it does not lead back to the record.
+pub fn repair_pointer(
+    mut repo: Repository,
+    from: Registry,
+    row: Worktree,
+    relative: bool,
+) -> Result[Option[String], String] waits {
+    let Some(name) = view row.name else {
+        return Ok(None)
+    }
+    let Some(at) = below_grant(from, row.path) else {
+        return Ok(None)
+    }
+    let mut real = folders()
+    let Ok(Stat(kind: Directory, ..)) = stat_path(from.grant, mut real, raw_bytes(at)) else {
+        return Ok(None)
+    }
+    let own = "\(from.shared)/worktrees/\(name)"
+    let why = match worktree_pointer(from, row.path)? {
+        NotFile => return Error(".git is not a file: \(row.path)"),
+        Names(target) if same_place(from, target, own) => {
+            if !relative {
+                return Ok(None)
+            }
+            ".git file absolute/relative path mismatch"
+        },
+        Names(_) => ".git file incorrect",
+        _ => ".git file broken",
+    }
+    link_worktree(mut repo, from, name, row.path, relative)?
+    Ok(Some("\(why): \(row.path)"))
+}
+
+// What a rebase or bisection off the branch does with it. `base` is the path of the checkout's records in `dir`, empty or ending in a slash.
+fn branch_work(dir: Dir, base: String, branch: String) -> Result[Option[String], String] waits {
+    for (name, how) in worked_branches(dir, base)? {
+        if name == branch {
+            return Ok(Some(clone(how)))
+        }
+    }
+    Ok(None)
+}
+
+// The branches that a rebase or bisection of one checkout will come back to, and which it is.
+fn worked_branches(dir: Dir, base: String) -> Result[List[(String, String)], String] waits {
+    let mut out = returning_branches(dir, base)?
+    if let Some(raw) = any_text(dir, "\(base)rebase-merge/update-refs")? {
+        for line in lines_of(raw) {
+            if string.starts_with(line, "refs/heads/") {
+                list.push(mut out, (clone(line), "rebased"))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+// As `worked_branches`, without those that a rebase only moves along.
+fn returning_branches(dir: Dir, base: String) -> Result[List[(String, String)], String] waits {
+    let mut out: List[(String, String)] = []
+    for marker in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+        if let Some(take name) = any_text(dir, "\(base)\(marker)")? {
+            list.push(mut out, (take name, "rebased"))
+        }
+    }
+    match host.stat(dir, "\(base)BISECT_LOG") {
+        Error(NotFound) => (),
+        Ok(Stat(kind: File, ..)) => {
+            if let Some(take start) = any_text(dir, "\(base)BISECT_START")? {
+                let name = if string.starts_with(start, "refs/heads/") {
+                    take start
+                } else {
+                    "refs/heads/\(start)"
+                }
+                list.push(mut out, (take name, "bisected"))
+            }
+        },
+        _ => return Error("cannot inspect Git bisect state"),
+    }
+    Ok(take out)
+}

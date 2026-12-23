@@ -1,0 +1,507 @@
+pub type Mode: key + send = File | Executable | GroupWritable | Directory | Link | Submodule
+
+pub type Entry: key + send {
+    mode: Mode,
+    name: Bytes,
+    id: object.Id,
+}
+
+pub type Invalid: key + send = Malformed | UnknownMode(Bytes) | Duplicate(Bytes)
+
+pub fn decode(format: object.Format, data: Bytes) -> Result[List[Entry], Invalid] {
+    let found = rows(format, data)?
+    let mut entries: List[Entry] = list.with_capacity(list.len(found))
+    for row in found {
+        let (mode, take id) = row_version(format, data, row)?
+        list.push(mut entries, Entry(mode, name: clone(row_name(data, row)), id: take id))
+    }
+    Ok(take entries)
+}
+
+/// Where every entry lies, with the same checks as `decode`.
+pkg fn rows(format: object.Format, data: Bytes) -> Result[List[Row], Invalid] {
+    let width = object.width(format)
+    let end = list.len(data)
+    let mut found: List[Row] = list.with_capacity(end / (width + 24) + 1)
+    // Only for a tree out of order. In order, a name can only repeat as a file and then a folder,
+    // and all between them start with it.
+    let mut seen: Option[Map[Bytes, ()]] = None
+    let mut pos = 0u64
+    while pos < end {
+        let near = row_at(data, pos, width)
+        let Some(row) = (
+            if option.is_some(near) {
+                near
+            } else {
+                far_row_at(data, pos, width)
+            }
+        ) else {
+            return Error(Malformed)
+        }
+        let name = row_name(data, row)
+        if std.list.find_byte(data, row.name, row.id - 1, b'/') != None {
+            return Error(Malformed)
+        }
+        let folder = row_mode(data, row)? == Directory
+        let count = list.len(found)
+        if option.is_none(seen) && count > 0 {
+            let last = found[count - 1]
+            let before = row_name(data, last)
+            if name_order(before, row_folder(data, last), name, folder) != Less {
+                let mut names: Map[Bytes, ()] = map.new()
+                for old in found {
+                    map.insert(mut names, clone(row_name(data, old)), ())
+                }
+                seen = Some(take names)
+            } else if folder {
+                let mut i = count
+                while i > 0 && list.starts_with(row_name(data, found[i - 1]), name) {
+                    i -= 1
+                    if found[i].id - found[i].name == row.id - row.name {
+                        return Error(Duplicate(clone(name)))
+                    }
+                }
+            }
+        }
+        if let Some(mut names) = seen {
+            if map.contains(names, name) {
+                return Error(Duplicate(clone(name)))
+            }
+            map.insert(mut names, clone(name), ())
+        }
+        pos = row.end
+        list.push(mut found, row)
+    }
+    Ok(take found)
+}
+
+pub fn tree_order(a: Entry, b: Entry) -> Order {
+    name_order(a.name, a.mode == Directory, b.name, b.mode == Directory)
+}
+
+// A directory sorts as its name followed by a slash, and anything else as its name and NUL.
+pkg fn name_order(a: Bytes, a_directory: bool, b: Bytes, b_directory: bool) -> Order noalloc {
+    let n = order.min(list.len(a), list.len(b))
+    let prefix = list.compare_bytes(list.slice(a, 0, n), list.slice(b, 0, n))
+    if prefix != Equal {
+        return prefix
+    }
+    order.compare(name_end(a, n, a_directory), name_end(b, n, b_directory))
+}
+
+fn name_end(name: Bytes, n: u64, directory: bool) -> u8 noalloc {
+    if n < list.len(name) {
+        name[n]
+    } else if directory {
+        b'/'
+    } else {
+        0u8
+    }
+}
+
+/// Where one entry lies in an encoded tree. The name ends one byte before the ID starts.
+pub type Row: plain {
+    start: u64,
+    name: u64,
+    id: u64,
+    end: u64,
+}
+
+/// Finds the entry that starts at `at`, without copying it or reading its mode.
+pub fn row_at(data: Bytes, at: u64, width: u64) -> Option[Row] noalloc {
+    let end = list.len(data)
+    if end < at || end - at < 40 {
+        return short_row_at(data, at, width)
+    }
+    // The lowest marked byte is the first space.
+    let word = list.word_le::[u64](data, at) ^ 0x2020202020202020
+    let spaces = int.wrapping_sub(word, 0x0101010101010101)
+        & (word ^ 0xffffffffffffffff)
+        & 0x8080808080808080
+    if spaces == 0 {
+        return None
+    }
+    let name = at + int.widen(int.trailing_zeros(spaces) >> 3) + 1
+    let head: Simd[u8, 32] = list.lanes(data, name)
+    let nuls = simd.bitmask(simd.eq(head, simd.splat(0u8)))
+    let nul = if nuls != 0 {
+        name + int.widen(int.trailing_zeros(nuls))
+    } else {
+        let Some(found) = std.list.find_byte(data, name + 32, end, 0) else {
+            return None
+        }
+        found
+    }
+    if nul == name || end - nul - 1 < width {
+        return None
+    }
+    Some(Row(start: at, name, id: nul + 1, end: nul + 1 + width))
+}
+
+fn short_row_at(data: Bytes, at: u64, width: u64) -> Option[Row] noalloc {
+    let end = list.len(data)
+    let space = std.list.find_byte(data, at, order.min(end, at + 8), b' ')?
+    let name = space + 1
+    let nul = std.list.find_byte(data, name, end, 0)?
+    if nul == name || end - nul - 1 < width {
+        return None
+    }
+    Some(Row(start: at, name, id: nul + 1, end: nul + 1 + width))
+}
+
+// Like `row_at`, for a mode of any length.
+fn far_row_at(data: Bytes, at: u64, width: u64) -> Option[Row] noalloc {
+    let end = list.len(data)
+    let name = std.list.find_byte(data, at, end, b' ')? + 1
+    let nul = std.list.find_byte(data, name, end, 0)?
+    if nul == name || end - nul - 1 < width {
+        return None
+    }
+    Some(Row(start: at, name, id: nul + 1, end: nul + 1 + width))
+}
+
+pub fn row_name(data: Bytes, row: Row) -> View[Bytes] in data noalloc {
+    list.slice(data, row.name, row.id - 1)
+}
+
+/// Where the entry after this one starts.
+pub fn row_end(row: Row) -> u64 noalloc {
+    row.end
+}
+
+pub fn row_order(a: Bytes, x: Row, b: Bytes, y: Row) -> Order noalloc {
+    name_order(row_name(a, x), row_folder(a, x), row_name(b, y), row_folder(b, y))
+}
+
+/// Whether `prior` holds the same entry, byte for byte. `at` is where to look in it, and moves on
+/// for the next row, so that rows taken in order pass over `prior` once.
+pub fn row_repeats(prior: Bytes, mut at: u64, data: Bytes, row: Row, width: u64) -> bool noalloc {
+    let raw = list.slice(data, row.start, row.end)
+    let end = list.len(prior)
+    while at < end {
+        let next = at + list.len(raw)
+        if next <= end && list.compare_bytes(list.slice(prior, at, next), raw) == Equal {
+            at = next
+            return true
+        }
+        let Some(old) = row_at(prior, at, width) else {
+            at = end
+            return false
+        }
+        if row_order(prior, old, data, row) == Greater {
+            return false
+        }
+        at = old.end
+    }
+    false
+}
+
+// The usual modes are told by the word they start, which the ID after them keeps inside the tree.
+fn row_mode(data: Bytes, row: Row) -> Result[Mode, Invalid] {
+    let word: u64 = list.word_le(data, row.start)
+    let seven = word & 0xffffffffffffff
+    if seven == 0x20343436303031 {
+        return Ok(File)
+    }
+    if word & 0xffffffffffff == 0x203030303034 {
+        return Ok(Directory)
+    }
+    if seven == 0x20353537303031 {
+        return Ok(Executable)
+    }
+    stored_mode(list.slice(data, row.start, row.name - 1))
+}
+
+/// Copies out an entry found by `row_at`.
+pub fn row_version(
+    format: object.Format,
+    data: Bytes,
+    row: Row,
+) -> Result[(Mode, object.Id), Invalid] {
+    let mode = row_mode(data, row)?
+    let Some(take id) = object.from_bytes(format, list.slice(data, row.id, row.end)) else {
+        return Error(Malformed)
+    }
+    Ok((mode, take id))
+}
+
+pub fn encode(format: object.Format, entries: List[Entry]) -> Result[Bytes, Invalid] {
+    let mut seen: Map[Bytes, ()] = map.new()
+    for entry in entries {
+        if object.format(entry.id) != format
+            || option.is_none(object.path(entry.name))
+            || std.list.find_byte(entry.name, 0, list.len(entry.name), b'/') != None {
+            return Error(Malformed)
+        }
+        if map.contains(seen, entry.name) {
+            return Error(Duplicate(clone(entry.name)))
+        }
+        map.insert(mut seen, clone(entry.name), ())
+    }
+    let mut sorted = clone(entries)
+    list.sort_stable(mut sorted, tree_order)
+    let mut raw: Bytes = []
+    for entry in sorted {
+        let mode = match entry.mode {
+            File => b"100644 ",
+            Executable => b"100755 ",
+            GroupWritable => b"100664 ",
+            Directory => b"40000 ",
+            Link => b"120000 ",
+            Submodule => b"160000 ",
+        }
+        list.append(mut raw, mode)
+        list.append(mut raw, entry.name)
+        list.push(mut raw, 0u8)
+        object.append_raw(mut raw, entry.id)
+    }
+    Ok(take raw)
+}
+
+/// Reads a mode that Git writes today. `stored_mode` reads the ones in old trees too.
+pub fn parse_mode(raw: Bytes) -> Result[Mode, Invalid] {
+    let mode: Mode = if raw == b"100644" {
+        File
+    } else if raw == b"100755" {
+        Executable
+    } else if raw == b"100664" {
+        GroupWritable
+    } else if raw == b"40000" || raw == b"040000" {
+        Directory
+    } else if raw == b"120000" {
+        Link
+    } else if raw == b"160000" {
+        Submodule
+    } else {
+        return Error(UnknownMode(clone(raw)))
+    }
+    Ok(mode)
+}
+
+/// Reads the mode of a tree that may be old. Like Git, it takes any octal number and goes by the
+/// type in it, so `100640` is a file. Only fsck minds.
+pub fn stored_mode(raw: Bytes) -> Result[Mode, Invalid] {
+    if let Ok(take mode) = parse_mode(raw) {
+        return Ok(take mode)
+    }
+    let mut bits = 0u32
+    for digit in raw {
+        if digit < b'0' || digit > b'7' {
+            return Error(UnknownMode(clone(raw)))
+        }
+        bits = bits << 3 & 0xffff | int.widen(digit - b'0')
+    }
+    if list.is_empty(raw) {
+        return Error(UnknownMode([]))
+    }
+    Ok(
+        match bits >> 12 {
+            4 => Directory,
+            8 => if bits & 0o100 != 0 {
+                Executable
+            } else {
+                File
+            },
+            10 => Link,
+            _ => Submodule,
+        },
+    )
+}
+
+/// What the entry at `at` names, as a type code where a submodule counts as a commit, and where
+/// its name starts. It agrees with `stored_mode`, but doesn't look at every digit of a usual mode.
+pub fn mode_at(data: Bytes, at: u64) -> Option[(u8, u64)] noalloc {
+    if at + 7 < list.len(data) {
+        if data[at] == b'4' && data[at + 5] == b' ' {
+            return Some((2, at + 6))
+        }
+        if data[at] == b'1' && data[at + 6] == b' ' {
+            let code: u8 = if data[at + 1] == b'0' || data[at + 1] == b'2' {
+                3
+            } else {
+                1
+            }
+            return Some((code, at + 7))
+        }
+    }
+    any_mode_at(data, at)
+}
+
+/// Like `mode_at`, for a mode of any length, every digit checked.
+pkg fn any_mode_at(data: Bytes, at: u64) -> Option[(u8, u64)] noalloc {
+    let end = list.len(data)
+    let mut bits = 0u32
+    let mut i = at
+    while i < end && data[i] >= b'0' && data[i] <= b'7' {
+        bits = bits << 3 & 0xffff | int.widen(data[i] - b'0')
+        i += 1
+    }
+    if i == at || i >= end || data[i] != b' ' {
+        return None
+    }
+    let code: u8 = match bits >> 12 {
+        4 => 2,
+        8 | 10 => 3,
+        _ => 1,
+    }
+    Some((code, i + 1))
+}
+
+/// Whether an entry found by `row_at` is a directory.
+pub fn row_folder(data: Bytes, row: Row) -> bool noalloc {
+    match mode_at(data, row.start) {
+        Some((code, _)) => code == 2,
+        None => false,
+    }
+}
+
+pub fn kind(mode: Mode) -> object.Kind {
+    match mode {
+        Directory => Tree,
+        Submodule => Commit,
+        _ => Blob,
+    }
+}
+
+pub fn decode_name(raw: Bytes, nul: bool) -> Result[Bytes, String] {
+    let n = list.len(raw)
+    if nul || n == 0 || raw[0] != 34 {
+        return Ok(clone(raw))
+    }
+    if n < 2 || raw[n - 1] != 34 {
+        return Error("unterminated quoted Git name")
+    }
+    let mut name: Bytes = []
+    let mut i = 1u64
+    while i < n - 1 {
+        let c = raw[i]
+        i += 1
+        if c == 34 {
+            return Error("unexpected quote in Git name")
+        }
+        if c != 92 {
+            list.push(mut name, c)
+            continue
+        }
+        if i >= n - 1 {
+            return Error("truncated escape in Git name")
+        }
+        let code = raw[i]
+        i += 1
+        if code == 34 || code == 92 {
+            list.push(mut name, code)
+        } else if let Some(at) = std.list.find_byte(b"abtnvfr", 0, 7, code) {
+            list.push(mut name, int.narrow(at + 7))
+        } else if code >= b'0'
+            && code <= b'3'
+            && i + 2 < n
+            && raw[i] >= b'0'
+            && raw[i] <= b'7'
+            && raw[i + 1] >= b'0'
+            && raw[i + 1] <= b'7' {
+            let b = (code - b'0') * 64 + (raw[i] - b'0') * 8 + (raw[i + 1] - b'0')
+            list.push(mut name, b)
+            i += 2
+        } else {
+            return Error("invalid escape in Git name")
+        }
+    }
+    Ok(take name)
+}
+
+// Whether nothing in the name needs quoting. One that fails may still be plain.
+fn is_plain(raw: Bytes) -> bool noalloc {
+    let size = list.len(raw)
+    if size < 8 {
+        for b in raw {
+            if b < 32 || b > 126 || b == 34 || b == 92 {
+                return false
+            }
+        }
+        return true
+    }
+    let last = int.wrapping_sub(size, 8)
+    let mut at = 0u64
+    while true {
+        let word: u64 = list.word_le(raw, at)
+        let low = int.wrapping_sub(word, 0x2020202020202020) & ~word
+        let odd = int.zero_byte_marks(word ^ 0x2222222222222222)
+            | int.zero_byte_marks(word ^ 0x5c5c5c5c5c5c5c5c)
+            | int.zero_byte_marks(word ^ 0x7f7f7f7f7f7f7f7f)
+        if (word | low | odd) & 0x8080808080808080 != 0 {
+            return false
+        }
+        if at == last {
+            return true
+        }
+        at = int.wrapping_add(at, 8)
+        if at > last {
+            at = last
+        }
+    }
+    true
+}
+
+/// Quotes a name with a prefix where Git does, avoiding allocation when both are plain.
+pub fn quote_prefixed(mut out: Bytes, prefix: Bytes, raw: Bytes, spaces: bool, high: bool) {
+    if !spaces && is_plain(prefix) && is_plain(raw) {
+        list.append(mut out, prefix)
+        list.append(mut out, raw)
+        return
+    }
+    let mut label: Bytes = list.with_capacity(list.len(prefix) + list.len(raw))
+    list.append(mut label, prefix)
+    list.append(mut label, raw)
+    quote_name(mut out, label, spaces, high)
+}
+
+/// Quotes a name where Git does. `high` says whether bytes above 127 need it.
+pub fn quote_name(mut out: Bytes, raw: Bytes, spaces: bool, high: bool) {
+    if !spaces && is_plain(raw) {
+        list.append(mut out, raw)
+        return
+    }
+    let mut quote = false
+    for b in raw {
+        if b < 32 || spaces && b == 32 || b == 127 || high && b > 127 || b == 34 || b == 92 {
+            quote = true
+            break
+        }
+    }
+    if !quote {
+        list.append(mut out, raw)
+        return
+    }
+    list.push(mut out, 34u8)
+    for b in raw {
+        if b >= 7 && b <= 13 {
+            list.push(mut out, 92u8)
+            list.push(mut out, b"abtnvfr"[int.widen(b - 7)])
+        } else if b < 32 || b == 127 || high && b > 127 {
+            list.push(mut out, 92u8)
+            list.push(mut out, b'0' + b / 64)
+            list.push(mut out, b'0' + b / 8 % 8)
+            list.push(mut out, b'0' + b % 8)
+        } else {
+            if b == 34 || b == 92 {
+                list.push(mut out, 92u8)
+            }
+            list.push(mut out, b)
+        }
+    }
+    list.push(mut out, 34u8)
+}
+
+/// The name as text, which the host needs to reach a file, or an error that names it as Git does.
+pub fn name_text(raw: Bytes) -> Result[View[String] in raw, String] {
+    let Some(text) = string.view_utf8(raw) else {
+        return Error(not_text("file name", raw))
+    }
+    Ok(text)
+}
+
+pub fn not_text(what: String, raw: Bytes) -> String {
+    let mut shown: Bytes = []
+    quote_name(mut shown, raw, false, true)
+    "unsupported \(what) \(string.lossy_utf8(shown)): it is not valid UTF-8"
+}

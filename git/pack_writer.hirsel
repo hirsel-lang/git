@@ -1,0 +1,1658 @@
+type PackSum = Short(std.sha1.Sha1) | Long(std.sha256.Sha256)
+
+// Collects a file's bytes, hashes them and passes them on in large parts.
+type PackOut {
+    data: Bytes,
+    sent: u64,
+    sum: PackSum,
+}
+
+fn new_out(format: object.Format) -> PackOut {
+    let sum: PackSum = match format {
+        Sha1 => Short(std.sha1.start()),
+        Sha256 => Long(std.sha256.start()),
+    }
+    PackOut(data: list.with_capacity(SPAN + 65536), sent: 0, sum)
+}
+
+fn send_out(
+    mut out: PackOut,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let n = list.len(out.data)
+    match out.sum {
+        Short(mut sum) => std.sha1.add(mut sum, out.data, 0, n),
+        Long(mut sum) => std.sha256.add(mut sum, out.data, 0, n),
+    }
+    put(out.data)?
+    out.sent += n
+    list.clear(mut out.data)
+    Ok(())
+}
+
+// The start of a pack of so many objects.
+fn begin_pack(format: object.Format, count: u64) -> PackOut {
+    let mut out = new_out(format)
+    list.append(mut out.data, b"PACK\0\0\0\x02")
+    list.put_word_be(mut out.data, int.narrow::[u64, u32](count))
+    take out
+}
+
+// Sends the rest and then the checksum of it all, which is returned.
+fn finish_out(
+    mut out: PackOut,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[Bytes, String] waits {
+    send_out(mut out, put)?
+    let mut sum: Bytes = []
+    match out.sum {
+        Short(state) => {
+            let digest = std.sha1.finish(state)
+            list.append(mut sum, inline.as_list(digest))
+        },
+        Long(state) => {
+            let digest = std.sha256.finish(state)
+            list.append(mut sum, inline.as_list(digest))
+        },
+    }
+    put(sum)?
+    Ok(take sum)
+}
+
+fn put_record_head(mut raw: Bytes, code: u8, length: u64) {
+    let mut size = length
+    let mut byte = (code << 4) | int.narrow::[u64, u8](size & 15)
+    size = size >> 4
+    while size > 0 {
+        list.push(mut raw, byte | 128)
+        byte = int.narrow::[u64, u8](size & 127)
+        size = size >> 7
+    }
+    list.push(mut raw, byte)
+}
+
+fn put_distance(mut raw: Bytes, distance: u64) {
+    let mut left = distance
+    let mut packed = left & 127
+    let mut n = 1u64
+    left = left >> 7
+    while left > 0 {
+        left -= 1
+        packed = (packed << 8) | 128 | (left & 127)
+        left = left >> 7
+        n += 1
+    }
+    for _ in 0u64 .. n {
+        list.push(mut raw, int.narrow::[u64, u8](packed & 255))
+        packed = packed >> 8
+    }
+}
+
+/// An object another one names, with the type that its link requires.
+pub type Link {
+    id: object.Id,
+    expected: Option[object.Kind],
+}
+
+pub fn links(format: object.Format, obj: Object, mut pending: List[Link]) -> Result[(), String] {
+    match obj.kind {
+        Blob => (),
+        Tree => {
+            let entries = tree.decode(format, obj.body) ?=> |_| "invalid Git tree"
+            for entry in entries {
+                if entry.mode != Submodule {
+                    list.push(
+                        mut pending,
+                        Link(id: clone(entry.id), expected: Some(tree.kind(entry.mode))),
+                    )
+                }
+            }
+        },
+        Tag => {
+            let Some(take id) = object.parse(format, field(obj.body, "object ", 1)?) else {
+                return Error("invalid Git tag target")
+            }
+            let Require(take kind) = peel_target(field(obj.body, "type ", 1)?)? else {
+                return Error("invalid Git tag type")
+            }
+            list.push(mut pending, Link(id: take id, expected: Some(take kind)))
+        },
+        Commit => {
+            let Some(take id) = object.parse(format, field(obj.body, "tree ", 1)?) else {
+                return Error("invalid Git commit tree")
+            }
+            list.push(mut pending, Link(id: take id, expected: Some(Tree)))
+            let mut at = 0u64
+            while let Some(value) = next_header(obj.body, "parent ", mut at)? {
+                let Some(take parent) = object.parse(format, value) else {
+                    return Error("invalid Git parent")
+                }
+                list.push(mut pending, Link(id: take parent, expected: Some(Commit)))
+            }
+        },
+    }
+    Ok(())
+}
+
+/// What to copy from old packs: everything, whole objects only, or nothing.
+pub type Reuse: key = All | Objects | Nothing
+
+fn work_level(repo: Repository) -> Result[std.flate.Level, String] {
+    for key in ["pack.compression", "core.compression"] {
+        let Some(text) = config_value(repo, key) else {
+            continue
+        }
+        if text == "-1" {
+            break
+        }
+        if let Ok(value) = int.parse::[u8](text) {
+            if let Some(level) = std.flate.checked_level(value) {
+                return Ok(level)
+            }
+        }
+        return Error("bad pack compression level \(text)")
+    }
+    Ok(option.unwrap(std.flate.checked_level(6)))
+}
+
+/// How hard to look for deltas. What is not given goes by the repository's settings.
+pub type Effort {
+    window: Option[i64],
+    depth: Option[i64],
+    // Zero sets no limit.
+    memory: Option[i64],
+    /// The most bytes in one pack file. None goes by `pack.packSizeLimit`, and without that there is
+    /// no limit. An object that is larger by itself still gets a pack, of its own. A pack that is
+    /// sent has no limit.
+    size: Option[u64],
+    /// What to compare first. None goes by `pack.usePathWalk`.
+    alike: Option[Likeness],
+    /// Makes an object a delta only of one that is in all of its islands, as `pack.island` groups the
+    /// refs. Applies to a pack chosen by what refs reach, not to a list of objects.
+    islands: bool,
+}
+
+/// Which objects are likely to be alike: those with like names at the end of their paths, those
+/// with like names and among them those in one folder, or first all versions of one path and then
+/// the rest by name. Bitmaps need the first or the last.
+pub type Likeness: key = ByName | ByFolder | ByPath
+
+// Bitmap files hold the usual hints of names, so a pack that gets bitmaps keeps to those.
+fn hint_as_usual(repo: Repository, mut rules: PackRules) waits {
+    if rules.alike == ByFolder {
+        say(
+            repo,
+            "warning: currently, --write-bitmap-index requires --name-hash-version=1",
+            b"",
+            "",
+        )
+        rules.alike = ByName
+    }
+}
+
+pub fn usual_effort() -> Effort {
+    Effort(window: None, depth: None, memory: None, size: None, alike: None, islands: false)
+}
+
+/// The longest chain of deltas that a pack can hold.
+pub const DEEPEST: i64 = 4095
+
+/// How long a chain of deltas was asked for.
+pub fn asked_depth(repo: Repository, effort: Effort) -> Result[i64, String] {
+    let set = count_setting(repo, "pack.depth")?
+    Ok(option.unwrap_or(effort.depth, option.unwrap_or(set, 50)))
+}
+
+// The last value of a setting from `least` to `most`. A bad value stops a command even if a later
+// one or an option stands above it.
+fn bounded_setting(
+    repo: Repository,
+    key: String,
+    least: i64,
+    most: i64,
+) -> Result[Option[i64], String] {
+    let mut found: Option[i64] = None
+    for row in repo.settings.rows {
+        if row.key != key {
+            continue
+        }
+        let text = option.unwrap_or(clone(row.value), "")
+        let why = match settings.number(text) {
+            Ok(n) if n >= least && n <= most => {
+                found = Some(n)
+                continue
+            },
+            Ok(n) if n < 0 && least == 0 => settings.Unit,
+            Ok(_) => Range,
+            Error(why) => why,
+        }
+        let origin = settings.origin(repo.settings, row)
+        return Error(clone(settings.number_problem(text, key, origin, why).why))
+    }
+    Ok(found)
+}
+
+fn count_setting(repo: Repository, key: String) -> Result[Option[i64], String] {
+    bounded_setting(repo, key, -2147483648, 2147483647)
+}
+
+fn bytes_setting(repo: Repository, key: String) -> Result[Option[i64], String] {
+    bounded_setting(repo, key, 0, 9223372036854775807)
+}
+
+fn window_rule(window: i64, depth: i64) -> u64 {
+    // Without a window or a chain there are no deltas.
+    if depth > 0 && window > 0 {
+        int.narrow(window)
+    } else {
+        0
+    }
+}
+
+fn memory_rule(memory: i64) -> u64 {
+    if memory > 0 {
+        order.min(WINDOW_BYTES, int.narrow(memory))
+    } else {
+        WINDOW_BYTES
+    }
+}
+
+// How to pack unreachable objects, for which there are settings that stand above everything else.
+fn cruft_rules(repo: Repository, plan: Repacking, usual: PackRules) -> Result[PackRules, String] {
+    let mut rules = clone(usual)
+    // No reference reaches what is set apart.
+    rules.islands = false
+    let window = count_setting(repo, "repack.cruftwindow")?
+    let depth = count_setting(repo, "repack.cruftdepth")?
+    if option.is_some(window) || option.is_some(depth) {
+        let common = option.unwrap_or(count_setting(repo, "pack.window")?, 10)
+        let chain = order.min(option.unwrap_or(depth, asked_depth(repo, plan.effort)?), DEEPEST)
+        rules
+            .window = window_rule(
+            option.unwrap_or(window, option.unwrap_or(plan.effort.window, common)),
+            chain,
+        )
+        rules.depth = int.narrow(order.max(chain, 0))
+    }
+    if let Some(memory) = bytes_setting(repo, "repack.cruftwindowmemory")? {
+        rules.memory = memory_rule(memory)
+    }
+    if let Some(threads) = count_setting(repo, "repack.cruftthreads")? {
+        rules.threads = Some(threads)
+    }
+    if let Some(size) = plan.cruft_size {
+        rules.size = size
+    }
+    Ok(take rules)
+}
+
+fn pack_rules(repo: Repository, reuse: Reuse, effort: Effort) -> Result[PackRules, String] {
+    let set = option.unwrap_or(count_setting(repo, "pack.window")?, 10)
+    let window = option.unwrap_or(effort.window, set)
+    let depth = order.min(asked_depth(repo, effort)?, DEEPEST)
+    let memory = option.unwrap_or(bytes_setting(repo, "pack.windowmemory")?, 0)
+    Ok(PackRules(
+        deltas: reuse == All,
+        objects: reuse != Nothing,
+        window: window_rule(window, depth),
+        depth: int.narrow(order.max(depth, 0)),
+        memory: memory_rule(option.unwrap_or(effort.memory, memory)),
+        level: work_level(repo)?,
+        offsets: true,
+        threads: asked_threads(repo)?,
+        size: match effort.size {
+            Some(size) => size,
+            None => size_setting(repo)?,
+        },
+        index: index_form(repo, None)?,
+        alike: match effort.alike {
+            Some(alike) => alike,
+            None => if option.unwrap_or(config_switch(repo, "pack.usepathwalk")?, false) {
+                ByPath
+            } else {
+                ByName
+            },
+        },
+        islands: effort.islands,
+    ))
+}
+
+// Smaller settings than this count as this.
+const LEAST_SIZE: u64 = 1048576
+
+fn size_setting(repo: Repository) -> Result[u64, String] {
+    let size = option.unwrap_or(bytes_setting(repo, "pack.packsizelimit")?, 0)
+    Ok(
+        if size == 0 {
+            0
+        } else {
+            order.max(int.narrow(size), LEAST_SIZE)
+        },
+    )
+}
+
+// Everything the tips reach.
+fn reached_set(
+    mut repo: Repository,
+    tips: List[object.Id],
+    islands: bool,
+) -> Result[PackSet, String] waits {
+    if map.len(shallow_roots(repo)?) > 0 {
+        return Error("cannot pack shallow Git history")
+    }
+    let mut seeds: List[Seed] = []
+    for id in tips {
+        list.push(mut seeds, Seed(id: clone(id), expected: None, gone: false))
+    }
+    let mut packs = 0u64
+    for place in repo.pack_places {
+        if let Some(place) = place {
+            packs += list.len(paired_stems(place)?)
+        }
+    }
+    // The objects of one pack are copied as they are, which takes no paths, unless islands part them.
+    let mut marks = if packs > 1 || may_part(repo, islands) {
+        traced_marks(repo.width)
+    } else {
+        no_marks(repo.width)
+    }
+    let _ = mark_from(mut repo, seeds, false, mut marks)?
+    let Marks(names: take names, kinds: take kinds, traces: take traces) = take marks
+    let mut set = new_set(repo.width)
+    set.names = take names
+    fill_entries(mut set, [])?
+    // The walk that found the objects may have named them, and then no tree is read again.
+    set.named = option.is_some(traces)
+    let mut ids: List[object.Id] = []
+    for row in 0u64 .. list.len(kinds) {
+        let mut e = entry(set, row)
+        e.kind = kinds[row]
+        if let Some(traces) = view traces {
+            e.hint = int.narrow(traces[row] >> 32)
+            e.out = traces[row] & 0xffffffff
+        }
+        put_entry(mut set, row, e)
+        if !map.is_empty(repo.unsaved) {
+            check_saved(repo, entry_oid(set, row))?
+        }
+        if option.is_some(repo.promised) {
+            list.push(mut ids, entry_oid(set, row))
+        }
+    }
+    fetch_missing(mut repo, ids)?
+    Ok(take set)
+}
+
+fn try_records(
+    mut repo: Repository,
+    mut set: PackSet,
+    sizes: bool,
+    mut sources: List[Source],
+    mut members: List[List[u64]],
+) -> Result[(), String] waits {
+    members = find_sources(mut repo, mut set)?
+    for pack in 0u64 .. list.len(members) {
+        if list.is_empty(members[pack]) {
+            continue
+        }
+        let source = scan_source(mut repo, mut set, pack, mut members[pack], sizes)?
+        list.push(mut sources, take source)
+    }
+    Ok(())
+}
+
+// Finds the stored record of each entry, whose kind should be the one in `wanted`, and opens the
+// packs that supply them. Also returns the entries each pack supplies, in the order it stores them.
+fn find_records(
+    mut repo: Repository,
+    mut set: PackSet,
+    wanted: Bytes,
+    sizes: bool,
+) -> Result[(List[Source], List[List[u64]]), String] waits {
+    let mut sources: List[Source] = []
+    let mut members: List[List[u64]] = []
+    let mut stems: Option[List[String]] = None
+    // Another run may delete a pack that is being looked through. Its objects are in a new one then.
+    while let Error(why) = try_records(mut repo, mut set, sizes, mut sources, mut members) {
+        let now = pack_stems(repo)?
+        if stems == Some(clone(now)) {
+            return Error(why)
+        }
+        stems = Some(take now)
+        sources = []
+        members = []
+        repo.indexes = None
+        set.places = []
+        for row in 0u64 .. list.len(set.entries) {
+            let old = entry(set, row)
+            let mut e = blank_entry(old.hint)
+            e.kind = wanted[row]
+            e.outside = old.outside
+            put_entry(mut set, row, e)
+        }
+    }
+    Ok((take sources, take members))
+}
+
+// Finds each entry's source and decides how to write it. Also returns the entries each pack
+// supplies, in the order it stores them.
+fn plan_pack(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+    mut kept: List[Bytes],
+    mut coder: Coder,
+    tick: scoped fn() -> Result[(), String] waits,
+) -> Result[(List[Source], List[List[u64]]), String] waits {
+    let mut wanted: Bytes = list.with_capacity(list.len(set.entries))
+    for row in 0u64 .. list.len(set.entries) {
+        list.push(mut wanted, kind_of(set, row))
+    }
+    let (take sources, take members) = find_records(mut repo, mut set, wanted, !rules.deltas)?
+    for row in 0u64 .. list.len(set.entries) {
+        if pack_of(set, row) != NO_ROW {
+            continue
+        }
+        let (kind, size) = match loose_header(repo, object.hex(entry_oid(set, row)))? {
+            Some((kind, size)) => (kind, size),
+            None => {
+                let obj = load_entry(mut repo, set, row)?
+                (clone(obj.kind), list.len(obj.body))
+            },
+        }
+        let mut e = entry(set, row)
+        e.kind = kind_number(kind)
+        e.size = size
+        put_entry(mut set, row, e)
+    }
+    if rules.islands {
+        find_islands(mut repo, mut set)?
+    }
+    settle_chains(mut repo, mut set, rules)?
+    for row in 0u64 .. list.len(set.entries) {
+        if wanted[row] != 0 && wanted[row] != kind_of(set, row) {
+            return Error("wrong Git object type")
+        }
+    }
+    wanted = []
+    tick()?
+    search_deltas(mut repo, mut set, rules, mut kept, mut coder, tick)?
+    clear_places(mut set)
+    tick()?
+    Ok((take sources, take members))
+}
+
+// New objects by type, then the copied ones in the order they are stored, and all of the core
+// island before the others.
+fn write_order(set: PackSet, take members: List[List[u64]]) -> List[u32] {
+    let mut fresh: List[u32] = list.with_capacity(list.len(set.entries))
+    for kind in [1u8, 4u8, 2u8, 3u8] {
+        for row in 0u64 .. list.len(set.entries) {
+            if kind_of(set, row) == kind && !reuse_of(set, row) && !outside_of(set, row) {
+                list.push(mut fresh, int.narrow(row))
+            }
+        }
+    }
+    for held in members {
+        for row in held {
+            if reuse_of(set, row) && !outside_of(set, row) {
+                list.push(mut fresh, int.narrow(row))
+            }
+        }
+    }
+    core_first(set.islands, take fresh)
+}
+
+// The same rows with each base followed by all that is built on it. A delta that a cut parts from
+// its base is written whole, and in this order few are.
+fn family_order(set: PackSet, rows: List[u32]) -> List[u32] {
+    let mut first: List[u32] = list.filled(list.len(set.entries), NO_ROW)
+    let mut next: List[u32] = list.filled(list.len(set.entries), NO_ROW)
+    let mut roots: List[u32] = []
+    // Each list of deltas starts with the last one, so that the first is popped first.
+    for name in rows {
+        let row: u64 = int.widen(name)
+        let base = base_of(set, row)
+        if base == NO_ROW || outside_of(set, int.widen(base)) {
+            list.push(mut roots, name)
+        } else {
+            next[row] = first[base]
+            first[base] = name
+        }
+    }
+    let mut out: List[u32] = list.with_capacity(list.len(rows))
+    let mut due: List[u32] = []
+    for root in roots {
+        list.push(mut due, root)
+        while let Some(row) = list.pop(mut due) {
+            list.push(mut out, row)
+            let mut child = first[row]
+            while child != NO_ROW {
+                list.push(mut due, child)
+                child = next[child]
+            }
+        }
+    }
+    take out
+}
+
+// Writes the set as a pack and returns its checksum. Check says to compare each copied record
+// with its index, which a pack that replaces its source needs.
+fn emit_pack(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+    check: bool,
+    record_order: bool,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[Bytes, String] waits {
+    emit_reporting(mut repo, mut set, rules, check, record_order, put, no_tick)
+}
+
+fn emit_reporting(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+    check: bool,
+    record_order: bool,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+    tick: scoped fn() -> Result[(), String] waits,
+) -> Result[Bytes, String] waits {
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[Bytes, String] waits {
+            let mut w = start_writing(mut repo, mut set, rules, tick)?
+            if record_order {
+                list.reserve(mut set.order, list.len(w.rows))
+            }
+            let written = emit_next(mut repo, mut set, mut w, rules, 0, check, record_order, put)?
+            Ok(clone(written.sum))
+        },
+    )
+}
+
+// What lasts from one pack of a set to the next.
+type Writing {
+    kept: List[Bytes],
+    coder: Coder,
+    sources: List[Source],
+    source: u64,
+    span: FileSpan,
+    // For single records away from the span.
+    near: FileSpan,
+    rows: List[u32],
+    next: u64,
+    // Entries to write before the next of `rows`, the last one first.
+    chain: List[u64],
+    // How many entries no pack has yet.
+    left: u64,
+    // The start of the pack, if it has a header and records already.
+    begun: Option[PackOut],
+    // Which of the packs has each entry, unless all go into one.
+    parts: List[u32],
+    part: u32,
+}
+
+fn start_writing(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+    tick: scoped fn() -> Result[(), String] waits,
+) -> Result[Writing, String] waits {
+    pack_enumeration(set)
+    let mut kept: List[Bytes] = []
+    let mut coder = new_coder(rules.level)
+    let (
+        take sources,
+        take members,
+    ) = plan_pack(mut repo, mut set, rules, mut kept, mut coder, tick)?
+    pack_compression(repo, set, rules)
+    let mut left = 0u64
+    for row in 0u64 .. list.len(set.entries) {
+        if !outside_of(set, row) {
+            left += 1
+        }
+    }
+    Ok(Writing(
+        kept: take kept,
+        coder: take coder,
+        sources: take sources,
+        source: 0,
+        span: FileSpan(data: list.with_capacity(SPAN), start: 0),
+        near: FileSpan(data: list.with_capacity(NEAR), start: 0),
+        rows: write_order(set, take members),
+        next: 0,
+        chain: [],
+        left,
+        begun: None,
+        parts: [],
+        part: 0,
+    ))
+}
+
+// One pack that was passed on. One that was cut still has the count of all entries in its header,
+// no checksum, and perhaps more bytes than the `size` that belong to it.
+type Emitted {
+    sum: Bytes,
+    count: u64,
+    size: u64,
+    cut: bool,
+}
+
+// Packs with a limit take records in another order than the old pack has them. Reading a whole span
+// for each would cost far more than the records.
+const NEAR: u64 = 16384
+
+// Whether reading at a position goes on from what the span holds.
+fn goes_on(span: FileSpan, at: u64) -> bool noalloc {
+    at >= span.start && at <= span.start + list.len(span.data) + 512
+}
+
+fn holds_record(span: FileSpan, e: PackEntry) -> bool noalloc {
+    e.from >= span.start && e.from + e.length <= span.start + list.len(span.data)
+}
+
+// Writes the next pack of the set, which ends before the first record that takes it over the
+// limit. A record that is over the limit by itself gets a pack of its own. Zero sets no limit.
+fn emit_next(
+    mut repo: Repository,
+    mut set: PackSet,
+    mut w: Writing,
+    rules: PackRules,
+    limit: u64,
+    check: bool,
+    record_order: bool,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[Emitted, String] waits {
+    let mut out = match replace(mut w.begun, None) {
+        Some(take begun) => take begun,
+        None => begin_pack(repo.format, w.left),
+    }
+    let mut meter = if set.sending && w.left > 0 {
+        Some(wire.meter(repo.measure, Receiving, w.left))
+    } else {
+        None
+    }
+    let mut count = 0u64
+    loop {
+        let Some(row) = list.pop(mut w.chain) else {
+            if w.next == list.len(w.rows) {
+                break
+            }
+            let mut row: u64 = int.widen(w.rows[w.next])
+            w.next += 1
+            while set.entries[row].out == 0 {
+                list.push(mut w.chain, row)
+                let base = base_of(set, row)
+                if base == NO_ROW || outside_of(set, int.widen(base)) {
+                    break
+                }
+                row = int.widen(base)
+            }
+            continue
+        }
+        if list.len(out.data) >= SPAN {
+            send_out(mut out, put)?
+        }
+        let at = out.sent + list.len(out.data)
+        if limit > 0 {
+            let base = base_of(set, row)
+            // A delta needs its base in the same pack.
+            if base != NO_ROW && w.parts[base] != w.part {
+                let mut e = entry(set, row)
+                e.base = NO_ROW
+                e.reuse = false
+                e.ready = false
+                put_entry(mut set, row, e)
+            }
+            if count > 0
+                && reuse_of(set, row)
+                && at + set.entries[row].length + repo.width > limit {
+                return cut_pack(mut w, mut out, row, count, at, put)
+            }
+            w.parts[row] = w.part
+        }
+        set.entries[row].out = at
+        let mut copied = false
+        if reuse_of(set, row) {
+            let pack: u64 = int.widen(pack_of(set, row))
+            while w.sources[w.source].reader.pack != pack {
+                w.source = (w.source + 1) % list.len(w.sources)
+                list.clear(mut w.span.data)
+                list.clear(mut w.near.data)
+            }
+            let e = entry(set, row)
+            let alone = e.length <= NEAR && !goes_on(w.span, e.from) && !goes_on(w.near, e.from)
+            copied = if alone || holds_record(w.near, e) {
+                copy_record(
+                    mut repo,
+                    mut set,
+                    row,
+                    mut w.sources[w.source],
+                    mut w.near,
+                    check,
+                    rules.offsets,
+                    mut out,
+                    put,
+                )?
+            } else {
+                copy_record(
+                    mut repo,
+                    mut set,
+                    row,
+                    mut w.sources[w.source],
+                    mut w.span,
+                    check,
+                    rules.offsets,
+                    mut out,
+                    put,
+                )?
+            }
+            if !copied {
+                // The stored record is damaged. Reading the object finds another copy or fails.
+                let mut e = entry(set, row)
+                e.base = NO_ROW
+                put_entry(mut set, row, e)
+            }
+        }
+        if !copied {
+            write_record(mut repo, mut set, row, w.kept, mut w.coder, rules.offsets, mut out, put)?
+            if limit > 0 && count > 0 && out.sent + list.len(out.data) + repo.width > limit {
+                set.entries[row].out = 0
+                return cut_pack(mut w, mut out, row, count, at, put)
+            }
+        }
+        if record_order {
+            list.push(mut set.order, int.narrow(row))
+        }
+        count += 1
+        if let Some(mut progress) = meter {
+            wire.step_meter(mut progress, count, out.sent + list.len(out.data))
+        }
+    }
+    let size = out.sent + list.len(out.data)
+    let sum = finish_out(mut out, put)?
+    if let Some(progress) = view meter {
+        wire.finish_meter(progress, size + list.len(sum))
+    }
+    pack_totals(set, count)
+    Ok(Emitted(sum: take sum, count, size, cut: false))
+}
+
+// Ends a pack at `size`, which leaves `row` to the next one.
+fn cut_pack(
+    mut w: Writing,
+    mut out: PackOut,
+    row: u64,
+    count: u64,
+    size: u64,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[Emitted, String] waits {
+    list.push(mut w.chain, row)
+    w.left -= count
+    w.part += 1
+    if size > out.sent {
+        list.truncate(mut out.data, size - out.sent)
+        put(out.data)?
+    }
+    Ok(Emitted(sum: [], count, size, cut: true))
+}
+
+fn set_crc(mut set: PackSet, row: u64, crc: u32) noalloc {
+    let marks = set.entries[row].marks
+    set.entries[row].marks = (marks >> 32 << 32) | int.widen::[u32, u64](crc)
+}
+
+// How a delta names its base: by distance, or by ID.
+fn base_code(set: PackSet, e: PackEntry, offsets: bool) -> u8 noalloc {
+    if offsets && !outside_of(set, int.widen(e.base)) {
+        6
+    } else {
+        7
+    }
+}
+
+fn put_base(mut raw: Bytes, set: PackSet, e: PackEntry, offsets: bool) {
+    if base_code(set, e, offsets) == 6 {
+        put_distance(mut raw, e.out - set.entries[e.base].out)
+    } else {
+        list.append(mut raw, entry_name(set, int.widen(e.base)))
+    }
+}
+
+fn write_record(
+    mut repo: Repository,
+    mut set: PackSet,
+    row: u64,
+    kept: List[Bytes],
+    mut coder: Coder,
+    offsets: bool,
+    mut out: PackOut,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let e = entry(set, row)
+    if !e.ready && e.base == NO_ROW && e.kind == 3 && e.size > SHORT {
+        match open_content(mut repo, entry_oid(set, row))? {
+            Long(take blob) => {
+                return write_long(mut set, row, take blob, mut coder, mut out, put)
+            },
+            Held(_) => (),
+        }
+    }
+    let start = list.len(out.data)
+    let mut program: Bytes = []
+    let mut length = e.length
+    if !e.ready {
+        let mut obj = load_entry(mut repo, set, row)?
+        if kind_number(obj.kind) != e.kind {
+            return Error("wrong Git object type")
+        }
+        if e.base != NO_ROW {
+            let base = load_entry(mut repo, set, int.widen(e.base))?
+            let index = index_blocks(base.body)
+            let mut hashes = no_hashes()
+            start_hashes(mut hashes, obj.body)
+            let _ = encode_delta(
+                mut program,
+                base.body,
+                index,
+                obj.body,
+                mut hashes,
+                list.len(obj.body) * 2 + 64,
+            )
+        } else {
+            program = replace(mut obj.body, [])
+        }
+        length = list.len(program)
+    }
+    if e.base == NO_ROW {
+        put_record_head(mut out.data, e.kind, length)
+    } else {
+        put_record_head(mut out.data, base_code(set, e, offsets), length)
+        put_base(mut out.data, set, e, offsets)
+    }
+    if let Some((kept_at, kept_len)) = map.get(set.kept_spans, int.narrow(row)) && e.ready {
+        let at = kept_at & ((1 << KEPT_BITS) - 1)
+        list.append(mut out.data, list.slice(kept[kept_at >> KEPT_BITS], at, at + kept_len))
+    } else {
+        compress_into(mut out.data, program, mut coder)
+    }
+    set_crc(mut set, row, std.crc32.update(0, out.data, start, list.len(out.data)))
+    Ok(())
+}
+
+fn write_long(
+    mut set: PackSet,
+    row: u64,
+    take blob: LongBlob,
+    mut coder: Coder,
+    mut out: PackOut,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut source = take blob
+    let mut counted = list.len(out.data)
+    let mut crc = 0u32
+    put_record_head(mut out.data, 3, source.size)
+    std.flate.reset(mut coder.large, Zlib, coder.level)
+    let mut part: Bytes = list.with_capacity(PART)
+    let mut last = false
+    while !last {
+        list.clear(mut part)
+        last = next_content(mut source, mut part)?
+        let n = list.len(part)
+        let mut at = 0u64
+        while at < n {
+            list.reserve(mut out.data, 4096)
+            at += std.flate.encode_step(mut coder.large, mut out.data, part, at, n).consumed
+        }
+        if list.len(out.data) >= SPAN {
+            crc = std.crc32.update(crc, out.data, counted, list.len(out.data))
+            send_out(mut out, put)?
+            counted = 0
+        }
+    }
+    loop {
+        list.reserve(mut out.data, 4096)
+        if let Done = std.flate.finish_step(mut coder.large, mut out.data).stop {
+            break
+        }
+    }
+    set_crc(mut set, row, std.crc32.update(crc, out.data, counted, list.len(out.data)))
+    Ok(())
+}
+
+// Copies a stored record behind a header that fits its new place. False when it is damaged.
+fn copy_record(
+    mut repo: Repository,
+    mut set: PackSet,
+    row: u64,
+    mut source: Source,
+    mut span: FileSpan,
+    check: bool,
+    offsets: bool,
+    mut out: PackOut,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[bool, String] waits {
+    let e = entry(set, row)
+    if source.v1 {
+        // This index has no checksum of the record.
+        let _ = load_entry(mut repo, set, row)?
+    }
+    let whole = e.length <= SPAN
+    let first = file_span(mut source.reader.file, mut span, e.from, order.min(e.length, SPAN))?
+    if check && !source.v1 {
+        let mut crc = std.crc32.update(0, span.data, first, first + order.min(e.length, SPAN))
+        let mut done = SPAN
+        while done < e.length {
+            let need = order.min(e.length - done, SPAN)
+            let at = file_span(mut source.reader.file, mut span, e.from + done, need)?
+            crc = std.crc32.update(crc, span.data, at, at + need)
+            done += need
+        }
+        if crc != e.crc {
+            return Ok(false)
+        }
+    }
+    let mut at = if whole {
+        first
+    } else {
+        file_span(mut source.reader.file, mut span, e.from, SPAN)?
+    }
+    let start = list.len(out.data)
+    let mut skip = 0u64
+    if e.code > 4 {
+        let mut b = span.data[at]
+        list.push(mut out.data, (b & 143) | (base_code(set, e, offsets) << 4))
+        skip = 1
+        while b >= 128 {
+            b = span.data[at + skip]
+            list.push(mut out.data, b)
+            skip += 1
+        }
+        put_base(mut out.data, set, e, offsets)
+        skip = int.widen(e.head)
+    }
+    let mut same = !source.v1
+        && start + skip == list.len(out.data)
+        && list.slice(out.data, start, list.len(out.data)) == list.slice(span.data, at, at + skip)
+    let mut crc = 0u32
+    let mut counted = start
+    let mut done = skip
+    loop {
+        let need = order.min(e.length - done, SPAN - 512)
+        at = file_span(mut source.reader.file, mut span, e.from + done, need)?
+        list.append(mut out.data, list.slice(span.data, at, at + need))
+        done += need
+        if !same {
+            crc = std.crc32.update(crc, out.data, counted, list.len(out.data))
+        }
+        if done == e.length {
+            break
+        }
+        send_out(mut out, put)?
+        counted = 0
+    }
+    if !same {
+        set_crc(mut set, row, crc)
+    }
+    Ok(true)
+}
+
+fn chosen_set(
+    mut repo: Repository,
+    tips: List[object.Id],
+    reachable: bool,
+    islands: bool,
+) -> Result[PackSet, String] waits {
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[PackSet, String] waits {
+            for id in tips {
+                if object.format(id) != repo.format {
+                    return Error("wrong Git object format")
+                }
+            }
+            if reachable {
+                return reached_set(mut repo, tips, islands)
+            }
+            let mut set = new_set(repo.width)
+            widen_set(mut set, list.len(tips))
+            for id in tips {
+                let _ = add_entry(
+                    mut set,
+                    list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+                )?
+            }
+            Ok(take set)
+        },
+    )
+}
+
+// The entries by name.
+fn name_order(set: PackSet) -> List[Candidate] {
+    // Plain words sort much faster than records, and four bytes of a name leave few ties.
+    let mut keys: List[u64] = list.with_capacity(list.len(set.entries))
+    for row in 0u64 .. list.len(set.entries) {
+        let start: u32 = list.word_be(entry_name(set, row), 0)
+        list.push(mut keys, (int.widen::[u32, u64](start) << 32) | row)
+    }
+    list.sort_ordered(mut keys)
+    let mut rows: List[Candidate] = list.with_capacity(list.len(keys))
+    for key in keys {
+        let row = key & 0xffffffff
+        list.push(mut rows, Candidate(group: list.word_be(entry_name(set, row), 0), rank: row))
+    }
+    for i in 1u64 .. list.len(rows) {
+        let mut at = i
+        while at > 0
+            && rows[at].group >> 32 == rows[at - 1].group >> 32
+            && list.compare_bytes(
+                entry_name(set, rows[at].rank),
+                entry_name(set, rows[at - 1].rank),
+            )
+                == Less {
+            let above = rows[at - 1]
+            rows[at - 1] = rows[at]
+            rows[at] = above
+            at -= 1
+        }
+    }
+    take rows
+}
+
+fn emit_index(
+    set: PackSet,
+    rows: List[Candidate],
+    format: object.Format,
+    pack: Bytes,
+    form: wire.IndexForm,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut last = 0u64
+    if let One(_) = form {
+        for row in rows {
+            last = order.max(last, set.entries[row.rank].out)
+        }
+    }
+    let form = wire.settled_form(form, last)
+    let mut out = new_out(format)
+    if let Two(_) = form {
+        list.append(mut out.data, b"\xfftOc\0\0\0\x02")
+    }
+    let mut pos = 0u64
+    for fan in 0u64 .. 256 {
+        while pos < list.len(rows) && rows[pos].group >> 56 == fan {
+            pos += 1
+        }
+        list.put_word_be(mut out.data, int.narrow::[u64, u32](pos))
+    }
+    match form {
+        One(_) => for row in rows {
+            list.put_word_be(mut out.data, int.narrow::[u64, u32](set.entries[row.rank].out))
+            list.append(mut out.data, entry_name(set, row.rank))
+            if list.len(out.data) >= SPAN {
+                send_out(mut out, put)?
+            }
+        },
+        Two(limit) => emit_columns(set, rows, limit, mut out, put)?,
+    }
+    list.append(mut out.data, pack)
+    let _ = finish_out(mut out, put)?
+    Ok(())
+}
+
+fn emit_columns(
+    set: PackSet,
+    rows: List[Candidate],
+    limit: u64,
+    mut out: PackOut,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    for row in rows {
+        list.append(mut out.data, entry_name(set, row.rank))
+        if list.len(out.data) >= SPAN {
+            send_out(mut out, put)?
+        }
+    }
+    send_out(mut out, put)?
+    for row in rows {
+        list.put_word_be(mut out.data, crc_of(set, row.rank))
+        if list.len(out.data) >= SPAN {
+            send_out(mut out, put)?
+        }
+    }
+    send_out(mut out, put)?
+    let mut far: List[u64] = []
+    for row in rows {
+        let at = set.entries[row.rank].out
+        if at > limit {
+            list.put_word_be(mut out.data, int.narrow::[u64, u32](2147483648 | list.len(far)))
+            list.push(mut far, at)
+        } else {
+            list.put_word_be(mut out.data, int.narrow::[u64, u32](at))
+        }
+        if list.len(out.data) >= SPAN {
+            send_out(mut out, put)?
+        }
+    }
+    for at in far {
+        list.put_word_be(mut out.data, at)
+        if list.len(out.data) >= SPAN {
+            send_out(mut out, put)?
+        }
+    }
+    Ok(())
+}
+
+// Writes the set as pack files with their indexes, more than one only if the rules limit their
+// size. Returns the packs' checksums. `promised` marks them as from a remote that keeps what their
+// objects name. `aside` is a folder and a name prefix to use instead of the store's. `mapped` asks
+// for bitmaps, and turns false when there are several packs or when the set lacks something that its
+// commits reach.
+fn store_pack(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+    since: Option[List[i64]],
+    promised: Option[String],
+    aside: Option[(Dir, String)],
+    mut mapped: bool,
+) -> Result[List[String], String] waits {
+    check_writable(repo)?
+    let (dir, prefix) = if let Some((dir, prefix)) = view aside {
+        (dir, clone(prefix))
+    } else {
+        (new_pack_dir(mut repo)?, "pack-")
+    }
+    let mut staged: List[lockfile.Held] = []
+    let mut lacks: Option[object.Id] = None
+    let maps: MapAsk = if mapped {
+        MapIfWhole
+    } else {
+        Unmapped
+    }
+    let outcome = store_staged(
+        mut repo,
+        dir,
+        prefix,
+        mut staged,
+        mut set,
+        rules,
+        since,
+        promised,
+        maps,
+        mut lacks,
+    )
+    repo.indexes = None
+    drop_staged(mut staged)?
+    let names = take outcome?
+    mapped = mapped && option.is_none(lacks) && list.len(names) == 1
+    Ok(take names)
+}
+
+type MapAsk: key = Unmapped | MapIfWhole | MapOrFail
+
+/// `Stored` has the checksum of each pack: one, unless the size of a pack is limited. `Lacking`
+/// names an object that commits of the pack reach but the pack does not have. `Empty` means that
+/// there was nothing to write.
+pub type PackWritten = Stored(List[String]) | Lacking(object.Id) | Empty
+
+/// Writes packs and their indexes as `prefix` and the pack's checksum. `mapped` asks for bitmaps as
+/// well, and then a pack that lacks something is not written. Several packs never get bitmaps.
+pub fn write_pack(
+    mut repo: Repository,
+    dir: Dir,
+    prefix: String,
+    ask: PackAsk,
+    mapped: bool,
+) -> Result[PackWritten, String] waits {
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[PackWritten, String] waits {
+            let mut set = asked_set(mut repo, ask, None)?
+            if ask.filled && holds_nothing(set) {
+                return Ok(Empty)
+            }
+            let mut rules = asked_rules(repo, ask)?
+            if mapped {
+                hint_as_usual(repo, mut rules)
+            }
+            let mut staged: List[lockfile.Held] = []
+            let mut lacks: Option[object.Id] = None
+            let maps: MapAsk = if mapped {
+                MapOrFail
+            } else {
+                Unmapped
+            }
+            let outcome = store_staged(
+                mut repo,
+                dir,
+                prefix,
+                mut staged,
+                mut set,
+                rules,
+                None,
+                None,
+                maps,
+                mut lacks,
+            )
+            repo.indexes = None
+            drop_staged(mut staged)?
+            if let Some(take id) = take lacks {
+                return Ok(Lacking(take id))
+            }
+            Ok(Stored(outcome?))
+        },
+    )
+}
+
+// Removes a file of a pack that is made again without it.
+fn drop_part(dir: Dir, name: String) -> Result[(), String] waits {
+    match host.remove(dir, name) {
+        Ok(()) | Error(NotFound) => Ok(()),
+        Error(_) => Error("cannot remove \(name)"),
+    }
+}
+
+// A pack file under a temporary name. Pruning takes that for left behind unless it is held.
+type StagedPack {
+    path: String,
+    sum: Bytes,
+    count: u64,
+    file: Option[HostFile],
+}
+
+// Beyond this many packs of one run, the oldest open files stay open and the rest are closed.
+const STAGED_OPEN: u64 = 32
+
+const CLOSED_FOLDER: String = "no permission to write a Git pack"
+
+fn unwritten_pack(repo: Repository, why: String) -> String {
+    if why != CLOSED_FOLDER {
+        return clone(why)
+    }
+    let folder = match view repo.hook_site {
+        Some(site) => view site.whole_git_dir,
+        None => ".git",
+    }
+    "Unable to create temporary file '\(folder)/objects/pack/tmp_pack_XXXXXX': Permission denied"
+}
+
+fn open_staged(
+    dir: Dir,
+    mut staged: List[lockfile.Held],
+    prefix: String,
+) -> Result[(String, HostFile), String] waits {
+    let mut path = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut path, prefix)
+    let file = match wire.create_unused(dir, mut path) {
+        Ok(take file) => file,
+        Error(Denied) => return Error(CLOSED_FOLDER),
+        Error(e) => return Error(pack_file_error(e)),
+    }
+    list.push(mut staged, held_temporary(dir, path)?)
+    Ok((take path, take file))
+}
+
+// Writes the set as pack files that nothing can see yet.
+fn stage_packs(
+    mut repo: Repository,
+    dir: Dir,
+    mut staged: List[lockfile.Held],
+    mut set: PackSet,
+    rules: PackRules,
+) -> Result[List[StagedPack], String] waits {
+    let mut w = start_writing(mut repo, mut set, rules, no_tick)?
+    if rules.size > 0 {
+        w.parts = list.filled(list.len(set.entries), 0)
+        w.rows = family_order(set, w.rows)
+    }
+    list.reserve(mut set.order, list.len(w.rows))
+    let mut packs: List[StagedPack] = []
+    loop {
+        let (take path, mut file) = open_staged(dir, mut staged, "tmp_pack_")?
+        let part = emit_next(
+            mut repo,
+            mut set,
+            mut w,
+            rules,
+            rules.size,
+            true,
+            true,
+            scoped fn(part: Bytes) -> Result[(), String] waits {
+                host.write(mut file, part) ?=> |e| pack_file_error(e.error)
+                Ok(())
+            },
+        )?
+        let mut pack = if part.cut {
+            finish_cut(dir, mut staged, take path, take file, part, repo.format)?
+        } else {
+            StagedPack(
+                path: take path,
+                sum: clone(part.sum),
+                count: part.count,
+                file: Some(take file),
+            )
+        }
+        if list.len(packs) >= STAGED_OPEN {
+            pack.file = None
+        }
+        list.push(mut packs, take pack)
+        if !part.cut {
+            return Ok(take packs)
+        }
+    }
+}
+
+// Gives a pack that was cut the right count and checksum. One with more in its file than belongs
+// to it moves to another file.
+fn finish_cut(
+    dir: Dir,
+    mut staged: List[lockfile.Held],
+    take path: String,
+    take written: HostFile,
+    part: Emitted,
+    format: object.Format,
+) -> Result[StagedPack, String] waits {
+    let mut from = host.open(dir, path, ReadWrite) ?=> |e| pack_file_error(e)
+    let info = host.stat_file(mut from) ?=> |e| pack_file_error(e)
+    let old = list.len(staged) - 1
+    let mut moved: Option[(String, HostFile)] = None
+    if info.size != part.size {
+        moved = Some(open_staged(dir, mut staged, "tmp_pack_")?)
+    }
+    let mut count: Bytes = []
+    list.put_word_be(mut count, int.narrow::[u64, u32](part.count))
+    host.write_at(mut from, 8, count) ?=> |e| pack_file_error(e.error)
+    let mut sum = wire.new_sum(format)
+    let mut chunk: Bytes = list.with_capacity(SPAN)
+    let mut at = 0u64
+    while at < part.size {
+        list.clear(mut chunk)
+        let n = host.read_at(mut from, at, mut chunk) ?=> |e| pack_file_error(e)
+        if n == 0 {
+            return Error("cannot install Git pack file")
+        }
+        list.truncate(mut chunk, order.min(n, part.size - at))
+        wire.add_sum(mut sum, chunk, list.len(chunk))
+        if let Some((_, mut to)) = moved {
+            host.write(mut to, chunk) ?=> |e| pack_file_error(e.error)
+        }
+        at += n
+    }
+    let total = wire.sum_of(sum)
+    if let Some((take next, take to)) = take moved {
+        let mut file = take to
+        host.write(mut file, total) ?=> |e| pack_file_error(e.error)
+        // The first file can be as large as the pack.
+        let _ = lockfile.release(mut staged[old])
+        return Ok(StagedPack(
+            path: take next,
+            sum: take total,
+            count: part.count,
+            file: Some(take file),
+        ))
+    }
+    host.write_at(mut from, part.size, total) ?=> |e| pack_file_error(e.error)
+    Ok(StagedPack(path: take path, sum: take total, count: part.count, file: Some(take written)))
+}
+
+fn store_staged(
+    mut repo: Repository,
+    dir: Dir,
+    prefix: String,
+    mut staged: List[lockfile.Held],
+    mut set: PackSet,
+    rules: PackRules,
+    since: Option[List[i64]],
+    promised: Option[String],
+    asked: MapAsk,
+    mut lacks: Option[object.Id],
+) -> Result[List[String], String] waits {
+    let reverse = wants_reverse(repo, None)?
+    let packs = on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[List[StagedPack], String] waits {
+            let packs = stage_packs(mut repo, dir, mut staged, mut set, rules)
+                ?=> |why| unwritten_pack(repo, why)
+            Ok(take packs)
+        },
+    )?
+    let mut maps: Option[Bitmaps] = None
+    if asked != Unmapped && list.len(packs) == 1 {
+        match make_bitmaps(mut repo, mut set)? {
+            Whole(take made) => {
+                maps = Some(take made)
+            },
+            Lacks(take id) => {
+                lacks = Some(take id)
+                if asked == MapOrFail {
+                    return Error("the pack lacks what its commits reach")
+                }
+            },
+        }
+    }
+    drop_slots(mut set.names)
+    if list.len(packs) == 1 {
+        let name = place_staged(
+            mut repo,
+            dir,
+            prefix,
+            mut staged,
+            set,
+            packs[0],
+            rules.index,
+            reverse,
+            since,
+            maps,
+            promised,
+        )?
+        return Ok([take name])
+    }
+    let mut names: List[String] = []
+    let mut first = 0u64
+    for pack in packs {
+        let mut part = new_set(repo.width)
+        widen_set(mut part, pack.count)
+        let mut times: List[i64] = []
+        for i in first .. first + pack.count {
+            let row: u64 = int.widen(set.order[i])
+            let (at, _) = add_entry(mut part, entry_name(set, row))?
+            part.entries[at] = clone(set.entries[row])
+            list.push(mut part.order, int.narrow(at))
+            if let Some(known) = view since {
+                list.push(mut times, known[row])
+            }
+        }
+        first += pack.count
+        let held = if option.is_some(since) {
+            Some(take times)
+        } else {
+            None
+        }
+        list.push(
+            mut names,
+            place_staged(
+                mut repo,
+                dir,
+                prefix,
+                mut staged,
+                part,
+                pack,
+                rules.index,
+                reverse,
+                held,
+                None,
+                promised,
+            )?,
+        )
+    }
+    Ok(take names)
+}
+
+// Writes what belongs to a pack and gives all of it its place.
+fn place_staged(
+    mut repo: Repository,
+    dir: Dir,
+    prefix: String,
+    mut staged: List[lockfile.Held],
+    set: PackSet,
+    pack: StagedPack,
+    form: wire.IndexForm,
+    reverse: bool,
+    since: Option[List[i64]],
+    maps: Option[Bitmaps],
+    promised: Option[String],
+) -> Result[String, String] waits {
+    let (take index, mut rows) = open_staged(dir, mut staged, "tmp_idx_")?
+    let by_name = name_order(set)
+    emit_index(
+        set,
+        by_name,
+        repo.format,
+        pack.sum,
+        form,
+        scoped fn(part: Bytes) -> Result[(), String] waits {
+            host.write(mut rows, part) ?=> |e| pack_file_error(e.error)
+            Ok(())
+        },
+    )?
+    place_times(
+        dir,
+        prefix,
+        set,
+        by_name,
+        repo.format,
+        pack.sum,
+        since,
+        repo.hardens.pack_metadata,
+    )?
+    let name = std.hex.encode(pack.sum)
+    let mut places: Option[List[u32]] = None
+    if reverse {
+        places = Some(written_places(set, by_name))
+    } else {
+        drop_part(dir, "\(prefix)\(name).rev")?
+    }
+    let mut bitmap: Option[String] = None
+    if let Some(made) = view maps {
+        bitmap = Some(stage_bitmaps(repo, dir, mut staged, set, Some(by_name), made, pack.sum)?)
+    } else {
+        drop_part(dir, "\(prefix)\(name).bitmap")?
+    }
+    place_pack(mut repo, dir, prefix, pack.path, index, places, bitmap, take name, promised)
+}
+
+// A local transfer has no sideband. Give its caller the same complete, padded lines.
+fn pack_line(mut text: String, sending: bool, line: String, final: bool) {
+    if !sending {
+        string.push(mut text, "remote: ")
+    }
+    string.push(mut text, line)
+    if !sending {
+        string.push(mut text, "        ")
+    }
+    string.push(
+        mut text,
+        if final {
+            "\n"
+        } else {
+            "\r"
+        },
+    )
+}
+
+fn pack_steps(mut text: String, sending: bool, action: String, count: u64) {
+    let mut previous = 101u64
+    for done in 1u64 .. count + 1 {
+        let percent = done * 100 / count
+        if previous == percent {
+            continue
+        }
+        previous = percent
+        let pad = if percent < 10 {
+            "  "
+        } else if percent < 100 {
+            " "
+        } else {
+            ""
+        }
+        let line = "\(action) objects: \(pad)\(percent)% (\(done)/\(count))"
+        pack_line(mut text, sending, line, false)
+        if done == count {
+            pack_line(mut text, sending, "\(line), done.", true)
+        }
+    }
+}
+
+fn pack_enumeration(set: PackSet) waits {
+    let n = list.len(set.entries)
+    if n > 0 && option.is_some(set.progress) {
+        let mut text = string.new()
+        pack_line(mut text, set.sending, "Enumerating objects: \(n), done.", true)
+        pack_steps(mut text, set.sending, "Counting", n)
+        warn_about(set.progress, string.into_bytes(take text))
+    }
+}
+
+fn pack_compression(repo: Repository, set: PackSet, rules: PackRules) waits {
+    if set.compared > 1 && option.is_some(set.progress) {
+        let mut text = string.new()
+        let threads = match rules.threads {
+            Some(n) if n > 0 => int.narrow::[i64, u64](n),
+            _ => repo.cpus,
+        }
+        if set.sending && threads > 1 {
+            string.push(mut text, "Delta compression using up to \(threads) threads\n")
+        }
+        pack_steps(mut text, set.sending, "Compressing", set.compared)
+        warn_about(set.progress, string.into_bytes(take text))
+    }
+}
+
+// What a pack that was sent is made of.
+type SentPack: plain {
+    count: u64,
+    // Of the records written one by one: those that are deltas, those that an old pack had, and
+    // those that are both.
+    deltas: u64,
+    reused: u64,
+    kept: u64,
+    // Records copied as whole parts of old packs, and how many packs had them.
+    copied: u64,
+    packs: u64,
+}
+
+fn sent_records(set: PackSet, count: u64) -> SentPack noalloc {
+    let mut sent = SentPack(count, deltas: 0, reused: 0, kept: 0, copied: 0, packs: 0)
+    for row in 0u64 .. list.len(set.entries) {
+        if outside_of(set, row) {
+            continue
+        }
+        let delta = base_of(set, row) != NO_ROW
+        if delta {
+            sent.deltas += 1
+        }
+        if reuse_of(set, row) {
+            sent.reused += 1
+            if delta {
+                sent.kept += 1
+            }
+        }
+    }
+    sent
+}
+
+fn sent_line(sent: SentPack) -> String {
+    let made = "Total \(sent.count) (delta \(sent.deltas)), reused \(sent.reused) (delta \(sent.kept))"
+    "\(made), pack-reused \(sent.copied) (from \(sent.packs))"
+}
+
+fn pack_totals(set: PackSet, count: u64) waits {
+    if option.is_none(set.progress) {
+        return
+    }
+    let mut text = string.new()
+    pack_line(mut text, set.sending, sent_line(sent_records(set, count)), true)
+    warn_about(set.progress, string.into_bytes(take text))
+}

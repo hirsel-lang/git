@@ -1,0 +1,1010 @@
+// One object of a pack that is being written.
+type PackEntry {
+    // The stored record: its position and total length.
+    from: u64,
+    length: u64,
+    // The size of the object, or of the stored delta while that is reused.
+    size: u64,
+    out: u64,
+    // The source pack's place among the indexes, or NO_ROW for a loose object.
+    pack: u32,
+    // The entry this one is a delta of.
+    base: u32,
+    // Groups objects by the end of their path.
+    hint: u32,
+    crc: u32,
+    // How many deltas lead to a whole object, and the longest reused chain on this one.
+    depth: u16,
+    below: u16,
+    // Length of the stored record header.
+    head: u8,
+    // The stored type code, and the object's own once it is known.
+    code: u8,
+    kind: u8,
+    seen: bool,
+    // The receiver has it, so it is only a base for others.
+    outside: bool,
+    // The stored record can be copied.
+    reuse: bool,
+    ready: bool,
+}
+
+// How the set stores an entry. A field of a list element takes eight bytes however narrow it is,
+// so the narrow ones share words.
+type PackRow {
+    from: u64,
+    length: u64,
+    size: u64,
+    out: u64,
+    // The pack above the base, and the hint above the CRC.
+    links: u64,
+    marks: u64,
+    // From the lowest bit: depth and below, head, code and kind, then the four flags.
+    small: u64,
+}
+
+fn bit(on: bool, at: u64) -> u64 noalloc {
+    if on {
+        1 << at
+    } else {
+        0
+    }
+}
+
+fn stored_row(e: PackEntry) -> PackRow noalloc {
+    PackRow(
+        from: e.from,
+        length: e.length,
+        size: e.size,
+        out: e.out,
+        links: (int.widen::[u32, u64](e.pack) << 32) | int.widen::[u32, u64](e.base),
+        marks: (int.widen::[u32, u64](e.hint) << 32) | int.widen::[u32, u64](e.crc),
+        small: int.widen::[u16, u64](e.depth)
+            | (int.widen::[u16, u64](e.below) << 16)
+            | (int.widen::[u8, u64](e.head) << 32)
+            | (int.widen::[u8, u64](e.code) << 40)
+            | (int.widen::[u8, u64](e.kind) << 48)
+            | bit(e.seen, 56)
+            | bit(e.outside, 57)
+            | bit(e.reuse, 58)
+            | bit(e.ready, 59),
+    )
+}
+
+fn entry(set: PackSet, row: u64) -> PackEntry noalloc {
+    let r = set.entries[row]
+    PackEntry(
+        from: r.from,
+        length: r.length,
+        size: r.size,
+        out: r.out,
+        pack: int.narrow(r.links >> 32),
+        base: int.narrow(r.links & 0xffffffff),
+        hint: int.narrow(r.marks >> 32),
+        crc: int.narrow(r.marks & 0xffffffff),
+        depth: int.narrow(r.small & 0xffff),
+        below: int.narrow((r.small >> 16) & 0xffff),
+        head: int.narrow((r.small >> 32) & 0xff),
+        code: int.narrow((r.small >> 40) & 0xff),
+        kind: int.narrow((r.small >> 48) & 0xff),
+        seen: r.small & (1 << 56) != 0,
+        outside: r.small & (1 << 57) != 0,
+        reuse: r.small & (1 << 58) != 0,
+        ready: r.small & (1 << 59) != 0,
+    )
+}
+
+fn put_entry(mut set: PackSet, row: u64, e: PackEntry) noalloc {
+    set.entries[row] = stored_row(e)
+}
+
+// One field each, for passes over every row.
+fn pack_of(set: PackSet, row: u64) -> u32 noalloc {
+    int.narrow(set.entries[row].links >> 32)
+}
+
+fn base_of(set: PackSet, row: u64) -> u32 noalloc {
+    int.narrow(set.entries[row].links & 0xffffffff)
+}
+
+fn crc_of(set: PackSet, row: u64) -> u32 noalloc {
+    int.narrow(set.entries[row].marks & 0xffffffff)
+}
+
+fn depth_of(set: PackSet, row: u64) -> u16 noalloc {
+    int.narrow(set.entries[row].small & 0xffff)
+}
+
+fn kind_of(set: PackSet, row: u64) -> u8 noalloc {
+    int.narrow((set.entries[row].small >> 48) & 0xff)
+}
+
+fn seen_of(set: PackSet, row: u64) -> bool noalloc {
+    set.entries[row].small & (1 << 56) != 0
+}
+
+fn outside_of(set: PackSet, row: u64) -> bool noalloc {
+    set.entries[row].small & (1 << 57) != 0
+}
+
+fn reuse_of(set: PackSet, row: u64) -> bool noalloc {
+    set.entries[row].small & (1 << 58) != 0
+}
+
+const NO_PLACE: u64 = 0xffffffffffffffff
+
+type PackSet {
+    // The terminal that requested a transfer report, and which side it is on.
+    progress: Option[Sender[Warning]],
+    sending: bool,
+    compared: u64,
+    width: u64,
+    names: NameSet,
+    entries: List[PackRow],
+    // The entries in the order written.
+    order: List[u32],
+    // Known `(pack << 32) | index_row` for each entry when `scan` matches `repo.scans`.
+    places: List[u64],
+    // Compressed records cached during the delta search: row -> (place, length). The place is
+    // the list of `kept` that holds it, above KEPT_BITS, and the offset there.
+    kept_spans: Map[u32, (u64, u64)],
+    scan: u64,
+    // The entries have their hints already.
+    named: bool,
+    islands: Islands,
+}
+
+fn new_set(width: u64) -> PackSet {
+    PackSet(
+        progress: None,
+        sending: false,
+        compared: 0,
+        width,
+        names: new_names(width),
+        entries: [],
+        order: [],
+        places: [],
+        kept_spans: map.new(),
+        scan: 0,
+        named: false,
+        islands: no_islands(),
+    )
+}
+
+fn blank_entry(hint: u32) -> PackEntry noalloc {
+    PackEntry(
+        pack: NO_ROW,
+        from: 0,
+        length: 0,
+        head: 0,
+        size: 0,
+        code: 0,
+        kind: 0,
+        base: NO_ROW,
+        depth: 0,
+        below: 0,
+        hint,
+        seen: false,
+        outside: false,
+        reuse: false,
+        ready: false,
+        out: 0,
+        crc: 0,
+    )
+}
+
+// Populates `set.entries` to match `set.names`, optionally applying `hints`.
+fn fill_entries(mut set: PackSet, hints: List[u32]) -> Result[(), String] {
+    let n = name_count(set.names)
+    if n > int.widen::[u32, u64](NO_ROW) {
+        return Error("too many objects for one Git pack")
+    }
+    let has_hints = list.len(hints) == n
+    list.reserve(mut set.entries, n)
+    for row in 0u64 .. n {
+        let hint = if has_hints {
+            hints[row]
+        } else {
+            0
+        }
+        list.push(mut set.entries, stored_row(blank_entry(hint)))
+    }
+    Ok(())
+}
+
+// Makes room for this many entries.
+fn widen_set(mut set: PackSet, most: u64) {
+    let held = list.len(set.entries)
+    if most <= held {
+        return
+    }
+    list.reserve(mut set.entries, most - held)
+    widen_names(mut set.names, most)
+}
+
+fn entry_name(set: PackSet, row: u64) -> View[Bytes] in set noalloc {
+    name_at(set.names, row)
+}
+
+fn entry_oid(set: PackSet, row: u64) -> object.Id {
+    let format: object.Format = if set.width == 20 {
+        Sha1
+    } else {
+        Sha256
+    }
+    option.unwrap(object.from_bytes(format, entry_name(set, row)))
+}
+
+fn find_entry(set: PackSet, name: Bytes) -> Option[u64] noalloc {
+    result.ok(probe(set.names, name))
+}
+
+fn add_entry(mut set: PackSet, name: Bytes) -> Result[(u64, bool), String] {
+    if list.len(set.entries) == int.widen::[u32, u64](NO_ROW) && !has_name(set.names, name) {
+        return Error("too many objects for one Git pack")
+    }
+    let (row, new) = add_name(mut set.names, name)
+    if !new {
+        return Ok((row, false))
+    }
+    list.push(mut set.entries, stored_row(blank_entry(0)))
+    Ok((row, true))
+}
+
+fn code_kind(code: u8) -> object.Kind {
+    match code {
+        1 => Commit,
+        2 => Tree,
+        3 => Blob,
+        _ => Tag,
+    }
+}
+
+fn kind_number(kind: object.Kind) -> u8 noalloc {
+    match kind {
+        Commit => 1,
+        Tree => 2,
+        Blob => 3,
+        Tag => 4,
+    }
+}
+
+// Reads forward through a file.
+type FileSpan {
+    data: Bytes,
+    start: u64,
+}
+
+const SPAN: u64 = 1048576
+
+// Where need bytes from a position start in the span, which must have room for them.
+fn file_span(
+    mut file: HostFile,
+    mut span: FileSpan,
+    at: u64,
+    need: u64,
+) -> Result[u64, String] waits {
+    if at >= span.start && at - span.start + need <= list.len(span.data) {
+        return Ok(at - span.start)
+    }
+    span.start = at
+    list.clear(mut span.data)
+    while list.len(span.data) < need {
+        let n = host.read_at(mut file, at + list.len(span.data), mut span.data)
+            ?=> |_| "cannot read Git pack"
+        if n == 0 {
+            return Error("truncated Git pack")
+        }
+    }
+    Ok(0)
+}
+
+// Reads the whole index in order and claims each entry it names that has no pack yet. This beats
+// a lookup for each entry once they are a good part of the index.
+fn match_index(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    mut set: PackSet,
+    pack: u64,
+    bits: u64,
+    mut found: List[u64],
+) -> Result[(), String] waits {
+    let width = set.width
+    let count = idx.count
+    let stride = index_stride(idx, width)
+    let sums = 1032 + count * width
+    let mut names: Bytes = list.with_capacity(PART)
+    let mut crcs: Bytes = []
+    let mut places: Bytes = []
+    let mut first = 0u64
+    while first < count {
+        let n = order.min(PART / stride, count - first)
+        let at = index_offset(idx, width, first)
+        if idx.v1 {
+            read_index_part(mut idx, mut file, at - 4, n * stride, mut names)
+                ?=> |fault| load_error(fault)
+        } else {
+            read_index_part(mut idx, mut file, at, n * stride, mut names)
+                ?=> |fault| load_error(fault)
+            read_index_part(mut idx, mut file, sums + first * 4, n * 4, mut crcs)
+                ?=> |fault| load_error(fault)
+            read_index_part(mut idx, mut file, sums + (count + first) * 4, n * 4, mut places)
+                ?=> |fault| load_error(fault)
+        }
+        for k in 0u64 .. n {
+            let start = if idx.v1 {
+                k * stride + 4
+            } else {
+                k * stride
+            }
+            let Some(row) = find_entry(set, list.slice(names, start, start + width)) else {
+                continue
+            }
+            if pack_of(set, row) != NO_ROW {
+                continue
+            }
+            let short = if idx.v1 {
+                list.word_be::[u32](names, k * stride)
+            } else {
+                list.word_be::[u32](places, k * 4)
+            }
+            let from = if idx.v1 || short < 2147483648 {
+                int.widen::[u32, u64](short)
+            } else {
+                pack_position(mut idx, mut file, width, first + k) ?=> |fault| load_error(fault)
+            }
+            let crc = if idx.v1 {
+                0
+            } else {
+                list.word_be::[u32](crcs, k * 4)
+            }
+            claim_entry(mut set, row, pack, from, crc, bits, mut found)?
+        }
+        first += n
+    }
+    Ok(())
+}
+
+fn claim_entry(
+    mut set: PackSet,
+    row: u64,
+    pack: u64,
+    from: u64,
+    crc: u32,
+    bits: u64,
+    mut found: List[u64],
+) -> Result[(), String] {
+    if from >> (64 - bits) != 0 {
+        return Error("Git pack too large")
+    }
+    let mut e = entry(set, row)
+    e.pack = int.narrow(pack)
+    e.from = from
+    e.crc = crc
+    put_entry(mut set, row, e)
+    list.push(mut found, (from << bits) | row)
+    Ok(())
+}
+
+type Source {
+    reader: PackReader,
+    v1: bool,
+}
+
+// Points each entry at the first pack that holds it. Returns the entries by pack, each as its
+// position there and then its row in as few low bits as hold every row.
+fn find_sources(mut repo: Repository, mut set: PackSet) -> Result[List[List[u64]], String] waits {
+    let mut members: List[List[u64]] = []
+    let bits = bit_length(list.len(set.entries))
+    open_indexes(mut repo) ?=> |fault| load_error(fault)
+    let use_places = !list.is_empty(set.places) && set.scan == repo.scans
+    let mut available = option.unwrap(replace(mut repo.indexes, None))
+    let mut left = list.len(set.entries)
+    for p in 0u64 .. list.len(available) {
+        let mut found: List[u64] = []
+        let mut file: Option[HostFile] = None
+        if !use_places && left >= 1024 && left * 4 >= available[p].count {
+            list.reserve(mut found, order.min(left, available[p].count))
+            match_index(mut available[p], mut file, mut set, p, bits, mut found)?
+            left -= list.len(found)
+            list.push(mut members, take found)
+            continue
+        }
+        // Entries often follow the index, so try the row after the last one first.
+        let mut near = 0u64
+        for row in 0u64 .. list.len(set.entries) {
+            if left == 0 {
+                break
+            }
+            if pack_of(set, row) != NO_ROW {
+                continue
+            }
+            let at = if use_places && row < list.len(set.places) && set.places[row] != NO_PLACE {
+                let place = set.places[row]
+                if place >> 32 == p {
+                    let idx_row = place & 0xffffffff
+                    if idx_row < available[p].count {
+                        Some(idx_row)
+                    } else {
+                        row_near(
+                            mut available[p],
+                            mut file,
+                            repo.width,
+                            mut near,
+                            entry_name(set, row),
+                        )
+                            ?=> |fault| load_error(fault)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                row_near(mut available[p], mut file, repo.width, mut near, entry_name(set, row))
+                    ?=> |fault| load_error(fault)
+            }
+            if let Some(i) = at {
+                let from = pack_position(mut available[p], mut file, repo.width, i)
+                    ?=> |fault| load_error(fault)
+                let mut crc = 0u32
+                if !available[p].v1 {
+                    let sum = 1032 + available[p].count * repo.width + i * 4
+                    crc = int.narrow(
+                        table_word(mut available[p].table, mut file, sum)
+                            ?=> |fault| load_error(fault),
+                    )
+                }
+                claim_entry(mut set, row, p, from, crc, bits, mut found)?
+                left -= 1
+            }
+        }
+        list.push(mut members, take found)
+    }
+    set.places = []
+    repo.indexes = Some(take available)
+    Ok(take members)
+}
+
+// Reads the header of each record this pack supplies, and finds the bases that come along.
+// Sizes says to read what a delta makes even when it is reused. Leaves only the rows, in the order
+// the pack stores them.
+fn scan_source(
+    mut repo: Repository,
+    mut set: PackSet,
+    pack: u64,
+    mut rows: List[u64],
+    sizes: bool,
+) -> Result[Source, String] waits {
+    let use_rev = option.unwrap_or(config_switch(repo, "pack.readreverseindex")?, true)
+    let small_rev = use_rev && repo.trust != Verified
+    let mut reader = open_pack(repo, pack, 1) ?=> |fault| load_error(fault)
+    let mut available = option.unwrap(replace(mut repo.indexes, None))
+    let scanned = scan_rows(
+        mut reader,
+        mut available[pack],
+        repo.format,
+        use_rev,
+        small_rev,
+        mut set,
+        mut rows,
+        sizes,
+    )
+    let v1 = available[pack].v1
+    repo.indexes = Some(take available)
+    scanned?
+    Ok(Source(reader: take reader, v1))
+}
+
+fn rev_find(
+    raw: Bytes,
+    mut idx: Index,
+    mut index_file: Option[HostFile],
+    width: u64,
+    target: u64,
+    start: u64,
+    limit: u64,
+) -> Result[Option[(u64, u64)], LoadFault] waits {
+    let mut low = start
+    let mut high = limit
+    while low < high {
+        let mid = low + (high - low) / 2
+        let place: u64 = int.widen(list.word_be::[u32](raw, 12 + mid * 4))
+        if place >= idx.count {
+            return Ok(None)
+        }
+        let at = pack_position(mut idx, mut index_file, width, place)?
+        if at == target {
+            return Ok(Some((mid, place)))
+        }
+        if at < target {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    Ok(None)
+}
+
+// Fast path for scanning a small subset of a large pack using its .rev file without reading all
+// offsets. Returns false to fall back to the full scan if the .rev file is missing or inconsistent.
+fn scan_rows_rev_small(
+    mut reader: PackReader,
+    mut idx: Index,
+    mut index_file: Option[HostFile],
+    format: object.Format,
+    mut set: PackSet,
+    mut rows: List[u64],
+    bits: u64,
+    row_mask: u64,
+    end: u64,
+    sizes: bool,
+    mut span: FileSpan,
+    mut near: FileSpan,
+    mut head: Bytes,
+) -> Result[bool, String] waits {
+    let (rev_dir, rev_path) = side_file(idx, "rev")
+    let mut raw: Bytes = []
+    if result.is_err(read_whole(rev_dir, mut raw, rev_path)) {
+        return Ok(false)
+    }
+    let count = idx.count
+    let width = set.width
+    if list.len(raw) != 12 + count * 4 + 2 * width
+        || !list.starts_with(raw, b"RIDX\0\0\0\x01")
+        || list.word_be::[u32](raw, 8) != hash_code(format) {
+        return Ok(false)
+    }
+    let mut last_pos = 0u64
+    let mut results: List[(u64, PackEntry)] = list.with_capacity(list.len(rows))
+    for i in 0u64 .. list.len(rows) {
+        let row = rows[i] & row_mask
+        let from = rows[i] >> bits
+        let Some(
+            (pos, idx_row),
+        ) = rev_find(raw, mut idx, mut index_file, width, from, last_pos, count)
+            ?=> |fault| load_error(fault) else {
+            return Ok(false)
+        }
+        last_pos = pos
+        let next = if pos + 1 < count {
+            let next_place: u64 = int.widen(list.word_be::[u32](raw, 12 + (pos + 1) * 4))
+            if next_place >= count {
+                return Ok(false)
+            }
+            let at = pack_position(mut idx, mut index_file, width, next_place)
+                ?=> |fault| load_error(fault)
+            if at <= from || at > end {
+                return Ok(false)
+            }
+            at
+        } else {
+            end
+        }
+        let need = order.min(next - from, HEAD_ROOM)
+        let whole = next - from <= SPAN / 16
+        let at = if whole {
+            file_span(mut reader.file, mut span, from, need)?
+        } else {
+            file_span(mut reader.file, mut near, from, need)?
+        }
+        let input = if whole {
+            list.slice(span.data, at, at + need)
+        } else {
+            list.slice(near.data, at, at + need)
+        }
+        let (code, size, prefix) = record_head(input, 0)?
+        let mut start = prefix
+        let mut entry = entry(set, row)
+        entry.code = code
+        let mut found: Option[u64] = None
+        match code {
+            1 | 2 | 3 | 4 => {
+                entry.kind = code
+            },
+            6 => {
+                let Some((distance, after)) = object.decode_offset(input, start, from) else {
+                    return Error("invalid Git back reference")
+                }
+                if distance == 0 {
+                    return Error("invalid Git back reference")
+                }
+                let Some(
+                    (_, base_place),
+                ) = rev_find(raw, mut idx, mut index_file, width, from - distance, 0, pos)
+                    ?=> |fault| load_error(fault) else {
+                    return Ok(false)
+                }
+                start = after
+                let name = index_offset(idx, width, base_place)
+                let (
+                    page,
+                    at,
+                ) = hold(mut idx.table, mut index_file, name, width) ?=> |fault| load_error(fault)
+                found = find_entry(set, list.slice(idx.table.pages[page], at, at + width))
+            },
+            7 => {
+                if start + width > need {
+                    return Error("truncated Git base id")
+                }
+                found = find_entry(set, list.slice(input, start, start + width))
+                start += width
+            },
+            _ => return Error("unsupported Git record type"),
+        }
+        if let Some(b) = found && !entry.outside {
+            entry.base = int.narrow(b)
+        }
+        entry.length = next - from
+        entry.head = int.narrow(start)
+        entry.size = if code > 4 && (sizes || entry.base == NO_ROW) {
+            delta_size(mut head, input, start)?
+        } else {
+            size
+        }
+        list.push(mut results, (row, entry))
+    }
+    for i in 0u64 .. list.len(results) {
+        let (row, entry) = results[i]
+        rows[i] = row
+        put_entry(mut set, row, entry)
+    }
+    Ok(true)
+}
+
+// Where the record of each index row starts.
+fn pack_starts(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+) -> Result[List[u64], LoadFault] waits {
+    let count = idx.count
+    let mut starts: List[u64] = list.with_capacity(count)
+    let stride = if idx.v1 {
+        width + 4
+    } else {
+        4
+    }
+    let base = if idx.v1 {
+        1024
+    } else {
+        1032 + count * (width + 4)
+    }
+    let mut part: Bytes = list.with_capacity(PART)
+    while list.len(starts) < count {
+        let first = list.len(starts)
+        let n = order.min(PART / stride, count - first)
+        read_index_part(mut idx, mut file, base + first * stride, n * stride, mut part)?
+        for k in 0u64 .. n {
+            let at: u32 = list.word_be(part, k * stride)
+            if idx.v1 || at < 2147483648 {
+                list.push(mut starts, int.widen(at))
+            } else {
+                list.push(mut starts, pack_position(mut idx, mut file, width, first + k)?)
+            }
+        }
+    }
+    Ok(take starts)
+}
+
+fn scan_rows(
+    mut reader: PackReader,
+    mut idx: Index,
+    format: object.Format,
+    use_rev: bool,
+    small_rev: bool,
+    mut set: PackSet,
+    mut rows: List[u64],
+    sizes: bool,
+) -> Result[(), String] waits {
+    let width = set.width
+    let mut page = PackPage(input: list.with_capacity(PACK_PAGE), start: 0, last: false, used: 0)
+    let mut index_file: Option[HostFile] = None
+    let end = check_pack(mut reader.file, mut page, mut idx, mut index_file, width)
+        ?=> |fault| load_error(fault)
+    let bits = bit_length(list.len(set.entries))
+    let row_mask = (1u64 << bits) - 1
+    let mut any_inside = false
+    for item in rows {
+        if !outside_of(set, item & row_mask) {
+            any_inside = true
+            break
+        }
+    }
+    list.sort_ordered(mut rows)
+    let mut span = FileSpan(data: list.with_capacity(SPAN / 4), start: 0)
+    let mut near = FileSpan(data: list.with_capacity(HEAD_ROOM), start: 0)
+    let mut head: Bytes = list.with_capacity(LOOSE_HEADER)
+    if !any_inside {
+        for i in 0u64 .. list.len(rows) {
+            let row = rows[i] & row_mask
+            let from = rows[i] >> bits
+            rows[i] = row
+            if from < 12 || from >= end {
+                return Error("invalid Git pack offset")
+            }
+            let need = order.min(end - from, HEAD_ROOM)
+            let at = file_span(mut reader.file, mut near, from, need)?
+            let input = list.slice(near.data, at, at + need)
+            let (code, size, prefix) = record_head(input, 0)?
+            let mut start = prefix
+            let mut entry = entry(set, row)
+            entry.code = code
+            match code {
+                1 | 2 | 3 | 4 => {
+                    entry.kind = code
+                },
+                6 => {
+                    let Some((distance, after)) = object.decode_offset(input, start, from) else {
+                        return Error("invalid Git back reference")
+                    }
+                    if distance == 0 {
+                        return Error("invalid Git back reference")
+                    }
+                    start = after
+                },
+                7 => {
+                    if start + width > need {
+                        return Error("truncated Git base id")
+                    }
+                    start += width
+                },
+                _ => return Error("unsupported Git record type"),
+            }
+            entry.head = int.narrow(start)
+            entry.size = if code > 4 {
+                delta_size(mut head, input, start)?
+            } else {
+                size
+            }
+            put_entry(mut set, row, entry)
+        }
+        return Ok(())
+    }
+    let count = idx.count
+    if small_rev
+        && list.len(rows) <= 2048
+        && list.len(rows) * 32 < count
+        && scan_rows_rev_small(
+            mut reader,
+            mut idx,
+            mut index_file,
+            format,
+            mut set,
+            mut rows,
+            bits,
+            row_mask,
+            end,
+            sizes,
+            mut span,
+            mut near,
+            mut head,
+        )? {
+        return Ok(())
+    }
+    let step_bits = bit_length(count)
+    let step_mask = (1u64 << step_bits) - 1
+    let mut starts = pack_starts(mut idx, mut index_file, width) ?=> |fault| load_error(fault)
+    for at in starts {
+        if at < 12 || at >= end || at >> (64 - step_bits) != 0 {
+            return Error("invalid Git pack offset")
+        }
+    }
+    let rev_steps = if use_rev {
+        let (dir, path) = side_file(idx, "rev")
+        stored_steps(dir, path, format, starts, step_bits)
+    } else {
+        None
+    }
+    let walk = if let Some(take ordered) = take rev_steps {
+        starts = []
+        new_walk_sorted(take ordered, step_bits, end)
+    } else {
+        for i in 0u64 .. count {
+            starts[i] = (starts[i] << step_bits) | i
+        }
+        new_walk(take starts, step_bits, end)
+    }
+    let mut place = 0u64
+    for i in 0u64 .. list.len(rows) {
+        let row = rows[i] & row_mask
+        let from = rows[i] >> bits
+        rows[i] = row
+        while walk.steps[place] >> step_bits < from {
+            place += 1
+        }
+        let next = if place + 1 < count {
+            walk.steps[place + 1] >> step_bits
+        } else {
+            end
+        }
+        if next == from {
+            return Error("invalid Git pack offset")
+        }
+        let need = order.min(next - from, HEAD_ROOM)
+        let whole = next - from <= SPAN / 16
+        let at = if whole {
+            file_span(mut reader.file, mut span, from, need)?
+        } else {
+            file_span(mut reader.file, mut near, from, need)?
+        }
+        let input = if whole {
+            list.slice(span.data, at, at + need)
+        } else {
+            list.slice(near.data, at, at + need)
+        }
+        let (code, size, prefix) = record_head(input, 0)?
+        let mut start = prefix
+        let mut entry = entry(set, row)
+        entry.code = code
+        let mut found: Option[u64] = None
+        match code {
+            1 | 2 | 3 | 4 => {
+                entry.kind = code
+            },
+            6 => {
+                let Some((distance, after)) = object.decode_offset(input, start, from) else {
+                    return Error("invalid Git back reference")
+                }
+                let step = step_at(walk, from - distance)
+                if distance == 0 || step == count {
+                    return Error("invalid Git back reference")
+                }
+                start = after
+                let name = index_offset(idx, width, walk.steps[step] & step_mask)
+                let (
+                    page,
+                    at,
+                ) = hold(mut idx.table, mut index_file, name, width) ?=> |fault| load_error(fault)
+                found = find_entry(set, list.slice(idx.table.pages[page], at, at + width))
+            },
+            7 => {
+                if start + width > need {
+                    return Error("truncated Git base id")
+                }
+                found = find_entry(set, list.slice(input, start, start + width))
+                start += width
+            },
+            _ => return Error("unsupported Git record type"),
+        }
+        // Nothing sent may be the base of what is not.
+        if let Some(b) = found && !entry.outside {
+            entry.base = int.narrow(b)
+        }
+        entry.length = next - from
+        entry.head = int.narrow(start)
+        entry.size = if code > 4 && (sizes || entry.base == NO_ROW) {
+            delta_size(mut head, input, start)?
+        } else {
+            size
+        }
+        put_entry(mut set, row, entry)
+    }
+    Ok(())
+}
+
+// Notes only the kind of each entry, reading each pack in order.
+fn note_kinds(mut repo: Repository, mut set: PackSet) -> Result[(), String] waits {
+    let unknown = list.filled(list.len(set.entries), 0u8)
+    let _ = find_records(mut repo, mut set, unknown, false)?
+    for row in 0u64 .. list.len(set.entries) {
+        let mut at = row
+        let mut steps = 0u64
+        while kind_of(set, at) == 0 && base_of(set, at) != NO_ROW && steps < 65536 {
+            at = int.widen(base_of(set, at))
+            steps += 1
+        }
+        let mut e = entry(set, row)
+        e.kind = kind_of(set, at)
+        if e.kind == 0 {
+            let (found, _) = unverified_header(mut repo, entry_oid(set, row))?
+            e.kind = kind_number(found)
+        }
+        put_entry(mut set, row, e)
+    }
+    for row in 0u64 .. list.len(set.entries) {
+        let mut e = blank_entry(0)
+        e.kind = kind_of(set, row)
+        put_entry(mut set, row, e)
+    }
+    Ok(())
+}
+
+fn load_entry(mut repo: Repository, set: PackSet, row: u64) -> Result[Object, String] waits {
+    read(mut repo, entry_oid(set, row))
+}
+
+const DEPTH_UNKNOWN: u16 = 65535
+
+const DEPTH_OPEN: u16 = 65534
+
+// Follows stored deltas to their whole objects, and decides which records are copied. A chain
+// that is too long or that loops is cut, which leaves the entry to the delta search.
+fn settle_chains(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+) -> Result[(), String] waits {
+    let n = list.len(set.entries)
+    let mut deltas = false
+    for row in 0u64 .. n {
+        if kind_of(set, row) == 0 && base_of(set, row) == NO_ROW {
+            let mut e = entry(set, row)
+            e.kind = kind_number(load_entry(mut repo, set, row)?.kind)
+            put_entry(mut set, row, e)
+        }
+        deltas = deltas || (set.entries[row].small >> 40) & 0xff > 4
+    }
+    if !deltas {
+        for row in 0u64 .. n {
+            // No row is reused yet.
+            let reuse = bit(rules.objects && pack_of(set, row) != NO_ROW, 58)
+            set.entries[row].small = set.entries[row].small | reuse
+        }
+        return Ok(())
+    }
+    let mut roots: List[u32] = list.filled(n, NO_ROW)
+    for row in 0u64 .. n {
+        let mut e = entry(set, row)
+        e.depth = DEPTH_UNKNOWN
+        put_entry(mut set, row, e)
+    }
+    let mut chain: List[u64] = []
+    for first in 0u64 .. n {
+        let mut row = first
+        while depth_of(set, row) == DEPTH_UNKNOWN {
+            let mut e = entry(set, row)
+            e.depth = DEPTH_OPEN
+            put_entry(mut set, row, e)
+            list.push(mut chain, row)
+            if e.base == NO_ROW {
+                break
+            }
+            row = int.widen(e.base)
+        }
+        while let Some(at) = list.pop(mut chain) {
+            let mut e = entry(set, at)
+            let base = e.base
+            let known = base != NO_ROW && depth_of(set, int.widen(base)) < DEPTH_OPEN
+            if known {
+                e.kind = kind_of(set, int.widen(base))
+            }
+            if e.kind == 0 {
+                e.kind = kind_number(load_entry(mut repo, set, at)?.kind)
+            }
+            if known
+                && depth_of(set, int.widen(base)) < rules.depth
+                && islands_allow(set.islands, at, int.widen(base)) {
+                e.depth = depth_of(set, int.widen(base)) + 1
+                let root = roots[base]
+                roots[at] = root
+                put_entry(mut set, at, e)
+                let mut top = entry(set, int.widen(root))
+                top.below = order.max(top.below, e.depth)
+                put_entry(mut set, int.widen(root), top)
+                continue
+            }
+            if base != NO_ROW && rules.deltas {
+                e.size = list.len(load_entry(mut repo, set, at)?.body)
+            }
+            e.base = NO_ROW
+            e.depth = 0
+            roots[at] = int.narrow(at)
+            put_entry(mut set, at, e)
+        }
+    }
+    for row in 0u64 .. list.len(set.entries) {
+        let mut e = entry(set, row)
+        if !rules.deltas {
+            e.base = NO_ROW
+            e.depth = 0
+            e.below = 0
+        }
+        e.reuse = e.pack != NO_ROW
+            && if e.code <= 4 {
+                rules.objects
+            } else {
+                e.base != NO_ROW
+            }
+        put_entry(mut set, row, e)
+    }
+    Ok(())
+}

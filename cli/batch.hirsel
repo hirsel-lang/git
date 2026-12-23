@@ -1,0 +1,851 @@
+type Shape: key = Text(Bytes) | Name | Kind | Size | DiskSize | EntryMode | DeltaBase | Rest
+
+type Filter = NoFilter | NoBlobs | SmallBlobs(u64) | OnlyKind(git.object.Kind)
+
+type Action = Info | Contents
+
+type Batch {
+    action: Option[Action],
+    shapes: List[Shape],
+    split: bool,
+    convert: bool,
+    textconv: bool,
+    buffered: bool,
+    all: bool,
+    unordered: bool,
+    input_end: u8,
+    output_end: u8,
+    filter: Filter,
+    people: Option[support_mailmap.Mailmap],
+}
+
+type Session {
+    repo: git.repository.Repository,
+    names: support_object_names.Names,
+    layout: git.repository.Layout,
+    sink: Option[Stdout],
+    out: Bytes,
+}
+
+type Requests {
+    source: Option[Stdin],
+    chunk: Bytes,
+    // Whether the last read filled it.
+    full: bool,
+    at: u64,
+    end: u8,
+    // What was found for the next requests in the chunk, when they were looked up together: how many
+    // there are, how many were answered, and how many requests to answer alone before trying again.
+    names: Bytes,
+    found: git.repository.Headers,
+    grouped: u64,
+    answered: u64,
+    alone: u64,
+}
+
+const WRITE_SIZE: u64 = 65536
+
+// Input that comes faster than it is answered is read in larger chunks, up to this size.
+const MOST_INPUT: u64 = 1048576
+
+// Fewer requests than this are not worth looking up together.
+const FEW_REQUESTS: u64 = 8
+
+fn shapes(format: Bytes) -> Result[List[Shape], String] {
+    let mut out: List[Shape] = []
+    let mut text: Bytes = []
+    let mut at = 0u64
+    let n = list.len(format)
+    while at < n {
+        if format[at] != b'%' || at + 1 == n || format[at + 1] != b'(' && format[at + 1] != b'%' {
+            list.push(mut text, format[at])
+            at += 1
+            continue
+        }
+        if format[at + 1] == b'%' {
+            list.push(mut text, b'%')
+            at += 2
+            continue
+        }
+        let Some(end) = std.list.find_byte(format, at, n, b')') else {
+            return Error(
+                "bad cat-file format: element '\(string.lossy_utf8(list.slice(format, at + 1, n)))' does not end in ')'",
+            )
+        }
+        let atom = string.lossy_utf8(list.slice(format, at + 2, end))
+        let shape: Shape = match atom {
+            "objectname" => Name,
+            "objecttype" => Kind,
+            "objectsize" => Size,
+            "objectsize:disk" => DiskSize,
+            "objectmode" => EntryMode,
+            "deltabase" => DeltaBase,
+            "rest" => Rest,
+            _ => return Error("bad cat-file format: %(\(atom))"),
+        }
+        if !list.is_empty(text) {
+            list.push(mut out, Text(replace(mut text, [])))
+        }
+        list.push(mut out, take shape)
+        at = end + 1
+    }
+    if !list.is_empty(text) {
+        list.push(mut out, Text(take text))
+    }
+    Ok(take out)
+}
+
+fn filter(spec: String, mut diagnostics: support_errors.Diagnostics) -> Result[Filter, String] {
+    if spec == "blob:none" {
+        return Ok(NoBlobs)
+    }
+    if let Some(limit) = string.strip_prefix(spec, "blob:limit=") {
+        if let Some(size) = byte_count(limit) {
+            return Ok(SmallBlobs(size))
+        }
+    }
+    if let Some(kind) = string.strip_prefix(spec, "object:type=") {
+        let Ok(take wanted) = support_revision.object_kind(kind) else {
+            return Error("'\(kind)' for 'object:type=<type>' is not a valid object type")
+        }
+        return Ok(OnlyKind(take wanted))
+    }
+    if string.starts_with(spec, "sparse:path=") {
+        return Error("sparse:path filters support has been dropped")
+    }
+    for (
+        start,
+        name,
+    ) in [("tree:", "tree"), ("sparse:oid=", "sparse:oid"), ("combine:", "combine")] {
+        if string.starts_with(spec, start) {
+            return support_errors.stop(
+                mut diagnostics,
+                129, "usage: objects filter not supported: '\(name)'\n",
+            )
+        }
+    }
+    Error("invalid filter-spec '\(spec)'")
+}
+
+fn byte_count(text: String) -> Option[u64] {
+    let mut digits = clone(text)
+    string.make_ascii_lower(mut digits)
+    let mut scale = 1u64
+    for (unit, size) in [("k", 1024u64), ("m", 1048576u64), ("g", 1073741824u64)] {
+        let next = match string.strip_suffix(digits, unit) {
+            Some(rest) => Some(clone(rest)),
+            None => None,
+        }
+        if let Some(rest) = take next {
+            digits = rest
+            scale = size
+            break
+        }
+    }
+    let count = result.ok(int.parse::[u64](digits))?
+    if string.starts_with(digits, "+") || count > 0xffffffffffffffff / scale {
+        return None
+    }
+    Some(count * scale)
+}
+
+fn kept(filter: Filter, kind: git.object.Kind, size: u64) -> bool {
+    match filter {
+        NoFilter => true,
+        NoBlobs => kind != Blob,
+        SmallBlobs(limit) => kind != Blob || size < limit,
+        OnlyKind(wanted) => kind == wanted,
+    }
+}
+
+fn settle(
+    mut session: Session,
+    least: u64,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    if option.is_some(session.sink)
+        && !list.is_empty(session.out)
+        && list.len(session.out) >= least {
+        let sent = write(session, session.out, mut diagnostics)
+        list.clear(mut session.out)
+        return take sent
+    }
+    Ok(())
+}
+
+fn write(
+    session: Session,
+    data: Bytes,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let Some(sink) = session.sink else {
+        return Ok(())
+    }
+    if let Error(why) = stdout.write_bytes(sink, data) {
+        if let Closed = why.error {
+            // Nobody reads the rest.
+            return support_errors.stop(mut diagnostics, 141, "")
+        }
+        return Error("write failure on standard output")
+    }
+    Ok(())
+}
+
+// Appends the next request without its terminator, or returns false at the end of the input.
+fn next_request(mut from: Requests, mut line: Bytes) -> Result[bool, String] waits {
+    list.clear(mut line)
+    loop {
+        let n = list.len(from.chunk)
+        if let Some(end) = std.list.find_byte(from.chunk, from.at, n, from.end) {
+            list.append(mut line, list.slice(from.chunk, from.at, end))
+            from.at = end + 1
+            break
+        }
+        list.append(mut line, list.slice(from.chunk, from.at, n))
+        list.clear(mut from.chunk)
+        from.at = 0
+        let room = list.capacity(from.chunk)
+        if from.full && room < MOST_INPUT {
+            from.chunk = list.with_capacity(4 * room)
+        }
+        let read = if let Some(source) = from.source {
+            stdin.read(source, mut from.chunk, Never) ?=> |_| "cannot read object names"
+        } else {
+            0u64
+        }
+        from.full = read > 0 && read == list.capacity(from.chunk)
+        if read == 0 {
+            if list.is_empty(line) {
+                return Ok(false)
+            }
+            break
+        }
+    }
+    if from.end == b'\n' && !list.is_empty(line) && line[list.len(line) - 1] == b'\r' {
+        let _ = list.pop(mut line)
+    }
+    Ok(true)
+}
+
+// Looks up the whole IDs that start the next complete requests in the chunk.
+fn look_ahead(mut session: Session, batch: Batch, contents: bool, mut from: Requests) waits {
+    let format = git.repository.format(session.repo)
+    let width = 2 * git.object.width(format)
+    list.clear(mut from.names)
+    from.grouped = 0
+    from.answered = 0
+    let mut at = from.at
+    let n = list.len(from.chunk)
+    while at + width < n
+        && (from.chunk[at + width] == from.end || batch.split && blank(from.chunk[at + width])) {
+        let Some(text) = string.view_utf8(list.slice(from.chunk, at, at + width)) else {
+            break
+        }
+        let Some(id) = git.object.parse(format, text) else {
+            break
+        }
+        let Some(end) = std.list.find_byte(from.chunk, at + width, n, from.end) else {
+            break
+        }
+        git.object.append_raw(mut from.names, id)
+        from.grouped += 1
+        at = end + 1
+    }
+    if from.grouped < FEW_REQUESTS {
+        from.alone = from.grouped + 1
+        from.grouped = 0
+        return
+    }
+    if contents {
+        git.repository.expect_objects(mut session.repo, from.names)
+    } else {
+        git.repository.unverified_headers(mut session.repo, from.names, mut from.found)
+    }
+}
+
+fn blank(b: u8) -> bool noalloc {
+    b == b' ' || b == b'\t'
+}
+
+fn rewritten(
+    names: support_mailmap.Mailmap,
+    take obj: git.repository.Object,
+) -> git.repository.Object {
+    if obj.kind != Commit && obj.kind != Tag {
+        return take obj
+    }
+    let mut out: Bytes = list.with_capacity(list.len(obj.body) + 64)
+    let mut at = 0u64
+    while at < list.len(obj.body) {
+        let end = support_pretty.line_end(obj.body, at)
+        if end == at {
+            break
+        }
+        let row = list.slice(obj.body, at, end)
+        let mut key = 0u64
+        for start in [b"author ", b"committer ", b"tagger "] {
+            if list.starts_with(row, start) {
+                key = list.len(start)
+            }
+        }
+        let close = std.list.find_byte(row, 0, list.len(row), b'>')
+        if key > 0 && option.is_some(close) {
+            let tail = option.unwrap(close) + 1
+            let who = support_mailmap.apply(
+                names,
+                support_pretty.person(list.slice(row, key, list.len(row))),
+            )
+            list.append(mut out, list.slice(row, 0, key))
+            list.append(mut out, who.name)
+            list.append(mut out, b" <")
+            list.append(mut out, who.mail)
+            list.push(mut out, b'>')
+            list.append(mut out, list.slice(row, tail, list.len(row)))
+        } else {
+            list.append(mut out, row)
+        }
+        if end < list.len(obj.body) {
+            list.push(mut out, b'\n')
+        }
+        at = end + 1
+    }
+    if at < list.len(obj.body) {
+        list.append(mut out, list.slice(obj.body, at, list.len(obj.body)))
+    }
+    git.repository.Object(kind: clone(obj.kind), body: take out)
+}
+
+fn emit(
+    mut session: Session,
+    batch: Batch,
+    id: git.object.Id,
+    kind: git.object.Kind,
+    size: u64,
+    mode: Option[git.tree.Mode],
+    rest: Bytes,
+) -> Result[(), String] waits {
+    let mut stored: Option[git.repository.Stored] = None
+    for shape in batch.shapes {
+        match shape {
+            Text(raw) => list.append(mut session.out, raw),
+            Name => git.object.append_hex(mut session.out, id),
+            Kind => list.append(mut session.out, string.as_bytes(git.object.name(kind))),
+            Size => support_output.append_decimal(mut session.out, size),
+            EntryMode => if let Some(bits) = mode {
+                list.append(mut session.out, string.as_bytes(support_output.file_mode(bits)))
+            },
+            Rest => list.append(mut session.out, rest),
+            DiskSize if !list.contains(batch.shapes, DeltaBase) => {
+                let Some(
+                    taken,
+                ) = git.repository.stored_size(mut session.repo, mut session.layout, id)? else {
+                    return Error("missing Git object \(git.object.hex(id))")
+                }
+                support_output.append_decimal(mut session.out, taken)
+            },
+            DiskSize | DeltaBase => {
+                if option.is_none(stored) {
+                    stored = git.repository.stored(mut session.repo, mut session.layout, id)?
+                }
+                let Some(found) = view stored else {
+                    return Error("missing Git object \(git.object.hex(id))")
+                }
+                if let DiskSize = shape {
+                    support_output.append_decimal(mut session.out, found.size)
+                } else if let Some(base) = view found.base {
+                    git.object.append_hex(mut session.out, base)
+                } else {
+                    for _ in 0u64 .. 2 * git.object.width(git.object.format(id)) {
+                        list.push(mut session.out, b'0')
+                    }
+                }
+            },
+        }
+    }
+    list.push(mut session.out, batch.output_end)
+    Ok(())
+}
+
+fn send(
+    mut session: Session,
+    take blob: git.repository.LongBlob,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut from = take blob
+    let mut part: Bytes = list.with_capacity(2 * WRITE_SIZE)
+    loop {
+        let done = git.repository.next_content(mut from, mut part)?
+        list.append(mut session.out, part)
+        settle(mut session, WRITE_SIZE, mut diagnostics)?
+        if done {
+            return Ok(())
+        }
+        list.clear(mut part)
+    }
+}
+
+fn say(mut session: Session, batch: Batch, name: Bytes, what: String) {
+    list.append(mut session.out, name)
+    list.append(mut session.out, string.as_bytes(what))
+    list.push(mut session.out, batch.output_end)
+}
+
+fn answer(
+    mut session: Session,
+    batch: Batch,
+    action: Action,
+    name: Bytes,
+    rest: Bytes,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let found = support_object_names.find(
+        mut session.repo,
+        mut session.names,
+        name,
+        mut diagnostics,
+    )?
+    match found {
+        Object(id, mode) => {
+            let shown = match action {
+                Info if option.is_none(
+                    batch.people,
+                ) => show_info(mut session, batch, id, mode, name, rest, mut diagnostics)?,
+                _ => show_object(
+                    mut session,
+                    batch,
+                    action,
+                    id,
+                    mode,
+                    name,
+                    rest,
+                    mut diagnostics,
+                )?,
+            }
+            if !shown {
+                if mode == Some(Submodule) {
+                    say(mut session, batch, string.as_bytes(git.object.hex(id)), " submodule")
+                } else {
+                    say(mut session, batch, name, " missing")
+                }
+            }
+        },
+        Ambiguous => say(mut session, batch, name, " ambiguous"),
+        Stray(how, shown) => {
+            say(mut session, batch, string.as_bytes(how), " \(list.len(shown))")
+            say(mut session, batch, shown, "")
+        },
+        Missing | NoPath(_, _) | NoRevision(_) => say(mut session, batch, name, " missing"),
+    }
+    Ok(())
+}
+
+// Apart from `show_object` because the state for reading contents makes that one's frame large.
+fn show_info(
+    mut session: Session,
+    batch: Batch,
+    id: git.object.Id,
+    mode: Option[git.tree.Mode],
+    name: Bytes,
+    rest: Bytes,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    let (take kind, size) = match git.repository.unverified_header(mut session.repo, id) {
+        Ok(take header) => take header,
+        Error(why) => {
+            if why != "missing Git object \(git.object.hex(id))" {
+                support_errors.show(mut diagnostics, "error: \(why)\n")
+            }
+            return Ok(false)
+        },
+    }
+    if !kept(batch.filter, kind, size) {
+        say(mut session, batch, name, " excluded")
+        return Ok(true)
+    }
+    emit(mut session, batch, id, kind, size, mode, rest)?
+    Ok(true)
+}
+
+// Returns false for an object that the repository lacks.
+fn show_object(
+    mut session: Session,
+    batch: Batch,
+    action: Action,
+    id: git.object.Id,
+    mode: Option[git.tree.Mode],
+    name: Bytes,
+    rest: Bytes,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    let mut whole: Option[git.repository.Content] = None
+    let filtered = match batch.filter {
+        NoFilter => false,
+        _ => true,
+    }
+    let contents = match action {
+        Contents => true,
+        Info => false,
+    }
+    let mut details: Option[(git.object.Kind, u64)] = None
+    if contents && !filtered {
+        if let Ok(take opened) = git.repository.open_unverified(mut session.repo, id) {
+            if let Held(obj) = view opened {
+                details = Some((clone(obj.kind), list.len(obj.body)))
+            }
+            whole = Some(take opened)
+        }
+    }
+    if option.is_none(details) {
+        match git.repository.unverified_header(mut session.repo, id) {
+            Ok(take header) => {
+                details = Some(take header)
+            },
+            Error(why) => {
+                if why != "missing Git object \(git.object.hex(id))" {
+                    settle(mut session, 0, mut diagnostics)?
+                    support_errors.show(mut diagnostics, "error: \(why)\n")
+                }
+                return Ok(false)
+            },
+        }
+    }
+    let Some((take kind, take claimed)) = take details else {
+        return Ok(false)
+    }
+    let mut size = claimed
+    if !kept(batch.filter, kind, size) {
+        say(mut session, batch, name, " excluded")
+        return Ok(true)
+    }
+    let mapped = option.is_some(batch.people) && (kind == Commit || kind == Tag)
+    if option.is_none(whole) && (contents || mapped) {
+        whole = Some(git.repository.open_unverified(mut session.repo, id)?)
+    }
+    let mut body: Option[git.repository.Content] = None
+    match take whole {
+        Some(Held(take obj)) if mapped => {
+            let obj = rewritten(option.unwrap(clone(batch.people)), take obj)
+            size = list.len(obj.body)
+            body = Some(Held(take obj))
+        },
+        take other => {
+            body = take other
+        },
+    }
+    emit(mut session, batch, id, kind, size, mode, rest)?
+    if contents {
+        if batch.convert && kind == Blob && mode != Some(Link) {
+            if list.is_empty(rest) {
+                return Error("missing path for '\(git.object.hex(id))'")
+            }
+            let data = match take body {
+                Some(Held(git.repository.Object(body: take raw, ..))) => take raw,
+                Some(Long(take large)) => git.repository.blob_bytes(take large)?,
+                None => return Error("missing object data"),
+            }
+            let converted = converted_blob(mut session.repo, rest, id, take data, batch.textconv)?
+            list.append(mut session.out, converted)
+        } else {
+            match take body {
+                Some(Held(take obj)) => {
+                    if list.len(obj.body) >= WRITE_SIZE && option.is_some(session.sink) {
+                        settle(mut session, 0, mut diagnostics)?
+                        write(session, obj.body, mut diagnostics)?
+                    } else {
+                        list.append(mut session.out, obj.body)
+                    }
+                    git.repository.recycle(mut session.repo, take obj)
+                },
+                Some(Long(take blob)) => send(mut session, take blob, mut diagnostics)?,
+                None => (),
+            }
+        }
+        list.push(mut session.out, batch.output_end)
+    }
+    Ok(true)
+}
+
+fn everything(
+    mut session: Session,
+    batch: Batch,
+    action: Action,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let filtered = match batch.filter {
+        NoFilter => false,
+        _ => true,
+    }
+    let mut details = filtered || option.is_some(batch.people)
+    for shape in batch.shapes {
+        match shape {
+            Kind | Size => {
+                details = true
+            },
+            _ => (),
+        }
+    }
+    let rows = if batch.unordered {
+        git.repository.unverified_objects_as_stored(mut session.repo, details)?
+    } else if details {
+        git.repository.unverified_objects(mut session.repo)?
+    } else {
+        git.repository.objects(mut session.repo)?
+    }
+    let format = git.repository.format(session.repo)
+    let width = git.object.width(format)
+    for i in 0u64 .. git.repository.listed(rows) {
+        let raw = list.slice(git.repository.listed_names(rows), i * width, (i + 1) * width)
+        let Some(id) = git.object.from_bytes(format, raw) else {
+            return Error("invalid object name")
+        }
+        let (
+            take kind,
+            size,
+        ) = option.unwrap_or(git.repository.unverified_details(rows, i), (Blob, 0))
+        if details && !kept(batch.filter, kind, size) {
+            continue
+        }
+        let simple = match action {
+            Info => option.is_none(batch.people),
+            Contents => false,
+        }
+        if simple {
+            emit(mut session, batch, id, kind, size, None, [])?
+        } else if !show_object(
+            mut session,
+            batch,
+            action,
+            id,
+            None,
+            string.as_bytes(git.object.hex(id)),
+            [],
+            mut diagnostics,
+        )? {
+            say(mut session, batch, string.as_bytes(git.object.hex(id)), " missing")
+        }
+        settle(mut session, WRITE_SIZE, mut diagnostics)?
+    }
+    Ok(())
+}
+
+fn commands(
+    mut session: Session,
+    batch: Batch,
+    mut from: Requests,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut line: Bytes = []
+    let mut queued: Bytes = []
+    let mut ends: List[(Action, u64)] = []
+    loop {
+        let more = next_request(mut from, mut line)?
+        let flush = !more || line == b"flush"
+        if !flush {
+            let (take action, start) = command(line)?
+            let name = list.slice(line, start, list.len(line))
+            if batch.buffered {
+                list.append(mut queued, name)
+                list.push(mut ends, (take action, list.len(queued)))
+            } else {
+                answer(mut session, batch, action, name, [], mut diagnostics)?
+                settle(mut session, 0, mut diagnostics)?
+            }
+            continue
+        }
+        if more && !batch.buffered {
+            return Error("flush is only for --buffer mode")
+        }
+        let mut at = 0u64
+        for (action, end) in ends {
+            answer(mut session, batch, action, list.slice(queued, at, end), [], mut diagnostics)?
+            at = end
+            settle(mut session, WRITE_SIZE, mut diagnostics)?
+        }
+        settle(mut session, 0, mut diagnostics)?
+        list.clear(mut queued)
+        list.clear(mut ends)
+        if !more {
+            return Ok(())
+        }
+    }
+}
+
+// Returns what a request line asks for and where its object name starts.
+fn command(line: Bytes) -> Result[(Action, u64), String] {
+    if list.is_empty(line) {
+        return Error("empty command in input")
+    }
+    if line[0] == b' ' || line[0] >= 9 && line[0] <= 13 {
+        return Error("whitespace before command: '\(string.lossy_utf8(line))'")
+    }
+    if list.starts_with(line, b"flush") {
+        return Error("flush takes no arguments")
+    }
+    for (word, contents) in [("contents", true), ("info", false)] {
+        if !list.starts_with(line, string.as_bytes(word)) {
+            continue
+        }
+        let end = string.byte_len(word)
+        if end == list.len(line) || line[end] != b' ' {
+            return Error("\(word) requires arguments")
+        }
+        return Ok((
+            if contents {
+                Contents
+            } else {
+                Info
+            },
+            end + 1,
+        ))
+    }
+    Error("unknown command: '\(string.lossy_utf8(line))'")
+}
+
+fn requests(
+    mut session: Session,
+    batch: Batch,
+    action: Action,
+    mut from: Requests,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut line: Bytes = []
+    // All requests that have arrived can be looked up together, and answers that take no more than
+    // a header prepared.
+    let contents = match action {
+        Info => false,
+        Contents => true,
+    }
+    let ahead = (contents || option.is_none(batch.people))
+        && support_object_names.takes_whole_ids(session.names)
+    loop {
+        if ahead && from.answered == from.grouped {
+            if from.alone == 0 {
+                look_ahead(mut session, batch, contents, mut from)
+            }
+            if from.alone > 0 {
+                from.alone -= 1
+            }
+        }
+        if !next_request(mut from, mut line)? {
+            return Ok(())
+        }
+        let n = list.len(line)
+        let mut end = n
+        let mut rest = n
+        if batch.split {
+            end = 0
+            while end < n && !blank(line[end]) {
+                end += 1
+            }
+            rest = end
+            while rest < n && blank(line[rest]) {
+                rest += 1
+            }
+        }
+        let mut more = false
+        let mut details: Option[(git.object.Kind, u64)] = None
+        let together = from.answered < from.grouped
+        if together {
+            if contents {
+                git.repository.expect_next(mut session.repo, from.answered)
+            } else {
+                details = git.repository.found_header(from.found, from.answered)
+            }
+            from.answered += 1
+            more = from.answered < from.grouped
+        }
+        if let Some((kind, size)) = take details {
+            let name = list.slice(line, 0, end)
+            if !kept(batch.filter, kind, size) {
+                say(mut session, batch, name, " excluded")
+            } else {
+                let Some(id) = whole_id(session.repo, name) else {
+                    return Error("invalid object name")
+                }
+                emit(mut session, batch, id, kind, size, None, list.slice(line, rest, n))?
+            }
+        } else {
+            // This may print a message, which comes after the earlier answers. `show_object` sees
+            // to that itself.
+            settle(
+                mut session,
+                if batch.buffered || contents && together {
+                    WRITE_SIZE
+                } else {
+                    0u64
+                },
+                mut diagnostics,
+            )?
+            answer(
+                mut session,
+                batch,
+                action,
+                list.slice(line, 0, end),
+                list.slice(line, rest, n),
+                mut diagnostics,
+            )?
+        }
+        settle(
+            mut session,
+            if batch.buffered || more {
+                WRITE_SIZE
+            } else {
+                0u64
+            },
+            mut diagnostics,
+        )?
+    }
+}
+
+fn whole_id(repo: git.repository.Repository, name: Bytes) -> Option[git.object.Id] {
+    git.object.parse(git.repository.format(repo), string.view_utf8(name)?)
+}
+
+fn run_batch(
+    take repo: git.repository.Repository,
+    take names: support_object_names.Names,
+    batch: Batch,
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut session = Session(
+        repo: take repo,
+        names: take names,
+        layout: git.repository.new_layout(),
+        sink: None,
+        out: [],
+    )
+    let mut from = Requests(
+        source: None,
+        chunk: [],
+        full: false,
+        at: 0,
+        end: batch.input_end,
+        names: [],
+        found: git.repository.no_headers(),
+        grouped: 0,
+        answered: 0,
+        alone: 0,
+    )
+    if let Some((source, sink)) = streams {
+        from.source = Some(source)
+        from.chunk = list.with_capacity(WRITE_SIZE)
+        session.sink = Some(sink)
+    } else {
+        from.chunk = clone(input)
+    }
+    let done = if batch.all {
+        everything(mut session, batch, option.unwrap_or(clone(batch.action), Info), mut diagnostics)
+    } else if let Some(action) = view batch.action {
+        requests(mut session, batch, action, mut from, mut diagnostics)
+    } else {
+        commands(mut session, batch, mut from, mut diagnostics)
+    }
+    let Session(out: take rest, ..) = take session
+    if let Error(why) = done {
+        diagnostics.output = take rest
+        return Error(clone(why))
+    }
+    Ok(take rest)
+}

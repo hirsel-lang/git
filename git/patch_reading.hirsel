@@ -1,0 +1,910 @@
+type Fragment {
+    line: u64,
+    target_line: u64,
+    trim_lf: bool,
+    old: Bytes,
+    replacement: Bytes,
+    // The line of the patch that its header is on, from one, and what each line below it is.
+    at: u64,
+    // Where its text begins and ends in the patch.
+    text: (u64, u64),
+    rows: Bytes,
+    reversed: bool,
+}
+
+type FilePatch {
+    name: Bytes,
+    destination: Bytes,
+    copying: bool,
+    // Its two names differ without a word of a move, so it may replace the file at the second.
+    overwrites: bool,
+    create: bool,
+    delete: bool,
+    // It has no old lines and doesn't say whether the file is new.
+    fresh: bool,
+    mode: Option[tree.Mode],
+    original: Option[tree.Mode],
+    // The mode on the index line, which is there when the mode stays.
+    recorded: Option[tree.Mode],
+    // How much of the old file it says is left, in percent, and whether it says how much is not.
+    kept: Option[(u64, bool)],
+    base: String,
+    target: String,
+    edits: List[Fragment],
+    binary: Option[BinaryPart],
+    // It says only that binary contents differ.
+    unsaid: bool,
+    // What is a whitespace error in it. None for nothing.
+    spaces: Option[WhitespaceRules],
+}
+
+fn new_file_patch() -> FilePatch {
+    FilePatch(
+        name: [],
+        destination: [],
+        copying: false,
+        overwrites: false,
+        create: false,
+        delete: false,
+        fresh: false,
+        mode: None,
+        original: None,
+        recorded: None,
+        kept: None,
+        base: "",
+        target: "",
+        edits: [],
+        binary: None,
+        unsaid: false,
+        spaces: None,
+    )
+}
+
+fn replaces_returns(file: FilePatch) -> bool {
+    list.any(
+        file.edits,
+        fn(edit: Fragment) -> bool {
+            std.list.find_slice(edit.old, b"\r\n") != None
+        },
+    )
+}
+
+/// Which files of a patch count, and where they are.
+pub type PatchPaths {
+    // The folder that the names in the patch start from, with a slash at the end. Empty for none.
+    below: Bytes,
+    // The folder the command runs in, in the same form. Files outside it are left alone.
+    within: Bytes,
+    // Patterns in their order, with true for those that let a file in. The first match decides.
+    rules: List[(bool, Bytes)],
+}
+
+type PatchReading {
+    recount: bool,
+    inaccurate_eof: bool,
+    // As in `PatchPaths`.
+    within: Bytes,
+    // Whether a header that asks for no change is taken, as it is for a patch that is only shown.
+    idle: bool,
+}
+
+fn usual_reading() -> PatchReading {
+    PatchReading(recount: false, inaccurate_eof: false, within: [], idle: false)
+}
+
+// `path` without its first `strip` folders. None if it has fewer.
+fn without_folders(path: Bytes, strip: u64) -> Option[Bytes] {
+    let mut start = 0u64
+    for _ in 0u64 .. strip {
+        let Some(end) = next_slash(path, start) else {
+            return None
+        }
+        start = end + 1
+    }
+    if start == list.len(path) {
+        return None
+    }
+    Some(clone(list.slice(path, start, list.len(path))))
+}
+
+// The part of a header's value that is a name. What follows a tab is a time.
+fn name_part(value: Bytes) -> View[Bytes] in value {
+    let size = list.len(value)
+    list.slice(value, 0, option.unwrap_or(std.list.find_byte(value, 0, size, b'\t'), size))
+}
+
+fn is_no_file(value: Bytes) -> bool {
+    name_part(value) == b"/dev/null"
+}
+
+fn header_name(value: Bytes, strip: u64) -> Option[Bytes] {
+    let Ok(path) = tree.decode_name(name_part(value), false) else {
+        return None
+    }
+    without_folders(path, strip)
+}
+
+// The name that both halves of a `diff --git` line have.
+fn shared_name(label: Bytes, strip: u64) -> Option[Bytes] {
+    let size = list.len(label)
+    let mut start = 0u64
+    while let Some(i) = std.list.find_byte(label, start, size, b' ') {
+        if let Some(take a) = header_name(list.slice(label, 0, i), strip) {
+            if header_name(list.slice(label, i + 1, size), strip) == Some(clone(a)) {
+                return Some(take a)
+            }
+        }
+        start = i + 1
+    }
+    None
+}
+
+fn patch_span(raw: String) -> Result[(u64, u64), String] {
+    let mut count = 1u64
+    let mut start = clone(raw)
+    if let Some((line, n)) = string.split_once(raw, ",") {
+        start = clone(line)
+        count = int.parse::[u64](n) ?=> |_| "invalid patch line count"
+    }
+    let line = int.parse::[u64](start) ?=> |_| "invalid patch line number"
+    if line > NO_LIMIT || count > NO_LIMIT {
+        return Error("invalid patch range")
+    }
+    Ok((line, count))
+}
+
+fn patch_line(data: Bytes, lines: List[u64], i: u64) -> View[Bytes] in data {
+    let end = lines[i + 1]
+    if data[end - 1] == b'\n' {
+        return list.slice(data, lines[i], end - 1)
+    }
+    list.slice(data, lines[i], end)
+}
+
+fn fragment(
+    data: Bytes,
+    lines: List[u64],
+    mut at: u64,
+    header: String,
+    reverse: bool,
+    reading: PatchReading,
+    // How many lines the count in messages is ahead.
+    extra: u64,
+) -> Result[Fragment, String] {
+    let Some(part) = string.strip_prefix(header, "@@ -") else {
+        return Error("corrupt patch at line \(at + extra)")
+    }
+    let Some((left, tail)) = string.split_once(part, " +") else {
+        return Error("corrupt patch at line \(at + extra)")
+    }
+    let Some((right, _)) = string.split_once(tail, " @@") else {
+        return Error("corrupt patch at line \(at + extra)")
+    }
+    let (a, left_count) = patch_span(left) ?=> |_| "corrupt patch at line \(at + extra)"
+    let (b, right_count) = patch_span(right) ?=> |_| "corrupt patch at line \(at + extra)"
+    let (m, n) = if reading.recount {
+        count_hunk_rows(data, lines, at)
+    } else {
+        (left_count, right_count)
+    }
+    let first = at
+    let mut rows: Bytes = []
+    let mut old: Bytes = []
+    let mut new: Bytes = []
+    let mut x = 0u64
+    let mut y = 0u64
+    let mut changed = false
+    while x < m || y < n {
+        if at + 1 >= list.len(lines) {
+            return Error("corrupt patch at line \(at + 1 + extra)")
+        }
+        let start = lines[at]
+        let mut end = lines[at + 1]
+        // Some mailers drop the space of an empty line.
+        let bare = data[start] == b'\n'
+        let code = if bare {
+            b' '
+        } else {
+            data[start]
+        }
+        if data[end - 1] != b'\n' || !list.contains(b" +-", code) {
+            return Error("corrupt patch at line \(at + 1 + extra)")
+        }
+        at += 1
+        let mut row = code
+        if reverse && code != b' ' {
+            row = if code == b'+' {
+                b'-'
+            } else {
+                b'+'
+            }
+        }
+        list.push(mut rows, row)
+        if at + 1 < list.len(lines) && list.starts_with(patch_line(data, lines, at), b"\\ ") {
+            end -= 1
+            at += 1
+            list.push(mut rows, b'\\')
+        }
+        let body = if bare {
+            start
+        } else {
+            start + 1
+        }
+        let trailing = code == b' '
+        changed = changed || !trailing
+        if code != b'+' {
+            x += 1
+            list.append(mut old, list.slice(data, body, end))
+        }
+        if code != b'-' {
+            y += 1
+            list.append(mut new, list.slice(data, body, end))
+        }
+        if x > m || y > n {
+            return Error("corrupt patch at line \(at + extra)")
+        }
+    }
+    if !changed {
+        return Error("corrupt patch at line \(at + 1 + extra)")
+    }
+    if reverse {
+        let was = replace(mut old, take new)
+        new = take was
+    }
+    Ok(Fragment(
+        trim_lf: reading.inaccurate_eof && list.ends_with(old, b"\n") && list.ends_with(new, b"\n"),
+        line: if reverse {
+            b
+        } else {
+            a
+        },
+        target_line: if reverse {
+            a
+        } else {
+            b
+        },
+        old: take old,
+        replacement: take new,
+        at: first,
+        text: (lines[first - 1], lines[at]),
+        rows: take rows,
+        reversed: reverse,
+    ))
+}
+
+// A mode is read as C's strtoul reads octal digits: with spaces and a sign before them, and with
+// all bits set when there are too many. Only the 16 low bits count, and a kind that Git has no
+// name for is a submodule.
+fn patch_mode(raw: Bytes) -> Option[tree.Mode] {
+    let size = list.len(raw)
+    let mut at = 0u64
+    while at < size && (raw[at] == b' ' || raw[at] == b'\t') {
+        at += 1
+    }
+    let minus = at < size && raw[at] == b'-'
+    if minus || at < size && raw[at] == b'+' {
+        at += 1
+    }
+    let first = at
+    let mut value = 0u64
+    let mut full = false
+    while at < size && raw[at] >= b'0' && raw[at] <= b'7' {
+        full = full || value >> 61 != 0
+        value = (value << 3) + int.widen(raw[at] - b'0')
+        at += 1
+    }
+    if at == first || at < size && !list.contains(b" \t\r", raw[at]) {
+        return None
+    }
+    value = value & 0o177777
+    if full {
+        value = 0o177777
+    } else if minus {
+        value = 0o200000 - value
+    }
+    match value & 0o170000 {
+        0o120000 => Some(Link),
+        0o040000 => Some(Directory),
+        0o100000 => if value & 0o100 != 0 {
+            Some(Executable)
+        } else {
+            Some(File)
+        },
+        _ => Some(Submodule),
+    }
+}
+
+// The mode of what a patch writes. A file said to be a folder becomes a plain one.
+fn written_mode(mode: tree.Mode) -> tree.Mode {
+    if mode == Directory {
+        File
+    } else {
+        mode
+    }
+}
+
+fn is_object_name(id: String) -> bool {
+    string.byte_len(id) >= 4
+        && string.byte_len(id) <= 64
+        && list.all(
+            string.as_bytes(id),
+            fn(byte: u8) -> bool {
+                std.hex.digit(byte) <= 15
+            },
+        )
+}
+
+// Reads `<old>..<new> <mode>`. IDs that are none are as good as missing.
+fn read_ids(mut file: FilePatch, line: Bytes) {
+    let Some(ids) = string.view_utf8(line) else {
+        return
+    }
+    let Some((a, rest)) = string.split_once(ids, "..") else {
+        return
+    }
+    let stop = option.unwrap_or(string.find(rest, 0, " "), string.byte_len(rest))
+    let b = string.slice(rest, 0, stop)
+    if is_object_name(a) && is_object_name(b) {
+        file.base = clone(a)
+        file.target = clone(b)
+    }
+}
+
+fn two_digits(n: i64) -> String {
+    if n < 10 {
+        "0\(n)"
+    } else {
+        "\(n)"
+    }
+}
+
+// Whether a time is the one that stands for a missing file, the start of 1970 in any time zone.
+fn is_missing_time(value: Bytes) -> bool {
+    let Some(text) = string.view_utf8(value) else {
+        return false
+    }
+    let Some((_, stamp)) = string.split_once(text, "\t") else {
+        return false
+    }
+    let Some((moment, zone)) = string.rsplit_once(stamp, " ") else {
+        return false
+    }
+    let clock = if let Some((left, fraction)) = string.split_once(moment, ".") {
+        if !list.all(
+            string.as_bytes(fraction),
+            fn(c: u8) -> bool {
+                c == b'0'
+            },
+        ) {
+            return false
+        }
+        clone(left)
+    } else {
+        clone(moment)
+    }
+    if string.byte_len(clock) != 19 || string.byte_len(zone) != 5 {
+        return false
+    }
+    let hours = int.parse::[i64](string.slice(zone, 1, 3))
+    let minutes = int.parse::[i64](string.slice(zone, 3, 5))
+    let (Ok(hours), Ok(minutes)) = (hours, minutes) else {
+        return false
+    }
+    let ahead = hours * 60 + minutes
+    let (day, past) = if string.starts_with(zone, "+") {
+        ("1970-01-01", ahead)
+    } else if string.starts_with(zone, "-") && ahead == 0 {
+        ("1970-01-01", 0i64)
+    } else if string.starts_with(zone, "-") {
+        ("1969-12-31", 24 * 60 - ahead)
+    } else {
+        return false
+    }
+    if past < 0 || past >= 24 * 60 {
+        return false
+    }
+    let hour = two_digits(past / 60)
+    let minute = two_digits(past % 60)
+    clock == "\(day) \(hour):\(minute):00"
+}
+
+// How many folders to drop, as the first patch without a Git header suggests.
+fn suggested_strip(value: Bytes, within: Bytes) -> Option[u64] {
+    if is_no_file(value) {
+        return None
+    }
+    let Ok(path) = tree.decode_name(name_part(value), false) else {
+        return None
+    }
+    let Some(first) = next_slash(path, 0) else {
+        return Some(0)
+    }
+    if list.is_empty(within) {
+        return None
+    }
+    let mut depth = 0u64
+    for c in within {
+        if c == b'/' {
+            depth += 1
+        }
+    }
+    if list.starts_with(path, within) {
+        return Some(depth)
+    }
+    if list.starts_with(list.slice(path, first + 1, list.len(path)), within) {
+        return Some(depth + 1)
+    }
+    None
+}
+
+// Checks or takes in the name on a `---` or `+++` line of a Git patch.
+fn match_side(
+    mut known: Option[Bytes],
+    absent: bool,
+    value: Bytes,
+    strip: u64,
+    side: String,
+    line: u64,
+) -> Result[(), String] {
+    if absent {
+        if is_no_file(value) {
+            return Ok(())
+        }
+        return Error("git apply: bad git-diff - expected /dev/null on line \(line)")
+    }
+    let name = header_name(value, strip)
+    if option.is_none(known) {
+        known = take name
+    } else if name != known {
+        return Error("git apply: bad git-diff - inconsistent \(side) filename on line \(line)")
+    }
+    Ok(())
+}
+
+// The name that a header line of a move gives: whether it is a copy, whether it is the old name, and
+// how long its words are.
+fn move_words(line: Bytes) -> Option[(bool, bool, u64)] {
+    if list.starts_with(line, b"copy from ") {
+        Some((true, true, 10))
+    } else if list.starts_with(line, b"copy to ") {
+        Some((true, false, 8))
+    } else if list.starts_with(line, b"rename from ") {
+        Some((false, true, 12))
+    } else if list.starts_with(line, b"rename to ") {
+        Some((false, false, 10))
+    } else {
+        None
+    }
+}
+
+fn percent(value: Bytes, gone: bool) -> Option[(u64, bool)] {
+    let text = raw_text(value)
+    let digits = string.trim_ascii(text)
+    let Some(digits) = string.strip_suffix(digits, "%") else {
+        return None
+    }
+    let Ok(n) = int.parse::[u64](digits) else {
+        return None
+    }
+    Some((n, gone))
+}
+
+// The mode that follows the words of a header line.
+fn mode_after(
+    data: Bytes,
+    start: u64,
+    line: Bytes,
+    skip: u64,
+    told: u64,
+) -> Result[Option[tree.Mode], String] {
+    let size = list.len(line)
+    let mode = patch_mode(list.slice(line, order.min(skip, size), size))
+    if option.is_none(mode) {
+        let rest = list.slice(data, start + skip, list.len(data))
+        return Error("invalid mode on line \(told): \(raw_text(rest))")
+    }
+    Ok(take mode)
+}
+
+// Reads the lines from `diff --git` to the first hunk. None if there is only that line.
+fn git_header(
+    data: Bytes,
+    lines: List[u64],
+    mut at: u64,
+    strip: u64,
+    idle: bool,
+    extra: u64,
+) -> Result[Option[FilePatch], String] {
+    let end = list.len(lines) - 1
+    let first = at
+    let mut file = new_file_patch()
+    // A carriage return here belongs to the second name.
+    let raw = patch_line(data, lines, at)
+    let usual = shared_name(list.slice(raw, 11, list.len(raw)), strip)
+    let mut old: Option[Bytes] = None
+    let mut new: Option[Bytes] = None
+    let mut moving = false
+    let mut since = 0u64
+    let told = first + 2 + extra
+    at += 1
+    while at < end {
+        let line = without_return(patch_line(data, lines, at))
+        let size = list.len(line)
+        if list.starts_with(line, b"--- ") {
+            match_side(mut old, file.create, list.slice(line, 4, size), strip, "old", told)?
+        } else if list.starts_with(line, b"+++ ") {
+            match_side(mut new, file.delete, list.slice(line, 4, size), strip, "new", told)?
+        } else if list.starts_with(line, b"old mode ") {
+            file.original = mode_after(data, lines[at], line, 9, told)?
+        } else if list.starts_with(line, b"new mode ") {
+            file.mode = mode_after(data, lines[at], line, 9, told)?
+        } else if list.starts_with(line, b"new file mode ")
+            || list.starts_with(line, b"deleted file mode ") {
+            let creates = line[0] == b'n'
+            if creates && file.delete || !creates && file.create {
+                return Error("inconsistent header lines \(since + 1 + extra) and \(at + 1 + extra)")
+            }
+            since = at
+            if creates {
+                file.create = true
+                file.mode = mode_after(data, lines[at], line, 14, told)?
+                new = clone(usual)
+            } else {
+                file.delete = true
+                file.original = mode_after(data, lines[at], line, 18, told)?
+                old = clone(usual)
+            }
+        } else if list.starts_with(line, b"index ") {
+            read_ids(mut file, list.slice(line, 6, size))
+            if let Some(space) = std.list.find_byte(line, 6, size, b' ') {
+                file.recorded = mode_after(data, lines[at], line, space + 1, told)?
+            }
+        } else if list.starts_with(line, b"similarity index ") {
+            file.kept = percent(list.slice(line, 17, size), false)
+        } else if list.starts_with(line, b"dissimilarity index ") {
+            file.kept = percent(list.slice(line, 20, size), true)
+        } else {
+            let Some((copies, from, skip)) = move_words(line) else {
+                break
+            }
+            moving = true
+            file.copying = copies
+            let depth = if strip == 0 {
+                0u64
+            } else {
+                strip - 1
+            }
+            let name = header_name(list.slice(line, skip, size), depth)
+            if from {
+                old = take name
+            } else {
+                new = take name
+            }
+        }
+        at += 1
+    }
+    if at == first + 1 {
+        return Ok(None)
+    }
+    if option.is_none(old) && option.is_none(new) {
+        if option.is_none(usual) {
+            let parts = if strip == 1 {
+                "component"
+            } else {
+                "components"
+            }
+            return Error(
+                "git diff header lacks filename information when removing \(strip) leading pathname \(parts) (line \(at + 1 + extra))",
+            )
+        }
+        old = clone(usual)
+        new = clone(usual)
+    }
+    if !file.create && option.is_none(old) || !file.delete && option.is_none(new) {
+        return Error("git diff header lacks filename information (line \(at + 1 + extra))")
+    }
+    let before = option.unwrap_or(take old, [])
+    let after = option.unwrap_or(take new, [])
+    if file.create {
+        file.name = take after
+    } else if file.delete || before == after {
+        file.name = take before
+    } else {
+        file.name = take before
+        file.destination = take after
+        file.overwrites = !moving
+        moving = true
+    }
+    file.copying = file.copying && !list.is_empty(file.destination)
+    let next = if at < end {
+        patch_line(data, lines, at)
+    } else {
+        list.slice(data, 0, 0)
+    }
+    let does = idle
+        || file.create
+        || file.delete
+        || moving
+        || file.mode != None && file.original != None && file.mode != file.original
+        || list.starts_with(next, b"@@ -")
+        || next == b"GIT binary patch"
+        || tells_binary(next)
+    if !does {
+        return Error("patch with only garbage at line \(at + 1 + extra)")
+    }
+    Ok(Some(take file))
+}
+
+fn tells_binary(line: Bytes) -> bool {
+    list.ends_with(line, b" differ")
+        && (list.starts_with(line, b"Binary files ") || list.starts_with(line, b"Files "))
+}
+
+fn without_return(line: Bytes) -> View[Bytes] in line {
+    let size = list.len(line)
+    if size > 0 && line[size - 1] == b'\r' {
+        return list.slice(line, 0, size - 1)
+    }
+    list.slice(line, 0, size)
+}
+
+// Reads the two lines above the hunks of a patch from another program.
+fn plain_header(
+    data: Bytes,
+    lines: List[u64],
+    mut at: u64,
+    mut strip: Option[u64],
+    within: Bytes,
+    extra: u64,
+) -> Result[FilePatch, String] {
+    let above = without_return(patch_line(data, lines, at))
+    let below = without_return(patch_line(data, lines, at + 1))
+    let first = list.slice(above, 4, list.len(above))
+    let second = list.slice(below, 4, list.len(below))
+    if strip == None {
+        strip = suggested_strip(second, within)
+    }
+    let depth = option.unwrap_or(strip, 1)
+    let mut file = new_file_patch()
+    file.create = is_no_file(first) || is_missing_time(first)
+    file.delete = !file.create && (is_no_file(second) || is_missing_time(second))
+    file.fresh = !file.create && !file.delete
+    let a = if file.create {
+        None
+    } else {
+        header_name(first, depth)
+    }
+    let b = if file.delete {
+        None
+    } else {
+        header_name(second, depth)
+    }
+    // The shorter of `file` and `file.orig`, and else the new name.
+    let name = match (take a, take b) {
+        (Some(take a), Some(take b)) => if list.starts_with(b, a) {
+            take a
+        } else {
+            take b
+        },
+        (Some(take one), None) | (None, Some(take one)) => take one,
+        (None, None) => {
+            return Error("unable to find filename in patch at line \(at + 1 + extra)")
+        },
+    }
+    file.name = clone(within)
+    list.append(mut file.name, name)
+    at += 2
+    Ok(take file)
+}
+
+// Git refuses a patch of this size.
+const PATCH_LIMIT: u64 = 1023 * 1024 * 1024
+
+/// The outcome of a patch without any changes.
+pub const NO_PATCHES: String = "No valid patches in input (allow with \"--allow-empty\")"
+
+// Without `strip`, one folder is dropped from each name unless a patch suggests otherwise.
+fn parse_patches(
+    data: Bytes,
+    strip: Option[u64],
+    reverse: bool,
+    reading: PatchReading,
+) -> Result[List[FilePatch], String] {
+    if list.len(data) >= PATCH_LIMIT {
+        return Error("patch too large")
+    }
+    let lines = line_offsets(data)?
+    let end = list.len(lines) - 1
+    let mut depth = strip
+    let mut files: List[FilePatch] = []
+    let mut at = 0u64
+    // Stock Git counts a `diff --git` line that says nothing twice.
+    let mut extra = 0u64
+    while at < end {
+        let raw = patch_line(data, lines, at)
+        let mut file = new_file_patch()
+        if list.starts_with(raw, b"diff --git ") {
+            match git_header(
+                data,
+                lines,
+                mut at,
+                option.unwrap_or(depth, 1),
+                reading.idle,
+                extra,
+            )? {
+                Some(take found) => {
+                    file = take found
+                },
+                None => {
+                    extra += 1
+                    continue
+                },
+            }
+        } else if list.starts_with(raw, b"--- ")
+            && at + 2 < end
+            && list.starts_with(patch_line(data, lines, at + 1), b"+++ ")
+            && list.starts_with(patch_line(data, lines, at + 2), b"@@ -") {
+            // Elsewhere a line of dashes is prose.
+            file = plain_header(data, lines, mut at, mut depth, reading.within, extra)?
+        } else if list.starts_with(raw, b"@@ -") {
+            return Error(
+                "patch fragment without header at line \(at + 1 + extra): \(raw_text(raw))",
+            )
+        } else {
+            at += 1
+            continue
+        }
+        while at < end && list.starts_with(patch_line(data, lines, at), b"@@ -") {
+            let header = string.lossy_utf8(patch_line(data, lines, at))
+            at += 1
+            list.push(
+                mut file.edits,
+                fragment(data, lines, mut at, header, reverse, reading, extra)?,
+            )
+        }
+        if list.is_empty(file.edits) && at < end {
+            let next = patch_line(data, lines, at)
+            if next == b"GIT binary patch" {
+                at += 1
+                let forward = binary_part(data, lines, mut at)?
+                let backward = binary_part(data, lines, mut at)?
+                file.binary = if reverse {
+                    Some(take backward)
+                } else {
+                    Some(take forward)
+                }
+            } else if tells_binary(next) {
+                at += 1
+                file.unsaid = true
+            }
+        }
+        for edit in file.edits {
+            let (before, after) = if reverse {
+                (view edit.replacement, view edit.old)
+            } else {
+                (view edit.old, view edit.replacement)
+            }
+            if file.create && !list.is_empty(before) {
+                return Error("new file \(raw_text(file.name)) depends on old contents")
+            }
+            if file.delete && !list.is_empty(after) {
+                return Error("deleted file \(raw_text(file.name)) still has contents")
+            }
+        }
+        if reverse {
+            if !list.is_empty(file.destination) {
+                let original = replace(mut file.name, [])
+                file.name = replace(mut file.destination, take original)
+            }
+            let was_new = file.create
+            file.create = file.delete
+            file.delete = was_new
+            let old = file.original
+            file.original = file.mode
+            file.mode = old
+            let id = replace(mut file.target, "")
+            file.target = replace(mut file.base, take id)
+        }
+        file.fresh = file.fresh
+            && list.all(
+                file.edits,
+                fn(edit: Fragment) -> bool {
+                    list.is_empty(edit.old)
+                },
+            )
+        list.push(mut files, take file)
+    }
+    if list.is_empty(files) {
+        return Error(NO_PATCHES)
+    }
+    if reverse {
+        list.reverse(mut files)
+    }
+    Ok(take files)
+}
+
+// Whether the paths a command names let `name` in.
+fn takes_path(paths: PatchPaths, name: Bytes) -> bool {
+    if !list.starts_with(name, paths.within) {
+        return false
+    }
+    let mut named = false
+    for (takes, pattern) in paths.rules {
+        if glob.matches(pattern, name, false, false) {
+            return takes
+        }
+        named = named || takes
+    }
+    !named
+}
+
+// Puts the files of a patch where the command wants them and drops those it leaves out.
+fn place_patches(
+    take files: List[FilePatch],
+    paths: PatchPaths,
+    mut said: PatchNotes,
+) -> List[FilePatch] {
+    let mut kept: List[FilePatch] = []
+    for take one in take files {
+        let mut file = take one
+        if !list.is_empty(paths.below) {
+            file.name = joined_bytes(paths.below, file.name)
+            if !list.is_empty(file.destination) {
+                file.destination = joined_bytes(paths.below, file.destination)
+            }
+        }
+        let name = if list.is_empty(file.destination) {
+            view file.name
+        } else {
+            view file.destination
+        }
+        if takes_path(paths, name) {
+            list.push(mut kept, take file)
+        } else {
+            list.push(mut said.notes, SkippedPatch(patch_label(file)))
+        }
+    }
+    take kept
+}
+
+fn joined_bytes(a: Bytes, b: Bytes) -> Bytes {
+    let mut out = clone(a)
+    list.append(mut out, b)
+    take out
+}
+
+// What Git calls the files of one patch.
+fn patch_label(file: FilePatch) -> Bytes {
+    let mut out = clone(file.name)
+    if !list.is_empty(file.destination) {
+        list.append(mut out, b" => ")
+        list.append(mut out, file.destination)
+    }
+    take out
+}
+
+fn count_hunk_rows(data: Bytes, lines: List[u64], start: u64) -> (u64, u64) {
+    let mut before = 0u64
+    let mut after = 0u64
+    let mut pos = start
+    while pos + 1 < list.len(lines) {
+        let row = patch_line(data, lines, pos)
+        if list.starts_with(row, b"--- ")
+            && pos + 2 < list.len(lines)
+            && list.starts_with(patch_line(data, lines, pos + 1), b"+++ ") {
+            break
+        }
+        if list.is_empty(row) || row[0] == b' ' {
+            before += 1
+            after += 1
+        } else if row[0] == b'+' {
+            after += 1
+        } else if row[0] == b'-' {
+            before += 1
+        } else if row[0] != b'\\' {
+            break
+        }
+        pos += 1
+    }
+    (before, after)
+}

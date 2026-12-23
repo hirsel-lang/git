@@ -1,0 +1,567 @@
+/// The expiry that spares nothing.
+pub const NOW: i64 = 9223372036854775807
+
+/// What pruning found, in the order Git reports it. A dry run removes nothing.
+pub type Pruned {
+    dropped: List[Dropped],
+    unknown: List[String],
+    duplicates: List[String],
+    // See `Repacked`.
+    unmapped: Option[Unmapped],
+}
+
+/// Something that pruning removes.
+pub type Dropped =
+/// An unreachable object, with its type when the caller asked and it can be read.
+    Unreachable(object.Id, Option[object.Kind])
+    /// The path of a file that a stopped process left unfinished.
+    | Unfinished(String)
+
+const RECENT_HOOK: String = "gc.recentobjectshook"
+
+// What a run says when it stops because a `gc.recentObjectsHook` command failed.
+const UNNAMED: String = "unable to enumerate additional recent objects"
+
+// What the `gc.recentObjectsHook` commands answered. One run asks them at most once.
+type RecentAnswer {
+    ids: Option[List[object.Id]],
+    // Ask as soon as anything is old, since the same run prunes loose objects later.
+    early: bool,
+}
+
+fn read_named(format: object.Format, raw: Bytes, mut ids: List[object.Id]) -> Result[(), String] {
+    let mut from = 0u64
+    while from < list.len(raw) {
+        let mut next = from
+        while next < list.len(raw) && raw[next] != b'\n' {
+            next += 1
+        }
+        let mut to = next
+        if next < list.len(raw) && to > from && raw[to - 1] == b'\r' {
+            to -= 1
+        }
+        let line = list.slice(raw, from, to)
+        let Some(id) = object.parse_digits(format, line) else {
+            return Error("error: invalid extra cruft tip: '\(raw_text(line))'\nfatal: \(UNNAMED)")
+        }
+        list.push(mut ids, id)
+        from = next + 1
+    }
+    Ok(())
+}
+
+// Every command has to succeed before anything goes.
+fn ask_named(repo: Repository, mut naming: RecentAnswer) -> Result[(), String] waits {
+    if option.is_some(naming.ids) {
+        return Ok(())
+    }
+    let mut ids: List[object.Id] = []
+    for row in repo.settings.rows {
+        if row.key != RECENT_HOOK {
+            continue
+        }
+        let Some(command) = view row.value else {
+            return Error("error: missing value for '\(RECENT_HOOK)'\nfatal: \(UNNAMED)")
+        }
+        match request_driver(repo, command, NameRecent, [], []) {
+            Ok(Filtered(take raw)) => read_named(repo.format, raw, mut ids)?,
+            Ok(_) => return Error(UNNAMED),
+            Error(why) => return Error(
+                if string.is_empty(why) {
+                    UNNAMED
+                } else {
+                    "error: \(why)\nfatal: \(UNNAMED)"
+                },
+            ),
+        }
+    }
+    naming.ids = Some(take ids)
+    Ok(())
+}
+
+// Marks what the named objects reach, and returns the named ones that exist, wherever they are.
+fn mark_named(
+    mut repo: Repository,
+    naming: RecentAnswer,
+    mut live: Marks,
+) -> Result[PackSet, String] waits {
+    let mut named = new_set(repo.width)
+    let mut unknown = option.unwrap_or(clone(naming.ids), [])
+    // Another process may have packed what is missing at first.
+    for again in [false, true] {
+        if again && !list.is_empty(unknown) {
+            repo.indexes = None
+        }
+        let mut absent: List[object.Id] = []
+        for id in unknown {
+            if has_now(mut repo, id)? {
+                let raw = object.raw_bytes(id)
+                let _ = add_entry(mut named, list.slice(inline.as_list(raw), 0, repo.width))?
+            } else {
+                list.push(mut absent, clone(id))
+            }
+        }
+        unknown = take absent
+    }
+    if !list.is_empty(named.entries) {
+        note_kinds(mut repo, mut named)?
+        mark_recent(
+            mut repo,
+            named,
+            scoped fn(_: u64) -> bool {
+                true
+            },
+            mut live,
+        )?
+    }
+    Ok(take named)
+}
+
+fn recent_objects(
+    repo: Repository,
+    files: List[LooseFile],
+    expire: i64,
+) -> Result[PackSet, String] waits {
+    let mut recent = new_set(repo.width)
+    for file in files {
+        if seconds(file.modified) > expire {
+            let raw = object.raw_bytes(file.id)
+            let _ = add_entry(mut recent, list.slice(inline.as_list(raw), 0, repo.width))?
+        }
+    }
+    for stem in pack_stems(repo)? {
+        let Some(mut pack) = local_pack(repo, stem)? else {
+            continue
+        }
+        if !pack.has_times && seconds(pack.modified) <= expire {
+            continue
+        }
+        let _ = each_pack_entry(
+            mut pack,
+            scoped fn(name: Bytes, until: i64) -> Result[(), String] waits {
+                if seconds(until) > expire {
+                    let _ = add_entry(mut recent, name)?
+                }
+                Ok(())
+            },
+        )?
+    }
+    Ok(take recent)
+}
+
+// Removes a temporary file that no process still writes.
+fn drop_unfinished(
+    repo: Repository,
+    path: String,
+    expire: i64,
+    dry: bool,
+    mut dropped: List[Dropped],
+) -> Result[(), String] waits {
+    let (dir, at) = own_entry(repo, path)
+    let Ok(Stat(kind: File | Symlink, inode, size, modified_ns)) = host.stat(dir, at) else {
+        return Ok(())
+    }
+    if seconds(modified_ns) > expire || wire.in_use(dir, at) {
+        return Ok(())
+    }
+    let id = object.identify(repo.format, Blob, b"")
+    let file = LooseFile(id, path: clone(path), inode, modified: modified_ns, size)
+    if dry || remove_unchanged(repo, file)? {
+        list.push(mut dropped, Unfinished(clone(path)))
+    }
+    Ok(())
+}
+
+// The temporary files beside the folders of loose objects, and then those among the packs.
+fn loose_ends(repo: Repository) -> Result[List[String], String] waits {
+    let mut paths: List[String] = []
+    visit_as_found(
+        repo.store,
+        own_root(repo.base),
+        scoped fn(name: String, _: Kind) -> Result[(), String] waits {
+            if string.starts_with(name, "tmp_") {
+                list.push(mut paths, "\(repo.base)\(name)")
+            }
+            Ok(())
+        },
+    )?
+    let Some(place) = view repo.pack_places[0] else {
+        return Ok(take paths)
+    }
+    visit_as_found(
+        place.dir,
+        own_root(place.base),
+        scoped fn(name: String, _: Kind) -> Result[(), String] waits {
+            if string.starts_with(name, "tmp_") {
+                list.push(mut paths, "\(repo.base)pack/\(name)")
+            }
+            Ok(())
+        },
+    )?
+    Ok(take paths)
+}
+
+fn prune_locked(
+    mut repo: Repository,
+    expire: i64,
+    dry: bool,
+    typed: bool,
+    extra: List[object.Id],
+    mut naming: RecentAnswer,
+) -> Result[Pruned, String] waits {
+    let mut strays: List[Stray] = []
+    let mut files = find_loose(repo, mut strays)?
+    let mut found = Pruned(dropped: [], unknown: [], duplicates: [], unmapped: None)
+    let mut old = false
+    for file in files {
+        old = old || seconds(file.modified) <= expire
+    }
+    let mut live = no_marks(repo.width)
+    let mut recent = new_set(repo.width)
+    let mut named = new_set(repo.width)
+    if old {
+        ask_named(repo, mut naming)?
+        live = mark_reachable(mut repo, extra, take live)?
+        recent = recent_objects(repo, files, expire)?
+        note_kinds(mut repo, mut recent)?
+        mark_recent(
+            mut repo,
+            recent,
+            scoped fn(_: u64) -> bool {
+                true
+            },
+            mut live,
+        )?
+        named = mark_named(mut repo, naming, mut live)?
+    }
+    let mut gone = list.filled(list.len(files), false)
+    let mut met = 0u64
+    for i in 0u64 .. list.len(files) + 1 {
+        while met < list.len(strays) && strays[met].before == i {
+            let path = view strays[met].path
+            if strays[met].temporary {
+                drop_unfinished(repo, path, expire, dry, mut found.dropped)?
+            } else {
+                list.push(mut found.unknown, clone(path))
+            }
+            met += 1
+        }
+        if i == list.len(files) {
+            break
+        }
+        let file = view files[i]
+        let raw = object.raw_bytes(file.id)
+        let name = list.slice(inline.as_list(raw), 0, repo.width)
+        if seconds(file.modified) > expire
+            || has_name(live.names, name)
+            || option.is_some(find_entry(recent, name))
+            || option.is_some(find_entry(named, name)) {
+            continue
+        }
+        let kind = if typed {
+            match loose_header(repo, object.hex(file.id)) {
+                Ok(Some((kind, _))) => Some(clone(kind)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+        if dry || remove_unchanged(repo, file)? {
+            list.push(mut found.dropped, Unreachable(clone(file.id), take kind))
+            gone[i] = !dry
+        }
+    }
+    for path in loose_ends(repo)? {
+        drop_unfinished(repo, path, expire, dry, mut found.dropped)?
+    }
+    let mut i = 0u64
+    list.retain(
+        mut files,
+        scoped fn(_: LooseFile) -> bool {
+            i += 1
+            !gone[i - 1]
+        },
+    )
+    found.duplicates = drop_duplicates(mut repo, files, [], dry)?
+    if !dry {
+        drop_empty_fans(repo)?
+    }
+    Ok(take found)
+}
+
+pub fn prune(
+    mut repo: Repository,
+    expire: i64,
+    dry: bool,
+    typed: bool,
+    extra: List[object.Id],
+) -> Result[Pruned, String] waits {
+    let mut naming = RecentAnswer(ids: None, early: false)
+    prune_naming(mut repo, expire, dry, typed, extra, mut naming)
+}
+
+fn prune_naming(
+    mut repo: Repository,
+    expire: i64,
+    dry: bool,
+    typed: bool,
+    extra: List[object.Id],
+    mut naming: RecentAnswer,
+) -> Result[Pruned, String] waits {
+    check_packs(repo)?
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[Pruned, String] waits {
+            prune_locked(mut repo, expire, dry, typed, extra, mut naming)
+        },
+    )
+}
+
+// A number from the settings. Zero and less both turn a limit off.
+fn gc_limit(repo: Repository, key: String, fallback: u64) -> Result[u64, String] {
+    let from = repository_settings(repo)
+    let Some(row) = settings.last(from, key) else {
+        return Ok(fallback)
+    }
+    let value = option.unwrap_or(clone(row.value), "")
+    let whole = key == "gc.bigpackthreshold"
+    let why = match settings.number(value) {
+        Ok(n) if whole && n < 0 => settings.Unit,
+        Ok(n) if !whole && (n > 2147483647 || n < -2147483648) => settings.Range,
+        Ok(n) => return Ok(int.narrow::[i64, u64](order.max(n, 0))),
+        Error(why) => why,
+    }
+    Error(clone(settings.number_problem(value, key, settings.origin(from, row), why).why))
+}
+
+// Refuses a setting that is not a number, whether this run needs it or not.
+fn check_limits(repo: Repository) -> Result[(), String] {
+    for key in [
+        "gc.auto",
+        "gc.autopacklimit",
+        "gc.bigpackthreshold",
+        "gc.aggressivewindow",
+        "gc.aggressivedepth",
+    ] {
+        let _ = gc_limit(repo, key, 0)?
+    }
+    Ok(())
+}
+
+/// How much garbage collection has to do: nothing, pack loose objects, or repack everything.
+pub type Garbage: key = Clean | Loose | Whole
+
+fn auto_needed(repo: Repository) -> Result[Garbage, String] waits {
+    let limit = gc_limit(repo, "gc.auto", 6700)?
+    if limit == 0 {
+        return Ok(Clean)
+    }
+    let packs = gc_limit(repo, "gc.autopacklimit", 50)?
+    if packs > 0 && exceeds_pack_limit(repo, packs)? {
+        return Ok(Whole)
+    }
+    Ok(
+        if many_loose(repo)? {
+            Loose
+        } else {
+            Clean
+        },
+    )
+}
+
+fn exceeds_pack_limit(repo: Repository, limit: u64) -> Result[bool, String] waits {
+    let stems = pack_stems(repo)?
+    if list.len(stems) <= limit {
+        return Ok(false)
+    }
+    let mut eligible = 0u64
+    for stem in stems {
+        if !own_exists(repo, "\(stem).keep") {
+            eligible += 1
+            if eligible > limit {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn loose_suffix(name: Bytes) -> bool {
+    for ch in name {
+        if !int.is_ascii_digit(ch) && !(97 <= ch && ch <= 102) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn many_loose(repo: Repository) -> Result[bool, String] waits {
+    let limit = gc_limit(repo, "gc.auto", 6700)?
+    if limit == 0 {
+        return Ok(false)
+    }
+    // Sample one of 256 hash prefixes. Stop as soon as the sample exceeds its share.
+    let folder = "\(repo.base)17"
+    let mut scan = match host.entries(repo.store, Some(clone(folder))) {
+        Ok(take entries) => take entries,
+        Error(NotFound) => return Ok(false),
+        Error(_) => return Error("cannot list \(folder)"),
+    }
+    let mut needed = 1 + (limit + 255) / 256
+    let mut batch: Bytes = list.with_capacity(4096)
+    loop {
+        list.clear(mut batch)
+        let count = host.next_entries(mut scan, mut batch) ?=> |_| "cannot list \(folder)"
+        if count == 0 {
+            return Ok(false)
+        }
+        let mut cursor = 0u64
+        for _ in 0u64 .. count {
+            let width: u16 = list.word_le(batch, cursor + 1)
+            let start = cursor + 3
+            cursor = start + int.widen(width)
+            if cursor - start == 2 * (repo.width - 1)
+                && loose_suffix(list.slice(batch, start, cursor)) {
+                needed -= 1
+                if needed == 0 {
+                    return Ok(true)
+                }
+            }
+        }
+    }
+}
+
+/// What garbage collection does with unreachable objects that are still recent.
+pub type Unreachable: key = Cruft | Loosen
+
+fn packing_due(repo: Repository) -> Result[bool, String] waits {
+    let mut packed_size = match packed_version(repo)? {
+        None => 0u64,
+        Some((_, size, _)) => size,
+    }
+    // A larger packed file costs more to rewrite. Each doubling needs five more refs.
+    let mut minimum = 16u64
+    if packed_size >= 1600 {
+        minimum = 20
+        while packed_size >= 3200 {
+            packed_size /= 2
+            minimum += 5
+        }
+    }
+    let mut places = ref_places(repo)
+    Ok(list.len(ref_files(repo.common, "refs", mut places)?) >= minimum)
+}
+
+/// What an automatic run has to do, which its hook can call off.
+pub fn garbage_due(mut repo: Repository) -> Result[Garbage, String] waits {
+    check_limits(repo)?
+    let due = auto_needed(repo)?
+    if due != Clean {
+        let place = hook_place(repo)
+        if !run_hook(mut repo, "collect garbage", PreAutoGc, place)? {
+            return Ok(Clean)
+        }
+    }
+    Ok(due)
+}
+
+/// The packs that garbage collection leaves as they are: the largest one if asked, or each that
+/// `gc.bigPackThreshold` calls big. An automatic run with too many of those keeps the largest only.
+pub fn big_packs(
+    repo: Repository,
+    largest: bool,
+    automatic: bool,
+) -> Result[List[String], String] waits {
+    let limit = gc_limit(repo, "gc.bigpackthreshold", 0)?
+    let mut big: List[String] = []
+    if !largest && limit == 0 {
+        return Ok(take big)
+    }
+    let mut top = ("", 0u64)
+    for stem in pack_stems(repo)? {
+        if own_exists(repo, "\(stem).mtimes") {
+            continue
+        }
+        let (dir, at) = own_place(repo, "\(stem).pack")
+        // Another run may have removed it.
+        let Ok(info) = host.stat(dir, at) else {
+            continue
+        }
+        let name = "\(std.path.name(stem)).pack"
+        if info.size > top.1 {
+            top = (clone(name), info.size)
+        }
+        if info.size >= limit {
+            list.push(mut big, take name)
+        }
+    }
+    let most = gc_limit(repo, "gc.autopacklimit", 50)?
+    if (largest || automatic && most > 0 && list.len(big) >= most) && top.1 > 0 {
+        return Ok([clone(top.0)])
+    }
+    Ok(take big)
+}
+
+/// Packs the references, which comes first.
+pub fn start_garbage(mut repo: Repository, automatic: bool) -> Result[(), String] waits {
+    check_limits(repo)?
+    if option.unwrap_or(config_switch(repo, "gc.packrefs")?, true)
+        && (!automatic || packing_due(repo)?) {
+        // What reads the objects next refuses the missing ones.
+        let _ = pack_refs(mut repo, true, true)?
+    }
+    Ok(())
+}
+
+/// Why garbage was not collected: repacking failed, which comes first, or something after it.
+pub type CollectError = Repack(String) | Other(String)
+
+/// Collects garbage once `start_garbage` has run. `plan` says how to repack; its mode follows from
+/// the rest.
+pub fn collect_garbage(
+    mut repo: Repository,
+    due: Garbage,
+    keep: Unreachable,
+    take plan: Repacking,
+    mut failures: List[ListFailure],
+) -> Result[Pruned, CollectError] waits {
+    let graph = option.unwrap_or(
+        config_switch(repo, "gc.writecommitgraph") ?=> |why| Other(clone(why)),
+        true,
+    )
+    let lists = option.unwrap_or(
+        config_switch(repo, "repack.updateserverinfo") ?=> |why| Repack(clone(why)),
+        true,
+    )
+    let expire = plan.expire
+    let mut plan = take plan
+    plan.mode = if due == Loose {
+        Incremental
+    } else if expire == Some(NOW)
+        && list.is_empty(config_values(repo, RECENT_HOOK))
+        && !(keep == Cruft && option.is_some(plan.expired)) {
+        Combine
+    } else if keep == Cruft {
+        Cruft
+    } else {
+        Loosen
+    }
+    if due == Loose {
+        plan.maps = Some(false)
+    }
+    let mut naming = RecentAnswer(ids: None, early: option.is_some(expire))
+    let repacked = repack_naming(mut repo, plan, mut naming) ?=> |why| Repack(clone(why))
+    if lists {
+        failures = update_server_info(mut repo)
+    }
+    let mut found = if let Some(cutoff) = expire {
+        prune_naming(mut repo, cutoff, false, false, [], mut naming) ?=> |why| Other(clone(why))
+    } else {
+        Pruned(dropped: [], unknown: [], duplicates: [], unmapped: None)
+    }
+    if graph {
+        write_reachable_graph(mut repo) ?=> |why| Other(clone(why))
+    }
+    found.unmapped = repacked.unmapped
+    Ok(take found)
+}

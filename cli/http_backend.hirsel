@@ -1,0 +1,722 @@
+const FRESH: String =
+    "Expires: Fri, 01 Jan 1980 00:00:00 GMT\r\nPragma: no-cache\r\nCache-Control: no-cache, max-age=0, must-revalidate\r\n"
+
+const UPLOAD: String = "git-upload-pack"
+
+const RECEIVE: String = "git-receive-pack"
+
+const ARCHIVE: String = "git-upload-archive"
+
+const REFS: String = "info/refs"
+
+const PACKS: String = "objects/info/packs"
+
+fn reject(
+    mut log: support_errors.Diagnostics,
+    prefix: String,
+    status: String,
+    why: String,
+) -> Result[Bytes, String] waits {
+    if !string.is_empty(why) {
+        support_errors.show(mut log, "\(why)\n")
+    }
+    Ok(string.into_bytes("\(prefix)Status: \(status)\r\n\(FRESH)\r\n"))
+}
+
+fn failure(mut log: support_errors.Diagnostics, why: String) -> Result[Bytes, String] waits {
+    reject(mut log, "", "500 Internal Server Error", "fatal: \(why)")
+}
+
+fn variable(get: scoped fn(String) -> Result[String, String], key: String) -> String {
+    match get(key) {
+        Ok(take value) => take value,
+        Error(_) => "",
+    }
+}
+
+fn translated(get: scoped fn(String) -> Result[String, String]) -> Result[String, String] {
+    let root = variable(get, "GIT_PROJECT_ROOT")
+    if string.is_empty(root) {
+        let path = variable(get, "PATH_TRANSLATED")
+        if string.is_empty(path) {
+            return Error("No GIT_PROJECT_ROOT or PATH_TRANSLATED from server")
+        }
+        return Ok(take path)
+    }
+    let path = variable(get, "PATH_INFO")
+    if string.is_empty(path) {
+        return Error("GIT_PROJECT_ROOT is set but PATH_INFO is not")
+    }
+    if !string.starts_with(path, "/")
+        || string.contains(path, "//")
+        || string.contains(path, "/./")
+        || string.contains(path, "/../")
+        || string.ends_with(path, "/.")
+        || string.ends_with(path, "/..") {
+        return Error("'\(path)': aliased")
+    }
+    if let Some(base) = string.strip_suffix(root, "/") {
+        return Ok("\(base)\(path)")
+    }
+    Ok("\(root)\(path)")
+}
+
+fn hex_name(name: String) -> bool {
+    if string.byte_len(name) != 40 && string.byte_len(name) != 64 {
+        return false
+    }
+    for b in string.as_bytes(name) {
+        if !int.is_ascii_hex(b) || (b >= 65 && b <= 70) {
+            return false
+        }
+    }
+    true
+}
+
+fn media(file: String) -> Option[String] {
+    if file == "objects/info/alternates" || file == "objects/info/http-alternates" {
+        return Some("text/plain")
+    }
+    if let Some(rest) = string.strip_prefix(file, "objects/pack/pack-") {
+        if let Some(id) = string.strip_suffix(rest, ".pack") && hex_name(id) {
+            return Some("application/x-git-packed-objects")
+        }
+        if let Some(id) = string.strip_suffix(rest, ".idx") && hex_name(id) {
+            return Some("application/x-git-packed-objects-toc")
+        }
+    }
+    if let Some(rest) = string.strip_prefix(file, "objects/") {
+        if let Some(
+            (dir, name),
+        ) = string.split_once(rest, "/") && string.byte_len(dir) == 2 && hex_name("\(dir)\(name)") {
+            return Some("application/x-git-loose-object")
+        }
+    }
+    None
+}
+
+fn route(path: String) -> Option[(String, String)] {
+    let Some((parent, name)) = string.rsplit_once(path, "/") else {
+        return None
+    }
+    if name == "HEAD" || name == UPLOAD || name == RECEIVE || name == ARCHIVE {
+        return Some((clone(parent), clone(name)))
+    }
+    if let Some(base) = string.strip_suffix(path, "/info/refs") {
+        return Some((clone(base), REFS))
+    }
+    if let Some((base, rest)) = string.rsplit_once(path, "/objects/") {
+        let file = "objects/\(rest)"
+        if file == PACKS || media(file) != None {
+            return Some((clone(base), take file))
+        }
+    }
+    None
+}
+
+fn service(query: String) -> Option[String] {
+    let data = string.as_bytes(query)
+    let mut at = 0u64
+    let mut answer: Option[String] = None
+    while at < list.len(data) {
+        let mut key: Bytes = []
+        let mut value: Bytes = []
+        let Ok(Some(next)) = std.uri.read_form_pair(data, at, mut key, mut value) else {
+            return Some("")
+        }
+        if key == b"service" {
+            answer = Some(string.lossy_utf8(value))
+        }
+        at = next
+    }
+    take answer
+}
+
+fn stamp(time: i64) -> Result[String, String] {
+    git.dates.show(
+        git.dates.Moment(seconds: time, zone: 0),
+        git.dates.plain(Custom("%a, %d %b %Y %H:%M:%S +0000")),
+        git.dates.utc(time),
+    )
+}
+
+fn plain(prefix: String, kind: String, body: String) -> Bytes {
+    string.into_bytes(
+        "\(prefix)Content-Length: \(string.byte_len(body))\r\nContent-Type: \(kind)\r\n\r\n\(body)",
+    )
+}
+
+fn static_file(
+    d: Dir,
+    file: String,
+    now: i64,
+    mut log: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let Some(kind) = media(file) else {
+        return Error("invalid object name")
+    }
+    let prefix = if kind == "text/plain" {
+        FRESH
+    } else {
+        let date = stamp(now)?
+        let expiry = stamp(now + 31536000)?
+        "Date: \(date)\r\nExpires: \(expiry)\r\nCache-Control: public, max-age=31536000\r\n"
+    }
+    let Ok(mut f) = host.open(d, file, Read) else {
+        return reject(
+            mut log,
+            prefix,
+            "404 Not Found", "Cannot open '\(file)': No such file or directory",
+        )
+    }
+    let result = send_file(mut f, prefix, kind, mut log)
+    host.close(take f) ?=> |_| "cannot close file"
+    result
+}
+
+fn send_file(
+    mut f: HostFile,
+    prefix: String,
+    kind: String,
+    mut log: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let info = host.stat_file(mut f) ?=> |_| "cannot stat object"
+    let modified = stamp(info.modified_ns / 1000000000)?
+    support_errors.print(
+        mut log,
+        string.as_bytes(
+            "\(prefix)Content-Length: \(info.size)\r\nContent-Type: \(kind)\r\nLast-Modified: \(modified)\r\n\r\n",
+        ),
+    )
+    let mut chunk: Bytes = list.with_capacity(65536)
+    let mut left = info.size
+    while left != 0 {
+        list.clear(mut chunk)
+        let n = host.read(mut f, mut chunk) ?=> |_| "cannot read object"
+        if n == 0 {
+            return Error("short object read")
+        }
+        let used = order.min(n, left)
+        if let Some(out) = log.out {
+            stdout.write_bytes(out, list.slice(chunk, 0, used)) ?=> |_| "cannot send object"
+        } else {
+            support_errors.print(mut log, list.slice(chunk, 0, used))
+        }
+        left -= used
+    }
+    Ok([])
+}
+
+fn listing(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    file: String,
+) -> Result[Bytes, String] waits {
+    let mut body = string.new()
+    if file == PACKS {
+        let mut rows: List[std.dir.Entry] = []
+        std.dir.list(d, mut rows, Some("objects/pack")) ?=> |_| "cannot list pack files"
+        for row in rows {
+            if let Some(stem) = string.strip_suffix(row.name, ".pack") {
+                if let Some(id) = string.strip_prefix(stem, "pack-") && hex_name(id) {
+                    if let Ok(_) = host.stat(d, "objects/pack/\(stem).idx") {
+                        string.push(mut body, "P \(row.name)\n")
+                    }
+                }
+            }
+        }
+        string.push(mut body, "\n")
+        return Ok(plain(FRESH, "text/plain; charset=utf-8", body))
+    }
+    let head = file == "HEAD"
+    for row in git.repository.advertised(mut repo, "uploadpack")? {
+        if row.name == "HEAD" {
+            if head {
+                if let Some(target) = row.target {
+                    string.push(mut body, "ref: \(target)\n")
+                } else {
+                    string.push(mut body, "\(git.object.hex(row.id))\n")
+                }
+                break
+            }
+        } else if !head {
+            string.push(mut body, "\(git.object.hex(row.id))\t\(row.name)\n")
+            if let Some(id) = row.peeled {
+                string.push(mut body, "\(git.object.hex(id))\t\(row.name)^{}\n")
+            }
+        }
+    }
+    Ok(plain(
+        if head {
+            ""
+        } else {
+            FRESH
+        },
+        "text/plain",
+        body,
+    ))
+}
+
+fn save(mut f: HostFile, mut header: Bytes, data: Bytes) -> Result[(), String] waits {
+    let needed = 4 - list.len(header)
+    if needed > 0 {
+        list.append(mut header, list.slice(data, 0, order.min(list.len(data), needed)))
+    }
+    host.write(mut f, data) ?=> |_| "cannot store request"
+    Ok(())
+}
+
+fn spool(
+    mut f: HostFile,
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    length: Option[u64],
+    gzip: bool,
+    push: bool,
+    maximum: u64,
+) -> Result[(), String] waits {
+    let mut decoder = std.flate.decoder(Gzip)
+    let mut wire: Bytes = list.with_capacity(65536)
+    let mut plain: Bytes = list.with_capacity(65536)
+    let mut total = 0u64
+    let mut decoded = 0u64
+    let mut header: Bytes = []
+    let mut complete = false
+    loop {
+        if let Some(n) = length && total == n {
+            break
+        }
+        list.clear(mut wire)
+        if let Some((source, _)) = streams {
+            let _ = stdin.read(source, mut wire, Never) ?=> |_| "cannot read request"
+        } else {
+            let end = order.min(list.len(input), total + 65536)
+            list.append(mut wire, list.slice(input, total, end))
+        }
+        if list.is_empty(wire) {
+            if push && length != None {
+                return Error("the remote end hung up unexpectedly")
+            }
+            break
+        }
+        if let Some(n) = length && list.len(wire) > n - total {
+            if push {
+                return Error("the remote end hung up unexpectedly")
+            }
+            list.truncate(mut wire, n - total)
+        }
+        total += list.len(wire)
+        if !push && total > maximum {
+            return Error(
+                "request was larger than our maximum size (\(maximum)): \(total); try setting GIT_HTTP_MAX_REQUEST_BUFFER",
+            )
+        }
+        if !gzip {
+            decoded += list.len(wire)
+            save(mut f, mut header, wire)?
+            continue
+        }
+        let mut at = 0u64
+        loop {
+            if complete {
+                return Error("trailing data after gzip stream")
+            }
+            list.clear(mut plain)
+            let step = std.flate.decode_step(mut decoder, mut plain, wire, at, list.len(wire))
+                ?=> |_| "zlib error inflating request, result -3"
+            decoded += list.len(plain)
+            save(mut f, mut header, plain)?
+            at += step.consumed
+            if step.stop == Done {
+                if at != list.len(wire) {
+                    return Error("trailing data after gzip stream")
+                }
+                complete = true
+                break
+            }
+            if step.stop == NeedInput {
+                break
+            }
+        }
+    }
+    if gzip && !complete {
+        return Error("request ended in the middle of the gzip stream")
+    }
+    if decoded < 4 {
+        return Error("the remote end hung up unexpectedly")
+    }
+    let Some(size) = git.wire.packet_size(header) else {
+        return Error("protocol error: bad line length character: \(string.lossy_utf8(header))")
+    }
+    if size == 3 {
+        return Error("protocol error: bad line length 3")
+    }
+    if size > decoded {
+        return Error("the remote end hung up unexpectedly")
+    }
+    Ok(())
+}
+
+fn body(
+    grant: Dir,
+    cwd: String,
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(String) -> Result[String, String],
+    length: Option[u64],
+    push: bool,
+    maximum: u64,
+) -> Result[HostFile, String] waits {
+    if let Some(n) = length && !push && n > maximum {
+        return Error(
+            "request was larger than our maximum size (\(maximum)): \(n); try setting GIT_HTTP_MAX_REQUEST_BUFFER",
+        )
+    }
+    let tmp = variable(get, "TMPDIR")
+    let base = if string.is_empty(tmp) {
+        "/tmp"
+    } else {
+        clone(tmp)
+    }
+    let path = support_location.physical(grant, cwd, base)?
+    let tmp_dir = if path == "." {
+        grant
+    } else {
+        host.open_dir(grant, path) ?=> |_| "cannot open temporary directory"
+    }
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let mut f = host.mkstemp(tmp_dir, mut name) ?=> |_| "cannot create request file"
+    let opened = host.open(tmp_dir, name, Read)
+    let removed = host.remove(tmp_dir, name)
+    let Ok(mut reader) = take opened else {
+        host.close(take f) ?=> |_| "cannot close request file"
+        return Error("cannot reopen request file")
+    }
+    let same = match (host.stat_file(mut f), host.stat_file(mut reader)) {
+        (Ok(a), Ok(b)) => a.inode == b.inode,
+        _ => false,
+    }
+    if !same || !result.is_ok(removed) {
+        let closed = host.close(take reader)
+        host.close(take f) ?=> |_| "cannot close request file"
+        closed ?=> |_| "cannot close request file"
+        return Error("cannot secure request file")
+    }
+    let encoding = variable(get, "HTTP_CONTENT_ENCODING")
+    let stored = spool(
+        mut f,
+        input,
+        streams,
+        length,
+        encoding == "gzip" || encoding == "x-gzip",
+        push,
+        maximum,
+    )
+    let closed = host.close(take f)
+    if !result.is_ok(stored) || !result.is_ok(closed) {
+        host.close(take reader) ?=> |_| "cannot close request file"
+        stored?
+        return Error("cannot close request file")
+    }
+    Ok(take reader)
+}
+
+pkg fn serve(
+    grant: Dir,
+    cwd: String,
+    words: List[String],
+    overrides: List[(String, Option[String])],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    attach: scoped fn(
+        mut git.repository.Repository,
+        Dir,
+        Dir,
+        String,
+        String,
+        Option[network.Rules],
+    ) waits,
+    access: Option[signing.Access],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if list.len(words) != 1 {
+        return Error("usage: git http-backend")
+    }
+    let Ok(method) = get("REQUEST_METHOD") else {
+        return failure(mut diagnostics, "No REQUEST_METHOD from server")
+    }
+    let path = match translated(get) {
+        Ok(take value) => take value,
+        Error(why) => return failure(mut diagnostics, why),
+    }
+    let Some((base, file)) = route(path) else {
+        return reject(mut diagnostics, "", "404 Not Found", "Request not supported: '\(path)'")
+    }
+    let post = file == UPLOAD || file == RECEIVE || file == ARCHIVE
+    if (post && method != "POST") || (!post && method != "GET" && method != "HEAD") {
+        if variable(get, "SERVER_PROTOCOL") == "HTTP/1.1" {
+            let allow = if post {
+                "POST"
+            } else {
+                "GET, HEAD"
+            }
+            return reject(mut diagnostics, "", "405 Method Not Allowed\r\nAllow: \(allow)", "")
+        }
+        return reject(mut diagnostics, "", "400 Bad Request", "")
+    }
+    let requested = if file == REFS {
+        service(variable(get, "QUERY_STRING"))
+    } else if post {
+        Some(clone(file))
+    } else {
+        None
+    }
+    let push = requested == Some(RECEIVE)
+    let trust = if push {
+        git.repository.Appending
+    } else {
+        git.repository.Structural
+    }
+    let (
+        mut repo,
+        dir,
+        git_dir,
+    ) = match cmd_upload_pack.repository(
+        grant,
+        cwd,
+        base,
+        trust,
+        false,
+        !push,
+        overrides,
+        get,
+        mut diagnostics,
+    ) {
+        Ok(take found) => take found,
+        Error(why) => {
+            if string.ends_with(why, "does not appear to be a git repository") {
+                return reject(
+                    mut diagnostics,
+                    "",
+                    "404 Not Found", "Not a git repository: '\(base)'",
+                )
+            }
+            return failure(mut diagnostics, why)
+        },
+    }
+    if let Error(_) = get("GIT_HTTP_EXPORT_ALL") {
+        if let Error(_) = host.stat(dir, "git-daemon-export-ok") {
+            return reject(
+                mut diagnostics,
+                "",
+                "404 Not Found", "Repository not exported: '\(base)'",
+            )
+        }
+    }
+    let mut plain_ok = true
+    let mut upload = true
+    let mut receive = !string.is_empty(variable(get, "REMOTE_USER"))
+    for key in ["http.getanyfile", "http.uploadpack", "http.receivepack"] {
+        match git.repository.config_switch(repo, key) {
+            Ok(Some(value)) => match key {
+                "http.getanyfile" => {
+                    plain_ok = value
+                },
+                "http.uploadpack" => {
+                    upload = value
+                },
+                _ => {
+                    receive = value
+                },
+            },
+            Ok(None) => (),
+            Error(_) => {
+                let value = option.unwrap(git.repository.config_value(repo, key))
+                return failure(mut diagnostics, "bad boolean config value '\(value)' for '\(key)'")
+            },
+        }
+    }
+    let mut maximum = 10485760u64
+    let variable_limit = get("GIT_HTTP_MAX_REQUEST_BUFFER")
+    let setting = match variable_limit {
+        Ok(value) => Some(clone(value)),
+        Error(_) => git.repository.config_value(repo, "http.maxrequestbuffer"),
+    }
+    if let Some(text) = setting {
+        let Ok(n) = git.settings.number(text) else {
+            if !result.is_ok(variable_limit) {
+                return failure(
+                    mut diagnostics, "bad numeric config value '\(text)' for 'http.maxrequestbuffer' in file config: invalid unit",
+                )
+            }
+            return failure(mut diagnostics, "failed to parse GIT_HTTP_MAX_REQUEST_BUFFER")
+        }
+        if n < 0 {
+            return failure(mut diagnostics, "failed to parse GIT_HTTP_MAX_REQUEST_BUFFER")
+        }
+        maximum = int.narrow(n)
+    }
+    let prefix = if file == REFS {
+        FRESH
+    } else {
+        ""
+    }
+    let Some(name) = requested else {
+        if !plain_ok {
+            return reject(
+                mut diagnostics,
+                prefix,
+                "403 Forbidden",
+                "Unsupported service: getanyfile",
+            )
+        }
+        if let Ok(ns) = get("GIT_NAMESPACE") {
+            git.repository.set_namespace(mut repo, ns)?
+        }
+        if file == REFS || file == "HEAD" || file == PACKS {
+            return listing(mut repo, dir, file)
+        }
+        let here = support_identity.here(get)?
+        return static_file(dir, file, here.now, mut diagnostics)
+    }
+    if name != UPLOAD && name != RECEIVE && name != ARCHIVE {
+        return reject(mut diagnostics, prefix, "403 Forbidden", "Unsupported service: '\(name)'")
+    }
+    if name == ARCHIVE || (push && !receive) || (!push && !upload) {
+        let short = string.slice(name, 4, string.byte_len(name))
+        return reject(mut diagnostics, prefix, "403 Forbidden", "Service not enabled: '\(short)'")
+    }
+    let expected = "application/x-\(name)-request"
+    let received = variable(get, "CONTENT_TYPE")
+    if post && received != expected {
+        let mut response = reject(mut diagnostics, "", "415 Unsupported Media Type", "")?
+        list.append(
+            mut response,
+            string.as_bytes(
+                "Expected POST with Content-Type '\(expected)', but received '\(received)' instead.\n",
+            ),
+        )
+        return Ok(take response)
+    }
+    let vars = scoped fn(key: String) -> Result[String, String] {
+        if key == "GIT_PROTOCOL" {
+            if let Ok(take value) = get(key) {
+                return Ok(take value)
+            }
+            return Ok(variable(get, "HTTP_GIT_PROTOCOL"))
+        }
+        if key == "GIT_COMMITTER_NAME" || key == "GIT_COMMITTER_EMAIL" {
+            if let Ok(take value) = get(key) {
+                return Ok(take value)
+            }
+            let user = variable(get, "REMOTE_USER")
+            let who = if string.is_empty(user) {
+                "anonymous"
+            } else {
+                clone(user)
+            }
+            if key == "GIT_COMMITTER_NAME" {
+                return Ok(take who)
+            }
+            let address = variable(get, "REMOTE_ADDR")
+            let peer = if string.is_empty(address) {
+                "(none)"
+            } else {
+                take address
+            }
+            return Ok("\(who)@http.\(peer)")
+        }
+        get(key)
+    }
+    let version = cmd_upload_pack.requested(vars)?
+    let mode = if post {
+        git.repository.Request
+    } else {
+        git.repository.Advertise
+    }
+    let mime = if post {
+        "result"
+    } else {
+        "advertisement"
+    }
+    let mut headers = string.into_bytes(
+        "\(FRESH)Content-Type: application/x-\(name)-\(mime)\r\n\r\n",
+    )
+    if !post && version != 2 {
+        let banner = "# service=\(name)\n"
+        git.wire.packet_header(mut headers, string.byte_len(banner) + 4)
+        list.append(mut headers, string.as_bytes(banner))
+        list.append(mut headers, b"0000")
+    }
+    support_errors.print(mut diagnostics, headers)
+    let mut length: Option[u64] = None
+    if let Ok(text) = get("CONTENT_LENGTH") && post && !string.is_empty(text) {
+        let Ok(n) = git.settings.number(text) else {
+            return failure(mut diagnostics, "failed to parse CONTENT_LENGTH: \(text)")
+        }
+        if n >= 0 {
+            length = Some(int.narrow(n))
+        }
+    }
+    let serve = scoped fn(
+        read: scoped fn(mut Bytes) -> Result[u64, String] waits,
+    ) -> Result[Bytes, String] waits {
+        if push {
+            return cmd_receive_pack.serve_open(
+                grant,
+                mut repo,
+                dir,
+                git_dir,
+                version,
+                mode,
+                false,
+                streams,
+                read,
+                vars,
+                attach,
+                access,
+                mut diagnostics,
+            )
+        }
+        cmd_upload_pack.serve_open(
+            grant,
+            mut repo,
+            git_dir,
+            version,
+            mode,
+            streams,
+            read,
+            vars,
+            mut diagnostics,
+        )
+    }
+    if !post {
+        return serve(
+            scoped fn(mut into: Bytes) -> Result[u64, String] waits {
+                Ok(0)
+            },
+        )
+    }
+    let mut f = match body(grant, cwd, input, streams, get, length, push, maximum) {
+        Ok(take opened) => take opened,
+        Error(why) => {
+            if why == "the remote end hung up unexpectedly"
+                || string.starts_with(why, "protocol error:") {
+                return support_errors.stop(mut diagnostics, 1, "fatal: \(why)\n")
+            }
+            support_errors.show(mut diagnostics, "fatal: \(why)\n")
+            return Ok([])
+        },
+    }
+    let outcome = serve(
+        scoped fn(mut into: Bytes) -> Result[u64, String] waits {
+            Ok(host.read(mut f, mut into) ?=> |_| "cannot read request file")
+        },
+    )
+    host.close(take f) ?=> |_| "cannot close file"
+    match outcome {
+        Ok(take data) => Ok(take data),
+        Error(why) => support_errors.stop(mut diagnostics, 1, "fatal: \(why)\n"),
+    }
+}

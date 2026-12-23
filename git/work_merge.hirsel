@@ -1,0 +1,845 @@
+fn empty_plan() -> WorkPlan {
+    WorkPlan(rows: [], edits: [], blocked: [], left: [], hidden: [], vacated: [], respelled: false)
+}
+
+fn same_blob(row: index.Entry, mode: tree.Mode, id: object.Id) -> bool noalloc {
+    !row.intent_to_add && same_record(row, mode, id)
+}
+
+// Git counts the empty blob that `add -N` records when it moves the index to a tree.
+fn same_record(row: index.Entry, mode: tree.Mode, id: object.Id) -> bool noalloc {
+    row.stage == 0
+        && row.id == id
+        && row.mode
+            == (
+                if mode == GroupWritable {
+                    tree.File
+                } else {
+                    mode
+                }
+            )
+}
+
+fn root_files(
+    mut repo: Repository,
+    root: Option[object.Id],
+) -> Result[List[(object.Path, tree.Entry)], String] waits {
+    let mut obj: Option[Object] = None
+    if let Some(id) = root {
+        obj = Some(read(mut repo, id)?)
+    }
+    tree_files(mut repo, obj)
+}
+
+// As `root_files`, for a repository whose index has `rows` and `known`, the trees of their folders.
+// The rows stand in for the folders that are the same in both.
+fn files_beside(
+    mut repo: Repository,
+    root: Option[object.Id],
+    rows: List[index.Entry],
+    take known: Map[Bytes, object.Id],
+) -> Result[List[(object.Path, tree.Entry)], String] waits {
+    let mut files = tree_beside(mut repo, root, take known)?
+    files_upto(mut files, mut repo, rows, true)
+}
+
+// The files of a tree, read as the rows beside them come.
+type TreeBeside {
+    walk: Option[TreeWalk],
+    next: Option[(object.Path, tree.Entry)],
+}
+
+fn tree_beside(
+    mut repo: Repository,
+    root: Option[object.Id],
+    take known: Map[Bytes, object.Id],
+) -> Result[TreeBeside, String] waits {
+    let mut walk = walk_since(mut repo, root, whole_tree(), take known)?
+    if let Some(mut found) = walk {
+        found.once = true
+    }
+    let mut files = TreeBeside(walk: take walk, next: None)
+    pass_file(mut files, mut repo)?
+    Ok(take files)
+}
+
+fn pass_file(mut files: TreeBeside, mut repo: Repository) -> Result[(), String] waits {
+    files.next = match files.walk {
+        Some(mut walk) => match next_tree(mut repo, mut walk)? {
+            Some(take row) => Some(file_entry(take row)),
+            None => None,
+        },
+        None => None,
+    }
+    Ok(())
+}
+
+// The files up to the last of `rows`, or `all` that are left. `rows` are whole paths of the index
+// in order, each given once, and only `all` may come without any.
+fn files_upto(
+    mut files: TreeBeside,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    all: bool,
+) -> Result[List[(object.Path, tree.Entry)], String] waits {
+    let mut out: List[(object.Path, tree.Entry)] = list.with_capacity(list.len(rows))
+    let mut at = 0u64
+    while let Some(take file) = replace(mut files.next, None) {
+        if file.1.mode != Directory {
+            let later = !all
+                && list.compare_bytes(
+                    object.path_bytes(file.0),
+                    object.path_bytes(rows[list.len(rows) - 1].path),
+                )
+                    == Greater
+            if later {
+                files.next = Some(take file)
+                break
+            }
+            list.push(mut out, take file)
+            pass_file(mut files, mut repo)?
+            continue
+        }
+        let mut below = clone(object.path_bytes(file.0))
+        list.push(mut below, b'/')
+        while at < list.len(rows)
+            && list.compare_bytes(object.path_bytes(rows[at].path), below) == Less {
+            at += 1
+        }
+        while at < list.len(rows) && list.starts_with(object.path_bytes(rows[at].path), below) {
+            let entry = tree.Entry(name: [], mode: rows[at].mode, id: clone(rows[at].id))
+            list.push(mut out, (clone(rows[at].path), take entry))
+            at += 1
+        }
+        if !all && at == list.len(rows) {
+            // The folder may go on in the next rows.
+            files.next = Some(take file)
+            break
+        }
+        pass_file(mut files, mut repo)?
+    }
+    Ok(take out)
+}
+
+// The version of a stage-zero row's file in the tree. The rows come in order.
+fn version_beside(
+    mut files: TreeBeside,
+    mut repo: Repository,
+    row: index.Entry,
+) -> Result[Option[(tree.Mode, object.Id)], String] waits {
+    let path = object.path_bytes(row.path)
+    while let Some(take file) = replace(mut files.next, None) {
+        let mut name = clone(object.path_bytes(file.0))
+        if file.1.mode == Directory {
+            list.push(mut name, b'/')
+            if list.starts_with(path, name) {
+                files.next = Some(take file)
+                return Ok(Some((row.mode, clone(row.id))))
+            }
+        }
+        let side = list.compare_bytes(name, path)
+        if side == Less {
+            pass_file(mut files, mut repo)?
+            continue
+        }
+        let found = (file.1.mode, clone(file.1.id))
+        files.next = Some(take file)
+        return Ok(
+            if side == Equal {
+                Some(take found)
+            } else {
+                None
+            },
+        )
+    }
+    Ok(None)
+}
+
+type ReplaceMode: key = Overwrite | KeepUntracked | KeepLocal | IndexOnly
+
+// Moves every row to the tree. `Overwrite` discards local changes, `KeepUntracked` does so but
+// refuses to lose untracked files where the index changes, and `KeepLocal` refuses to lose any
+// change that would be overwritten, except in unmerged files.
+fn replace_plan(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    root: Option[object.Id],
+    mode: ReplaceMode,
+) -> Result[WorkPlan, String] waits {
+    let files = root_files(mut repo, root)?
+    replace_with(mut work, mut repo, rows, files, mode)
+}
+
+fn replace_with(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    files: List[(object.Path, tree.Entry)],
+    mode: ReplaceMode,
+) -> Result[WorkPlan, String] waits {
+    let mut plan = empty_plan()
+    let mut removals: List[Block] = []
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(rows) || j < list.len(files) {
+        let side = if i == list.len(rows) {
+            Greater
+        } else if j == list.len(files) {
+            Less
+        } else {
+            list.compare_bytes(object.path_bytes(rows[i].path), object.path_bytes(files[j].0))
+        }
+        let first = i
+        if side != Greater {
+            i += 1
+            while i < list.len(rows) && rows[i].path == rows[first].path {
+                i += 1
+            }
+        }
+        if side == Less {
+            let row = view rows[first]
+            let name = object.path_bytes(row.path)
+            if mode == IndexOnly {
+                continue
+            }
+            if row.mode == Submodule {
+                list.push(mut plan.edits, WorkEdit(path: clone(name), guard: Module, target: None))
+                continue
+            }
+            if mode == KeepUntracked {
+                check_folder(mut work, mut repo, rows, name, mut plan.blocked)?
+            }
+            let mut guard: Guard = Anything
+            if (mode == KeepLocal || unwatched(row)) && row.stage == 0 {
+                match replaced_state(mut work, mut repo, rows, first)? {
+                    Same(seen) => {
+                        guard = Recorded(seen)
+                    },
+                    Differs(_, _) => {
+                        block(mut removals, name, LocalChange)
+                        continue
+                    },
+                    Gone => {
+                        guard = Vacant
+                        let clean = !unwatched(row)
+                        if leaves_alone(repo, row) {
+                            ()
+                        } else if let Some(
+                            loss,
+                        ) = displaced(mut work, mut repo, rows, name, clean)? {
+                            block(mut removals, name, loss)
+                            continue
+                        }
+                    },
+                }
+            }
+            list.push(mut plan.edits, WorkEdit(path: clone(name), guard, target: None))
+            continue
+        }
+        let (path, entry) = view files[j]
+        j += 1
+        let name = object.path_bytes(path)
+        let target = list.len(plan.rows)
+        let same = side == Equal && same_record(rows[first], entry.mode, entry.id)
+        if same {
+            let mut next = clone(rows[first])
+            if (mode == Overwrite || mode == KeepUntracked) && !next.skip_worktree {
+                let mut kept = false
+                if let Same(seen) = row_state(mut work, mut repo, rows, first)? {
+                    kept = mode != Overwrite || !outdated(mut work, mut repo, rows[first], seen)?
+                    if kept && entry.mode != Submodule && !next.intent_to_add {
+                        record(mut next, seen)
+                    }
+                }
+                if !kept {
+                    list.push(
+                        mut plan.edits,
+                        WorkEdit(path: clone(name), guard: Anything, target: Some(target)),
+                    )
+                }
+            }
+            list.push(mut plan.rows, take next)
+            continue
+        }
+        let mut next = new_row(repo, path, entry.mode, entry.id)?
+        if side == Equal {
+            index.keep_bits(mut next, rows[first], true)
+        }
+        list.push(mut plan.rows, take next)
+        if mode == IndexOnly {
+            continue
+        }
+        let module = side == Equal && rows[first].mode == Submodule
+        let folder = (module || entry.mode == Submodule) && has_folder(mut work, name)?
+        if module && folder {
+            let mut full: List[Block] = []
+            check_module(mut work, name, entry.mode, mut full)?
+            if mode == Overwrite && !list.is_empty(full) {
+                return Error(
+                    "cannot replace the submodule '\(string.lossy_utf8(name))' with a file, since its folder is not empty",
+                )
+            }
+            for found in full {
+                block(mut plan.blocked, found.path, found.loss)
+            }
+        }
+        if folder && (module || side == Greater) {
+            list.push(
+                mut plan.edits,
+                WorkEdit(path: clone(name), guard: Module, target: Some(target)),
+            )
+            continue
+        }
+        let mut guard: Guard = Anything
+        if mode == KeepUntracked && side == Equal {
+            check_folder(mut work, mut repo, rows, name, mut plan.blocked)?
+        }
+        if mode == KeepLocal || mode == KeepUntracked && side == Greater {
+            if side == Greater {
+                if !outside_sparse(repo, object.path_bytes(path)) {
+                    check_vacant(mut work, mut repo, rows, name, false, mut plan.blocked)?
+                }
+                guard = Vacant
+            } else if rows[first].stage == 0 {
+                guard = Vacant
+                match replaced_state(mut work, mut repo, rows, first)? {
+                    Same(seen) => {
+                        guard = Recorded(seen)
+                    },
+                    Differs(_, _) => {
+                        block(mut plan.blocked, name, LocalChange)
+                    },
+                    Gone => if leaves_alone(repo, rows[first]) {
+                        ()
+                    } else if let Some(loss) = displaced(mut work, mut repo, rows, name, false)? {
+                        block(mut plan.blocked, name, loss)
+                    },
+                }
+            }
+        } else if side == Equal && unwatched(rows[first]) {
+            // Status never showed the change, so discarding it would be a surprise.
+            match replaced_state(mut work, mut repo, rows, first)? {
+                Same(seen) => {
+                    guard = Recorded(seen)
+                },
+                Differs(_, _) => {
+                    block(mut plan.blocked, name, LocalChange)
+                },
+                Gone => {
+                    guard = Vacant
+                    if leaves_alone(repo, rows[first]) {
+                        ()
+                    } else if let Some(loss) = displaced(mut work, mut repo, rows, name, false)? {
+                        block(mut plan.blocked, name, loss)
+                    }
+                },
+            }
+        }
+        list.push(mut plan.edits, WorkEdit(path: clone(name), guard, target: Some(target)))
+    }
+    for problem in removals {
+        list.push(mut plan.blocked, clone(problem))
+    }
+    if mode != IndexOnly {
+        pass_respelled(mut work, repo, mut plan)?
+        fit_sparse(mut work, mut repo, rows, [], mut plan)?
+    }
+    Ok(take plan)
+}
+
+fn keeps_staged(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    name: Bytes,
+    mut known: Map[Bytes, u64],
+) -> Result[bool, String] waits {
+    if !repo.ignore_case {
+        return Ok(false)
+    }
+    if map.is_empty(known) {
+        for i in 0u64 .. list.len(rows) {
+            if rows[i].stage == 0 {
+                map.insert(mut known, lowered(object.path_bytes(rows[i].path)), i)
+            }
+        }
+    }
+    let Some(at) = map.get(known, lowered(name)) else {
+        return Ok(false)
+    }
+    let row = view rows[at]
+    if row.intent_to_add || row.mode == Submodule {
+        return Ok(false)
+    }
+    let Same(seen) = entry_state(mut work, mut repo, row)? else {
+        return Ok(false)
+    }
+    unchanged_since(mut work, name, seen)
+}
+
+// Applies what differs between two trees and carries every other local change across.
+type SwitchMerge {
+    names: SideNames,
+    style: ConflictStyle,
+}
+
+type MergedFile {
+    path: Bytes,
+    mode: tree.Mode,
+    body: Bytes,
+}
+
+fn carry_plan(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    from: Option[object.Id],
+    to: Option[object.Id],
+    keep_ignored: bool,
+    contested: List[index.Entry],
+) -> Result[WorkPlan, String] waits {
+    let mut merged: List[MergedFile] = []
+    plan_carry(mut work, mut repo, rows, from, to, keep_ignored, contested, None, mut merged)
+}
+
+fn merge_switch_plan(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    from: Option[object.Id],
+    to: Option[object.Id],
+    keep_ignored: bool,
+    merge: SwitchMerge,
+) -> Result[(WorkPlan, List[MergedFile]), String] waits {
+    let mut merged: List[MergedFile] = []
+    let plan = plan_carry(
+        mut work,
+        mut repo,
+        rows,
+        from,
+        to,
+        keep_ignored,
+        [],
+        Some(clone(merge)),
+        mut merged,
+    )?
+    Ok((take plan, take merged))
+}
+
+fn plan_carry(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    from: Option[object.Id],
+    to: Option[object.Id],
+    keep_ignored: bool,
+    contested: List[index.Entry],
+    merge: Option[SwitchMerge],
+    mut merged: List[MergedFile],
+) -> Result[WorkPlan, String] waits {
+    let changes = root_changes(mut repo, clone(from), clone(to), whole_tree())?
+    let mut plan = empty_plan()
+    plan.rows = list.with_capacity(list.len(rows) + list.len(changes))
+    let mut staged: Map[Bytes, u64] = map.new()
+    let mut i = 0u64
+    let mut at = 0u64
+    while i < list.len(rows) || at < list.len(changes) {
+        let side = if i == list.len(rows) {
+            Greater
+        } else if at == list.len(changes) {
+            Less
+        } else {
+            list.compare_bytes(object.path_bytes(rows[i].path), object.path_bytes(changes[at].path))
+        }
+        if side == Less {
+            list.push(mut plan.rows, clone(rows[i]))
+            i += 1
+            continue
+        }
+        let change = view changes[at]
+        at += 1
+        let name = object.path_bytes(change.path)
+        let mut current: Option[u64] = None
+        if side == Equal {
+            current = Some(i)
+            i += 1
+        }
+        let mut guard: Guard = Vacant
+        if let Some(now) = current {
+            if let Some((mode, id)) = change.after && same_blob(rows[now], mode, id) {
+                list.push(mut plan.rows, clone(rows[now]))
+                continue
+            }
+            let mut clean = false
+            if let Some((mode, id)) = change.before {
+                clean = same_record(rows[now], mode, id)
+            }
+            let mut loss: Loss = if clean {
+                LocalChange
+            } else {
+                StagedChange
+            }
+            if clean && rows[now].intent_to_add {
+                clean = false
+            }
+            if clean {
+                if rows[now].mode == Submodule && change.after == None {
+                    list.push(
+                        mut plan.edits,
+                        WorkEdit(path: clone(name), guard: Module, target: None),
+                    )
+                    continue
+                }
+                match replaced_state(mut work, mut repo, rows, now)? {
+                    Same(seen) => {
+                        guard = Recorded(seen)
+                        if let Some((mode, _)) = change.after && rows[now].mode == Submodule {
+                            check_module(mut work, name, mode, mut plan.blocked)?
+                            guard = Module
+                        }
+                    },
+                    Differs(_, _) => {
+                        clean = false
+                    },
+                    Gone => if leaves_alone(repo, rows[now]) {
+                        ()
+                    } else if let Some(
+                        why,
+                    ) = displaced(mut work, mut repo, rows, name, change.after == None)? {
+                        clean = false
+                        loss = why
+                    },
+                }
+            }
+            if !clean {
+                if let Some(sw) = view merge && loss == LocalChange {
+                    if let Some((base_mode, base_id)) = change.before {
+                        if merge_local(
+                            mut work,
+                            mut repo,
+                            change.path,
+                            rows[now],
+                            base_mode,
+                            base_id,
+                            change.after,
+                            sw,
+                            mut plan,
+                            mut merged,
+                        )? {
+                            continue
+                        }
+                    }
+                }
+                block(mut plan.blocked, name, loss)
+                list.push(mut plan.rows, clone(rows[now]))
+                continue
+            }
+        } else if change.after == None {
+            if let Some((Submodule, _)) = change.before {
+                continue
+            }
+            let mut found: List[Block] = []
+            check_vacant(mut work, mut repo, [], name, keep_ignored, mut found)?
+            for row in found {
+                if row.loss == UntrackedFile
+                    && keeps_staged(mut work, mut repo, rows, row.path, mut staged)? {
+                    continue
+                }
+                let loss: Loss = if row.loss == UntrackedFile {
+                    RemovedFile
+                } else {
+                    row.loss
+                }
+                list.push(mut plan.blocked, Block(path: clone(row.path), loss))
+            }
+            continue
+        } else if change.before != None {
+            block(mut plan.blocked, name, StagedChange)
+            continue
+        } else if holds_module(mut work, change.after, name)? {
+            ()
+        } else if !outside_sparse(repo, object.path_bytes(change.path)) {
+            check_vacant(mut work, mut repo, rows, name, keep_ignored, mut plan.blocked)?
+        }
+        let mut target: Option[u64] = None
+        if let Some((mode, id)) = change.after {
+            target = Some(list.len(plan.rows))
+            let mut next = new_row(repo, change.path, mode, id)?
+            if let Some(now) = current {
+                index.keep_bits(mut next, rows[now], true)
+            }
+            list.push(mut plan.rows, take next)
+        }
+        list.push(mut plan.edits, WorkEdit(path: clone(name), guard, target))
+    }
+    pass_respelled(mut work, repo, mut plan)?
+    if list.is_empty(plan.blocked) {
+        check_shape(plan.rows)?
+    }
+    fit_sparse(mut work, mut repo, rows, contested, mut plan)?
+    Ok(take plan)
+}
+
+// Three-way merges an unstaged local edit when `switch -m` / `checkout -m` moves across a path
+// that changed between HEAD and the target tree. Returns false if the path must still block.
+fn merge_local(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    path: object.Path,
+    row: index.Entry,
+    base_mode: tree.Mode,
+    base_id: object.Id,
+    after: Option[(tree.Mode, object.Id)],
+    sw: SwitchMerge,
+    mut plan: WorkPlan,
+    mut merged: List[MergedFile],
+) -> Result[bool, String] waits {
+    let name = object.path_bytes(path)
+    let found = staged_path(
+        mut repo,
+        work.root,
+        mut work.dirs.real,
+        name,
+        Some(row.mode),
+        Some(clone(row.id)),
+        Quiet,
+    )?
+    let Some(take local) = found else {
+        // Worktree file was deleted without staging: take target cleanly.
+        if let Some((mode, id)) = after {
+            let at = list.len(plan.rows)
+            let mut next = new_row(repo, path, mode, id)?
+            index.keep_bits(mut next, row, true)
+            list.push(mut plan.rows, take next)
+            list.push(mut plan.edits, WorkEdit(path: clone(name), guard: Vacant, target: Some(at)))
+        }
+        return Ok(true)
+    }
+    let theirs_bytes = if let Some(data) = local.body {
+        clone(data)
+    } else {
+        blob(mut repo, local.id)?
+    }
+    let Some((ours_mode, ours_id)) = after else {
+        if local.mode == base_mode && local.id == base_id {
+            list.push(mut plan.edits, WorkEdit(path: clone(name), guard: Anything, target: None))
+            return Ok(true)
+        }
+        // Deleted in target, modified locally: keep worktree file and record stages 1 and 3.
+        let theirs_id = write_cached(mut repo, Blob, theirs_bytes)?
+        list.push(mut plan.rows, index.staged(repo.format, path, base_mode, base_id, 1)?)
+        list.push(mut plan.rows, index.staged(repo.format, path, local.mode, theirs_id, 3)?)
+        return Ok(true)
+    }
+    if local.mode == base_mode && local.id == base_id {
+        let at = list.len(plan.rows)
+        let mut next = new_row(repo, path, ours_mode, ours_id)?
+        index.keep_bits(mut next, row, true)
+        next.intent_to_add = false
+        list.push(mut plan.rows, take next)
+        list.push(mut plan.edits, WorkEdit(path: clone(name), guard: Anything, target: Some(at)))
+        return Ok(true)
+    }
+    if ours_mode == Link
+        || local.mode == Link
+        || ours_mode == Submodule
+        || local.mode == Submodule {
+        let theirs_id = write_cached(mut repo, Blob, theirs_bytes)?
+        list.push(mut plan.rows, index.staged(repo.format, path, base_mode, base_id, 1)?)
+        list.push(mut plan.rows, index.staged(repo.format, path, ours_mode, ours_id, 2)?)
+        list.push(mut plan.rows, index.staged(repo.format, path, local.mode, theirs_id, 3)?)
+        if ours_mode != Submodule {
+            list.push(
+                mut merged,
+                MergedFile(path: clone(name), mode: ours_mode, body: blob(mut repo, ours_id)?),
+            )
+        }
+        return Ok(true)
+    }
+    let base_bytes = blob(mut repo, base_id)?
+    let ours_bytes = blob(mut repo, ours_id)?
+    let mut rules = text_rules()
+    rules.style = sw.style
+    let (
+        take out_bytes,
+        clashes,
+    ) = match merge_content(
+        mut repo,
+        name,
+        base_bytes,
+        ours_bytes,
+        theirs_bytes,
+        side_labels(sw.names),
+        rules,
+        false,
+    )? {
+        Combined(take body, count) => (take body, count),
+        BinaryContent(_) => (take ours_bytes, 1u64),
+    }
+    let out_mode = if local.mode == ours_mode {
+        ours_mode
+    } else if local.mode == base_mode {
+        ours_mode
+    } else if ours_mode == base_mode {
+        local.mode
+    } else {
+        ours_mode
+    }
+    if clashes == 0 {
+        let mut next = new_row(repo, path, ours_mode, ours_id)?
+        index.keep_bits(mut next, row, true)
+        list.push(mut plan.rows, take next)
+    } else {
+        let theirs_id = write_cached(mut repo, Blob, theirs_bytes)?
+        list.push(mut plan.rows, index.staged(repo.format, path, base_mode, base_id, 1)?)
+        list.push(mut plan.rows, index.staged(repo.format, path, ours_mode, ours_id, 2)?)
+        list.push(mut plan.rows, index.staged(repo.format, path, local.mode, theirs_id, 3)?)
+    }
+    list.push(mut merged, MergedFile(path: clone(name), mode: out_mode, body: take out_bytes))
+    Ok(true)
+}
+
+pub type Unstaged {
+    path: object.Path,
+    status: Status,
+}
+
+// Compares the rows with the worktree, recording current file times for clean ones.
+fn unstaged_rows(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut rows: List[index.Entry],
+) -> Result[List[Unstaged], String] waits {
+    let mut out: List[Unstaged] = []
+    let mut i = 0u64
+    while i < list.len(rows) {
+        let mut status: Option[Status] = None
+        if rows[i].stage != 0 {
+            status = Some(Unmerged)
+        } else if !unwatched(rows[i]) {
+            match row_state(mut work, mut repo, rows, i)? {
+                Gone => {
+                    status = Some(Deleted)
+                    if let Some(
+                        stat,
+                    ) = look(
+                        work.root,
+                        mut work.dirs.real,
+                        object.path_bytes(rows[i].path),
+                    )? && is_directory(stat.kind) {
+                        status = Some(TypeChanged)
+                    } else if let Occupied = above(
+                        work.root,
+                        mut work.dirs.real,
+                        object.path_bytes(rows[i].path),
+                    )? {
+                        // Git tells a file above the path from a path that is gone.
+                        status = Some(Modified)
+                    }
+                },
+                Same(seen) => if rows[i].mode != Submodule && !rows[i].intent_to_add {
+                    record(mut rows[i], seen)
+                },
+                Differs(kind, _) => {
+                    status = Some(kind)
+                },
+            }
+            if rows[i].intent_to_add && status != Some(Deleted) {
+                status = Some(Added)
+            }
+        }
+        if let Some(kind) = status {
+            list.push(mut out, Unstaged(path: clone(rows[i].path), status: kind))
+        }
+        i += 1
+        while i < list.len(rows) && rows[i].path == rows[i - 1].path {
+            i += 1
+        }
+    }
+    Ok(take out)
+}
+
+// Git writes a file at every step it changes in, so one that ends as it began still takes the
+// conversion of the attributes it ends with. `roots` holds the trees passed through.
+fn rewrite_passed(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    from: Option[object.Id],
+    roots: List[object.Id],
+    mut plan: WorkPlan,
+) -> Result[(), String] waits {
+    let mut passed: Map[Bytes, ()] = map.new()
+    let mut before = clone(from)
+    for root in roots {
+        if before != Some(clone(root)) {
+            for change in root_changes(mut repo, take before, Some(clone(root)), whole_tree())? {
+                map.insert(mut passed, clone(object.path_bytes(change.path)), ())
+            }
+        }
+        before = Some(clone(root))
+    }
+    for edit in plan.edits {
+        let _ = map.remove(mut passed, edit.path)
+    }
+    if map.is_empty(passed) {
+        forget_attributes(mut repo)
+        return Ok(())
+    }
+    for row in plan.rows {
+        if regular_mode(row.mode)
+            && map.contains(passed, object.path_bytes(row.path))
+            && !leaves_alone(repo, row)
+            && object_kind(mut repo, row.id)? == None {
+            return Error("missing Git object \(object.hex(row.id))")
+        }
+    }
+    let mut converted: Map[Bytes, ()] = map.new()
+    // Git never asks for the old rules, so what is wrong with them goes unsaid.
+    let told = clone(repo.attributes.notes)
+    for writing in [false, true] {
+        let warn = warner(repo)
+        if !writing {
+            repo.warn = None
+        }
+        attributes_with(
+            mut repo,
+            if writing {
+                plan.rows
+            } else {
+                rows
+            },
+            writing,
+        )
+        for row in plan.rows {
+            let path = object.path_bytes(row.path)
+            if row.mode != Link
+                && row.mode != Submodule
+                && map.contains(passed, path)
+                && converts(conversion(mut repo, path, writing)?) {
+                map.insert(mut converted, clone(path), ())
+            }
+        }
+        repo.warn = take warn
+        if !writing {
+            repo.attributes.notes = clone(told)
+        }
+    }
+    forget_attributes(mut repo)
+    for at in 0u64 .. list.len(plan.rows) {
+        if plan.rows[at].stage != 0
+            || !map.contains(converted, object.path_bytes(plan.rows[at].path))
+            || leaves_alone(repo, plan.rows[at]) {
+            continue
+        }
+        if let Same(seen) = row_state(mut work, mut repo, plan.rows, at)? {
+            let path = clone(object.path_bytes(plan.rows[at].path))
+            list.push(
+                mut plan.edits,
+                WorkEdit(path: take path, guard: Recorded(seen), target: Some(at)),
+            )
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,900 @@
+pub type RestoreRequest {
+    /// The tree to read, or None for the index.
+    source: Option[object.Id],
+    index: bool,
+    worktree: bool,
+    /// Keeps tracked files the source lacks.
+    overlay: bool,
+    /// Writes this side of an unmerged file.
+    side: Option[u16],
+    merge: Option[ConflictStyle],
+    skip_unmerged: bool,
+    /// Treats rows marked skip-worktree like any other.
+    skipped_too: bool,
+    here: String,
+}
+
+pub type RestoreOutcome {
+    written: u64,
+    /// Of the paths in written, how many were recreated from conflicting index stages.
+    recreated: u64,
+    unmerged: List[String],
+    missing_side: List[String],
+    unmatched: List[String],
+    // Why files of the tree were left out, one line each.
+    refused: List[String],
+}
+
+/// Rewrites the selected index rows, worktree files or both from the index or a tree,
+/// discarding local changes to them. Nothing changes when a path matches nothing.
+pub fn restore(
+    base: Repository,
+    worktree: Dir,
+    spec: Pathspec,
+    request: RestoreRequest,
+) -> Result[RestoreOutcome, String] waits {
+    let outcome = with_index_data(
+        base,
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            input: Option[(Bytes, i64)],
+            mut next: Option[Bytes],
+        ) -> Result[RestoreOutcome, String] waits {
+            check_or_start(repo, "restore", ["post-checkout"])?
+            match_below(mut repo, worktree, spec)
+            if let Some((raw_index, modified_ns)) = input {
+                return restore_stream(
+                    mut repo,
+                    worktree,
+                    spec,
+                    request,
+                    input,
+                    raw_index,
+                    modified_ns,
+                    mut next,
+                )
+            }
+            let rows: List[index.Entry] = []
+            let mut outcome = RestoreOutcome(
+                written: 0,
+                recreated: 0,
+                unmerged: [],
+                missing_side: [],
+                unmatched: [],
+                refused: [],
+            )
+            let mut work = work_files(repo, worktree, request.here, rows)
+            let mut kept: List[index.Entry] = []
+            let mut rules: List[index.Entry] = []
+            let mut plan = empty_plan()
+            restore_rows(mut repo, rows, spec, request, mut kept, mut rules, mut plan, mut outcome)?
+            if !list.is_empty(outcome.unmatched)
+                || !list.is_empty(outcome.missing_side)
+                || !list.is_empty(outcome.unmerged) && !request.skip_unmerged {
+                return Ok(take outcome)
+            }
+            if request.index && result.is_err(check_shape(kept)) {
+                kept = without_blockers(take kept, plan.rows)
+                check_shape(kept)?
+            }
+            if request.worktree {
+                apply_restore_work(mut work, mut repo, mut plan, rules, rows, mut outcome)?
+                for row in plan.rows {
+                    if let Some(
+                        at,
+                    ) = find_row(
+                        kept,
+                        object.path_bytes(row.path),
+                    ) && kept[at].stage == 0
+                        && !kept[at].intent_to_add
+                        && kept[at].id == row.id
+                        && kept[at].mode == row.mode {
+                        kept[at].stat = clone(row.stat)
+                    }
+                }
+            }
+            if request.index || outcome.written != 0 {
+                next = Some(index.write_rows(repo.format, input, kept, true)?)
+            }
+            Ok(take outcome)
+        },
+    )?
+    if starts_hooks(base, "restore", ["post-checkout"])?
+        && list.is_empty(outcome.unmatched)
+        && list.is_empty(outcome.missing_side)
+        && (list.is_empty(outcome.unmerged) || request.skip_unmerged) {
+        let mut after = reopen(base, worktree)?
+        let tip = head_id(mut after)?
+        let place = hook_place(after)
+        if !run_hook(mut after, "restore", PostCheckout(clone(tip), take tip, false), place)? {
+            return Error(CHECKOUT_REFUSED)
+        }
+    }
+    Ok(take outcome)
+}
+
+fn apply_restore_work(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut plan: WorkPlan,
+    rules: List[index.Entry],
+    attr_rows: List[index.Entry],
+    mut outcome: RestoreOutcome,
+) -> Result[(), String] waits {
+    let mut edits: List[WorkEdit] = []
+    for edit in plan.edits {
+        let mut needed = true
+        let mut filled = false
+        if let Some(at) = edit.target {
+            let recorded = plan.rows[at].stat.inode != 0
+            // A row without recorded times is written anyway, so its file is not read.
+            if recorded || plan.rows[at].mode == Submodule {
+                if let Same(seen) = silent_state(mut work, mut repo, plan.rows, at)? {
+                    filled = true
+                    needed = outdated(mut work, mut repo, plan.rows[at], seen)?
+                    if !needed && plan.rows[at].mode != Submodule {
+                        // Git writes these again too. The same content is only counted here.
+                        if retimed(work.times, plan.rows[at].stat, seen) {
+                            outcome.written += 1
+                        }
+                        record(mut plan.rows[at], seen)
+                    }
+                }
+            }
+            if filled && plan.rows[at].mode == Submodule {
+                continue
+            }
+        }
+        if needed {
+            list.push(mut edits, clone(edit))
+            outcome.written += 1
+        }
+    }
+    plan.edits = take edits
+    attributes_for_some(mut repo, rules, attr_rows)
+    let mut made: List[Option[Seen]] = []
+    let done = apply_edits(mut work, mut repo, mut plan, mut made)
+    forget_attributes(mut repo)
+    done
+}
+
+fn tree_files_matching(
+    mut repo: Repository,
+    root: object.Id,
+    spec: Pathspec,
+) -> Result[List[(object.Path, tree.Entry)], String] waits {
+    let obj = read(mut repo, root)?
+    let mut walk = walk_tree(repo, obj, all_files())?
+    walk.spec = clone(spec)
+    let mut out: List[(object.Path, tree.Entry)] = []
+    while let Some(take item) = next_tree(mut repo, mut walk)? {
+        if path_matches(mut repo, spec, object.path_bytes(item.path), false)? {
+            list.push(mut out, file_entry(take item))
+        }
+    }
+    Ok(take out)
+}
+
+fn recreate_path(
+    mut repo: Repository,
+    stages: List[index.Entry],
+    style: ConflictStyle,
+) -> Result[index.Entry, String] waits {
+    let n = list.len(stages)
+    let ours = view stages[n - 2]
+    let name = object.path_bytes(ours.path)
+    let mut files: List[Bytes] = [[], [], []]
+    for row in stages {
+        files[int.widen(row.stage) - 1] = blob(mut repo, row.id)?
+    }
+    let names = SideNames(base: "base", ours: "ours", theirs: "theirs")
+    let mut rules = text_rules()
+    rules.style = style
+    rules.algorithm = Myers
+    let id = match merge_content(
+        mut repo,
+        name,
+        files[0],
+        files[1],
+        files[2],
+        side_labels(names),
+        rules,
+        false,
+    )? {
+        Combined(body, _) => write_cached(mut repo, Blob, body)?,
+        BinaryContent(_) => {
+            say(repo, "warning: Cannot merge binary files: ", name, " (ours vs. theirs)")
+            clone(ours.id)
+        },
+    }
+    new_row(repo, ours.path, ours.mode, id)
+}
+
+fn restore_stream(
+    mut repo: Repository,
+    worktree: Dir,
+    spec: Pathspec,
+    request: RestoreRequest,
+    input: Option[(Bytes, i64)],
+    raw_index: Bytes,
+    modified_ns: i64,
+    mut next: Option[Bytes],
+) -> Result[RestoreOutcome, String] waits {
+    let mut outcome = RestoreOutcome(
+        written: 0,
+        recreated: 0,
+        unmerged: [],
+        missing_side: [],
+        unmatched: [],
+        refused: [],
+    )
+    let from_tree = request.source != None
+    let files: List[(object.Path, tree.Entry)] = if let Some(root) = request.source {
+        tree_files_matching(mut repo, clone(root), spec)?
+    } else {
+        []
+    }
+    let mut cand_files: Map[Bytes, ()] = map.new()
+    let mut cand_dirs: Map[Bytes, ()] = map.new()
+    if request.index {
+        for (path, _) in files {
+            let name = object.path_bytes(path)
+            map.insert(mut cand_files, clone(name), ())
+            let mut start = 0u64
+            while let Some(end) = next_slash(name, start) {
+                map.insert(mut cand_dirs, clone(list.slice(name, 0, end)), ())
+                start = end + 1
+            }
+        }
+    }
+    let check_cands = !map.is_empty(cand_files)
+
+    let mut attr_rows: List[index.Entry] = []
+    let mut ignore_rows: List[index.Entry] = []
+    let mut rules: List[index.Entry] = []
+    let mut plan = empty_plan()
+    let mut used: List[bool] = []
+    let mut kept_updates: Map[Bytes, Option[List[index.Entry]]] = map.new()
+    let mut revealed_paths: Map[Bytes, ()] = map.new()
+    let mut potential_blockers: List[Bytes] = []
+    let mut reveal_state = Reveal(real: folders(), missing: [])
+
+    let mut undo: Map[Bytes, List[index.Entry]] = map.new()
+    let mut pending: List[(u64, List[index.Entry])] = []
+    if request.merge != None {
+        for row in index.resolved(repo.format, raw_index)? {
+            let path = object.path_bytes(row.path)
+            let mut old = option.unwrap_or(map.remove(mut undo, path), [])
+            list.push(mut old, clone(row))
+            map.insert(mut undo, clone(path), take old)
+        }
+    }
+
+    let mut scan = index.scan(repo.format, raw_index, modified_ns)?
+    let v4 = index.scan_version(scan) == 4
+    let mut has_more = index.scan_step(mut scan, raw_index)?
+    let mut j = 0u64
+    while has_more || j < list.len(files) {
+        let side = if !has_more {
+            Greater
+        } else if j == list.len(files) {
+            Less
+        } else {
+            let cur = if v4 {
+                index.scan_path(scan)
+            } else {
+                index.scan_name(scan, raw_index)
+            }
+            list.compare_bytes(cur, object.path_bytes(files[j].0))
+        }
+        if side == Less {
+            let stage0 = index.scan_stage(scan)
+            if stage0 == 0 {
+                let mut skip_fast = false
+                {
+                    let path = if v4 {
+                        index.scan_path(scan)
+                    } else {
+                        index.scan_name(scan, raw_index)
+                    }
+                    if !object.is_index_path(path) {
+                        return Error("invalid Git index path")
+                    }
+                    let mode = index.scan_mode(scan)
+                    if mode == Submodule {
+                        let _ = row_name(index.scan_row_in(scan, raw_index)?)?
+                    }
+                    let counted = !(from_tree && request.overlay)
+                        && (request.skipped_too || !index.scan_skip_worktree(scan))
+                    let sel = if counted {
+                        choose_path(mut repo, spec, path, false, mut used)?
+                    } else {
+                        path_matches(mut repo, spec, path, false)?
+                    }
+                    if !sel || from_tree && request.overlay {
+                        let plen = list.len(path)
+                        if plen >= 14
+                            && path[plen - 1] == b's'
+                            && list.ends_with(path, b".gitattributes") {
+                            list.push(mut attr_rows, index.scan_row_in(scan, raw_index)?)
+                        }
+                        if plen >= 10
+                            && path[plen - 1] == b'e'
+                            && list.ends_with(path, b".gitignore") {
+                            list.push(mut ignore_rows, index.scan_row_in(scan, raw_index)?)
+                        }
+                        if index.scan_skip_worktree(scan)
+                            && !repo.sparse_shown
+                            && mode != Directory {
+                            if let Some(root) = repo.sparse_root {
+                                if (
+                                    list.is_empty(reveal_state.missing)
+                                        || !list.starts_with(path, reveal_state.missing)
+                                )
+                                    && reveal_one(root, mut reveal_state, path)? {
+                                    map.insert(mut revealed_paths, clone(path), ())
+                                }
+                            }
+                        }
+                        if check_cands {
+                            let mut hit = map.contains(cand_dirs, path)
+                            if !hit {
+                                let mut start = 0u64
+                                while let Some(end) = next_slash(path, start) {
+                                    if map.contains(cand_files, list.slice(path, 0, end)) {
+                                        hit = true
+                                        break
+                                    }
+                                    start = end + 1
+                                }
+                            }
+                            if hit {
+                                list.push(mut potential_blockers, clone(path))
+                            }
+                        }
+                        skip_fast = true
+                    }
+                }
+                if skip_fast {
+                    has_more = index.scan_step(mut scan, raw_index)?
+                    continue
+                }
+            }
+        }
+
+        // Decode the 1-3 rows for the current index path (when side != Greater), or handle tree-only entry.
+        let mut group: List[index.Entry] = []
+        let path: object.Path = if side == Greater {
+            clone(files[j].0)
+        } else {
+            let first_path = clone(
+                if v4 {
+                    index.scan_path(scan)
+                } else {
+                    index.scan_name(scan, raw_index)
+                },
+            )
+            while has_more
+                && (
+                    if v4 {
+                        index.scan_path(scan)
+                    } else {
+                        index.scan_name(scan, raw_index)
+                    }
+                )
+                    == first_path {
+                if !object.is_index_path(first_path) {
+                    return Error("invalid Git index path")
+                }
+                let mut row = index.scan_row_in(scan, raw_index)?
+                if row.mode == Submodule {
+                    let _ = row_name(row)?
+                }
+                if row.skip_worktree && !repo.sparse_shown && row.mode != Directory {
+                    if let Some(root) = repo.sparse_root {
+                        if (
+                            list.is_empty(reveal_state.missing)
+                                || !list.starts_with(first_path, reveal_state.missing)
+                        )
+                            && reveal_one(root, mut reveal_state, first_path)? {
+                            row.skip_worktree = false
+                            map.insert(mut revealed_paths, clone(first_path), ())
+                        }
+                    }
+                }
+                if list.ends_with(first_path, b".gitattributes") {
+                    list.push(mut attr_rows, clone(row))
+                }
+                if list.ends_with(first_path, b".gitignore") {
+                    list.push(mut ignore_rows, clone(row))
+                }
+                list.push(mut group, take row)
+                has_more = index.scan_step(mut scan, raw_index)?
+            }
+            clone(group[0].path)
+        }
+        let raw = object.path_bytes(path)
+        let selected = path_matches(mut repo, spec, raw, false)?
+        let ruling = list.ends_with(raw, b".gitattributes")
+        if ruling && side == Less && selected && !(from_tree && request.overlay) {
+            for row in group {
+                list.push(mut rules, clone(row))
+            }
+        }
+        if side != Greater && group[0].skip_worktree && !request.skipped_too {
+            if side == Less || same_blob(group[0], files[j].1.mode, files[j].1.id) {
+                if side == Equal {
+                    j += 1
+                }
+                continue
+            }
+        }
+        if side != Less {
+            let entry = view files[j].1
+            j += 1
+            let row = if side == Equal && same_blob(group[0], entry.mode, entry.id) {
+                clone(group[0])
+            } else {
+                if let Error(take why) = check_name(repo, raw, entry.mode) {
+                    list.push(mut outcome.refused, take why)
+                    continue
+                }
+                index.fresh(repo.format, path, entry.mode, entry.id)?
+            }
+            let _ = choose_path(mut repo, spec, raw, false, mut used)?
+            push_edit(mut plan, row)?
+            if ruling {
+                list.push(mut rules, clone(row))
+            }
+            if request.index {
+                map.insert(mut kept_updates, clone(raw), Some([take row]))
+            }
+            continue
+        }
+        if from_tree && request.overlay || !choose_path(mut repo, spec, raw, false, mut used)? {
+            continue
+        }
+        let name = clone(raw)
+        if from_tree {
+            let guard = if group[0].mode == Submodule {
+                Module
+            } else {
+                Anything
+            }
+            list.push(mut plan.edits, WorkEdit(path: clone(name), guard, target: None))
+            if request.index {
+                map.insert(mut kept_updates, take name, None)
+            }
+            continue
+        }
+        if request.merge != None {
+            if group[0].stage == 0 {
+                if let Some(take old) = map.remove(mut undo, name) {
+                    group = take old
+                    map.insert(mut kept_updates, clone(name), Some(clone(group)))
+                }
+            }
+            if group[0].stage != 0 {
+                let n = list.len(group)
+                if n < 2 || group[n - 2].stage != 2 || group[n - 1].stage != 3 {
+                    list.push(mut outcome.missing_side, string.lossy_utf8(name))
+                    continue
+                }
+                let at = list.len(plan.rows)
+                push_edit(mut plan, group[n - 2])?
+                list.push(mut pending, (at, take group))
+                continue
+            }
+        }
+        if group[0].stage == 0 {
+            push_edit(mut plan, group[0])?
+            continue
+        }
+        let Some(stage) = request.side else {
+            list.push(mut outcome.unmerged, string.lossy_utf8(name))
+            continue
+        }
+        let mut found = false
+        for row in group {
+            if row.stage == stage {
+                let mut resolved = clone(row)
+                resolved.stage = 0
+                push_edit(mut plan, resolved)?
+                found = true
+            }
+        }
+        if !found && request.overlay {
+            list.push(mut outcome.missing_side, string.lossy_utf8(name))
+        } else if !found {
+            list.push(mut plan.edits, WorkEdit(path: take name, guard: Anything, target: None))
+        }
+    }
+    outcome.unmatched = unmatched(spec, used)
+    if !list.is_empty(outcome.unmatched)
+        || !list.is_empty(outcome.missing_side)
+        || !list.is_empty(outcome.unmerged) && !request.skip_unmerged {
+        return Ok(take outcome)
+    }
+    reveal(repo, mut attr_rows)?
+    reveal(repo, mut ignore_rows)?
+
+    if request.index && !list.is_empty(plan.rows) {
+        // Remove any existing stage-0 rows blocked by restored files/folders, then check restored rows.
+        let mut rest_files: Map[Bytes, ()] = map.new()
+        let mut rest_dirs: Map[Bytes, ()] = map.new()
+        for row in plan.rows {
+            let name = object.path_bytes(row.path)
+            map.insert(mut rest_files, clone(name), ())
+            let mut start = 0u64
+            while let Some(end) = next_slash(name, start) {
+                map.insert(mut rest_dirs, clone(list.slice(name, 0, end)), ())
+                start = end + 1
+            }
+        }
+        for p in potential_blockers {
+            let mut blocks = map.contains(rest_dirs, p) && !map.contains(rest_files, p)
+            let mut start = 0u64
+            while let Some(end) = next_slash(p, start) {
+                blocks = blocks || map.contains(rest_files, list.slice(p, 0, end))
+                start = end + 1
+            }
+            if blocks && !map.contains(kept_updates, p) {
+                map.insert(mut kept_updates, clone(p), None)
+            }
+        }
+        for row in plan.rows {
+            let name = object.path_bytes(row.path)
+            if map.contains(rest_dirs, name) {
+                return Error("Git index file and directory conflict")
+            }
+        }
+    }
+
+    let mut work = work_files(repo, worktree, request.here, ignore_rows)
+    let mut stat_updates: Map[Bytes, (tree.Mode, object.Id, index.Stat)] = map.new()
+    if request.worktree {
+        attributes_with(mut repo, attr_rows, false)
+        if let Some(style) = request.merge {
+            for (at, stages) in pending {
+                plan.rows[at] = recreate_path(mut repo, stages, style)?
+                outcome.recreated += 1
+            }
+        }
+        apply_restore_work(mut work, mut repo, mut plan, rules, attr_rows, mut outcome)?
+        for row in plan.rows {
+            map.insert(
+                mut stat_updates,
+                clone(object.path_bytes(row.path)),
+                (row.mode, clone(row.id), clone(row.stat)),
+            )
+        }
+    }
+
+    if !request.index && outcome.written == 0 {
+        return Ok(take outcome)
+    }
+
+    if !request.index && map.is_empty(kept_updates) {
+        let mut d = index.draft_same(repo.format, raw_index, room_beside(input))?
+        let mut from = index.scan(repo.format, raw_index, modified_ns)?
+        let has_stats = !map.is_empty(stat_updates)
+        let has_rev = !map.is_empty(revealed_paths)
+        while index.scan_step(mut from, raw_index)? {
+            let mut patch_stat: Option[(tree.Mode, object.Id, index.Stat)] = None
+            let mut patch_rev = false
+            if has_stats || has_rev {
+                let path = if v4 {
+                    index.scan_path(from)
+                } else {
+                    index.scan_name(from, raw_index)
+                }
+                if has_stats {
+                    if let Some(found) = map.get(stat_updates, path) {
+                        patch_stat = Some(clone(found))
+                    }
+                }
+                if has_rev && map.contains(revealed_paths, path) {
+                    patch_rev = true
+                }
+            }
+            if patch_stat != None || patch_rev {
+                let mut row = index.scan_row_in(from, raw_index)?
+                if patch_rev {
+                    row.skip_worktree = false
+                }
+                if let Some((mode, id, st)) = patch_stat {
+                    if row.stage == 0 && !row.intent_to_add && row.id == id && row.mode == mode {
+                        row.stat = st
+                    }
+                }
+                index.put_same(mut d, row)?
+            } else {
+                index.copy_same(mut d, from, raw_index)?
+            }
+        }
+        next = Some(index.sealed_same(take d, raw_index, index.scan_tail(from), true)?)
+        return Ok(take outcome)
+    }
+
+    // Apply `stat_updates` into `kept_updates`, then stream `Scan` + sorted `kept_updates` -> `Draft`.
+    let mut final_edits: List[
+        (Bytes, Option[List[index.Entry]]),
+    ] = list.with_capacity(map.len(kept_updates) + map.len(stat_updates))
+    for (k, v) in kept_updates {
+        let mut val = clone(v)
+        if let Some(take list_rows) = val && !map.is_empty(stat_updates) {
+            let mut rows_mut = take list_rows
+            if let Some((mode, id, st)) = map.get(stat_updates, k) {
+                for ri in 0u64 .. list.len(rows_mut) {
+                    if rows_mut[ri].stage == 0
+                        && !rows_mut[ri].intent_to_add
+                        && rows_mut[ri].id == id
+                        && rows_mut[ri].mode == mode {
+                        rows_mut[ri].stat = clone(st)
+                    }
+                }
+            }
+            val = Some(take rows_mut)
+        }
+        list.push(mut final_edits, (clone(k), take val))
+    }
+    list.sort_stable(
+        mut final_edits,
+        fn(a: (Bytes, Option[List[index.Entry]]), b: (Bytes, Option[List[index.Entry]])) -> Order {
+            list.compare_bytes(a.0, b.0)
+        },
+    )
+
+    let mut d = index.draft(repo.format, input, room_beside(input))?
+    let mut from = index.scan(repo.format, raw_index, modified_ns)?
+    let mut has_row = index.scan_next(mut from, raw_index)?
+    let mut ei = 0u64
+    while has_row {
+        let mut action = 0u8
+        let mut emit_ei = 0u64
+        {
+            let path = index.scan_path(from)
+            while ei < list.len(final_edits)
+                && list.compare_bytes(final_edits[ei].0, path) == Less {
+                if let Some(list_rows) = view final_edits[ei].1 {
+                    for row in list_rows {
+                        let _ = index.add_row(mut d, input, row)?
+                    }
+                }
+                ei += 1
+            }
+            if ei < list.len(final_edits) && final_edits[ei].0 == path {
+                action = 1
+                emit_ei = ei
+                ei += 1
+            } else if !map.is_empty(stat_updates) && map.contains(stat_updates, path)
+                || !map.is_empty(revealed_paths) && map.contains(revealed_paths, path) {
+                action = 2
+            } else {
+                let _ = index.copy_row(mut d, input, from, raw_index)?
+            }
+        }
+        if action == 1 {
+            let skip_path = clone(final_edits[emit_ei].0)
+            while has_row && index.scan_path(from) == skip_path {
+                has_row = index.scan_next(mut from, raw_index)?
+            }
+            if let Some(list_rows) = view final_edits[emit_ei].1 {
+                for row in list_rows {
+                    let _ = index.add_row(mut d, input, row)?
+                }
+            }
+            continue
+        }
+        if action == 2 {
+            let mut row = index.scan_row(from, raw_index)?
+            let path = clone(object.path_bytes(row.path))
+            if !map.is_empty(revealed_paths) && map.contains(revealed_paths, path) {
+                row.skip_worktree = false
+            }
+            if let Some((mode, id, st)) = map.get(stat_updates, path) {
+                if row.stage == 0 && !row.intent_to_add && row.id == id && row.mode == mode {
+                    row.stat = clone(st)
+                }
+            }
+            let _ = index.add_row(mut d, input, row)?
+        }
+        has_row = index.scan_next(mut from, raw_index)?
+    }
+    while ei < list.len(final_edits) {
+        if let Some(list_rows) = view final_edits[ei].1 {
+            for row in list_rows {
+                let _ = index.add_row(mut d, input, row)?
+            }
+        }
+        ei += 1
+    }
+    next = Some(index.sealed(take d, input, true)?)
+    Ok(take outcome)
+}
+
+// Leaves out the rows that stand where a restored one needs a file or a folder.
+fn without_blockers(
+    take kept: List[index.Entry],
+    restored: List[index.Entry],
+) -> List[index.Entry] {
+    let mut files: Map[Bytes, ()] = map.new()
+    let mut folders: Map[Bytes, ()] = map.new()
+    for row in restored {
+        let name = object.path_bytes(row.path)
+        map.insert(mut files, clone(name), ())
+        let mut start = 0u64
+        while let Some(end) = next_slash(name, start) {
+            map.insert(mut folders, clone(list.slice(name, 0, end)), ())
+            start = end + 1
+        }
+    }
+    let mut out: List[index.Entry] = []
+    for row in kept {
+        let name = object.path_bytes(row.path)
+        if row.stage != 0 {
+            list.push(mut out, clone(row))
+            continue
+        }
+        let mut blocks = map.contains(folders, name) && !map.contains(files, name)
+        let mut start = 0u64
+        while let Some(end) = next_slash(name, start) {
+            blocks = blocks || map.contains(files, list.slice(name, 0, end))
+            start = end + 1
+        }
+        if !blocks {
+            list.push(mut out, clone(row))
+        }
+    }
+    out
+}
+
+// `rules` gets the attribute files that written files follow ahead of the worktree's: only those
+// written or removed along with them.
+fn restore_rows(
+    mut repo: Repository,
+    rows: List[index.Entry],
+    spec: Pathspec,
+    request: RestoreRequest,
+    mut kept: List[index.Entry],
+    mut rules: List[index.Entry],
+    mut plan: WorkPlan,
+    mut outcome: RestoreOutcome,
+) -> Result[(), String] waits {
+    let mut files: List[(object.Path, tree.Entry)] = []
+    let from_tree = request.source != None
+    if let Some(root) = request.source {
+        for (path, entry) in root_files(mut repo, Some(clone(root)))? {
+            if path_matches(mut repo, spec, object.path_bytes(path), false)? {
+                list.push(mut files, (clone(path), clone(entry)))
+            }
+        }
+    }
+    let mut used: List[bool] = []
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(rows) || j < list.len(files) {
+        let side = if i == list.len(rows) {
+            Greater
+        } else if j == list.len(files) {
+            Less
+        } else {
+            list.compare_bytes(object.path_bytes(rows[i].path), object.path_bytes(files[j].0))
+        }
+        let path = if side == Greater {
+            clone(files[j].0)
+        } else {
+            clone(rows[i].path)
+        }
+        let raw = object.path_bytes(path)
+        let first = i
+        while i < list.len(rows) && rows[i].path == path {
+            i += 1
+        }
+        let selected = path_matches(mut repo, spec, raw, false)?
+        let ruling = list.ends_with(raw, b".gitattributes")
+        if ruling && side == Less && selected && !(from_tree && request.overlay) {
+            for at in first .. i {
+                list.push(mut rules, clone(rows[at]))
+            }
+        }
+        if side != Greater && rows[first].skip_worktree && !request.skipped_too {
+            // Only a tree that changes a skipped file brings it back.
+            if side == Less || same_blob(rows[first], files[j].1.mode, files[j].1.id) {
+                if side == Equal {
+                    j += 1
+                }
+                list.push(mut kept, clone(rows[first]))
+                continue
+            }
+        }
+        if side != Less {
+            let entry = view files[j].1
+            j += 1
+            let row = if side == Equal && same_blob(rows[first], entry.mode, entry.id) {
+                clone(rows[first])
+            } else {
+                if let Error(take why) = check_name(repo, raw, entry.mode) {
+                    list.push(mut outcome.refused, take why)
+                    for at in first .. i {
+                        list.push(mut kept, clone(rows[at]))
+                    }
+                    continue
+                }
+                index.fresh(repo.format, path, entry.mode, entry.id)?
+            }
+            let _ = choose_path(mut repo, spec, raw, false, mut used)?
+            push_edit(mut plan, row)?
+            if ruling {
+                list.push(mut rules, clone(row))
+            }
+            if request.index {
+                list.push(mut kept, take row)
+            } else {
+                for at in first .. i {
+                    list.push(mut kept, clone(rows[at]))
+                }
+            }
+            continue
+        }
+        if from_tree && request.overlay || !choose_path(mut repo, spec, raw, false, mut used)? {
+            for at in first .. i {
+                list.push(mut kept, clone(rows[at]))
+            }
+            continue
+        }
+        let name = clone(object.path_bytes(rows[first].path))
+        if from_tree {
+            let guard = if rows[first].mode == Submodule {
+                Module
+            } else {
+                Anything
+            }
+            list.push(mut plan.edits, WorkEdit(path: take name, guard, target: None))
+            if !request.index {
+                for at in first .. i {
+                    list.push(mut kept, clone(rows[at]))
+                }
+            }
+            continue
+        }
+        for at in first .. i {
+            list.push(mut kept, clone(rows[at]))
+        }
+        if rows[first].stage == 0 {
+            push_edit(mut plan, rows[first])?
+            continue
+        }
+        let Some(stage) = request.side else {
+            list.push(mut outcome.unmerged, string.lossy_utf8(name))
+            continue
+        }
+        let mut found = false
+        for at in first .. i {
+            if rows[at].stage == stage {
+                let mut row = clone(rows[at])
+                row.stage = 0
+                push_edit(mut plan, row)?
+                found = true
+            }
+        }
+        if !found && request.overlay {
+            list.push(mut outcome.missing_side, string.lossy_utf8(name))
+        } else if !found {
+            list.push(mut plan.edits, WorkEdit(path: take name, guard: Anything, target: None))
+        }
+    }
+    outcome.unmatched = unmatched(spec, used)
+    Ok(())
+}
+
+fn push_edit(mut plan: WorkPlan, row: index.Entry) -> Result[(), String] {
+    let name = clone(object.path_bytes(row.path))
+    list.push(
+        mut plan.edits,
+        WorkEdit(path: take name, guard: Anything, target: Some(list.len(plan.rows))),
+    )
+    list.push(mut plan.rows, clone(row))
+    Ok(())
+}

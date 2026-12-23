@@ -1,0 +1,642 @@
+/// What a reference holds, an object id or the `ref: ` line of a symbolic one.
+pub fn stored_ref(repo: Repository, name: String) -> Result[Option[RawRef], String] waits {
+    let mut packed: PackedNames = Searched(0)
+    let Some(take value) = ref_value(repo, name, mut packed)? else {
+        return Ok(None)
+    }
+    Ok(Some(RawRef(name: clone(name), value: take value)))
+}
+
+/// As `stored_ref`, with None for a reference whose file cannot be read as one.
+pub fn readable_ref(repo: Repository, name: String) -> Result[Option[RawRef], String] waits {
+    let mut packed: PackedNames = Searched(0)
+    let mut real = ref_places(repo)
+    let end = end_of_ref(repo, name, mut real, mut packed)?
+    if end.broken && end.name == name {
+        return Ok(None)
+    }
+    stored_ref(repo, name)
+}
+
+/// The ID a reference leads to, or None for one that is missing or dangling. Error in a result names
+/// the broken reference it leads to.
+pub fn reference_id(
+    mut repo: Repository,
+    name: String,
+) -> Result[Result[Option[object.Id], String], String] waits {
+    let mut packed = cached_refs(mut repo)
+    if name != "HEAD" && root_ref_spelling(name, false) {
+        let found = special_ref(repo, name, mut packed)
+        repo.packed = take packed
+        let (_, value) = found?
+        if let Some(hex) = view value {
+            return Ok(Ok(object.parse(repo.format, hex)))
+        }
+        return Ok(Ok(None))
+    }
+    let mut real = ref_places(repo)
+    let end = end_of_ref(repo, name, mut real, mut packed)
+    repo.packed = take packed
+    let RefEnd(name: take last, value: take value, broken, lost) = take end?
+    if lost {
+        return Error(REF_LOOP)
+    }
+    if broken {
+        return Ok(Error(take last))
+    }
+    let Some(hex) = value else {
+        return Ok(Ok(None))
+    }
+    Ok(Ok(object.parse(repo.format, hex)))
+}
+
+/// Deletes references with their logs, all together or none of them. Each must still hold the
+/// value given. HEAD logs the loss of the one it names.
+pub fn delete_refs(
+    mut repo: Repository,
+    refs: List[RawRef],
+    committer: Signature,
+) -> Result[Result[(), RemoteFault], String] waits {
+    let mut real = ref_places(repo)
+    let mut busy: Option[String] = None
+    let mut held: Option[lockfile.Lock] = None
+    let mut old: Option[object.Id] = None
+    let done = drop_raw(
+        mut repo,
+        refs,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            let Some(end) = named_by_head(mut repo) else {
+                return Ok(())
+            }
+            let link = symbolic_target(mut repo, "HEAD", false)?
+            for ref in refs {
+                let name = view ref.name
+                if name != end && link != Some(clone(name)) {
+                    continue
+                }
+                held = hold_head(repo)?
+                if option.is_none(held) {
+                    busy = Some(clone(name))
+                    return Error("cannot lock ref 'HEAD'")
+                }
+                let target = option.unwrap_or(symbolic_target(mut repo, name, true)?, clone(name))
+                old = direct(repo, target)?
+                break
+            }
+            Ok(())
+        },
+    )
+    if let Some(take name) = busy {
+        return Ok(Error(RemoteFault(name: take name, why: HeadLocked)))
+    }
+    if option.is_none(held) {
+        return take done
+    }
+    let mut logged: Result[(), String] = Ok(())
+    let logs = keeps_log(repo, mut real, log_rule(repo), "HEAD")
+    if let Ok(Ok(())) = done && logs {
+        logged = match signature_line(committer) {
+            Ok(take who) => add_log(mut repo, mut real, "HEAD", old, None, who, ""),
+            Error(take why) => Error(take why),
+        }
+    }
+    logged?
+    take done
+}
+
+type HeldHead {
+    dir: Dir,
+    held: lockfile.Held,
+    // The HEAD of the checkout this command runs in.
+    own: bool,
+    // The checkout that keeps its own files where all share theirs.
+    main: bool,
+}
+
+// Locks every HEAD on branch `from` and prepares it to name `to`. Returns false if one is held.
+fn hold_heads(
+    repo: Repository,
+    from: String,
+    to: String,
+    mut heads: List[HeldHead],
+) -> Result[bool, String] waits {
+    let here = any_text(repo.head, "gitdir")?
+    let mut dirs: List[(Dir, bool, bool)] = [(repo.common, here == None, true)]
+    for row in linked_records(repo)? {
+        if is_directory(row.kind) && head_target(repo, row.dir, row.at)? == Some(clone(from)) {
+            let dir = opened_record(row)?
+            list.push(mut dirs, (dir, any_text(dir, "gitdir")? == here, false))
+        }
+    }
+    for (dir, own, main) in dirs {
+        if head_target(repo, dir, "")? != Some(clone(from)) {
+            continue
+        }
+        let lockfile.Lock(
+            held: take guard,
+            file: take taken,
+        ) = match lockfile.open(dir, "HEAD.lock") {
+            Ok(take lock) => take lock,
+            Error(Exists) => return Ok(false),
+            Error(_) => return Error("cannot lock ref 'HEAD'"),
+        }
+        list.push(mut heads, HeldHead(dir, held: take guard, own, main))
+        let mut file = take taken
+        let written = write_ref_line(repo, mut file, "ref: \(to)")
+        host.close(take file) ?=> |_| "cannot close Git reference lock"
+        written?
+        if head_target(repo, dir, "")? != Some(clone(from)) {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn turn_heads(
+    mut repo: Repository,
+    mut heads: List[HeldHead],
+    value: Option[String],
+    who: String,
+    note: String,
+) -> Result[(), String] waits {
+    let rule = log_rule(repo)
+    let zero = zero_id(repo)
+    for i in 0 .. list.len(heads) {
+        lockfile.publish(mut heads[i].held, "HEAD") ?=> |_| "cannot rename Git reference"
+        let Some(id) = value else {
+            continue
+        }
+        let mut real = if heads[i].main {
+            checkout_places(repo, "")
+        } else {
+            folders()
+        }
+        if rule == Never && result.is_err(ref_stat(heads[i].dir, mut real, "logs/HEAD")) {
+            continue
+        }
+        let mut line = log_line(zero, id, who, note)
+        if heads[i].own {
+            line = "\(log_line(id, zero, who, note))\(line)"
+        }
+        append_line(heads[i].dir, mut real, "logs/HEAD", line)?
+    }
+    Ok(())
+}
+
+const ASIDE_LOG: String = "logs/refs/.moved-log"
+
+// Moves a file of a reference or log that every checkout shares.
+fn move_file(repo: Repository, from: String, to: String) -> Result[(), IoError] waits {
+    let (dir, old) = ref_spot(repo, from)
+    let (_, new) = ref_spot(repo, to)
+    host.rename(dir, old, new)
+}
+
+// Moves a branch to a name above or below its own, where both cannot be files at once. The
+// packed file carries the new name meanwhile, so the commit stays named throughout.
+fn move_nested(
+    mut repo: Repository,
+    from: RawRef,
+    to: String,
+    mut heads: List[HeldHead],
+    mut held: RefLocks,
+    who: String,
+    note: String,
+) -> Result[(), String] waits {
+    let mut real = ref_places(repo)
+    let was_packed = result.is_ok(packed_stat(repo))
+    let row = "\(from.value) \(to)\n"
+    rewrite_packed(
+        repo,
+        packed_refs(repo)?,
+        [(clone(from.name), None), (clone(to), Some(take row))],
+    )?
+    turn_heads(mut repo, mut heads, Some(clone(from.value)), who, note)?
+    let old_log = "logs/\(from.name)"
+    let new_log = "logs/\(to)"
+    let logged = move_file(repo, old_log, ASIDE_LOG)
+    drop_one(mut repo, from.name, mut held)?
+    if result.is_ok(logged) || keeps_log(repo, mut real, log_rule(repo), to) {
+        let line = log_line(from.value, from.value, who, note)
+        let _ = vacate(repo.common, mut real, new_log)
+        if result.is_ok(logged) {
+            append_line(repo.common, mut real, ASIDE_LOG, line)?
+            ref_folders(repo.common, mut real, new_log)?
+            move_file(repo, ASIDE_LOG, new_log) ?=> |_| "cannot move Git reflog"
+        } else {
+            append_line(repo.common, mut real, new_log, line)?
+        }
+    }
+    let _ = vacate(repo.common, mut real, to)
+    if !hold_ref(mut repo, to, Some(clone(from.value)), mut held)? {
+        return Ok(())
+    }
+    publish_held(repo, to, mut held)?
+    let rows = packed_refs(repo)?
+    if !was_packed && list.len(rows.entries) == 1 {
+        let (dir, file) = ref_spot(repo, "packed-refs")
+        host.remove(dir, file) ?=> |_| "cannot remove packed Git references"
+        return Ok(())
+    }
+    drop_packed(repo, rows, [clone(to)])
+}
+
+fn nested(a: String, b: String) -> bool {
+    string.starts_with(a, "\(b)/") || string.starts_with(b, "\(a)/")
+}
+
+// The reference that keeps a branch from taking a name.
+fn blocks_move(
+    repo: Repository,
+    rows: PackedRefs,
+    from: String,
+    to: String,
+    keep: bool,
+) -> Result[Option[String], String] waits {
+    let mut real = ref_places(repo)
+    if keep || !nested(from, to) {
+        return Ok(ref_in_way(repo, mut real, rows, to))
+    }
+    if string.starts_with(from, "\(to)/") {
+        let mut broken: List[String] = []
+        for ref in raw_refs(repo, to, mut broken)? {
+            if ref.name != from {
+                return Ok(Some(clone(ref.name)))
+            }
+        }
+        for name in broken {
+            if name != from {
+                return Ok(Some(clone(name)))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Moves or copies a branch with its log, over the branch `to` if there is one, and turns every
+/// HEAD that is on a moved branch. Nothing changes if another process holds a lock.
+pub fn carry_branch(
+    mut repo: Repository,
+    from: String,
+    to: String,
+    committer: Signature,
+    keep: bool,
+) -> Result[Result[(), RemoteFault], String] waits {
+    let mut real = ref_places(repo)
+    check_writable(repo)?
+    // Git runs no hook for a copy.
+    if !keep {
+        check_or_start(repo, "update Git references", ["reference-transaction"])?
+    }
+    let who = signature_line(committer)?
+    let verb = if keep {
+        "copied"
+    } else {
+        "renamed"
+    }
+    let note = "Branch: \(verb) \(from) to \(to)"
+    let mut fault: Option[RemoteFault] = None
+    let free = with_packed_lock(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            let Some(old) = stored_ref(repo, from)? else {
+                fault = Some(RemoteFault(name: clone(from), why: Moved))
+                return Ok(())
+            }
+            if from == to {
+                if keep || keeps_log(repo, mut real, log_rule(repo), from) {
+                    let line = log_line(old.value, old.value, who, note)
+                    append_line(repo.common, mut real, "logs/\(from)", line)?
+                }
+                return Ok(())
+            }
+            if option.is_none(stored_ref(repo, to)?) {
+                if let Some(take other) = blocks_move(repo, packed_refs(repo)?, from, to, keep)? {
+                    fault = Some(RemoteFault(name: clone(to), why: Blocked(take other)))
+                    return Ok(())
+                }
+            }
+            let apart = !nested(from, to)
+            let mut names: List[String] = [clone(from)]
+            if apart {
+                list.push(mut names, clone(to))
+            }
+            let mut held = ref_locks(repo)
+            let mut heads: List[HeldHead] = []
+            let mut outcome: Result[(), String] = Ok(())
+            for i in 0 .. list.len(names) {
+                let value = if i == 0 {
+                    None
+                } else {
+                    Some(clone(old.value))
+                }
+                match hold_ref(mut repo, names[i], value, mut held) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        fault = Some(RemoteFault(name: clone(names[i]), why: Locked))
+                        break
+                    },
+                    Error(take why) => {
+                        outcome = Error(take why)
+                        break
+                    },
+                }
+            }
+            if option.is_none(fault) && result.is_ok(outcome) && !keep {
+                match hold_heads(repo, from, to, mut heads) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        fault = Some(RemoteFault(name: "HEAD", why: Locked))
+                    },
+                    Error(take why) => {
+                        outcome = Error(take why)
+                    },
+                }
+            }
+            if option.is_none(fault) && result.is_ok(outcome) {
+                let mut packed = Rows(packed_refs(repo)?)
+                if !unchanged(repo, mut held.real, old, mut packed) {
+                    fault = Some(RemoteFault(name: clone(from), why: Moved))
+                }
+            }
+            if option.is_some(fault) || result.is_err(outcome) {
+                release_refs(repo, take held)
+                return take outcome
+            }
+            let mut lines: Bytes = []
+            if !keep {
+                let omitted = ref_line(repo, from, zero_id(repo))?
+                transaction_hook(mut repo, Aborted, omitted)?
+                lines = transaction_lines(
+                    repo,
+                    [
+                        HookMove(
+                            name: clone(from),
+                            old: object.parse(repo.format, old.value),
+                            new: None,
+                        ),
+                    ],
+                )?
+                transaction_hook(mut repo, Prepared, lines)?
+            }
+            if !apart {
+                let result_of = move_nested(mut repo, old, to, mut heads, mut held, who, note)
+                return settled_ref(mut repo, lines, take result_of)
+            }
+            let logged = if result.is_ok(ref_stat(repo.common, mut real, "logs/\(from)")) {
+                move_log(mut repo, mut held.real, old, to, who, note)
+            } else if keeps_log(repo, mut real, log_rule(repo), to) {
+                let _ = vacate(repo.common, mut real, "logs/\(to)")
+                let line = log_line(old.value, old.value, who, note)
+                append_line(repo.common, mut real, "logs/\(to)", line)
+            } else {
+                Ok(())
+            }
+            if result.is_err(logged) {
+                release_refs(repo, take held)
+                return take logged
+            }
+            let lost = if !keep && symbolic_target(mut repo, "HEAD", false)? == Some(clone(to)) {
+                head_id(mut repo)?
+            } else {
+                None
+            }
+            publish_held(repo, to, mut held)?
+            if keep {
+                // Its lock goes with `held`.
+                return Ok(())
+            }
+            // As in Git, HEAD hears that the link it named gave way, but not of the new branch.
+            if lost != None && keeps_log(repo, mut real, log_rule(repo), "HEAD") {
+                add_log(mut repo, mut real, "HEAD", lost, None, who, "")?
+            }
+            // Both names exist until here, so no HEAD ever names a missing branch.
+            turn_heads(mut repo, mut heads, Some(clone(old.value)), who, note)?
+            let result_of = drop_held(mut repo, [old], mut held)
+            settled_ref(mut repo, lines, take result_of)
+        },
+    )?
+    if !free {
+        return Ok(Error(RemoteFault(name: "packed-refs", why: Locked)))
+    }
+    if let Some(take found) = fault {
+        return Ok(Error(take found))
+    }
+    Ok(Ok(()))
+}
+
+/// Gives the unborn branch of this HEAD another name. Returns false if HEAD is locked.
+pub fn rename_unborn(mut repo: Repository, from: String, to: String) -> Result[bool, String] waits {
+    check_writable(repo)?
+    check_or_start(repo, "update Git references", ["reference-transaction"])?
+    let mut heads: List[HeldHead] = []
+    if !hold_heads(repo, from, to, mut heads)? {
+        return Ok(false)
+    }
+    let lines = ref_line(repo, "HEAD", "ref: \(to)")?
+    transaction_hook(mut repo, Prepared, lines)?
+    let result_of = turn_heads(mut repo, mut heads, None, "", "")
+    settled_ref(mut repo, lines, take result_of)?
+    Ok(true)
+}
+
+/// Renames, copies or removes the settings of a branch.
+pub fn change_branch_settings(
+    mut repo: Repository,
+    branch: String,
+    to: Option[String],
+    keep: bool,
+) -> Result[(), String] waits {
+    let section = "branch.\(branch)"
+    let next = if let Some(name) = to {
+        Some("branch.\(name)")
+    } else {
+        None
+    }
+    let changed = if to == Some(clone(branch)) {
+        None
+    } else if keep && next != None {
+        config_file.copy_section(repo.config, section, option.unwrap(clone(next)))
+    } else {
+        config_file.change_section(repo.config, section, next)
+    }
+    let Some(take raw) = changed else {
+        // Git takes the lock before it looks for settings.
+        if result.is_ok(host.stat(repo.common, "config.lock")) {
+            return Error("could not lock config file .git/config: File exists")
+        }
+        return Ok(())
+    }
+    write_config(mut repo, raw)
+}
+
+/// The refs a branch is set to merge, oldest first.
+pub fn merged_names(repo: Repository, branch: String) -> List[String] {
+    let key = "branch.\(branch).merge"
+    let mut out: List[String] = []
+    for row in repo.settings.rows {
+        if row.key == key {
+            let name = if let Some((_, value)) = view row.raw {
+                raw_text(value)
+            } else {
+                raw_text(string.as_bytes(option.unwrap_or(clone(row.value), "true")))
+            }
+            list.push(mut out, take name)
+        }
+    }
+    take out
+}
+
+/// Every upstream recorded for a branch: its remote and the refs it merges there.
+pub fn recorded_upstream(repo: Repository, branch: String) -> (Option[String], List[String]) {
+    (config_value(repo, "branch.\(branch).remote"), merged_names(repo, branch))
+}
+
+/// The upstream setting of a branch that has no value, with why Git stops there.
+pub fn valueless_upstream(repo: Repository, branch: String) -> Option[(String, String)] {
+    for row in repo.settings.rows {
+        if row.value == None
+            && row.raw == None
+            && (row.key == "branch.\(branch).remote" || row.key == "branch.\(branch).merge") {
+            return Some((clone(row.key), settings.bad_variable(repo.settings, row)))
+        }
+    }
+    None
+}
+
+/// The settings of a branch that keep their values when it gets an upstream, since they have
+/// several.
+pub fn doubled_settings(raw: Bytes, branch: String, rebase: bool) -> List[String] {
+    let mut out: List[String] = []
+    for name in ["remote", "merge", "rebase"] {
+        let key = "branch.\(branch).\(name)"
+        if (name != "rebase" || rebase) && config_file.count(raw, key) > 1 {
+            list.push(mut out, take key)
+        }
+    }
+    take out
+}
+
+// Sets a setting that has one value at most.
+fn set_single(raw: Bytes, key: String, value: String, kept: List[String]) -> Result[Bytes, String] {
+    if list.contains(kept, key) {
+        return Ok(clone(raw))
+    }
+    config_set(raw, key, value, false)
+}
+
+/// Records what a branch follows, or removes it when `merges` is empty. Like Git, it leaves a
+/// setting that already has several values and only adds to its `merge` values. Returns those
+/// settings.
+pub fn record_upstream(
+    mut repo: Repository,
+    branch: String,
+    remote: String,
+    merges: List[String],
+    rebase: bool,
+) -> Result[List[String], String] waits {
+    let base = "branch.\(branch)"
+    let merge = "\(base).merge"
+    if list.is_empty(merges) {
+        let raw = config_drop(config_drop(repo.config, "\(base).remote"), merge)
+        write_config(mut repo, raw)?
+        return Ok([])
+    }
+    let kept = doubled_settings(repo.config, branch, rebase)
+    let mut raw = set_single(repo.config, "\(base).remote", remote, kept)?
+    if !list.contains(kept, merge) {
+        raw = config_drop(raw, merge)
+    }
+    for name in merges {
+        raw = config_set(raw, merge, name, true)?
+    }
+    if rebase {
+        raw = set_single(raw, "\(base).rebase", "true", kept)?
+    }
+    write_config(mut repo, raw)?
+    Ok(kept)
+}
+
+/// Every remote whose fetch writes the local ref `full`, with that remote's name for it.
+pub fn all_fetched_from(repo: Repository, full: String) -> Result[List[(String, String)], String] {
+    let mut out: List[(String, String)] = []
+    for name in remotes(repo) {
+        let Some(found) = remote(repo, name)? else {
+            continue
+        }
+        let specs = remote_specs(found.fetch)?
+        for spec in specs {
+            if let Some(take src) = refspec.origin(spec, full) && !refspec.omitted(specs, src) {
+                list.push(mut out, (clone(name), take src))
+                break
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// The checkouts whose HEAD, rebase or bisection uses a branch, as `checkouts` names them. One
+/// whose detached HEAD is in the middle of it says so with `rebased` or `bisected`.
+pub fn branch_users(
+    repo: Repository,
+    branch: String,
+) -> Result[List[(Option[String], Option[String])], String] waits {
+    let full = "refs/heads/\(branch)"
+    let mut out: List[(Option[String], Option[String])] = []
+    let mut places: List[(Option[String], Dir, String)] = [(None, repo.common, "")]
+    for row in linked_records(repo)? {
+        if is_directory(row.kind) {
+            list.push(mut places, (Some(clone(row.name)), row.dir, clone(row.at)))
+        }
+    }
+    let bare = config_flag(config_value(repo, "core.bare")) == Some(true)
+    for (name, dir, base) in places {
+        if name != None || !bare {
+            let on = head_target(repo, dir, base)?
+            if on == Some(clone(full)) {
+                list.push(mut out, (clone(name), None))
+            } else if let Some(take work) = branch_work(dir, base, full)? {
+                let how = if on == None {
+                    Some(take work)
+                } else {
+                    None
+                }
+                list.push(mut out, (clone(name), take how))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// Whether a reference, or a directory of references, has a file of its own.
+pub fn loose_ref(repo: Repository, name: String) -> bool waits {
+    let mut real = ref_places(repo)
+    result.is_ok(ref_stat(repo.common, mut real, name))
+}
+
+pub fn describe_branch(
+    mut repo: Repository,
+    name: String,
+    description: String,
+) -> Result[(), String] waits {
+    let key = "branch.\(name).description"
+    let raw = if string.is_empty(description) {
+        config_drop(repo.config, key)
+    } else {
+        config_file.edit(
+            repo.config,
+            config_file.Edit(
+                key: clone(key),
+                value: Some(clone(description)),
+                comment: "",
+                all: true,
+                append: false,
+            ),
+            scoped fn(_: Option[Bytes]) -> bool {
+                true
+            },
+        )
+            ?=> |_| "could not set \(key)"
+    }
+    write_config(mut repo, raw)
+}

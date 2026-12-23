@@ -1,0 +1,473 @@
+pub type Publication: key + send = Applied | Already | Busy | Stale(Option[object.Id])
+
+fn make_parent(root: Dir, path: String) -> Result[Dir, String] waits {
+    let mut parent = root
+    let mut start = 0u64
+    while let Some(end) = string.find(path, start, "/") {
+        let part = string.slice(path, start, end)
+        ensure_child(parent, part)?
+        parent = open_child(parent, part)?
+        start = end + 1
+    }
+    Ok(parent)
+}
+
+fn ensure_child(parent: Dir, part: String) -> Result[(), String] waits {
+    match host.mkdir(parent, part) {
+        Ok(()) | Error(Exists) => Ok(()),
+        Error(_) => Error("cannot create Git directory \(part)"),
+    }
+}
+
+fn open_child(parent: Dir, part: String) -> Result[Dir, String] waits {
+    let child = host.open_dir(parent, part) ?=> |_| "cannot open Git directory \(part)"
+    Ok(child)
+}
+
+// The folder of a reference or log that every worktree shares.
+fn ref_parent(mut repo: Repository, path: String) -> Result[Dir, String] waits {
+    if let Some((dir, at)) = led_by(repo.away, path) {
+        return make_parent(dir, at)
+    }
+    write_parent(repo.common, path, mut repo.write_dirs)
+}
+
+fn write_parent(
+    root: Dir,
+    path: String,
+    mut dirs: Map[String, (u64, Dir)],
+) -> Result[Dir, String] waits {
+    if holds_strays(string.as_bytes(path)) {
+        return Error("cannot write '\(path)': it is not valid UTF-8")
+    }
+    let mut parent = root
+    let mut start = 0u64
+    while let Some(end) = string.find(path, start, "/") {
+        let part = string.slice(path, start, end)
+        let prefix = string.slice(path, 0, end)
+        if let Some((inode, child)) = map.get(dirs, prefix) {
+            if let Ok(
+                Stat(kind: Directory, inode: current, ..),
+            ) = host.stat(parent, part) && current == inode {
+                parent = child
+                start = end + 1
+                continue
+            }
+        }
+        ensure_child(parent, part)?
+        let before = host.stat(parent, part) ?=> |_| "cannot inspect Git directory \(part)"
+        let child = open_child(parent, part)?
+        let Ok(Stat(kind: Directory, inode: inode, ..)) = host.stat(parent, part) else {
+            return Error("cannot inspect Git directory \(part)")
+        }
+        if before.inode != inode {
+            return Error("Git directory changed while opening \(part)")
+        }
+        map.insert(mut dirs, clone(prefix), (inode, child))
+        parent = child
+        start = end + 1
+    }
+    Ok(parent)
+}
+
+// Refuses to write from what a structural open read.
+fn check_writable(repo: Repository) -> Result[(), String] {
+    match repo.trust {
+        Verified | Appending => Ok(()),
+        Structural => Error("this repository is open for reading only"),
+    }
+}
+
+// Keeps an object in memory, unless a database has it.
+fn keep_unsaved(
+    mut repo: Repository,
+    kind: object.Kind,
+    body: Bytes,
+) -> Result[object.Id, String] waits {
+    let id = object.identify(repo.format, kind, body)
+    if !map.contains(repo.unsaved, id) && !has_now(mut repo, id)? {
+        map.insert(mut repo.unsaved, clone(id), (kind, clone(body)))
+    }
+    Ok(take id)
+}
+
+// Refuses an object that only `merge_unsaved` made, where something stored would name it.
+fn check_saved(repo: Repository, id: object.Id) -> Result[(), String] waits {
+    if map.contains(repo.unsaved, id)
+        && result.is_err(host.stat(repo.store, own_path(repo.base, id))) {
+        return Error("Git object \(object.hex(id)) isn't stored")
+    }
+    Ok(())
+}
+
+// The same for all that a new object names.
+fn check_named(repo: Repository, kind: object.Kind, body: Bytes) -> Result[(), String] waits {
+    if kind == Blob || map.is_empty(repo.unsaved) {
+        return Ok(())
+    }
+    if kind == Tree {
+        let width = object.width(repo.format)
+        let mut at = 0u64
+        while let Some(row) = next_row(body, at, width)? {
+            let (_, id) = tree.row_version(repo.format, body, row) ?=> |_| "invalid Git tree"
+            check_saved(repo, id)?
+            at = row.end
+        }
+        return Ok(())
+    }
+    let Some(end) = std.list.find_byte(body, 0, list.len(body), b'\n') else {
+        return Ok(())
+    }
+    let line = string.lossy_utf8(list.slice(body, 0, end))
+    if let Some((_, hex)) = string.split_once(line, " ") {
+        if let Some(id) = object.parse(repo.format, hex) {
+            return check_saved(repo, id)
+        }
+    }
+    Ok(())
+}
+
+pub fn write(repo: Repository, kind: object.Kind, body: Bytes) -> Result[object.Id, String] waits {
+    check_writable(repo)?
+    check_named(repo, kind, body)?
+    let id = object.identify(repo.format, kind, body)
+    fan_out(repo, id)?
+    install_loose(repo.store, repo.base, id, kind, body, repo.hardens.loose)
+        ?=> |why| not_placed(repo, id, why)
+    Ok(take id)
+}
+
+pub fn write_entries(
+    mut repo: Repository,
+    entries: List[tree.Entry],
+) -> Result[object.Id, String] waits {
+    let body = tree.encode(repo.format, entries) ?=> |_| "invalid Git tree"
+    write_cached(mut repo, Tree, body)
+}
+
+pub fn write_cached(
+    mut repo: Repository,
+    kind: object.Kind,
+    body: Bytes,
+) -> Result[object.Id, String] waits {
+    write_with_level(mut repo, kind, body, regular_level())
+}
+
+fn regular_level() -> std.flate.Level {
+    option.unwrap(std.flate.checked_level(6))
+}
+
+fn write_with_level(
+    mut repo: Repository,
+    kind: object.Kind,
+    body: Bytes,
+    level: std.flate.Level,
+) -> Result[object.Id, String] waits {
+    if repo.holds_back {
+        return keep_unsaved(mut repo, kind, body)
+    }
+    check_writable(repo)?
+    check_named(repo, kind, body)?
+    let id = object.identify(repo.format, kind, body)
+    ready_fan_out(mut repo, id)?
+    install_with_encoder(
+        repo.store,
+        repo.base,
+        id,
+        kind,
+        body,
+        repo.hardens.loose,
+        level,
+        mut repo.loose_encoder,
+    )
+        ?=> |why| not_placed(repo, id, why)
+    Ok(take id)
+}
+
+// Says it as Git does if the object's folder is there but takes no new file.
+fn not_placed(repo: Repository, id: object.Id, why: String) -> String waits {
+    let trial = "\(folder_of(own_path(repo.base, id)))/tmp_obj_trial"
+    match host.open(repo.store, trial, CreateNew) {
+        Ok(take file) => {
+            let _ = host.close(take file)
+            let _ = host.remove(repo.store, trial)
+            clone(why)
+        },
+        Error(Denied) => no_permission(repo),
+        Error(_) => clone(why),
+    }
+}
+
+fn unpermitted(why: String) -> bool {
+    string.starts_with(why, "insufficient permission ")
+}
+
+fn no_permission(repo: Repository) -> String {
+    let store = option.unwrap_or(own_root(repo.base), "objects")
+    "insufficient permission for adding an object to repository database \(hook_git_dir(repo))/\(store)"
+}
+
+// Makes the folder for the object's own file. It is never opened: there are 256, more than some
+// systems let a program hold open, and the program holds an open folder until it ends.
+fn make_fan_out(store: Dir, base: String, id: object.Id) -> Result[(), String] waits {
+    if let Some(root) = own_root(base) {
+        ensure_child(store, root)?
+    }
+    ensure_child(store, folder_of(own_path(base, id)))?
+    Ok(())
+}
+
+fn fan_out(repo: Repository, id: object.Id) -> Result[(), String] waits {
+    let Error(why) = make_fan_out(repo.store, repo.base, id) else {
+        return Ok(())
+    }
+    if let Error(Denied) = host.mkdir(repo.store, folder_of(own_path(repo.base, id))) {
+        return Error(no_permission(repo))
+    }
+    Error(clone(why))
+}
+
+// Makes the folder unless this command already did.
+fn ready_fan_out(mut repo: Repository, id: object.Id) -> Result[(), String] waits {
+    let part = folder_of(own_path(repo.base, id))
+    if let Some(known) = map.get(repo.fan_outs, part) && holds_folder(repo.store, part, known) {
+        return Ok(())
+    }
+    fan_out(repo, id)?
+    match host.stat(repo.store, part) {
+        Ok(Stat(kind: Directory, inode: inode, ..)) => {
+            map.insert(mut repo.fan_outs, take part, inode)
+            Ok(())
+        },
+        Error(NotFound) => Ok(()),
+        _ => Error("cannot inspect Git directory \(part)"),
+    }
+}
+
+fn holds_folder(dir: Dir, name: String, inode: u64) -> bool waits {
+    match host.stat(dir, name) {
+        Ok(Stat(kind: Directory, inode: found, ..)) => found == inode,
+        _ => false,
+    }
+}
+
+// Where an object's own file is below an object directory.
+fn loose_path(id: object.Id) -> String {
+    let hex = object.hex(id)
+    "\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, string.byte_len(hex)))"
+}
+
+fn own_path(base: String, id: object.Id) -> String {
+    "\(base)\(loose_path(id))"
+}
+
+// The folder that paths starting with `base` lead into. None is the directory they start from.
+fn own_root(base: String) -> Option[String] {
+    match string.strip_suffix(base, "/") {
+        Some(root) => Some(clone(root)),
+        None => None,
+    }
+}
+
+// A new file to become the object's own, in the same folder as Git makes it. Git cleans up an
+// interrupted write only by the start of its name, tmp_obj_.
+fn create_loose(store: Dir, base: String, id: object.Id) -> Result[(String, HostFile), ()] waits {
+    let folder = folder_of(own_path(base, id))
+    let mut n = 0u64
+    loop {
+        let name = "\(folder)/tmp_obj_\(object.hex(id))_\(n)"
+        match host.open(store, name, CreateNew) {
+            Ok(take file) => return Ok((take name, take file)),
+            Error(Exists) => {
+                n += 1
+            },
+            // Pruning removed the folder after this command made it or found it.
+            Error(NotFound) => make_fan_out(store, base, id) ?=> |_| (),
+            Error(_) => return Error(()),
+        }
+    }
+}
+
+fn install_loose(
+    store: Dir,
+    base: String,
+    id: object.Id,
+    kind: object.Kind,
+    body: Bytes,
+    hard: bool,
+) -> Result[(), String] waits {
+    let mut encoder: Option[std.flate.Encoder] = None
+    install_with_encoder(store, base, id, kind, body, hard, regular_level(), mut encoder)
+}
+
+fn install_with_encoder(
+    store: Dir,
+    base: String,
+    id: object.Id,
+    kind: object.Kind,
+    body: Bytes,
+    hard: bool,
+    level: std.flate.Level,
+    mut cached: Option[std.flate.Encoder],
+) -> Result[(), String] waits {
+    if renew_loose(store, base, id, hard)? {
+        return Ok(())
+    }
+    if list.len(body) > SHORT {
+        return write_loose(
+            store,
+            base,
+            id,
+            kind,
+            list.len(body),
+            hard,
+            level,
+            scoped fn(at: u64, mut part: Bytes) -> Result[(), String] waits {
+                body_part(body, at, mut part)
+                Ok(())
+            },
+        )
+    }
+    let mut raw = string.into_bytes("\(object.name(kind)) \(list.len(body))\0")
+    list.append(mut raw, body)
+    let mut packed: Bytes = []
+    if list.len(raw) <= 4096 {
+        if let Some(mut encoder) = cached {
+            std.flate.reset(mut encoder, Zlib, level)
+        } else {
+            cached = Some(std.flate.compact_encoder(Zlib, level))
+        }
+        if let Some(mut encoder) = cached {
+            let n = list.len(raw)
+            let mut used = 0u64
+            loop {
+                list.reserve(mut packed, n)
+                if used < n {
+                    used += std.flate.encode_step(mut encoder, mut packed, raw, used, n).consumed
+                } else if let Done = std.flate.finish_step(mut encoder, mut packed).stop {
+                    break
+                }
+            }
+        }
+    } else {
+        std.flate.encode(mut packed, Zlib, raw, level)
+    }
+    replace_loose(store, base, id, packed, hard)
+        ?=> |_| "cannot install Git object \(object.hex(id))"
+    Ok(())
+}
+
+fn folder_of(name: String) -> String {
+    match std.path.parent(name) {
+        Some(parent) => clone(parent),
+        None => ".",
+    }
+}
+
+fn replace_loose(
+    store: Dir,
+    base: String,
+    id: object.Id,
+    data: Bytes,
+    hard: bool,
+) -> Result[(), ()] waits {
+    let (take temp, take file) = create_loose(store, base, id)?
+    fill_and_move(store, temp, take file, own_path(base, id), data, hard)
+}
+
+// `prefix` is what Git knows an interrupted write by: tmp_ in the pack directory.
+fn replace_as(
+    dir: Dir,
+    prefix: String,
+    name: String,
+    data: Bytes,
+    hard: bool,
+) -> Result[(), ()] waits {
+    let (take temp, take file) = open_temp(dir, prefix) ?=> |_| ()
+    fill_and_move(dir, temp, take file, name, data, hard)
+}
+
+fn open_temp(dir: Dir, prefix: String) -> Result[(String, HostFile), IoError] waits {
+    let mut n = 0u64
+    loop {
+        let temp = "\(prefix)\(n)"
+        match host.open(dir, temp, CreateNew) {
+            Ok(take file) => return Ok((take temp, take file)),
+            Error(Exists) => {
+                n += 1
+            },
+            Error(why) => return Error(why),
+        }
+    }
+}
+
+/// Replaces a file that Git never waits for, such as a message or the state of a rebase.
+pub fn swap_file(dir: Dir, name: String, data: Bytes) -> Result[(), ()] waits {
+    replace_as(dir, ".hirsel-tmp-", name, data, false)
+}
+
+/// Replaces a file that only its owner may read, whatever its mode was before.
+pub fn swap_private(dir: Dir, name: String, data: Bytes) -> Result[(), ()] waits {
+    let mut temp = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut temp, ".hirsel-tmp-0")
+    let mut file = std.file.create_temp(dir, mut temp) ?=> |_| ()
+    fill_and_move(dir, temp, take file, name, data, false)
+}
+
+// `data` has names as `packed_refs` gives them.
+fn swap_packed_refs(repo: Repository, data: Bytes) -> Result[(), ()] waits {
+    let (dir, file) = ref_spot(repo, "packed-refs")
+    if !holds_strays(data) {
+        return replace_as(dir, ".hirsel-tmp-", file, data, repo.hardens.reference)
+    }
+    let raw = raw_bytes(string.lossy_utf8(data))
+    let digits = repo.width * 2
+    let size = list.len(raw)
+    let mut out: Bytes = list.with_capacity(size)
+    // Each row with the line that peels it, as the start of its name, the end of that and its own.
+    let mut rows: List[(u64, u64, u64)] = []
+    let mut at = 0u64
+    while at < size {
+        let end = option.unwrap_or(std.list.find_byte(raw, at, size, b'\n'), size)
+        let next = order.min(size, end + 1)
+        if raw[at] == b'#' {
+            list.append(mut out, list.slice(raw, at, next))
+        } else if raw[at] == b'^' && !list.is_empty(rows) {
+            rows[list.len(rows) - 1].2 = next
+        } else {
+            list.push(mut rows, (at + digits + 1, end, next))
+        }
+        at = next
+    }
+    list.sort_stable(
+        mut rows,
+        scoped fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
+            list.compare_bytes(list.slice(raw, a.0, a.1), list.slice(raw, b.0, b.1))
+        },
+    )
+    for (name, _, next) in rows {
+        list.append(mut out, list.slice(raw, name - digits - 1, next))
+        if out[list.len(out) - 1] != b'\n' {
+            list.push(mut out, b'\n')
+        }
+    }
+    replace_as(dir, ".hirsel-tmp-", file, out, repo.hardens.reference)
+}
+
+fn fill_and_move(
+    dir: Dir,
+    temp: String,
+    take file: HostFile,
+    name: String,
+    data: Bytes,
+    hard: bool,
+) -> Result[(), ()] waits {
+    let mut file = take file
+    let written = result.is_ok(host.write(mut file, data)) && harden(mut file, hard)
+    let closed = result.is_ok(host.close(take file))
+    if !written || !closed || result.is_err(host.rename(dir, temp, name)) {
+        let _ = host.remove(dir, temp)
+        return Error(())
+    }
+    Ok(())
+}

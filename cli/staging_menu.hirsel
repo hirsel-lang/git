@@ -1,0 +1,1287 @@
+/// What picking changes for the index needs from the command that does it.
+pkg type Picking {
+    talk: support_hunks.Talk,
+    /// Options of `diff` for the context of hunks.
+    context: List[String],
+    spec: git.repository.Pathspec,
+}
+
+pkg fn compared(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    spec: git.repository.Pathspec,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[Bytes, String] waits {
+    let mut o = cmd_diff.options(mut repo, d, words, mut told)?
+    o.roots = clone(spec)
+    o.relative = Whole
+    let (take paint, _) = support_color.paint(git.repository.repository_settings(repo))?
+    o.paint = take paint
+    let forced = clone(modules.forced)
+    let out = cmd_diff.compare(mut repo, d, o, mut modules, get, mut told)
+    modules.forced = forced
+    take out
+}
+
+/// Brings the times in the index up to date and names the paths with conflicts.
+fn refresh(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    let spec = support_pathspec.pathspecs(repo, [], 0)?
+    let _ = git.repository.refresh_paths(
+        mut repo,
+        d,
+        spec,
+        scoped fn(
+            path: String,
+            recorded: git.object.Id,
+        ) -> Result[Option[git.repository.ModuleState], String] waits {
+            support_modules.inspect(mut modules, path, recorded, get, mut told)
+        },
+    )?
+    let mut out: Bytes = []
+    let rows = git.repository.unmerged_rows(repo)?
+    for i in 0u64 .. list.len(rows) {
+        if i == 0 || rows[i].path != rows[i - 1].path {
+            list.append(mut out, git.object.path_bytes(rows[i].path))
+            list.append(mut out, b": needs merge\n")
+        }
+    }
+    support_errors.print(mut told, out)
+    Ok(())
+}
+
+/// Where an interactively chosen patch is applied.
+pkg type Target: key = IndexOnly | WorktreeOnly | IndexAndWorktree
+
+/// Location and settings for editing a temporary patch file in `.git/`.
+pkg type EditTarget {
+    dir: Dir,
+    file: String,
+    settings: git.settings.Settings,
+    cwd: String,
+    path: String,
+    display: String,
+}
+
+pkg fn edit_target(
+    repo: git.repository.Repository,
+    d: Dir,
+    file: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    told: support_errors.Diagnostics,
+) -> EditTarget waits {
+    let cwd = support_location.top(told.cwd)
+    let dir_name = cmd_notes.git_place(d, told.cwd, get)
+    let mut full = string.new()
+    std.host_path.join(mut full, cwd, dir_name)
+    let path = support_config.joined(full, file)
+    let display = support_config.joined(dir_name, file)
+    let (dir_handle, _) = git.repository.directories(repo)
+    EditTarget(
+        dir: dir_handle,
+        file: clone(file),
+        settings: clone(git.repository.repository_settings(repo)),
+        cwd: take cwd,
+        path: take path,
+        display: take display,
+    )
+}
+
+pkg fn run_edit(
+    target: EditTarget,
+    raw: Bytes,
+    remove_after: bool,
+    get: scoped fn(name: String) -> Result[String, String],
+    told: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    git.repository.swap_file(target.dir, target.file, raw) ?=> |_| "cannot write \(target.file)"
+    if let Error(
+        why,
+    ) = support_programs.edit_file(
+        told.programs,
+        target.settings,
+        get,
+        target.cwd,
+        target.path,
+        None,
+        None,
+    ) {
+        if remove_after {
+            let _ = host.remove(target.dir, target.file)
+        }
+        return Error(why)
+    }
+    let mut next: Bytes = []
+    git.repository.read_whole(target.dir, mut next, target.file)
+        ?=> |_| "cannot read \(target.file)"
+    if remove_after {
+        let _ = host.remove(target.dir, target.file)
+    }
+    Ok(take next)
+}
+
+/// Edits the current index-to-worktree diff in the user's editor and stages the result (`add -e`).
+pkg fn edit_add(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    spec: git.repository.Pathspec,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    let raw = compared(
+        mut repo,
+        d,
+        ["diff-files", "--no-color", "--ignore-submodules=dirty", "-p", "-U7"],
+        spec,
+        mut modules,
+        mut told,
+        get,
+    )?
+    let target = edit_target(repo, d, "ADD_EDIT.patch", get, told)
+    let edited = match run_edit(target, raw, false, get, told) {
+        Ok(take text) => take text,
+        Error(why) => {
+            support_errors.show(mut told, "error: \(why)\n")
+            return Error("editing patch failed")
+        },
+    }
+    if list.is_empty(edited) {
+        return Error("empty patch. aborted")
+    }
+    let recounted = git.hunks.recount_patch(take edited)
+    let ok = apply_patch_raw(mut repo, d, recounted, IndexOnly, false, false, false, mut told)?
+    if !ok {
+        return Error("could not apply '\(target.display)'")
+    }
+    let _ = host.remove(target.dir, target.file)
+    Ok(())
+}
+
+fn line_count(raw: Bytes) -> u64 noalloc {
+    let n = list.len(raw)
+    if n == 0 {
+        return 0
+    }
+    let mut count = 0u64
+    for i in 0u64 .. n {
+        if raw[i] == b'\n' {
+            count += 1
+        }
+    }
+    if raw[n - 1] != b'\n' {
+        count += 1
+    }
+    count
+}
+
+fn filter_diff(
+    cmd: String,
+    plain: Bytes,
+    take colored: Bytes,
+    mut told: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if option.is_none(told.programs) {
+        return Error(
+            "unsupported setting 'interactive.diffFilter': starting a filter is unsupported",
+        )
+    }
+    if string.is_empty(cmd) {
+        support_errors.show(
+            mut told,
+            "error: cannot run : No such file or directory\nerror: failed to run ''\n",
+        )
+        return support_errors.stop(mut told, 1, "")
+    }
+    match support_programs.pipe(told.programs, told.cwd, cmd, take colored) {
+        Ok((Missing, _)) => {
+            support_errors.show(
+                mut told, "error: cannot run \(cmd): No such file or directory\nerror: failed to run '\(cmd)'\n",
+            )
+            support_errors.stop(mut told, 1, "")
+        },
+        Error(why) => {
+            support_errors.show(mut told, "error: \(why)\nerror: failed to run '\(cmd)'\n")
+            support_errors.stop(mut told, 1, "")
+        },
+        Ok((_, take filtered)) => {
+            let mut out = take filtered
+            if !list.is_empty(out)
+                && out[list.len(out) - 1] != b'\n'
+                && !list.is_empty(plain)
+                && plain[list.len(plain) - 1] == b'\n' {
+                list.push(mut out, b'\n')
+            }
+            if line_count(out) != line_count(plain) {
+                support_errors.show(
+                    mut told,
+                    "error: mismatched output from interactive.diffFilter\nhint: The program in interactive.diffFilter has to print\nhint: exactly one line for each line it reads.\n",
+                )
+                return support_errors.stop(mut told, 1, "")
+            }
+            Ok(take out)
+        },
+    }
+}
+
+/// Produces the plain and (when colored patches are on) colored diff for `base_words` + `context`.
+pkg fn diff_patches(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    talk: support_hunks.Talk,
+    base_words: List[String],
+    context: List[String],
+    spec: git.repository.Pathspec,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(Bytes, Option[Bytes]), String] waits {
+    let mut words = clone(base_words)
+    for word in context {
+        list.push(mut words, clone(word))
+    }
+    let plain = compared(mut repo, d, words, spec, mut modules, mut told, get)?
+    let mut colored: Option[Bytes] = None
+    if talk.tones.patches && !list.is_empty(plain) {
+        words[1] = "--color"
+        let mut painted = compared(mut repo, d, words, spec, mut modules, mut told, get)?
+        if let Some(cmd) = view talk.diff_filter {
+            painted = filter_diff(cmd, plain, take painted, mut told)?
+        }
+        colored = Some(take painted)
+    }
+    Ok((take plain, take colored))
+}
+
+/// Asks which hunks of a diff to keep and applies each chosen file's hunks to `target`.
+pkg fn pick_diff(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    mut talk: support_hunks.Talk,
+    base_words: List[String],
+    context: List[String],
+    spec: git.repository.Pathspec,
+    wording: support_hunks.Wording,
+    target: Target,
+    reverse: bool,
+    refresh_first: bool,
+    refresh_after: bool,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    if refresh_first {
+        refresh(mut repo, d, mut modules, mut told, get)?
+    }
+    let diffed = diff_patches(
+        mut repo,
+        d,
+        talk,
+        base_words,
+        context,
+        spec,
+        mut modules,
+        mut told,
+        get,
+    )
+    let (take plain, take colored) = match take diffed {
+        Ok(take pair) => take pair,
+        Error(why) => {
+            if told.status != None {
+                return Error(why)
+            }
+            return support_errors.stop(mut told, 1, "fatal: \(why)\nerror: could not parse diff\n")
+        },
+    }
+    let edit_at = edit_target(repo, d, "addp-hunk-edit.diff", get, told)
+    support_hunks.choose_all(
+        mut talk,
+        take plain,
+        take colored,
+        wording,
+        reverse,
+        mut told,
+        scoped fn(draft: Bytes, told: support_errors.Diagnostics) -> Result[Bytes, String] waits {
+            run_edit(edit_at, draft, true, get, told)
+        },
+        scoped fn(
+            mut talk: support_hunks.Talk,
+            taken: Bytes,
+            check_only: bool,
+            mut told: support_errors.Diagnostics,
+        ) -> Result[bool, String] waits {
+            if check_only {
+                let check_target = if target == IndexAndWorktree {
+                    WorktreeOnly
+                } else {
+                    target
+                }
+                return apply_patch_raw(
+                    mut repo,
+                    d,
+                    taken,
+                    check_target,
+                    reverse,
+                    true,
+                    true,
+                    mut told,
+                )
+            }
+            if target == IndexAndWorktree {
+                if !apply_patch_raw(
+                    mut repo,
+                    d,
+                    clone(taken),
+                    IndexOnly,
+                    reverse,
+                    false,
+                    false,
+                    mut told,
+                )? {
+                    support_hunks.say(
+                        mut told, "\(support_hunks.toned(talk, talk.tones.error, "The selected hunks do not apply to the index!"))\n",
+                    )
+                    let mut yes = false
+                    loop {
+                        support_hunks.say(
+                            mut told,
+                            support_hunks.toned(
+                                talk,
+                                talk.tones.prompt,
+                                "Apply them to the worktree anyway? ",
+                            ),
+                        )
+                        let Some(line) = support_hunks.read_line(mut talk)? else {
+                            break
+                        }
+                        if !list.is_empty(line) && (line[0] == b'y' || line[0] == b'Y') {
+                            yes = true
+                            break
+                        }
+                        if !list.is_empty(line) && (line[0] == b'n' || line[0] == b'N') {
+                            break
+                        }
+                    }
+                    if yes {
+                        let _ = apply_patch(mut repo, d, taken, WorktreeOnly, reverse, mut told)?
+                    } else {
+                        support_hunks.say(mut told, "Nothing was applied.\n\n")
+                    }
+                } else {
+                    let _ = apply_patch(mut repo, d, taken, WorktreeOnly, reverse, mut told)?
+                }
+            } else {
+                let _ = apply_patch(mut repo, d, taken, target, reverse, mut told)?
+            }
+            if refresh_after {
+                refresh(mut repo, d, mut modules, mut told, get)?
+            }
+            Ok(true)
+        },
+    )
+}
+
+/// Asks which changed hunks of the worktree to stage, as `add -p` does.
+pkg fn pick(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    mut picking: Picking,
+    spec: git.repository.Pathspec,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    pick_diff(
+        mut repo,
+        d,
+        mut picking.talk,
+        ["diff-files", "--no-color", "--ignore-submodules=dirty", "-p"],
+        picking.context,
+        spec,
+        support_hunks.Wording(verb: "stage", place: ""),
+        IndexOnly,
+        false,
+        true,
+        true,
+        mut modules,
+        mut told,
+        get,
+    )
+}
+
+/// Applies a patch to the chosen target. One that does not fit is an error to show and no more.
+pkg fn apply_patch(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    taken: Bytes,
+    target: Target,
+    reverse: bool,
+    mut told: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    apply_patch_raw(mut repo, d, taken, target, reverse, false, true, mut told)
+}
+
+/// Checks whether a patch applies cleanly to `target` without modifying repository state.
+pkg fn check_patch(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    taken: Bytes,
+    target: Target,
+    reverse: bool,
+    mut told: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    apply_patch_raw(mut repo, d, taken, target, reverse, true, true, mut told)
+}
+
+pkg fn apply_patch_raw(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    taken: Bytes,
+    target: Target,
+    reverse: bool,
+    check: bool,
+    report_failed: bool,
+    mut told: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    if target == IndexAndWorktree {
+        if !apply_patch_raw(
+            mut repo,
+            d,
+            clone(taken),
+            IndexOnly,
+            reverse,
+            check,
+            false,
+            mut told,
+        )? {
+            return Ok(false)
+        }
+        return apply_patch_raw(
+            mut repo,
+            d,
+            taken,
+            WorktreeOnly,
+            reverse,
+            check,
+            report_failed,
+            mut told,
+        )
+    }
+    let cached = target == IndexOnly
+    let fit = git.repository.chosen_fit(repo, git.repository.fit_choice(), Warn)?
+    let mut opts = git.repository.apply_options(fit)
+    opts.check = check
+    opts.cached = cached
+    opts.reverse = reverse
+    opts.strip = Some(1)
+    // Stock names this command for every check, whatever the patch is for.
+    let failed = if check {
+        "error: 'git apply --cached' failed\n"
+    } else {
+        "error: 'git apply' failed\n"
+    }
+    let mut said = git.repository.patch_notes()
+    let outcome = git.repository.apply_patch(mut repo, d, taken, opts, mut said)?
+    let mut text = cmd_apply.note_lines(said, "<stdin>")
+    let ok = match outcome {
+        Fitted | Conflicted => {
+            string.push(mut text, cmd_apply.whitespace_total(said, false, false))
+            true
+        },
+        Untidy => {
+            string.push(mut text, cmd_apply.whitespace_total(said, true, false))
+            if report_failed {
+                string.push(mut text, failed)
+            }
+            false
+        },
+        Rejected(problems) => {
+            string.push(mut text, cmd_apply.problem_lines(problems))
+            if report_failed {
+                string.push(mut text, failed)
+            }
+            false
+        },
+        Unreadable(why) | Stopped(why) => {
+            string.push(mut text, "error: \(why)\n")
+            if report_failed {
+                string.push(mut text, failed)
+            }
+            false
+        },
+    }
+    support_errors.show(mut told, text)
+    Ok(ok)
+}
+
+/// Applies a patch to the index. One that does not fit is an error to show and no more.
+fn stage(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    taken: Bytes,
+    mut told: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let _ = apply_patch(mut repo, d, taken, IndexOnly, false, mut told)?
+    Ok(())
+}
+
+type Count: key = Unchanged | Binary | Lines(added: String, removed: String)
+
+type Row {
+    path: git.object.Path,
+    staged: Count,
+    unstaged: Count,
+}
+
+type Need: key = Any | Staged | Unstaged
+
+fn listed(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    spec: git.repository.Pathspec,
+    need: Need,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[List[Row], String] waits {
+    let intended = git.repository.intended_paths(repo)?
+    let mut rows: Map[git.object.Path, Row] = map.new()
+    for cached in [true, false] {
+        let mut words: List[String] = [
+            if cached {
+                "diff-index"
+            } else {
+                "diff"
+            },
+            "--no-color",
+            "--no-renames",
+            "--numstat",
+            "-z",
+            "--ignore-submodules=dirty",
+        ]
+        if cached {
+            list.push(mut words, "--cached")
+        }
+        let data = compared(mut repo, d, words, spec, mut modules, mut told, get)?
+        let mut at = 0u64
+        let n = list.len(data)
+        while at < n {
+            let end = option.unwrap_or(list.find_byte(data, at, n, 0), n)
+            let first = option.unwrap_or(list.find_byte(data, at, end, b'\t'), end)
+            let second = option.unwrap_or(list.find_byte(data, first + 1, end, b'\t'), end)
+            let added = string.lossy_utf8(list.slice(data, at, first))
+            let removed = string.lossy_utf8(list.slice(data, first + 1, second))
+            let path = changed_path(list.slice(data, second + 1, end))?
+            at = end + 1
+            let count = if added == "-" {
+                Binary
+            } else {
+                Lines(added, removed)
+            }
+            if !cached && count == Lines(added: "0", removed: "0") && map.contains(intended, path) {
+                continue
+            }
+            let mut row = match map.get(rows, path) {
+                Some(known) => clone(known),
+                None => Row(path: clone(path), staged: Unchanged, unstaged: Unchanged),
+            }
+            if cached {
+                row.staged = take count
+            } else {
+                row.unstaged = take count
+            }
+            map.insert(mut rows, take path, take row)
+        }
+    }
+    let mut out: List[Row] = []
+    for (_, row) in rows {
+        let wanted = match need {
+            Any => true,
+            Staged => row.staged != Unchanged,
+            Unstaged => row.unstaged != Unchanged,
+        }
+        if wanted {
+            list.push(mut out, clone(row))
+        }
+    }
+    list.sort_stable(mut out, by_name)
+    Ok(take out)
+}
+
+fn by_name(a: Row, b: Row) -> Order {
+    list.compare_bytes(git.object.path_bytes(a.path), git.object.path_bytes(b.path))
+}
+
+fn count_text(it: Count, otherwise: String) -> String {
+    match it {
+        Unchanged => clone(otherwise),
+        Binary => "binary",
+        Lines(added, removed) => "+\(added)/-\(removed)",
+    }
+}
+
+/// Something to choose, and what stands before its name.
+type Item {
+    name: Bytes,
+    before: String,
+    // How many bytes of the name are enough to choose it, or 0 to not say.
+    short: u64,
+}
+
+fn items(rows: List[Row]) -> List[Item] {
+    let mut out: List[Item] = []
+    for row in rows {
+        let staged = support_hunks.right(count_text(row.staged, "unchanged"), 12)
+        let unstaged = support_hunks.right(count_text(row.unstaged, "nothing"), 12)
+        list.push(
+            mut out,
+            Item(
+                name: clone(git.object.path_bytes(row.path)),
+                before: "\(staged) \(unstaged) ",
+                short: 0,
+            ),
+        )
+    }
+    take out
+}
+
+const LONGEST_SHORT: u64 = 4
+
+/// Finds the start of each name that no other name has.
+fn shorten(mut items: List[Item]) {
+    let mut starts: Map[Bytes, u64] = map.new()
+    for item in items {
+        for n in 1u64 ..= order.min(LONGEST_SHORT, list.len(item.name)) {
+            let start = clone(list.slice(item.name, 0, n))
+            let seen = match map.get(starts, start) {
+                Some(count) => count,
+                None => 0,
+            }
+            map.insert(mut starts, take start, seen + 1)
+        }
+    }
+    for i in 0u64 .. list.len(items) {
+        let name = clone(items[i].name)
+        for n in 1u64 ..= order.min(LONGEST_SHORT, list.len(name)) {
+            let last = name[n - 1]
+            let first = n == 1
+            if last <= b' '
+                || last >= 127
+                || last == b','
+                || first && (last == b'-' || last >= b'0' && last <= b'9') {
+                break
+            }
+            if map.get(starts, clone(list.slice(name, 0, n))) == Some(1) {
+                items[i].short = n
+                break
+            }
+        }
+    }
+}
+
+const HEADER: String = "           staged     unstaged path"
+
+fn show_items(
+    talk: support_hunks.Talk,
+    items: List[Item],
+    chosen: List[bool],
+    mut told: support_errors.Diagnostics,
+) waits {
+    if list.is_empty(items) {
+        return
+    }
+    let mut out = string.into_bytes(support_hunks.toned(talk, talk.tones.header, HEADER))
+    list.push(mut out, b'\n')
+    for i in 0u64 .. list.len(items) {
+        let item = view items[i]
+        list.push(
+            mut out,
+            if i < list.len(chosen) && chosen[i] {
+                b'*'
+            } else {
+                b' '
+            },
+        )
+        list.append(
+            mut out,
+            string.as_bytes("\(support_hunks.right("\(i + 1)", 2)): \(item.before)"),
+        )
+        if item.short > 0 {
+            let short = string.lossy_utf8(list.slice(item.name, 0, item.short))
+            list.append(mut out, string.as_bytes(marked(talk, short)))
+        }
+        list.append(mut out, list.slice(item.name, item.short, list.len(item.name)))
+        list.push(mut out, b'\n')
+    }
+    support_errors.print(mut told, out)
+}
+
+/// The part of a name that is enough to type.
+fn marked(talk: support_hunks.Talk, short: String) -> String {
+    let plain = support_hunks.toned(talk, talk.tones.prompt, short)
+    if plain == short {
+        "[\(short)]"
+    } else {
+        plain
+    }
+}
+
+fn ask(
+    mut talk: support_hunks.Talk,
+    prompt: String,
+    sign: String,
+    mut told: support_errors.Diagnostics,
+) -> Result[Option[Bytes], String] waits {
+    let shown = support_hunks.toned(talk, talk.tones.prompt, prompt)
+    support_hunks.say(mut told, "\(shown)\(sign) ")
+    let line = support_hunks.read_line(mut talk)?
+    if line == None {
+        support_hunks.say(mut told, "\n")
+    }
+    Ok(take line)
+}
+
+/// The words of an answer, which blanks and commas separate.
+fn answer_words(line: Bytes) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    let mut word: Bytes = []
+    for b in line {
+        if list.contains(b" \t\r\n,", b) {
+            if !list.is_empty(word) {
+                list.push(mut out, replace(mut word, []))
+            }
+        } else {
+            list.push(mut word, b)
+        }
+    }
+    if !list.is_empty(word) {
+        list.push(mut out, take word)
+    }
+    take out
+}
+
+/// Reads the number that some text starts with, and where it stops.
+fn leading_number(text: Bytes, from: u64) -> (u64, u64) {
+    let mut at = from
+    let mut value = 0u64
+    while at < list.len(text) && text[at] >= b'0' && text[at] <= b'9' {
+        value = order.min(value * 10 + int.widen::[u8, u64](text[at] - b'0'), 1000000000000)
+        at += 1
+    }
+    (value, at)
+}
+
+/// The items from the first number up to the second that a word stands for.
+fn meant(items: List[Item], word: Bytes) -> Option[(u64, u64)] {
+    let n = list.len(items)
+    if word == b"*" {
+        return Some((0, n))
+    }
+    if !list.is_empty(word) && word[0] >= b'0' && word[0] <= b'9' {
+        let (low, stop) = leading_number(word, 0)
+        let mut high = low
+        if stop < list.len(word) {
+            // Anything after the number makes a range, which has no end where none follows.
+            let (end, last) = leading_number(word, stop + 1)
+            high = if last > stop + 1 && word[stop] == b'-' {
+                end
+            } else {
+                n
+            }
+        }
+        if low == 0 || low > n {
+            return None
+        }
+        return Some((low - 1, order.min(high, n)))
+    }
+    let at = named(items, word)?
+    Some((at, at + 1))
+}
+
+/// The item with this name, or the only one whose name starts so.
+fn named(items: List[Item], word: Bytes) -> Option[u64] {
+    let mut found: Option[u64] = None
+    let mut several = false
+    for i in 0u64 .. list.len(items) {
+        if items[i].name == word {
+            return Some(i)
+        }
+        if list.starts_with(items[i].name, word) {
+            several = found != None
+            if several {
+                break
+            }
+            found = Some(i)
+        }
+    }
+    if several {
+        return None
+    }
+    found
+}
+
+fn huh(talk: support_hunks.Talk, word: Bytes, mut told: support_errors.Diagnostics) waits {
+    let shown = support_hunks.toned(talk, talk.tones.error, "Huh (\(string.lossy_utf8(word)))?")
+    support_errors.show(mut told, "\(shown)\n")
+}
+
+fn show_tips(
+    talk: support_hunks.Talk,
+    lines: List[String],
+    mut told: support_errors.Diagnostics,
+) waits {
+    for line in lines {
+        support_hunks.say(mut told, "\(support_hunks.toned(talk, talk.tones.help, line))\n")
+    }
+}
+
+/// Lets one choose among items. `once` takes the first line.
+fn select(
+    mut talk: support_hunks.Talk,
+    mut items: List[Item],
+    prompt: String,
+    once: bool,
+    mut told: support_errors.Diagnostics,
+) -> Result[List[bool], String] waits {
+    shorten(mut items)
+    let mut chosen: List[bool] = []
+    for _ in items {
+        list.push(mut chosen, false)
+    }
+    loop {
+        show_items(talk, items, chosen, mut told)
+        let Some(line) = ask(mut talk, prompt, ">>", mut told)? else {
+            break
+        }
+        if line == b"?" {
+            show_tips(
+                talk,
+                [
+                    "Prompt help:",
+                    "1          - choose row 1",
+                    "3-5        - choose rows 3 to 5",
+                    "2-3,6-9    - choose rows of both ranges",
+                    "foo        - choose the row whose name starts so",
+                    "-...       - give up rows again",
+                    "*          - choose every row",
+                    "           - (empty) done choosing",
+                ],
+                mut told,
+            )
+            continue
+        }
+        if list.is_empty(line) {
+            break
+        }
+        let words = answer_words(line)
+        for word in words {
+            let drops = word[0] == b'-'
+            let body = clone(list.slice(
+                word,
+                if drops {
+                    1
+                } else {
+                    0
+                },
+                list.len(word),
+            ))
+            let Some((from, to)) = meant(items, body) else {
+                huh(talk, body, mut told)
+                break
+            }
+            for i in from .. to {
+                chosen[i] = !drops
+            }
+        }
+        if once || !list.is_empty(words) && words[0] == b"*" {
+            break
+        }
+    }
+    Ok(take chosen)
+}
+
+fn changed_path(raw: Bytes) -> Result[git.object.Path, String] {
+    let Some(take path) = git.object.path(raw) else {
+        return Error("invalid path '\(string.lossy_utf8(raw))'")
+    }
+    Ok(take path)
+}
+
+fn picked(items: List[Item], chosen: List[bool]) -> Result[List[git.object.Path], String] {
+    let mut out: List[git.object.Path] = []
+    for i in 0u64 .. list.len(items) {
+        if chosen[i] {
+            // Another repository has a name that ends in a slash.
+            let name = view items[i].name
+            let end = if list.ends_with(name, b"/") {
+                list.len(name) - 1
+            } else {
+                list.len(name)
+            }
+            list.push(mut out, changed_path(list.slice(name, 0, end))?)
+        }
+    }
+    Ok(take out)
+}
+
+fn report(verb: String, count: u64, mut told: support_errors.Diagnostics) waits {
+    let noun = if count == 1 {
+        "path"
+    } else {
+        "paths"
+    }
+    support_hunks.say(mut told, "\(verb) \(count) \(noun)\n")
+}
+
+/// The menu of `add -i`.
+pkg fn run(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    mut picking: Picking,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    refresh(mut repo, d, mut modules, mut told, get)?
+    let spec = clone(picking.spec)
+    let rows = listed(mut repo, d, spec, Any, mut modules, mut told, get)?
+    show_items(picking.talk, items(rows), [], mut told)
+    support_hunks.say(mut told, "\n")
+    let names: List[
+        String,
+    ] = ["status", "update", "revert", "add untracked", "patch", "diff", "quit", "help"]
+    let mut commands: List[Item] = []
+    for name in names {
+        list.push(mut commands, Item(name: string.into_bytes(clone(name)), before: "", short: 1))
+    }
+    loop {
+        let title = support_hunks.toned(picking.talk, picking.talk.tones.header, "*** Commands ***")
+        let mut text = "\(title)\n"
+        for i in 0u64 .. list.len(names) {
+            let name = view names[i]
+            let first = marked(picking.talk, string.slice(name, 0, 1))
+            let rest = string.slice(name, 1, string.byte_len(name))
+            let end = if i % 4 == 3 {
+                "\n"
+            } else {
+                "\t"
+            }
+            string.push(mut text, "  \(i + 1): \(first)\(rest)\(end)")
+        }
+        support_hunks.say(mut told, text)
+        let Some(line) = ask(mut picking.talk, "What now", ">", mut told)? else {
+            support_hunks.say(mut told, "Bye.\n")
+            return Ok(())
+        }
+        if line == b"?" {
+            show_tips(
+                picking.talk,
+                [
+                    "Prompt help:",
+                    "1          - choose row 1",
+                    "foo        - choose the row whose name starts so",
+                    "           - (empty) choose nothing",
+                ],
+                mut told,
+            )
+            continue
+        }
+        let words = answer_words(line)
+        if list.is_empty(words) {
+            continue
+        }
+        let word = if words[0][0] == b'-' {
+            clone(list.slice(words[0], 1, list.len(words[0])))
+        } else {
+            clone(words[0])
+        }
+        let Some(at) = command_at(commands, word, line) else {
+            huh(picking.talk, word, mut told)
+            continue
+        }
+        match names[at] {
+            "status" => {
+                let rows = listed(mut repo, d, spec, Any, mut modules, mut told, get)?
+                show_items(picking.talk, items(rows), [], mut told)
+            },
+            "update" => update(mut repo, d, mut picking, mut modules, mut told, get)?,
+            "revert" => revert(mut repo, d, mut picking, mut modules, mut told, get)?,
+            "add untracked" => {
+                add_untracked(mut repo, d, mut picking, mut modules, mut told, get)?
+            },
+            "patch" => {
+                patch(mut repo, d, mut picking, mut modules, mut told, get)?
+                continue
+            },
+            "diff" => review(mut repo, d, mut picking, mut modules, mut told, get)?,
+            "quit" => {
+                support_hunks.say(mut told, "Bye.\n")
+                return Ok(())
+            },
+            _ => {
+                show_tips(
+                    picking.talk,
+                    [
+                        "status        - list the changed files",
+                        "update        - stage what changed in files that you choose",
+                        "revert        - unstage files that you choose",
+                        "patch         - stage single hunks",
+                        "diff          - show what is staged",
+                        "add untracked - stage files that Git does not track yet",
+                    ],
+                    mut told,
+                )
+                continue
+            },
+        }
+        support_hunks.say(mut told, "\n")
+    }
+}
+
+/// The command an answer names, by its number or the start of its name.
+fn command_at(commands: List[Item], word: Bytes, line: Bytes) -> Option[u64] {
+    let (value, stop) = leading_number(word, 0)
+    if stop == list.len(word) && value >= 1 && value <= list.len(commands) {
+        return Some(value - 1)
+    }
+    if let Some(at) = named(commands, line) {
+        return Some(at)
+    }
+    named(commands, word)
+}
+
+fn update(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    mut picking: Picking,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    let spec = clone(picking.spec)
+    let mut found = items(listed(mut repo, d, spec, Unstaged, mut modules, mut told, get)?)
+    if list.is_empty(found) {
+        return Ok(())
+    }
+    let chosen = select(mut picking.talk, mut found, "Update", false, mut told)?
+    stage_paths(mut repo, d, picked(found, chosen)?, Tracked, "updated", mut modules, mut told, get)
+}
+
+fn stage_paths(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    paths: List[git.object.Path],
+    scope: git.repository.Restage,
+    verb: String,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    if list.is_empty(paths) {
+        return Ok(())
+    }
+    let mut done = git.repository.nothing_added()
+    git.repository.add_paths(
+        mut repo,
+        d,
+        git.repository.exact_paths(paths),
+        git.repository.add_request(scope),
+        mut done,
+        scoped fn(folder: String) -> Result[Option[git.object.Id], String] waits {
+            support_modules.head_of(mut modules, folder, get, mut told)
+        },
+    )?
+    report(verb, list.len(paths), mut told)
+    Ok(())
+}
+
+fn revert(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    mut picking: Picking,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    let spec = clone(picking.spec)
+    let mut found = items(listed(mut repo, d, spec, Staged, mut modules, mut told, get)?)
+    if list.is_empty(found) {
+        return Ok(())
+    }
+    let chosen = select(mut picking.talk, mut found, "Revert", false, mut told)?
+    let paths = picked(found, chosen)?
+    if list.is_empty(paths) {
+        return Ok(())
+    }
+    let mut tree: Option[git.object.Id] = None
+    if let Some(head) = git.repository.head(mut repo)? {
+        tree = Some(clone(head.tree))
+    }
+    let exact = git.repository.exact_paths(paths)
+    let _ = git.repository.reset_paths(repo, d, tree, exact, "", false, false)?
+    let mut kept: Map[git.object.Path, ()] = map.new()
+    if let Some(root) = tree {
+        for (path, _, _) in git.repository.files_in(mut repo, root, exact)? {
+            map.insert(mut kept, clone(path), ())
+        }
+    }
+    let mut out: Bytes = []
+    for path in paths {
+        if map.get(kept, path) == None {
+            list.append(mut out, b"note: ")
+            list.append(mut out, git.object.path_bytes(path))
+            list.append(mut out, b" is untracked now.\n")
+        }
+    }
+    support_errors.print(mut told, out)
+    refresh(mut repo, d, mut modules, mut told, get)?
+    if list.is_empty(git.repository.unmerged_rows(repo)?) {
+        report("reverted", list.len(paths), mut told)
+    }
+    Ok(())
+}
+
+fn add_untracked(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    mut picking: Picking,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    let status = git.repository.worktree_status(
+        mut repo,
+        d,
+        picking.spec,
+        AllFiles,
+        0,
+        scoped fn(
+            path: String,
+            recorded: git.object.Id,
+        ) -> Result[Option[git.repository.ModuleState], String] waits {
+            support_modules.inspect(mut modules, path, recorded, get, mut told)
+        },
+    )?
+    let mut found: List[Item] = []
+    for name in status.untracked {
+        list.push(mut found, Item(name: clone(name), before: "", short: 0))
+    }
+    if list.is_empty(found) {
+        support_hunks.say(mut told, "No untracked files.\n")
+        return Ok(())
+    }
+    let chosen = select(mut picking.talk, mut found, "Add untracked", false, mut told)?
+    stage_paths(
+        mut repo,
+        d,
+        picked(found, chosen)?,
+        Everything,
+        "added",
+        mut modules,
+        mut told,
+        get,
+    )
+}
+
+fn patch(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    mut picking: Picking,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    let spec = clone(picking.spec)
+    let mut unmerged: Map[git.object.Path, ()] = map.new()
+    for row in git.repository.unmerged_rows(repo)? {
+        map.insert(mut unmerged, clone(row.path), ())
+    }
+    let mut rows: List[Row] = []
+    let mut binary = false
+    for take row in listed(mut repo, d, spec, Unstaged, mut modules, mut told, get)? {
+        if row.staged == Binary || row.unstaged == Binary {
+            binary = true
+        } else if map.contains(unmerged, row.path) {
+            let mut name = b"ignoring unmerged: "
+            list.append(mut name, git.object.path_bytes(row.path))
+            let why = support_hunks.toned(
+                picking.talk,
+                picking.talk.tones.error,
+                git.repository.raw_text(name),
+            )
+            support_errors.show(mut told, "\(why)\n")
+        } else {
+            list.push(mut rows, take row)
+        }
+    }
+    let mut found = items(rows)
+    if list.is_empty(found) {
+        let what = if binary {
+            "Only binary files changed."
+        } else {
+            "No changes."
+        }
+        support_errors.show(mut told, "\(what)\n")
+        return Ok(())
+    }
+    let chosen = select(mut picking.talk, mut found, "Patch update", false, mut told)?
+    let paths = picked(found, chosen)?
+    if list.is_empty(paths) {
+        return Ok(())
+    }
+    let exact = git.repository.exact_paths(paths)
+    if let Error(why) = pick(mut repo, d, mut picking, exact, mut modules, mut told, get) {
+        if told.status == Some(1) {
+            told.status = None
+            return Ok(())
+        }
+        return Error(why)
+    }
+    Ok(())
+}
+
+fn review(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    mut picking: Picking,
+    mut modules: support_modules.Modules,
+    mut told: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    let spec = clone(picking.spec)
+    let mut found = items(listed(mut repo, d, spec, Staged, mut modules, mut told, get)?)
+    if list.is_empty(found) {
+        return Ok(())
+    }
+    let chosen = select(mut picking.talk, mut found, "Review diff", true, mut told)?
+    let paths = picked(found, chosen)?
+    if list.is_empty(paths) {
+        return Ok(())
+    }
+    let exact = git.repository.exact_paths(paths)
+    let color = if picking.talk.tones.patches {
+        "--color"
+    } else {
+        "--no-color"
+    }
+    support_setting_rules.check(git.repository.repository_settings(repo), ["diff"])?
+    let out = compared(
+        mut repo,
+        d,
+        ["diff", color, "-p", "--cached"],
+        exact,
+        mut modules,
+        mut told,
+        get,
+    )?
+    support_errors.print(mut told, out)
+    Ok(())
+}

@@ -1,0 +1,181 @@
+const USAGE: String =
+    "usage: git rerere [clear | forget <pathspec>... | diff | status | remaining | gc]\n\n    --[no-]rerere-autoupdate\n                          stage files that a recorded resolution has settled\n\n"
+
+/// Remembers or replays resolutions after a command stopped at conflicts or made a commit.
+pkg fn replay(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    rules: Result[git.repository.RerereRules, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut report = string.new()
+    let done = match rules {
+        Ok(asked) => git.repository.rerere(mut repo, d, asked, mut report),
+        Error(why) => Error(clone(why)),
+    }
+    string.push(mut diagnostics.stderr, report)
+    settled(take done, mut diagnostics)
+}
+
+/// The rules with `--rerere-autoupdate` or its opposite taken into account.
+pkg fn rules(
+    repo: git.repository.Repository,
+    update: Option[bool],
+) -> Result[git.repository.RerereRules, String] {
+    let mut found = git.repository.configured_rerere(repo)?
+    if let Some(value) = update {
+        found.update = value
+    }
+    Ok(take found)
+}
+
+/// Ends the command as Git does when the remembered conflicts cannot be used.
+pkg fn settled[T](
+    take done: Result[T, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[T, String] {
+    match take done {
+        Ok(take value) => Ok(take value),
+        // The command's end names the lock.
+        Error("MERGE_RR locked") => Error("MERGE_RR locked"),
+        Error(why) => support_errors.stop(mut diagnostics, 128, "fatal: \(why)\n"),
+    }
+}
+
+fn dated(text: String, now: git.dates.Here) -> Option[i64] {
+    if let Ok(count) = git.settings.number(text) {
+        if count >= -2147483648 && count <= 2147483647 {
+            let seconds = count * 86400
+            if seconds > now.now {
+                return git.dates.expiry("all", now)
+            }
+            return Some(now.now - seconds)
+        }
+    }
+    git.dates.expiry(text, now)
+}
+
+// The time before which `key` lets entries go.
+fn cutoff(
+    repo: git.repository.Repository,
+    key: String,
+    days: i64,
+    now: git.dates.Here,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[i64, String] {
+    let Some(row) = git.settings.last(git.repository.repository_settings(repo), key) else {
+        return Ok(now.now - days * 86400)
+    }
+    let Some(text) = row.value else {
+        return support_errors.stop(
+            mut diagnostics,
+            128, "error: missing value for '\(key)'\nfatal: unable to parse '\(key)' from command-line config\n",
+        )
+    }
+    Ok(option.unwrap_or(dated(text, now), now.now - days * 86400))
+}
+
+/// Drops old resolutions as `gc.rerereResolved` and `gc.rerereUnresolved` say.
+pkg fn expire(
+    repo: git.repository.Repository,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let now = support_identity.here(get)?
+    let asked = settled(rules(repo, None), mut diagnostics)?
+    let resolved = cutoff(repo, "gc.rerereresolved", 60, now, mut diagnostics)?
+    let unresolved = cutoff(repo, "gc.rerereunresolved", 15, now, mut diagnostics)?
+    git.repository.rerere_expire(repo, asked, resolved, unresolved)
+}
+
+fn differences(
+    repo: git.repository.Repository,
+    d: Dir,
+    asked: git.repository.RerereRules,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut out: Bytes = []
+    let changes = settled(git.repository.rerere_changes(repo, d, asked), mut diagnostics)?
+    for row in changes {
+        let after = match view row.after {
+            Ok(data) => data,
+            Error(problem) => {
+                diagnostics.output = take out
+                return support_errors.stop(
+                    mut diagnostics,
+                    128, "\(problem)\nfatal: unable to generate diff for '.git/rr-cache/\(row.id)'\n",
+                )
+            },
+        }
+        support_patch.plain_patch(mut out, row.path, row.before, after)?
+    }
+    Ok(take out)
+}
+
+pkg fn rerere(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    prefix: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let given = support_flags.parse_or_help(
+        words,
+        ["rerere-autoupdate", "no-rerere-autoupdate"],
+        USAGE,
+        mut diagnostics,
+    )?
+    let mut update: Option[bool] = None
+    for (name, _) in given.flags {
+        update = Some(name == "rerere-autoupdate")
+    }
+    let action = if list.is_empty(given.args) {
+        ""
+    } else {
+        view given.args[0]
+    }
+    if !list.contains(["", "clear", "forget", "diff", "status", "remaining", "gc"], action) {
+        return support_errors.stop(mut diagnostics, 129, USAGE)
+    }
+    if action == "forget" && list.len(given.args) == 1 {
+        string.push(
+            mut diagnostics.stderr,
+            "warning: 'git rerere forget' without paths is deprecated\n",
+        )
+    }
+    let found = rules(repo, update)
+    if action == "" {
+        replay(mut repo, d, found, mut diagnostics)?
+        return Ok([])
+    }
+    let asked = settled(take found, mut diagnostics)?
+    match action {
+        "clear" => settled(git.repository.rerere_clear(repo, asked), mut diagnostics)?,
+        "gc" => expire(repo, get, mut diagnostics)?,
+        "forget" => {
+            let spec = support_pathspec.pathspecs(repo, given.args, 1)?
+            let mut report = string.new()
+            let done = git.repository.rerere_forget(mut repo, d, asked, spec, mut report)
+            string.push(mut diagnostics.stderr, report)
+            settled(take done, mut diagnostics)?
+        },
+        "diff" => return differences(repo, d, asked, mut diagnostics),
+        _ => {
+            let paths = settled(
+                if action == "status" {
+                    git.repository.rerere_status(repo, asked)
+                } else {
+                    git.repository.rerere_remaining(mut repo, asked)
+                },
+                mut diagnostics,
+            )?
+            let mut out = string.new()
+            for path in paths {
+                string.push(mut out, "\(path)\n")
+            }
+            return Ok(string.into_bytes(take out))
+        },
+    }
+    Ok([])
+}

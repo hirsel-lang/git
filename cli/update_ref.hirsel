@@ -1,0 +1,823 @@
+const USAGE: String =
+    "usage: git update-ref [<options>] -d <refname> [<old-oid>]\n   or: git update-ref [<options>]    <refname> <new-oid> [<old-oid>]\n   or: git update-ref [<options>] --stdin [-z] [--batch-updates]\n\n    -m <reason>           note <reason> in the reflog\n    -d                    delete the ref\n    --no-deref            change <refname> itself, not what it points to\n    --deref               change the ref that <refname> points to (default)\n    -z                    with --stdin, fields end with NUL\n    --[no-]stdin          read the changes from standard input\n    --[no-]create-reflog  start a reflog if there is none\n    -0, --[no-]batch-updates\n                          let single changes fail without the rest\n\n"
+
+// What applies to every change of one command.
+type Manner {
+    note: Option[String],
+    through: bool,
+    log: bool,
+}
+
+fn named_object(
+    mut repo: git.repository.Repository,
+    text: String,
+    what: String,
+) -> Result[git.object.Id, String] waits {
+    let id = git.repository.resolve_object(mut repo, text) ?=> |_| "\(text): not a valid \(what)"
+    Ok(take id)
+}
+
+// Every line that uses a name several refs share tells of it, not only the first.
+fn tell_again(
+    mut repo: git.repository.Repository,
+    name: String,
+    zero: String,
+) -> Result[(), String] {
+    if string.byte_len(name) != string.byte_len(zero) {
+        support_shared_names.listen(mut repo, ["update-ref"])?
+    }
+    Ok(())
+}
+
+// Standard input as a transaction reads it.
+type Script {
+    chunk: Bytes,
+    from: u64,
+    ended: bool,
+    nul: bool,
+    // The command that is read, with its newline, and how far.
+    line: Bytes,
+    at: u64,
+}
+
+// The next part of the input up to `end`, and whether that was there.
+fn next_part(
+    mut script: Script,
+    read: scoped fn(mut Bytes) -> Result[(), String] waits,
+    end: u8,
+) -> Result[Option[(Bytes, bool)], String] waits {
+    let mut out: Bytes = []
+    loop {
+        let size = list.len(script.chunk)
+        if script.from == size {
+            if !script.ended {
+                list.clear(mut script.chunk)
+                script.from = 0
+                read(mut script.chunk)?
+                script.ended = list.is_empty(script.chunk)
+            }
+            if script.ended {
+                return Ok(
+                    if list.is_empty(out) {
+                        None
+                    } else {
+                        Some((take out, false))
+                    },
+                )
+            }
+            continue
+        }
+        if let Some(stop) = std.list.find_byte(script.chunk, script.from, size, end) {
+            list.append(mut out, list.slice(script.chunk, script.from, stop))
+            script.from = stop + 1
+            return Ok(Some((take out, true)))
+        }
+        list.append(mut out, list.slice(script.chunk, script.from, size))
+        script.from = size
+    }
+}
+
+// Input as a message shows it.
+fn shown(raw: Bytes) -> String {
+    let mut out: Bytes = list.with_capacity(list.len(raw))
+    for byte in raw {
+        let control = byte < b' ' && byte != b'\t' && byte != b'\n' || byte == 127
+        list.push(
+            mut out,
+            if control {
+                b'?'
+            } else {
+                byte
+            },
+        )
+    }
+    string.lossy_utf8(out)
+}
+
+fn rest(script: Script) -> String {
+    shown(list.slice(script.line, script.at, list.len(script.line)))
+}
+
+fn space(byte: u8) -> bool {
+    byte == b' ' || byte >= b'\t' && byte <= b'\r'
+}
+
+// The word at the current place of a line, in quotes or up to the next space.
+fn word(mut script: Script) -> Result[Bytes, String] {
+    let size = list.len(script.line)
+    let start = script.at
+    if start < size && script.line[start] == b'"' {
+        let Some((take text, end)) = git.rules.unquote(script.line, start) else {
+            return Error("badly quoted argument: \(rest(script))")
+        }
+        if end < size && !space(script.line[end]) {
+            return Error("unexpected character after quoted argument: \(rest(script))")
+        }
+        script.at = end
+        return Ok(take text)
+    }
+    while script.at < size && !space(script.line[script.at]) {
+        script.at += 1
+    }
+    Ok(clone(list.slice(script.line, start, script.at)))
+}
+
+// The next argument of a command, if there is one.
+fn argument(
+    mut script: Script,
+    read: scoped fn(mut Bytes) -> Result[(), String] waits,
+    about: String,
+) -> Result[Option[Bytes], String] waits {
+    if script.nul {
+        return Ok(
+            match next_part(mut script, read, 0)? {
+                Some((take text, _)) => Some(take text),
+                None => None,
+            },
+        )
+    }
+    if script.at == list.len(script.line) || script.line[script.at] == b'\n' {
+        return Ok(None)
+    }
+    if script.line[script.at] != b' ' {
+        return Error("\(about): expected SP but got: \(rest(script))")
+    }
+    script.at += 1
+    Ok(Some(word(mut script)?))
+}
+
+fn valid_name(name: String) -> bool {
+    name != "@" && git.repository.valid_ref("refs/\(name)")
+}
+
+fn ref_name(raw: Bytes) -> Result[String, String] {
+    let text = string.lossy_utf8(raw)
+    if string.view_utf8(raw) == None || !valid_name(text) {
+        return Error("invalid ref format: \(shown(raw))")
+    }
+    Ok(take text)
+}
+
+// An object that a command names, or none for zeros.
+fn command_object(
+    mut repo: git.repository.Repository,
+    raw: Bytes,
+    zero: String,
+    about: String,
+    what: String,
+) -> Result[Option[git.object.Id], String] waits {
+    if list.is_empty(raw) || raw == string.as_bytes(zero) {
+        return Ok(None)
+    }
+    let text = string.lossy_utf8(raw)
+    tell_again(mut repo, text, zero)?
+    match git.repository.resolve_object(mut repo, text) {
+        Ok(take id) => Ok(Some(take id)),
+        Error(_) => Error("\(about): invalid \(what): \(shown(raw))"),
+    }
+}
+
+// The value that a command expects a reference to have, where it gives one.
+fn old_object(
+    mut repo: git.repository.Repository,
+    mut script: Script,
+    read: scoped fn(mut Bytes) -> Result[(), String] waits,
+    zero: String,
+    about: String,
+) -> Result[Option[Option[git.object.Id]], String] waits {
+    let Some(take raw) = argument(mut script, read, about)? else {
+        if script.nul || script.at == list.len(script.line) {
+            return Error("\(about): unexpected end of input when reading <old-oid>")
+        }
+        return Ok(None)
+    }
+    if script.nul && list.is_empty(raw) {
+        return Ok(None)
+    }
+    Ok(Some(command_object(mut repo, raw, zero, about, "<old-oid>")?))
+}
+
+fn expected(old: Option[git.object.Id]) -> git.repository.RefExpectation {
+    match old {
+        Some(id) => At(clone(id)),
+        None => Absent,
+    }
+}
+
+fn link_target(
+    mut script: Script,
+    read: scoped fn(mut Bytes) -> Result[(), String] waits,
+    about: String,
+) -> Result[Option[String], String] waits {
+    match argument(mut script, read, about)? {
+        Some(raw) if !list.is_empty(raw) => Ok(Some(ref_name(raw)?)),
+        _ => Ok(None),
+    }
+}
+
+// Reads the change that a command asks for.
+fn command_edit(
+    mut repo: git.repository.Repository,
+    mut script: Script,
+    read: scoped fn(mut Bytes) -> Result[(), String] waits,
+    command: String,
+    manner: Manner,
+    through: bool,
+    zero: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[git.repository.RefEdit, String] waits {
+    if through && (command == "symref-delete" || command == "symref-verify") {
+        return Error("\(command): cannot operate with deref mode")
+    }
+    let raw = if script.nul {
+        let from = script.at
+        script.at = list.len(script.line)
+        clone(list.slice(script.line, from, script.at))
+    } else {
+        word(mut script)?
+    }
+    if list.is_empty(raw) {
+        return Error("\(command): missing <ref>")
+    }
+    let name = ref_name(raw)?
+    let about = "\(command) \(name)"
+    let mut old: git.repository.RefExpectation = Unconditional
+    let mut next: git.repository.RefTarget = Kept
+    match command {
+        "create" | "update" => {
+            let mut value: Option[git.object.Id] = None
+            match argument(mut script, read, about)? {
+                None => {
+                    if script.nul || script.at == list.len(script.line) {
+                        return Error("\(about): unexpected end of input when reading <new-oid>")
+                    }
+                    return Error("\(about): missing <new-oid>")
+                },
+                Some(raw) => {
+                    if script.nul && list.is_empty(raw) {
+                        if command == "create" {
+                            return Error("\(about): missing <new-oid>")
+                        }
+                        support_errors.show(
+                            mut diagnostics, "warning: \(about): missing <new-oid>, treating as zero\n",
+                        )
+                    }
+                    value = command_object(mut repo, raw, zero, about, "<new-oid>")?
+                },
+            }
+            next = match view value {
+                Some(id) => Object(clone(id)),
+                None => Gone,
+            }
+            if command == "create" {
+                if value == None {
+                    return Error("\(about): zero <new-oid>")
+                }
+                old = Absent
+            } else if let Some(want) = old_object(mut repo, mut script, read, zero, about)? {
+                old = expected(want)
+            }
+        },
+        "delete" => {
+            next = Gone
+            if let Some(want) = old_object(mut repo, mut script, read, zero, about)? {
+                if want == None {
+                    return Error("\(about): zero <old-oid>")
+                }
+                old = expected(want)
+            }
+        },
+        "verify" => {
+            old = match old_object(mut repo, mut script, read, zero, about)? {
+                Some(want) => expected(want),
+                None => Absent,
+            }
+        },
+        "symref-create" | "symref-update" => {
+            let Some(take target) = link_target(mut script, read, about)? else {
+                return Error("\(about): missing <new-target>")
+            }
+            next = Link(take target)
+            if command == "symref-create" {
+                old = Absent
+            } else if let Some(kind) = argument(mut script, read, about)? {
+                let want = option.unwrap_or(argument(mut script, read, about)?, [])
+                if script.nul && list.is_empty(kind) {
+                    // Without an old value its field is there all the same.
+                    ()
+                } else if kind != b"oid" && kind != b"ref" {
+                    return Error("\(about): invalid arg '\(shown(kind))' for old value")
+                } else if list.is_empty(want) {
+                    return Error("\(about): expected old value")
+                } else if kind == b"oid" {
+                    if want == string.as_bytes(zero) {
+                        old = Absent
+                    } else {
+                        tell_again(mut repo, string.lossy_utf8(want), zero)?
+                        let id = git.repository.resolve_object(mut repo, string.lossy_utf8(want))
+                            ?=> |_| "\(about): invalid oid: \(shown(want))"
+                        old = At(take id)
+                    }
+                } else {
+                    let target = ref_name(want) ?=> |_| "\(about): invalid ref: \(shown(want))"
+                    old = LinkTo(take target)
+                }
+            }
+        },
+        _ => {
+            if command == "symref-delete" {
+                next = Gone
+            } else {
+                old = Absent
+            }
+            if let Some(take target) = link_target(mut script, read, about)? {
+                old = LinkTo(take target)
+            }
+        },
+    }
+    if !script.nul && (script.at == list.len(script.line) || script.line[script.at] != b'\n') {
+        return Error("\(about): extra input: \(rest(script))")
+    }
+    Ok(git.repository.RefEdit(
+        name: take name,
+        through,
+        old: take old,
+        next: take next,
+        note: option.unwrap_or(clone(manner.note), ""),
+        log: manner.log,
+    ))
+}
+
+// Why a batch left out a change, in the words of its report.
+fn rejection_reason(why: git.repository.EditFault) -> String {
+    match why {
+        Differs(..) | LinkDiffers(..) => "incorrect old value provided",
+        Unresolved => "reference does not exist",
+        NotLink(_) => "expected symref but found regular ref",
+        NoObject(..) | NotCommit(..) => "invalid new value provided",
+        InTheWay(..) | Clash(..) | Twice(..) => "refname conflict",
+        _ => "reference already exists",
+    }
+}
+
+fn report(
+    edits: List[git.repository.RefEdit],
+    take left: List[git.repository.RefRejection],
+    zero: String,
+) -> String {
+    let mut left = take left
+    list.sort_stable(
+        mut left,
+        scoped fn(a: git.repository.RefRejection, b: git.repository.RefRejection) -> Order {
+            order.compare(a.edit, b.edit)
+        },
+    )
+    let mut out = ""
+    for one in left {
+        let edit = view edits[one.edit]
+        let next = match edit.next {
+            Object(id) => git.object.hex(id),
+            Kept => "(null)",
+            _ => clone(zero),
+        }
+        let old = match edit.old {
+            At(id) => git.object.hex(id),
+            Unconditional => "(null)",
+            _ => clone(zero),
+        }
+        string.push(mut out, "rejected \(one.name) \(next) \(old) \(rejection_reason(one.why))\n")
+    }
+    take out
+}
+
+// Shows progress at once, so that a program can wait for it before it goes on.
+fn say(
+    sink: Option[Stdout],
+    text: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let Some(out) = sink else {
+        string.push(mut diagnostics.progress, text)
+        return Ok(())
+    }
+    if let Error(why) = stdout.write_bytes(out, string.as_bytes(text)) {
+        if let Closed = why.error {
+            return support_errors.stop(mut diagnostics, 141, "")
+        }
+        return Error("write failure on standard output")
+    }
+    Ok(())
+}
+
+type Stage: key = Open | Started | Prepared | Closed
+
+type Session {
+    stage: Stage,
+    edits: List[git.repository.RefEdit],
+    left: List[git.repository.RefRejection],
+}
+
+fn run_script(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    read: scoped fn(mut Bytes) -> Result[(), String] waits,
+    sink: Option[Stdout],
+    nul: bool,
+    batch: bool,
+    manner: Manner,
+    zero: String,
+    mut held: Option[git.repository.HeldEdits],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut script = Script(
+        chunk: list.with_capacity(65536),
+        from: 0,
+        ended: false,
+        nul,
+        line: [],
+        at: 0,
+    )
+    let mut session = Session(stage: Open, edits: [], left: [])
+    let mut through = manner.through
+    let end = if nul {
+        0u8
+    } else {
+        b'\n'
+    }
+    while let Some((take line, whole)) = next_part(mut script, read, end)? {
+        script.line = take line
+        if list.is_empty(script.line) {
+            return Error("empty command in input")
+        }
+        let first = script.line[0]
+        if whole && !nul {
+            list.push(mut script.line, b'\n')
+        }
+        if !nul && first == b'\n' {
+            return Error("empty command in input")
+        }
+        if space(first) {
+            return Error("whitespace before command: \(shown(script.line))")
+        }
+        let size = list.len(script.line)
+        let stop = option.unwrap_or(std.list.find_byte(script.line, 0, size, b' '), size)
+        let command = string.lossy_utf8(list.slice(script.line, 0, stop))
+        let ending = if nul {
+            ""
+        } else {
+            "\n"
+        }
+        let alone: List[
+            String,
+        ] = ["start\(ending)", "prepare\(ending)", "commit\(ending)", "abort\(ending)"]
+        let change = list.contains(
+            [
+                "create",
+                "update",
+                "delete",
+                "verify",
+                "symref-create",
+                "symref-update",
+                "symref-delete",
+                "symref-verify",
+            ],
+            command,
+        )
+        if !(stop == size && list.contains(alone, command))
+            && !(stop < size && (change || command == "option")) {
+            return Error("unknown command: \(shown(script.line))")
+        }
+        let command = clone(string.trim_ascii(command))
+        match session.stage {
+            Started if command == "start" => return Error("cannot restart ongoing transaction"),
+            Prepared if command != "commit" && command != "abort" => {
+                return Error("prepared transactions can only be closed")
+            },
+            Closed if command != "start" => return Error("transaction is closed"),
+            _ => (),
+        }
+        script.at = order.min(stop + 1, size)
+        match command {
+            "option" => {
+                if rest(script) != "no-deref\(ending)" {
+                    return Error("option unknown: \(rest(script))")
+                }
+                through = false
+                continue
+            },
+            "start" => {
+                session.stage = Started
+            },
+            "prepare" => {
+                prepare(mut repo, d, cwd, get, batch, mut session, mut held, "prepare: ")?
+                session.stage = Prepared
+            },
+            "commit" => {
+                commit(
+                    mut repo,
+                    d,
+                    cwd,
+                    get,
+                    batch,
+                    zero,
+                    sink,
+                    mut session,
+                    mut held,
+                    "commit: ",
+                    mut diagnostics,
+                )?
+                session.stage = Closed
+            },
+            "abort" => {
+                if let Some(take group) = replace(mut held, None) {
+                    git.repository.abort_edits(mut repo, take group)?
+                }
+                list.clear(mut session.edits)
+                list.clear(mut session.left)
+                session.stage = Closed
+            },
+            _ => {
+                let edit = command_edit(
+                    mut repo,
+                    mut script,
+                    read,
+                    command,
+                    manner,
+                    through,
+                    zero,
+                    mut diagnostics,
+                )?
+                if let Some(take why) = support_ref_changes.pseudoref_error(edit.name) {
+                    return Error(take why)
+                }
+                list.push(mut session.edits, take edit)
+                through = manner.through
+                continue
+            },
+        }
+        say(sink, "\(command): ok\n", mut diagnostics)?
+    }
+    if session.stage == Open {
+        commit(
+            mut repo,
+            d,
+            cwd,
+            get,
+            batch,
+            zero,
+            sink,
+            mut session,
+            mut held,
+            "",
+            mut diagnostics,
+        )?
+    }
+    Ok(())
+}
+
+fn prepare(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    batch: bool,
+    mut session: Session,
+    mut held: Option[git.repository.HeldEdits],
+    lead: String,
+) -> Result[(), String] waits {
+    let mut left: Option[List[git.repository.RefRejection]] = if batch {
+        Some([])
+    } else {
+        None
+    }
+    match git.repository.hold_edits(mut repo, clone(session.edits), mut left)? {
+        Ok(take group) => {
+            held = Some(take group)
+        },
+        Error(stopped) => {
+            let asked = view session.edits[stopped.edit].name
+            let why = support_ref_changes.edit_fault(mut repo, d, cwd, get, asked, stopped.why)?
+            return Error("\(lead)\(why)")
+        },
+    }
+    session.left = option.unwrap_or(take left, [])
+    Ok(())
+}
+
+fn commit(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    batch: bool,
+    zero: String,
+    sink: Option[Stdout],
+    mut session: Session,
+    mut held: Option[git.repository.HeldEdits],
+    lead: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let who = support_identity.reflog_signature(get)?
+    if session.stage != Prepared {
+        prepare(mut repo, d, cwd, get, batch, mut session, mut held, lead)?
+    }
+    if let Some(take group) = replace(mut held, None) {
+        if let Some(fault) = git.repository.commit_edits(mut repo, take group, who)? {
+            let why = support_ref_changes.edit_fault(mut repo, d, cwd, get, "", fault)?
+            return Error("\(lead)\(why)")
+        }
+    }
+    let left = replace(mut session.left, [])
+    if !list.is_empty(left) {
+        say(sink, report(session.edits, take left, zero), mut diagnostics)?
+    }
+    list.clear(mut session.edits)
+    Ok(())
+}
+
+fn from_input(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    nul: bool,
+    batch: bool,
+    manner: Manner,
+    zero: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut held: Option[git.repository.HeldEdits] = None
+    let mut sink: Option[Stdout] = None
+    if let Some((_, out)) = streams {
+        sink = Some(out)
+    }
+    let outcome = support_input.with_input(
+        streams,
+        input,
+        scoped fn(
+            read: scoped fn(mut Bytes) -> Result[(), String] waits,
+        ) -> Result[(), String] waits {
+            run_script(
+                mut repo,
+                d,
+                cwd,
+                get,
+                read,
+                sink,
+                nul,
+                batch,
+                manner,
+                zero,
+                mut held,
+                mut diagnostics,
+            )
+        },
+    )
+    if let Some(take group) = take held {
+        git.repository.abort_edits(mut repo, take group)?
+    }
+    outcome?
+    Ok(string.into_bytes(replace(mut diagnostics.progress, "")))
+}
+
+pkg fn update_refs(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let table: List[
+        (String, String, String),
+    ] = [
+        ("", "m", "v"),
+        ("", "d", ""),
+        ("deref", "", "n"),
+        ("", "z", ""),
+        ("stdin", "", "n"),
+        ("create-reflog", "", "n"),
+        ("batch-updates", "0", "n"),
+    ]
+    let mut manner = Manner(note: None, through: true, log: false)
+    let mut delete = false
+    let mut stdin = false
+    let mut nul = false
+    let mut batch = false
+    let mut names: List[String] = []
+    let mut scan = support_options.words(words, 1)
+    while let Some(word) = support_options.next(mut scan, mut diagnostics)? {
+        let flag = match word {
+            Divider => continue,
+            Operand(text) => {
+                list.push(mut names, clone(text))
+                continue
+            },
+            Flag(flag) => clone(flag),
+        }
+        if flag == "-h" {
+            diagnostics.output = string.into_bytes(USAGE)
+            return support_errors.stop(mut diagnostics, 129, "")
+        }
+        let (which, off) = support_ref_listing.find_option(table, mut scan, flag, mut diagnostics)?
+        match which {
+            0 => {
+                manner.note = Some(support_options.value(mut scan, mut diagnostics)?)
+            },
+            1 => {
+                delete = true
+            },
+            2 => {
+                manner.through = !off
+            },
+            3 => {
+                nul = true
+            },
+            4 => {
+                stdin = !off
+            },
+            5 => {
+                manner.log = !off
+            },
+            _ => {
+                batch = !off
+            },
+        }
+    }
+    if manner.note == Some("") {
+        return Error("Refusing to perform update with empty message.")
+    }
+    let n = list.len(names)
+    let bad = if stdin {
+        delete || n > 0
+    } else if delete {
+        nul || n < 1 || n > 2
+    } else {
+        nul || n < 2 || n > 3
+    }
+    if batch && !stdin {
+        return Error("--batch-updates can only be used with --stdin")
+    }
+    if bad {
+        return support_errors.stop(mut diagnostics, 129, USAGE)
+    }
+    let zero = std.format.pad_left("", 2 * git.object.width(git.repository.format(repo)), '0')
+    if stdin {
+        return from_input(
+            mut repo,
+            d,
+            cwd,
+            get,
+            input,
+            streams,
+            nul,
+            batch,
+            manner,
+            zero,
+            mut diagnostics,
+        )
+    }
+    let first = if delete {
+        1u64
+    } else {
+        2u64
+    }
+    // An all-zero id stands for no object.
+    let mut next: git.repository.RefTarget = Gone
+    if !delete && names[1] != zero {
+        next = Object(named_object(mut repo, names[1], "SHA1")?)
+    }
+    let mut old: git.repository.RefExpectation = Unconditional
+    if n > first {
+        if names[first] != zero && !string.is_empty(names[first]) {
+            old = At(named_object(mut repo, names[first], "old SHA1")?)
+        } else if !delete {
+            old = Absent
+        }
+    }
+    let change = git.repository.RefEdit(
+        name: clone(names[0]),
+        through: manner.through,
+        old: take old,
+        next: take next,
+        note: option.unwrap_or(clone(manner.note), ""),
+        log: manner.log,
+    )
+    let Some(why) = support_ref_changes.edit(mut repo, d, cwd, get, change)? else {
+        return Ok([])
+    }
+    if !delete {
+        return Error("update_ref failed for ref '\(names[0])': \(why)")
+    }
+    if !valid_name(names[0]) {
+        // Git finds nothing to delete under a name that no reference can have.
+        return Ok([])
+    }
+    support_errors.command_error(mut diagnostics, why)
+}

@@ -1,0 +1,709 @@
+/// An index that one command changes step by step. Later steps see the earlier ones, and nothing
+/// is written before the last.
+pub opaque type IndexDraft {
+    worktree: Dir,
+    input: Option[(Bytes, i64)],
+    base: List[index.Entry],
+    // The rows of each path that is no longer as in `base`. None are left of a removed one.
+    next: Map[Bytes, List[index.Entry]],
+    // The paths of `next` that `base` lacks, by each folder above them.
+    fresh: Map[Bytes, List[Bytes]],
+    // New file times for rows that are otherwise as in `input`.
+    stamps: List[(u64, index.Stat)],
+    changed: bool,
+    // Writes even an empty index where there is none.
+    forced: bool,
+    // Files were compared, which needs the lock even if nothing is written.
+    compared: bool,
+    forget: bool,
+    version: Option[u32],
+    // Whether the command says itself if the index is to be split.
+    split_said: bool,
+    blobs: List[NewBlob],
+    work: WorkFiles,
+}
+
+/// What an edit may do besides replacing the path's own row.
+pub type EditRights: key {
+    add: bool,
+    /// A file may take the place of a folder's files, and the reverse.
+    replace: bool,
+}
+
+pub type EditRefusal: key =
+/// The path has no row and may not get one.
+    Unlisted
+    | FileAndFolder
+    /// The path would be resolved and in conflict at once.
+    | BothStages
+
+pub type FileWish: key {
+    rights: EditRights,
+    /// A missing file loses its row.
+    remove: bool,
+    /// Leaves the content out of the repository.
+    info_only: bool,
+    /// Leaves the rows of files outside the checkout alone, whatever else is asked.
+    keep_skipped: bool,
+}
+
+pub type FileOutcome: key =
+    Staged
+    | Missing
+    | BeyondLink
+    /// A folder without rows below it. Whether it is a submodule is for the caller to find out.
+    | Folder
+    | FolderOfFiles
+    | OtherKind
+    /// A link where Git allows only a file.
+    | Unsafe
+    | Refused(EditRefusal)
+
+/// Runs `change` on the index and then writes what it made. A lock that another process holds
+/// is an error only if `change` refreshes or there is something to write, and comes after
+/// every error of `change`. Use edit_locked_index when the callback needs exclusive access.
+pub fn edit_index[T](
+    mut repo: Repository,
+    worktree: Dir,
+    change: scoped fn(mut repo: Repository, mut draft: IndexDraft) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    edit_with_lock(mut repo, worktree, false, change)
+}
+
+/// Takes the index lock before calling change, even for an edit that writes nothing.
+/// Prepare interactive choices and external conversions before entering the callback.
+pub fn edit_locked_index[T](
+    mut repo: Repository,
+    worktree: Dir,
+    change: scoped fn(mut repo: Repository, mut draft: IndexDraft) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    edit_with_lock(mut repo, worktree, true, change)
+}
+
+fn edit_with_lock[T](
+    mut repo: Repository,
+    worktree: Dir,
+    required: bool,
+    change: scoped fn(mut repo: Repository, mut draft: IndexDraft) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    let lock = take_index_lock(repo)
+    if required {
+        if let Error(why) = view lock {
+            return Error(clone(why))
+        }
+    }
+    let mut next: Option[Bytes] = None
+    let mut compared = false
+    let outcome = edited_index(mut repo, worktree, mut next, mut compared, change)
+    match take lock {
+        Ok(take held) => finish_index(mut repo, take held, Ok(take next))?,
+        Error(why) => if next != None || compared {
+            return Error(clone(why))
+        },
+    }
+    take outcome
+}
+
+fn edited_index[T](
+    mut repo: Repository,
+    worktree: Dir,
+    mut next: Option[Bytes],
+    mut compared: bool,
+    change: scoped fn(mut repo: Repository, mut draft: IndexDraft) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    let input = index_data(mut repo)?
+    let mut rows: List[index.Entry] = []
+    if let Some((data, modified_ns)) = view input {
+        rows = index.decode_to_edit(repo.format, data)?
+        reveal(repo, mut rows)?
+        let _ = index.distrust(mut rows, modified_ns)
+    }
+    attributes_below(mut repo, worktree)
+    attributes_with(mut repo, rows, false)
+    let work = work_files(repo, worktree, ".", rows)
+    let mut draft = IndexDraft(
+        worktree,
+        input: take input,
+        base: take rows,
+        next: map.new(),
+        fresh: map.new(),
+        stamps: [],
+        changed: false,
+        forced: false,
+        compared: false,
+        forget: false,
+        version: None,
+        split_said: false,
+        blobs: [],
+        work: take work,
+    )
+    let answer = change(mut repo, mut draft)?
+    compared = draft.compared
+    let data = draft_bytes(mut repo, mut draft)?
+    if data != None {
+        check_index_hook(repo)?
+    }
+    next = take data
+    Ok(take answer)
+}
+
+fn draft_bytes(mut repo: Repository, mut draft: IndexDraft) -> Result[Option[Bytes], String] waits {
+    // Git then writes the index whole, whatever `core.splitIndex` says.
+    if !draft.split_said && (!list.is_empty(draft.stamps) || draft.version != None) {
+        repo.index_form = Whole
+    }
+    store_blobs(mut repo, draft.worktree, replace(mut draft.blobs, []))?
+    if !draft.changed {
+        if list.is_empty(draft.stamps) {
+            return Ok(None)
+        }
+        let Some((data, _)) = view draft.input else {
+            return Ok(None)
+        }
+        return Ok(Some(index.restamp(repo.format, data, draft.stamps)))
+    }
+    settle_draft(mut draft)
+    if let None = view draft.input {
+        if list.is_empty(draft.base) && draft.version == None && !draft.forced {
+            return Ok(None)
+        }
+        if draft.version == None {
+            let version = config_number(repo, "index.version", 2)?
+            if version >= 2 && version <= 4 {
+                draft.version = Some(int.narrow(version))
+            }
+        }
+    }
+    let raw = index.write_rows_as(
+        repo.format,
+        draft.input,
+        draft.base,
+        !draft.forget,
+        draft.version,
+    )?
+    Ok(Some(take raw))
+}
+
+/// The path if Git would let a row of this kind have it.
+pub fn draft_path(repo: Repository, name: Bytes, mode: tree.Mode) -> Option[object.Path] waits {
+    result.ok(check_name(repo, name, mode))?
+    object.index_path(name)
+}
+
+/// Writes the index at the end even if nothing in it changes.
+pub fn draft_write(mut draft: IndexDraft) {
+    draft.forced = true
+    draft.changed = true
+}
+
+/// Drops the record of resolved conflicts.
+pub fn draft_forget(mut draft: IndexDraft) {
+    draft.forget = true
+    draft.changed = true
+}
+
+/// The version of the index file, or nothing where there is none.
+pub fn draft_version(draft: IndexDraft) -> Option[u32] {
+    match view draft.input {
+        Some((data, _)) => Some(list.word_be(data, 4)),
+        None => None,
+    }
+}
+
+/// Writes the index in this version, or in version 3 where 2 cannot hold it.
+pub fn set_draft_version(mut draft: IndexDraft, version: u32) {
+    draft.changed = draft.changed || draft_version(draft) != Some(version)
+    draft.version = Some(version)
+}
+
+/// Converts and stores the worktree result without holding the index lock. None means
+/// the file is gone and the path should be deleted. No stat data vouches for a later edit.
+pub fn prepare_resolution(
+    mut repo: Repository,
+    worktree: Dir,
+    previous: index.Entry,
+) -> Result[Option[index.Entry], String] waits {
+    attributes_below(mut repo, worktree)
+    let name = object.path_bytes(previous.path)
+    let mut real = folders()
+    let Some(
+        take found,
+    ) = staged_path(
+        mut repo,
+        worktree,
+        mut real,
+        name,
+        Some(previous.mode),
+        Some(clone(previous.id)),
+        Enforce,
+    )? else {
+        return Ok(None)
+    }
+    let row = index.staged(repo.format, previous.path, found.mode, found.id, 0)?
+    store_blobs(mut repo, worktree, [new_blob(name, take found)])?
+    Ok(Some(take row))
+}
+
+/// Whether the path is resolved, which marks and modes need.
+pub fn draft_resolved(draft: IndexDraft, path: object.Path) -> bool {
+    let rows = draft_rows(draft, object.path_bytes(path))
+    !list.is_empty(rows) && rows[0].stage == 0
+}
+
+/// The entries of this path including any edits already made in the callback.
+pub fn draft_rows(draft: IndexDraft, name: Bytes) -> List[index.Entry] {
+    if let Some(rows) = map.get(draft.next, name) {
+        return clone(rows)
+    }
+    let mut out: List[index.Entry] = []
+    let mut at = first_row(draft.base, name)
+    while at < list.len(draft.base) && object.path_bytes(draft.base[at].path) == name {
+        list.push(mut out, clone(draft.base[at]))
+        at += 1
+    }
+    take out
+}
+
+fn set_draft_rows(mut draft: IndexDraft, name: Bytes, take rows: List[index.Entry]) {
+    draft.changed = true
+    if !map.contains(draft.next, name) && find_row(draft.base, name) == None {
+        let mut start = 0u64
+        while let Some(end) = next_slash(name, start) {
+            start = end + 1
+            let folder = list.slice(name, 0, end)
+            let mut names = option.unwrap_or(map.remove(mut draft.fresh, folder), [])
+            list.push(mut names, clone(name))
+            map.insert(mut draft.fresh, clone(folder), take names)
+        }
+    }
+    map.insert(mut draft.next, clone(name), take rows)
+}
+
+fn holds_stage(rows: List[index.Entry], stage: u16) -> bool noalloc {
+    for row in rows {
+        if row.stage == stage {
+            return true
+        }
+    }
+    false
+}
+
+// The paths above that have a row at the stage.
+fn draft_above(draft: IndexDraft, name: Bytes, stage: u16) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        start = end + 1
+        let above = list.slice(name, 0, end)
+        if holds_stage(draft_rows(draft, above), stage) {
+            list.push(mut out, clone(above))
+        }
+    }
+    take out
+}
+
+// The paths below that have a row at the stage.
+fn draft_below(draft: IndexDraft, name: Bytes, stage: u16) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    let start = path_in(name, [])
+    let mut at = first_row(draft.base, start)
+    while at < list.len(draft.base) {
+        let row = view draft.base[at]
+        let path = object.path_bytes(row.path)
+        if !list.starts_with(path, start) {
+            break
+        }
+        at += 1
+        if row.stage == stage && !map.contains(draft.next, path) {
+            list.push(mut out, clone(path))
+        }
+        if let Some(rows) = map.get(draft.next, path) {
+            if holds_stage(rows, stage)
+                && (list.is_empty(out) || option.unwrap(list.last(out)) != path) {
+                list.push(mut out, clone(path))
+            }
+        }
+    }
+    if let Some(paths) = map.get(draft.fresh, name) {
+        for path in paths {
+            if holds_stage(option.unwrap(map.get(draft.next, path)), stage) {
+                list.push(mut out, clone(path))
+            }
+        }
+    }
+    take out
+}
+
+fn drop_stage(mut draft: IndexDraft, name: Bytes, stage: u16) {
+    let mut kept: List[index.Entry] = []
+    for row in draft_rows(draft, name) {
+        if row.stage != stage {
+            list.push(mut kept, clone(row))
+        }
+    }
+    set_draft_rows(mut draft, name, take kept)
+}
+
+/// Gives a path the row of one stage. Stage 0 takes the place of every other.
+pub fn draft_put(
+    mut draft: IndexDraft,
+    take row: index.Entry,
+    rights: EditRights,
+) -> Option[EditRefusal] {
+    let name = clone(object.path_bytes(row.path))
+    let old = draft_rows(draft, name)
+    if row.stage != 0 && holds_stage(old, 0) {
+        return Some(BothStages)
+    }
+    let above = draft_above(draft, name, row.stage)
+    let below = draft_below(draft, name, row.stage)
+    if list.is_empty(old) && !rights.add {
+        return Some(Unlisted)
+    }
+    if !rights.replace && !(list.is_empty(above) && list.is_empty(below)) {
+        return Some(FileAndFolder)
+    }
+    for other in above {
+        drop_stage(mut draft, other, row.stage)
+    }
+    for other in below {
+        drop_stage(mut draft, other, row.stage)
+    }
+    let mut rows: List[index.Entry] = []
+    if row.stage != 0 {
+        for other in old {
+            if other.stage < row.stage {
+                list.push(mut rows, clone(other))
+            }
+        }
+    }
+    let stage = row.stage
+    list.push(mut rows, take row)
+    if stage != 0 {
+        for other in old {
+            if other.stage > stage {
+                list.push(mut rows, clone(other))
+            }
+        }
+    }
+    set_draft_rows(mut draft, name, take rows)
+    None
+}
+
+/// Removes every row of the path.
+pub fn draft_drop(mut draft: IndexDraft, path: object.Path) {
+    set_draft_rows(mut draft, object.path_bytes(path), [])
+}
+
+/// Sets a mark on a resolved path. False means that there is no such path.
+pub fn draft_mark(mut draft: IndexDraft, path: object.Path, mark: RowMark, on: bool) -> bool {
+    if !draft_resolved(draft, path) {
+        return false
+    }
+    let mut row = clone(draft_rows(draft, object.path_bytes(path))[0])
+    let was = match mark {
+        SkipWorktree => replace(mut row.skip_worktree, on),
+        AssumeUnchanged => replace(mut row.assume_valid, on),
+    }
+    draft.changed = true
+    if was != on {
+        set_draft_rows(mut draft, object.path_bytes(path), [take row])
+    }
+    true
+}
+
+/// Makes a tracked file executable or not. False means that the path is no such file.
+pub fn draft_executable(mut draft: IndexDraft, path: object.Path, on: bool) -> bool {
+    if !draft_resolved(draft, path) {
+        return false
+    }
+    let mut row = clone(draft_rows(draft, object.path_bytes(path))[0])
+    if !regular_mode(row.mode) {
+        return false
+    }
+    let mode: tree.Mode = if on {
+        Executable
+    } else {
+        File
+    }
+    draft.changed = true
+    if row.mode != mode {
+        row.mode = mode
+        set_draft_rows(mut draft, object.path_bytes(path), [take row])
+    }
+    true
+}
+
+/// Records what the worktree holds at the path.
+pub fn draft_file(
+    mut repo: Repository,
+    mut draft: IndexDraft,
+    path: object.Path,
+    wish: FileWish,
+) -> Result[FileOutcome, String] waits {
+    let name = object.path_bytes(path)
+    let old = draft_rows(draft, name)
+    if let Linked = above(draft.worktree, mut draft.work.dirs.real, name)? {
+        return Ok(BeyondLink)
+    }
+    let resolved = holds_stage(old, 0)
+    if resolved && old[0].skip_worktree {
+        if wish.remove && !wish.keep_skipped {
+            draft_drop(mut draft, path)
+        }
+        return Ok(Staged)
+    }
+    if resolved && !old[0].intent_to_add && !old[0].assume_valid && old[0].mode != Submodule {
+        match row_state(mut draft.work, mut repo, old, 0)? {
+            Same(_) => return Ok(Staged),
+            _ => (),
+        }
+    }
+    let found = look(draft.worktree, mut draft.work.dirs.real, name)?
+    let (absent, folder) = match view found {
+        Some(stat) => (false, is_directory(stat.kind)),
+        None => (true, false),
+    }
+    if folder && (list.is_empty(old) || old[0].mode == Submodule) {
+        if has_draft_rows_below(draft, name) {
+            return Ok(FolderOfFiles)
+        }
+        return Ok(Folder)
+    }
+    if folder || absent {
+        if !wish.remove {
+            return Ok(Missing)
+        }
+        draft_drop(mut draft, path)
+        return Ok(Staged)
+    }
+    if resolved && old[0].assume_valid {
+        return Ok(Staged)
+    }
+    let mut previous: tree.Mode = File
+    let mut replaced: Option[object.Id] = None
+    for row in old {
+        if row.stage == 0 || row.stage == 2 {
+            previous = row.mode
+            replaced = Some(clone(row.id))
+        }
+    }
+    let Some((seen, take opened)) = observe_open(mut draft.work, name, previous)? else {
+        return Ok(OtherKind)
+    }
+    if seen.mode == Link && result.is_err(check_name(repo, name, Link)) {
+        return Ok(Unsafe)
+    }
+    let held = read_work(
+        mut draft.work,
+        mut repo,
+        name,
+        seen,
+        take opened,
+        replaced,
+        true,
+        Enforce,
+    )?
+    let mut row = index.fresh(repo.format, path, seen.mode, held.id)?
+    record(mut row, seen)
+    // The folder that holds this file has taken the place of any file above it.
+    for other in draft_above(draft, name, 0) {
+        if !draft_rows(draft, other)[0].skip_worktree {
+            drop_stage(mut draft, other, 0)
+        }
+    }
+    if let Some(why) = draft_put(mut draft, take row, wish.rights) {
+        return Ok(Refused(why))
+    }
+    if !wish.info_only {
+        list.push(mut draft.blobs, new_blob(name, take held))
+        if list.len(draft.blobs) >= 256 {
+            store_blobs(mut repo, draft.worktree, replace(mut draft.blobs, []))?
+        }
+    }
+    Ok(Staged)
+}
+
+fn has_draft_rows_below(draft: IndexDraft, name: Bytes) -> bool {
+    for stage in 0u16 .. 4 {
+        if !list.is_empty(draft_below(draft, name, stage)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Puts back the versions that were in conflict at the path, if the index still has them.
+pub fn draft_unresolve(
+    format: object.Format,
+    mut draft: IndexDraft,
+    path: object.Path,
+) -> Result[(), String] {
+    let rows = undo_rows(format, draft, path)?
+    if !draft.forget && !list.is_empty(rows) {
+        set_draft_rows(mut draft, object.path_bytes(path), take rows)
+    }
+    Ok(())
+}
+
+fn undo_rows(
+    format: object.Format,
+    draft: IndexDraft,
+    path: object.Path,
+) -> Result[List[index.Entry], String] {
+    let mut rows: List[index.Entry] = []
+    if let Some((data, _)) = view draft.input {
+        for row in index.resolved(format, data)? {
+            if row.path == path {
+                list.push(mut rows, clone(row))
+            }
+        }
+    }
+    Ok(take rows)
+}
+
+// Moves every change so far into `base`.
+fn settle_draft(mut draft: IndexDraft) {
+    if map.is_empty(draft.next) {
+        return
+    }
+    let mut names: List[Bytes] = list.with_capacity(map.len(draft.next))
+    for (name, _) in draft.next {
+        list.push(mut names, clone(name))
+    }
+    list.sort_stable(mut names, list.compare_bytes)
+    let mut out: List[index.Entry] = list.with_capacity(list.len(draft.base) + list.len(names))
+    let mut at = 0u64
+    for take row in replace(mut draft.base, []) {
+        while at < list.len(names)
+            && list.compare_bytes(names[at], object.path_bytes(row.path)) == Less {
+            place_rows(mut draft, names[at], mut out)
+            at += 1
+        }
+        if at == list.len(names) || names[at] != object.path_bytes(row.path) {
+            list.push(mut out, take row)
+        }
+    }
+    for i in at .. list.len(names) {
+        place_rows(mut draft, names[i], mut out)
+    }
+    draft.base = take out
+    draft.next = map.new()
+    draft.fresh = map.new()
+}
+
+fn place_rows(mut draft: IndexDraft, name: Bytes, mut out: List[index.Entry]) {
+    for take row in option.unwrap_or(map.remove(mut draft.next, name), []) {
+        list.push(mut out, take row)
+    }
+}
+
+/// The selected resolved paths that are not as in HEAD.
+pub fn draft_staged(
+    mut repo: Repository,
+    mut draft: IndexDraft,
+    spec: Pathspec,
+) -> Result[List[object.Path], String] waits {
+    settle_draft(mut draft)
+    let root = match head(mut repo)? {
+        Some(tip) => Some(clone(tip.tree)),
+        None => None,
+    }
+    let mut known: Map[Bytes, tree.Entry] = map.new()
+    for (path, entry) in root_files(mut repo, root)? {
+        map.insert(mut known, clone(object.path_bytes(path)), clone(entry))
+    }
+    let mut out: List[object.Path] = []
+    for row in draft.base {
+        let name = object.path_bytes(row.path)
+        if row.stage != 0 || !path_matches(mut repo, spec, name, false)? {
+            continue
+        }
+        if let Some(entry) = map.get(known, name) && same_blob(row, entry.mode, entry.id) {
+            continue
+        }
+        list.push(mut out, clone(row.path))
+    }
+    Ok(take out)
+}
+
+/// Records the current times of unchanged files and lists the others. `assumed_too` also looks
+/// at files that are assumed unchanged, and unmarks the changed ones.
+pub fn draft_refresh(
+    mut repo: Repository,
+    mut draft: IndexDraft,
+    assumed_too: bool,
+    enter: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[List[StalePath], String] waits {
+    draft.compared = true
+    settle_draft(mut draft)
+    let mut assumed: List[u64] = []
+    let mut racy: List[(u64, u32)] = []
+    for at in 0u64 .. list.len(draft.base) {
+        if assumed_too && draft.base[at].assume_valid {
+            draft.base[at].assume_valid = false
+            list.push(mut assumed, at)
+        }
+        if index.unproven(draft.base[at].stat) {
+            list.push(mut racy, (at, index.trusted(draft.base[at].stat).ctime_ns))
+        }
+    }
+    // Git records even the times of files that have only just changed, and scripts that go on
+    // with `diff-files` count on it.
+    let now = 9223372036854775807i64
+    let found = examine(
+        mut draft.work,
+        mut repo,
+        draft.base,
+        racy,
+        whole_tree(),
+        now,
+        false,
+        enter,
+    )?
+    let mut stale: List[StalePath] = []
+    let mut next = 0u64
+    for at in 0u64 .. list.len(draft.base) {
+        let row = view draft.base[at]
+        if next < list.len(found.changed) && found.changed[next].0 == at {
+            list.push(mut stale, StalePath(path: clone(row.path), status: found.changed[next].1))
+            next += 1
+        } else if row.stage != 0 && (at == 0 || draft.base[at - 1].path != row.path) {
+            list.push(mut stale, StalePath(path: clone(row.path), status: Unmerged))
+        }
+    }
+    next = 0
+    for at in assumed {
+        while next < list.len(found.changed) && found.changed[next].0 < at {
+            next += 1
+        }
+        if next < list.len(found.changed) && found.changed[next].0 == at {
+            draft.changed = true
+        } else {
+            draft.base[at].assume_valid = true
+        }
+    }
+    // Files found to be as recorded have their old times back if the index is written.
+    next = 0
+    for (at, time) in racy {
+        while next < list.len(found.changed) && found.changed[next].0 < at {
+            next += 1
+        }
+        if (next == list.len(found.changed) || found.changed[next].0 != at)
+            && draft.base[at].stage == 0
+            && !unwatched(draft.base[at]) {
+            draft.base[at].stat.ctime_ns = time
+        }
+    }
+    if found.due {
+        draft.changed = draft.changed || !list.is_empty(draft.stamps)
+        for (at, stat) in found.stamps {
+            draft.base[at].stat = clone(stat)
+        }
+        draft.stamps = clone(found.stamps)
+    }
+    Ok(take stale)
+}

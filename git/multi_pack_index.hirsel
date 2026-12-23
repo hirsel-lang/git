@@ -1,0 +1,640 @@
+fn midx_path(repo: Repository) -> String {
+    "\(repo.base)pack/multi-pack-index"
+}
+
+// Offsets from here on move to a table of their own when any passes 32 bits.
+const FAR_OFFSET: u64 = 2147483648
+
+// One pack's index while its rows are merged with those of the others.
+type MergeRun {
+    idx: Index,
+    file: Option[HostFile],
+    // Git compares whole seconds.
+    stamp: i64,
+    // The first row after the part held here.
+    next: u64,
+    names: Bytes,
+    places: Bytes,
+    at: u64,
+    // The first eight bytes of the name at `at`.
+    word: u64,
+}
+
+type Merged {
+    raw: Bytes,
+    rows: Bytes,
+    count: u64,
+    last: u64,
+    fans: List[u64],
+    // The rows whose offsets pass 31 bits.
+    distant: List[(u64, u64)],
+    furthest: u64,
+}
+
+const MERGE_BYTES: u64 = 4194304
+
+// Opens the index of every pack and leaves out those Git would, with its warnings.
+fn merge_runs(
+    repo: Repository,
+    place: String,
+    mut warnings: List[String],
+) -> Result[List[MergeRun], String] waits {
+    let mut runs: List[MergeRun] = []
+    for stem in index_stems(repo)? {
+        let mut idx = own_index(repo, stem)
+        let shown = pack_shown(place, idx)
+        let Ok(meta) = host.stat(idx.db, idx.path) else {
+            list.push(mut warnings, "warning: failed to add packfile '\(shown).idx'")
+            continue
+        }
+        let mut file: Option[HostFile] = None
+        if let Error(take why) = open_index(mut idx, mut file, repo.width, Structural) {
+            list.push(mut warnings, "error: \(index_fault(idx, take why, shown))")
+            list.push(mut warnings, "warning: failed to open pack-index '\(shown).idx'")
+            continue
+        }
+        if list.len(runs) >= OPEN_INDEXES {
+            file = None
+        }
+        list.push(
+            mut runs,
+            MergeRun(
+                idx: take idx,
+                file: take file,
+                stamp: meta.modified_ns / 1000000000,
+                next: 0,
+                names: [],
+                places: [],
+                at: 0,
+                word: 0,
+            ),
+        )
+    }
+    Ok(take runs)
+}
+
+// Reads the next rows of a run. Returns false after the last one.
+fn fill_run(mut run: MergeRun, width: u64, most: u64, keep: bool) -> Result[bool, LoadFault] waits {
+    let rows = order.min(most, run.idx.count - run.next)
+    if rows == 0 {
+        return Ok(false)
+    }
+    let from = index_offset(run.idx, width, run.next)
+    if run.idx.v1 {
+        let mut part: Bytes = list.with_capacity(rows * (width + 4))
+        read_index_part(mut run.idx, mut run.file, from - 4, rows * (width + 4), mut part)?
+        list.clear(mut run.names)
+        list.clear(mut run.places)
+        for i in 0u64 .. rows {
+            let at = i * (width + 4)
+            list.append(mut run.places, list.slice(part, at, at + 4))
+            list.append(mut run.names, list.slice(part, at + 4, at + 4 + width))
+        }
+    } else {
+        list.reserve(mut run.names, rows * width)
+        list.reserve(mut run.places, rows * 4)
+        read_index_part(mut run.idx, mut run.file, from, rows * width, mut run.names)?
+        let places = 1032 + run.idx.count * (width + 4) + run.next * 4
+        read_index_part(mut run.idx, mut run.file, places, rows * 4, mut run.places)?
+    }
+    if !keep {
+        run.file = None
+    }
+    run.next += rows
+    run.at = 0
+    run.word = list.word_be(run.names, 0)
+    Ok(true)
+}
+
+// Git takes a repeated object from the newest pack, and from the first of equally new ones.
+fn run_first(runs: List[MergeRun], a: u64, b: u64, width: u64) -> bool noalloc {
+    if runs[a].word != runs[b].word {
+        return runs[a].word < runs[b].word
+    }
+    let x = runs[a].at * width
+    let y = runs[b].at * width
+    match list.compare_bytes(
+        list.slice(runs[a].names, x, x + width),
+        list.slice(runs[b].names, y, y + width),
+    ) {
+        Less => true,
+        Greater => false,
+        Equal => runs[a].stamp > runs[b].stamp || (runs[a].stamp == runs[b].stamp && a < b),
+    }
+}
+
+fn settle_run(mut heap: List[u64], runs: List[MergeRun], start: u64, width: u64) noalloc {
+    let mut at = start
+    loop {
+        let mut best = at
+        for child in at * 2 + 1 .. order.min(at * 2 + 3, list.len(heap)) {
+            if run_first(runs, heap[child], heap[best], width) {
+                best = child
+            }
+        }
+        if best == at {
+            return
+        }
+        list.swap(mut heap, at, best)
+        at = best
+    }
+}
+
+// Takes the row at the front of a run and those after it whose names start below `limit`.
+fn take_rows(
+    mut run: MergeRun,
+    mut out: Merged,
+    pack: u64,
+    width: u64,
+    limit: u64,
+) -> Result[(), LoadFault] waits {
+    let held = list.len(run.places) / 4
+    let mut from = run.at
+    let mut at = run.at
+    let mut word = run.word
+    loop {
+        if word <= out.last && out.count > 0 {
+            list.append(mut out.raw, list.slice(run.names, from * width, at * width))
+            from = at
+            let end = list.len(out.raw)
+            match list.compare_bytes(
+                list.slice(out.raw, end - width, end),
+                list.slice(run.names, at * width, (at + 1) * width),
+            ) {
+                Greater => return Error(Invalid("unsorted Git pack index")),
+                Equal => {
+                    from = at + 1
+                },
+                Less => (),
+            }
+        }
+        if from <= at {
+            let near: u32 = list.word_be(run.places, at * 4)
+            let mut offset: u64 = int.widen(near)
+            if offset >= FAR_OFFSET {
+                let row = run.next - held + at
+                offset = pack_position(mut run.idx, mut run.file, width, row)?
+                if offset >= FAR_OFFSET {
+                    list.push(mut out.distant, (out.count, offset))
+                    out.furthest = order.max(out.furthest, offset)
+                }
+            }
+            list.put_word_be(mut out.rows, pack << 32 | offset & 4294967295)
+            out.fans[word >> 56] += 1
+            out.count += 1
+            out.last = word
+        }
+        at += 1
+        if at == held {
+            break
+        }
+        word = list.word_be(run.names, at * width)
+        if word >= limit {
+            break
+        }
+    }
+    list.append(mut out.raw, list.slice(run.names, from * width, at * width))
+    run.at = at
+    run.word = word
+    Ok(())
+}
+
+fn merge_rows(
+    mut runs: List[MergeRun],
+    mut out: Merged,
+    width: u64,
+) -> Result[(), LoadFault] waits {
+    let keep = list.len(runs) <= OPEN_INDEXES
+    let most = order.max(64, order.min(PART, MERGE_BYTES / list.len(runs)) / width)
+    let mut heap: List[u64] = []
+    for i in 0u64 .. list.len(runs) {
+        if fill_run(mut runs[i], width, most, keep)? {
+            list.push(mut heap, i)
+        }
+    }
+    for back in 0u64 .. list.len(heap) {
+        settle_run(mut heap, runs, list.len(heap) - 1 - back, width)
+    }
+    while !list.is_empty(heap) {
+        let top = heap[0]
+        let mut limit = 18446744073709551615u64
+        for child in 1u64 .. order.min(3, list.len(heap)) {
+            limit = order.min(limit, runs[heap[child]].word)
+        }
+        take_rows(mut runs[top], mut out, top, width, limit)?
+        let spent = runs[top].at * 4 == list.len(runs[top].places)
+        if spent && !fill_run(mut runs[top], width, most, keep)? {
+            let _ = list.swap_remove(mut heap, 0)
+        }
+        settle_run(mut heap, runs, 0, width)
+    }
+    Ok(())
+}
+
+type Encoded {
+    data: Bytes,
+    // With bitmaps, the objects by name and the order of their bits.
+    set: Option[PackSet],
+}
+
+// The rows in the order that bitmaps number them, which is the pack `first`, then the others, each
+// as it stores its objects. Also the chunk that says where in that order each pack starts.
+fn bit_order(out: Merged, packs: u64, first: u64) -> Result[(List[u32], Bytes), String] {
+    let bits = bit_length(out.count)
+    let mut held: List[List[u64]] = []
+    for _ in 0u64 .. packs {
+        list.push(mut held, [])
+    }
+    let mut far = 0u64
+    for row in 0u64 .. out.count {
+        let place: u64 = list.word_be(out.rows, row * 8)
+        let mut from = place & 4294967295
+        if far < list.len(out.distant) && out.distant[far].0 == row {
+            from = out.distant[far].1
+            far += 1
+        }
+        if from >> (64 - bits) != 0 {
+            return Error("Git pack too large")
+        }
+        list.push(mut held[place >> 32], (from << bits) | row)
+    }
+    let mut order: List[u32] = list.with_capacity(out.count)
+    let mut spans: Bytes = list.filled(packs * 8, 0u8)
+    for turn in 0u64 .. packs + 1 {
+        let pack = if turn == 0 {
+            first
+        } else {
+            turn - 1
+        }
+        if turn > 0 && pack == first || list.is_empty(held[pack]) {
+            continue
+        }
+        let mut rows = replace(mut held[pack], [])
+        list.sort_ordered(mut rows)
+        list.set_word_be(mut spans, pack * 8, int.narrow::[u64, u32](list.len(order)))
+        list.set_word_be(mut spans, pack * 8 + 4, int.narrow::[u64, u32](list.len(rows)))
+        for row in rows {
+            list.push(mut order, int.narrow(row & ((1u64 << bits) - 1)))
+        }
+    }
+    Ok((take order, take spans))
+}
+
+// `names` are those of the runs. `first` is the pack whose objects come first in bitmaps, or None
+// for an index without what they need.
+fn encode_midx(
+    repo: Repository,
+    mut runs: List[MergeRun],
+    names: List[String],
+    first: Option[u64],
+) -> Result[Encoded, String] waits {
+    let mut packs: Bytes = []
+    let mut total = 0u64
+    for i in 0u64 .. list.len(runs) {
+        list.append(mut packs, string.as_bytes(names[i]))
+        list.push(mut packs, 0)
+        total += runs[i].idx.count
+    }
+    while list.len(packs) % 4 != 0 {
+        list.push(mut packs, 0)
+    }
+    let full = "not enough memory for the multi-pack-index"
+    let width = repo.width
+    let (head_size, row_size) = if option.is_some(first) {
+        (96u64, width + 12)
+    } else {
+        (72u64, width + 8)
+    }
+    let mut raw: Bytes = list.filled(head_size, 0u8)
+    let spare = 1036 + width + 8 * list.len(runs)
+    list.try_reserve(mut raw, list.len(packs) + spare + total * row_size) ?=> |_| clone(full)
+    list.append(mut raw, packs)
+    list.fill(mut raw, 1024, 0)
+    let mut rows: Bytes = []
+    list.try_reserve(mut rows, total * 8) ?=> |_| clone(full)
+    let mut out = Merged(
+        raw: take raw,
+        rows: take rows,
+        count: 0,
+        last: 0,
+        fans: list.filled(256, 0u64),
+        distant: [],
+        furthest: 0,
+    )
+    merge_rows(mut runs, mut out, width) ?=> |fault| load_error(fault)
+    if out.count > 4294967295 {
+        return Error("too many objects for a multi-pack-index")
+    }
+    let mut order: List[u32] = []
+    let mut spans: Bytes = []
+    if let Some(pack) = first {
+        let (take rows, take parts) = bit_order(out, list.len(runs), pack)?
+        order = take rows
+        spans = take parts
+    }
+    // Offsets use the whole word unless one of them needs more.
+    let far = if out.furthest <= 4294967295 {
+        0u64
+    } else {
+        list.len(out.distant)
+    }
+    let extra = if far == 0 {
+        0u64
+    } else {
+        12u64
+    }
+    if far != 0 {
+        list.fill(mut out.raw, extra, 0)
+        let moved = list.len(out.raw) - head_size - extra
+        list.copy_within(mut out.raw, head_size, head_size + extra, moved)
+    }
+    let mut parts: List[
+        (Bytes, u64),
+    ] = [
+        (b"PNAM", list.len(packs)),
+        (b"OIDF", 1024),
+        (b"OIDL", width * out.count),
+        (b"OOFF", 8 * out.count),
+    ]
+    if far != 0 {
+        list.push(mut parts, (b"LOFF", 8 * far))
+    }
+    if option.is_some(first) {
+        list.push(mut parts, (b"RIDX", 4 * out.count))
+        list.push(mut parts, (b"BTMP", list.len(spans)))
+    }
+    let mut head: Bytes = b"MIDX\x01"
+    list.push(
+        mut head,
+        if width == 20 {
+            1u8
+        } else {
+            2u8
+        },
+    )
+    list.push(mut head, int.narrow(list.len(parts)))
+    list.push(mut head, 0)
+    graph_word(mut head, list.len(runs))
+    let mut at = head_size + extra
+    for (name, size) in parts {
+        list.append(mut head, name)
+        list.put_word_be(mut head, at)
+        at += size
+    }
+    graph_word(mut head, 0)
+    list.put_word_be(mut head, at)
+    let mut sum = 0u64
+    let mut fans: Bytes = []
+    for count in out.fans {
+        sum += count
+        graph_word(mut fans, sum)
+    }
+    let start = head_size + extra + list.len(packs)
+    list.copy_from_slice(mut out.raw, 0, head)
+    list.copy_from_slice(mut out.raw, start, fans)
+    if far != 0 {
+        for i in 0u64 .. far {
+            let row = out.distant[i].0
+            let place: u32 = int.narrow(FAR_OFFSET + i)
+            list.set_word_be(mut out.rows, row * 8 + 4, place)
+        }
+    }
+    list.append(mut out.raw, out.rows)
+    if far != 0 {
+        for (_, offset) in out.distant {
+            list.put_word_be(mut out.raw, offset)
+        }
+    }
+    for row in order {
+        list.put_word_be(mut out.raw, row)
+    }
+    list.append(mut out.raw, spans)
+    let Merged(raw: take body, count, ..) = take out
+    let mut done = take body
+    let digest = object.checksum(repo.format, done)
+    list.append(mut done, result.unwrap(std.hex.decode_string(digest)))
+    let mut set: Option[PackSet] = None
+    if option.is_some(first) {
+        let mut made = new_set(width)
+        widen_set(mut made, count)
+        for row in 0u64 .. count {
+            let name = start + 1024 + row * width
+            let _ = add_entry(mut made, list.slice(done, name, name + width))?
+        }
+        made.order = take order
+        set = Some(take made)
+    }
+    Ok(Encoded(data: take done, set: take set))
+}
+
+// The checksum of the index already there, if it is whole and lists just these packs.
+fn same_index(
+    repo: Repository,
+    place: String,
+    names: List[String],
+    mut warnings: List[String],
+) -> Option[Bytes] waits {
+    let (dir, at) = own_place(repo, midx_path(repo))
+    let mut raw: Bytes = []
+    if result.is_err(read_whole(dir, mut raw, at)) {
+        return None
+    }
+    let mut report = TableReport(err: [], status: 0)
+    let table = read_pack_table(take raw, repo.width, place, mut report)?
+    let end = list.len(table.raw) - repo.width
+    if !check_bitmap_sum(repo.format, table.raw, end) {
+        list.push(mut warnings, "warning: ignoring existing multi-pack-index; checksum mismatch")
+        return None
+    }
+    if table.names != names {
+        return None
+    }
+    Some(clone(list.slice(table.raw, end, end + repo.width)))
+}
+
+fn index_bitmap(sum: Bytes) -> String {
+    "multi-pack-index-\(std.hex.encode(sum)).bitmap"
+}
+
+// Whether the index with this checksum has bitmaps that a reader would take.
+fn has_index_bitmap(repo: Repository, sum: Bytes) -> bool waits {
+    let (dir, at) = own_place(repo, "\(repo.base)pack/\(index_bitmap(sum))")
+    let Ok(take file) = host.open(dir, at, Read) else {
+        return false
+    }
+    let mut opened = take file
+    let mut head: Bytes = list.with_capacity(12 + repo.width)
+    let end = 12 + list.len(sum)
+    result.is_ok(host.read_at(mut opened, 0, mut head))
+        && list.len(head) >= end
+        && list.starts_with(head, b"BITM\0\x01")
+        && head[7] & 1 == 1
+        && list.slice(head, 12, end) == sum
+}
+
+// Removes the files that go with a multi-pack index, except this one.
+fn drop_index_parts(repo: Repository, kept: String) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    list_pack_files(repo, mut entries)?
+    for file in entries {
+        if !string.starts_with(file.name, "multi-pack-index-")
+            || !string.ends_with(file.name, ".bitmap") && !string.ends_with(file.name, ".rev")
+            || file.name == kept {
+            continue
+        }
+        let path = "\(repo.base)pack/\(file.name)"
+        let (dir, at) = own_entry(repo, path)
+        match host.remove(dir, at) {
+            Ok(()) | Error(NotFound) => (),
+            Error(_) => return Error("cannot remove \(path)"),
+        }
+    }
+    Ok(())
+}
+
+/// How to write the multi-pack index.
+pub type MultiPackPlan {
+    /// Writes bitmaps over all its packs as well.
+    bitmaps: bool,
+    /// The file name of the pack that supplies each object it has.
+    preferred: Option[String],
+}
+
+/// `Refused` says in Git's words why there is no new index.
+pub type MultiPackDone = Written | Refused(String)
+
+// Finds the pack that goes before the others, if one does.
+fn first_pack(
+    runs: List[MergeRun],
+    names: List[String],
+    plan: MultiPackPlan,
+    mut warnings: List[String],
+) -> Option[u64] {
+    if let Some(name) = view plan.preferred {
+        let stem = string.strip_suffix(name, ".pack")
+        for i in 0u64 .. list.len(runs) {
+            if name == names[i] || stem == string.strip_suffix(names[i], ".idx") {
+                return Some(i)
+            }
+        }
+        list.push(mut warnings, "warning: unknown preferred pack: '\(name)'")
+    }
+    if !plan.bitmaps {
+        return None
+    }
+    let mut oldest: Option[u64] = None
+    for i in 0u64 .. list.len(runs) {
+        if runs[i].idx.count == 0 {
+            continue
+        }
+        if let Some(best) = oldest && runs[best].stamp <= runs[i].stamp {
+            continue
+        }
+        oldest = Some(i)
+    }
+    oldest
+}
+
+fn write_index(
+    mut repo: Repository,
+    dir: Dir,
+    place: String,
+    plan: MultiPackPlan,
+    mut staged: List[lockfile.Held],
+    mut warnings: List[String],
+) -> Result[MultiPackDone, String] waits {
+    let mut runs = merge_runs(repo, place, mut warnings)?
+    if list.is_empty(runs) {
+        return Ok(Refused("no pack files to index."))
+    }
+    let mut names: List[String] = []
+    let mut total = 0u64
+    for run in runs {
+        list.push(mut names, "\(std.path.name(run.idx.stem)).idx")
+        total += run.idx.count
+    }
+    if let Some(sum) = same_index(repo, place, names, mut warnings) {
+        if !plan.bitmaps {
+            drop_index_parts(repo, "")?
+            return Ok(Written)
+        }
+        if has_index_bitmap(repo, sum) {
+            return Ok(Written)
+        }
+    }
+    let first = first_pack(runs, names, plan, mut warnings)
+    if let Some(pack) = first {
+        if runs[pack].idx.count == 0 {
+            let shown = pack_shown(place, runs[pack].idx)
+            return Ok(Refused("cannot select preferred pack \(shown).pack with no objects"))
+        }
+        // It wins every object it has.
+        runs[pack].stamp = 9223372036854775807
+    }
+    if plan.bitmaps && total == 0 {
+        let line = "warning: refusing to write multi-pack .bitmap without any objects"
+        list.push(mut warnings, take line)
+    }
+    let mapped = if plan.bitmaps {
+        first
+    } else {
+        None
+    }
+    let made = encode_midx(repo, mut runs, names, mapped)?
+    let Encoded(data: take data, set: take objects) = take made
+    let hard = repo.hardens.pack_metadata
+    let mut kept = ""
+    if let Some(take found) = take objects {
+        let mut set = take found
+        repo.indexes = None
+        note_kinds(mut repo, mut set)?
+        let maps = match make_bitmaps(mut repo, mut set)? {
+            Whole(take maps) => take maps,
+            Lacks(id) => {
+                let missing = "(object \(object.hex(id)) is missing)"
+                let line = "Packfile doesn't have full closure \(missing)"
+                list.push(mut warnings, "warning: Failed to write bitmap index. \(line)")
+                return Ok(Refused("could not write multi-pack bitmap"))
+            },
+        }
+        drop_slots(mut set.names)
+        let sum = list.slice(data, list.len(data) - repo.width, list.len(data))
+        kept = index_bitmap(sum)
+        let temp = stage_bitmaps(repo, dir, mut staged, set, None, maps, sum)?
+        // Nobody reads these before their index is there.
+        if !settle(dir, temp, kept, hard) {
+            return Error("cannot install \(kept)")
+        }
+    }
+    replace_as(dir, "tmp_midx_", "multi-pack-index", data, hard)
+        ?=> |_| "cannot install multi-pack-index"
+    drop_index_parts(repo, kept)?
+    Ok(Written)
+}
+
+/// Writes the multi-pack index. `place` is how messages show the object directory, and `warnings`
+/// gets Git's messages about the packs it leaves out.
+pub fn write_multi_pack_index(
+    mut repo: Repository,
+    place: String,
+    plan: MultiPackPlan,
+    mut warnings: List[String],
+) -> Result[MultiPackDone, String] waits {
+    check_writable(repo)?
+    if own_exists(repo, "\(midx_path(repo)).d") {
+        return Error("unsupported incremental multi-pack-index")
+    }
+    let (root, at) = own_place(repo, midx_path(repo))
+    let dir = make_parent(root, at)?
+    let lock = lockfile.open(root, "\(at).lock") ?=> |_| "cannot lock multi-pack-index"
+    let mut staged: List[lockfile.Held] = []
+    let done = on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[MultiPackDone, String] waits {
+            write_index(mut repo, dir, place, plan, mut staged, mut warnings)
+        },
+    )
+    drop_staged(mut staged)?
+    release_guard(take lock)?
+    take done
+}

@@ -1,0 +1,258 @@
+type PackOrder {
+    walk: Walk,
+    end: u64,
+}
+
+/// The order of records in each pack, kept between calls to `stored`.
+pub opaque type Layout {
+    scans: u64,
+    packs: List[Option[PackOrder]],
+}
+
+pub type Stored {
+    size: u64,
+    base: Option[object.Id],
+}
+
+pub fn new_layout() -> Layout {
+    Layout(scans: 0, packs: [])
+}
+
+/// The bytes that an object takes on disk, and the object that its delta builds on.
+pub fn stored(
+    mut repo: Repository,
+    mut layout: Layout,
+    id: object.Id,
+) -> Result[Option[Stored], String] waits {
+    if object.format(id) != repo.format {
+        return Error("wrong Git object format")
+    }
+    match replacement(mut repo, id)? {
+        Some(other) => stored_itself(mut repo, mut layout, other, true),
+        None => stored_itself(mut repo, mut layout, id, true),
+    }
+}
+
+/// The bytes that an object takes on disk. None means only that the object isn't stored here.
+pub fn stored_size(
+    mut repo: Repository,
+    mut layout: Layout,
+    id: object.Id,
+) -> Result[Option[u64], String] waits {
+    if object.format(id) != repo.format {
+        return Error("wrong Git object format")
+    }
+    let found = match replacement(mut repo, id)? {
+        Some(other) => stored_itself(mut repo, mut layout, other, false)?,
+        None => stored_itself(mut repo, mut layout, id, false)?,
+    }
+    match found {
+        Some(held) => Ok(Some(held.size)),
+        None => Ok(None),
+    }
+}
+
+/// Whether a pack here or in another object folder holds an object. Replacements don't count.
+pub fn is_packed(mut repo: Repository, id: object.Id) -> Result[bool, String] waits {
+    if object.format(id) != repo.format {
+        return Error("wrong Git object format")
+    }
+    ensure_indexes(mut repo) ?=> |fault| load_error(fault)
+    match locate(mut repo, id) {
+        Ok(_) => Ok(true),
+        Error(MissingObject(_)) => Ok(false),
+        Error(fault) => Error(load_error(fault)),
+    }
+}
+
+fn stored_itself(
+    mut repo: Repository,
+    mut layout: Layout,
+    id: object.Id,
+    based: bool,
+) -> Result[Option[Stored], String] waits {
+    for attempt in 0u64 .. 2 {
+        match stored_packed(mut repo, mut layout, id, based) {
+            Ok(take found) => return Ok(Some(take found)),
+            Error(Invalid(why)) => return Error(clone(why)),
+            Error(_) => (),
+        }
+        if let Some(size) = stored_loose(repo, object.hex(id))? {
+            return Ok(Some(Stored(size, base: None)))
+        }
+        if attempt == 0 {
+            // A repack may have replaced the pack set.
+            repo.indexes = None
+        }
+    }
+    if object.identify(repo.format, Tree, b"") == id {
+        return Ok(Some(Stored(size: 0, base: None)))
+    }
+    Ok(None)
+}
+
+fn stored_loose(repo: Repository, name: String) -> Result[Option[u64], String] waits {
+    let path = "\(string.slice(name, 0, 2))/\(string.slice(name, 2, string.byte_len(name)))"
+    for (db, base) in repo.databases {
+        match host.stat(db, "\(base)\(path)") {
+            Ok(info) => return Ok(Some(info.size)),
+            Error(NotFound) => continue,
+            Error(_) => return Error("cannot read Git object \(name)"),
+        }
+    }
+    Ok(None)
+}
+
+// The steps of a pack are read once and kept, so a later object of the pack needs only its place.
+fn stored_layout(mut repo: Repository, pack: u64) -> Result[PackOrder, LoadFault] waits {
+    let by_file = option.unwrap_or(
+        config_switch(repo, "pack.readreverseindex") ?=> |why| Invalid(clone(why)),
+        true,
+    )
+    let width = repo.width
+    let format = clone(repo.format)
+    let mut reader = held_reader(mut repo, pack)?
+    let mut found: Result[PackOrder, LoadFault] = Error(PackGone)
+    if let Some(mut available) = repo.indexes {
+        let mut index_file = replace(mut available[pack].file, None)
+        found = ordered_records(
+            mut reader.file,
+            mut available[pack],
+            mut index_file,
+            format,
+            width,
+            by_file,
+        )
+        if pack < OPEN_INDEXES {
+            available[pack].file = take index_file
+        }
+    }
+    if result.is_ok(found) {
+        keep_reader(mut repo, take reader)
+    }
+    take found
+}
+
+fn ordered_records(
+    mut file: HostFile,
+    mut idx: Index,
+    mut index_file: Option[HostFile],
+    format: object.Format,
+    width: u64,
+    by_file: bool,
+) -> Result[PackOrder, LoadFault] waits {
+    let mut page = PackPage(input: list.with_capacity(4096), start: 0, last: false, used: 0)
+    let end = check_pack(mut file, mut page, mut idx, mut index_file, width)?
+    let bits = bit_length(idx.count)
+    let mut starts = pack_starts(mut idx, mut index_file, width)?
+    for at in starts {
+        if at < 12 || at >= end || at >> (64 - bits) != 0 {
+            return Error(Invalid("invalid Git pack offset"))
+        }
+    }
+    if by_file {
+        let (dir, path) = side_file(idx, "rev")
+        if let Some(take steps) = stored_steps(dir, path, format, starts, bits) {
+            return Ok(PackOrder(walk: new_walk_sorted(take steps, bits, end), end))
+        }
+    }
+    for i in 0u64 .. list.len(starts) {
+        starts[i] = (starts[i] << bits) | i
+    }
+    Ok(PackOrder(walk: new_walk(take starts, bits, end), end))
+}
+
+fn stored_packed(
+    mut repo: Repository,
+    mut layout: Layout,
+    id: object.Id,
+    based: bool,
+) -> Result[Stored, LoadFault] waits {
+    ensure_indexes(mut repo)?
+    let (pack, pos) = locate(mut repo, id)?
+    if layout.scans != repo.scans {
+        layout.packs = []
+        layout.scans = repo.scans
+    }
+    while list.len(layout.packs) <= pack {
+        list.push(mut layout.packs, None)
+    }
+    if option.is_none(layout.packs[pack]) {
+        layout.packs[pack] = Some(stored_layout(mut repo, pack)?)
+    }
+    let Some(ordered) = view layout.packs[pack] else {
+        return Error(PackGone)
+    }
+    let steps = view ordered.walk.steps
+    let bits = ordered.walk.bits
+    let count = list.len(steps)
+    let at = if pos < ordered.end {
+        step_at(ordered.walk, pos)
+    } else {
+        count
+    }
+    if at == count {
+        return Error(Invalid("invalid Git pack offset"))
+    }
+    let next = if at + 1 < count {
+        steps[at + 1] >> bits
+    } else {
+        ordered.end
+    }
+    if next == pos {
+        return Error(Invalid("invalid Git pack offset"))
+    }
+    let base = if based {
+        stored_base(mut repo, ordered, pack, pos)?
+    } else {
+        None
+    }
+    Ok(Stored(size: next - pos, base: take base))
+}
+
+fn stored_base(
+    mut repo: Repository,
+    ordered: PackOrder,
+    pack: u64,
+    pos: u64,
+) -> Result[Option[object.Id], LoadFault] waits {
+    let width = repo.width
+    let mut reader = held_reader(mut repo, pack)?
+    let mut found: Option[String] = None
+    if let Some(mut available) = repo.indexes {
+        let mut index_file: Option[HostFile] = None
+        let mut page = PackPage(input: list.with_capacity(4096), start: 0, last: false, used: 0)
+        let mut head: Bytes = list.with_capacity(LOOSE_HEADER)
+        let h = read_header(
+            mut reader.file,
+            mut page,
+            mut head,
+            mut available[pack],
+            mut index_file,
+            width,
+            pos,
+            ordered.end,
+            false,
+            false,
+        )
+            ?=> |why| Invalid(clone(why))
+        if h.code >= 6 {
+            let count = list.len(ordered.walk.steps)
+            let below = if h.base == 0 {
+                count
+            } else {
+                step_at(ordered.walk, h.base)
+            }
+            if below == count {
+                return Error(Invalid("missing Git delta base"))
+            }
+            let row = ordered.walk.steps[below] & ((1u64 << ordered.walk.bits) - 1)
+            found = Some(index_name(mut available[pack], mut index_file, width, row)?)
+        }
+    }
+    keep_reader(mut repo, take reader)
+    match found {
+        Some(name) => Ok(object.parse(repo.format, name)),
+        None => Ok(None),
+    }
+}

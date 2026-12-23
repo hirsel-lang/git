@@ -1,0 +1,784 @@
+const USAGE: String =
+    "usage: git branch [<options>] [-r | -a] [--merged] [--no-merged]\n   or: git branch [<options>] [-f] [--recurse-submodules] <branch-name> [<start-point>]\n   or: git branch [<options>] [-l] [<pattern>...]\n   or: git branch [<options>] [-r] (-d | -D) <branch-name>...\n   or: git branch [<options>] (-m | -M) [<old-branch>] <new-branch>\n   or: git branch [<options>] (-c | -C) [<old-branch>] <new-branch>\n   or: git branch [<options>] [-r | -a] [--points-at]\n   or: git branch [<options>] [-r | -a] [--format]\n"
+
+pkg type Ask {
+    d: Dir,
+    cwd: String,
+    names: List[String],
+    force: bool,
+    quiet: bool,
+    remote: bool,
+}
+
+/// Creates, moves, copies, deletes or configures branches.
+pkg fn change(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    given: support_ref_listing.Edits,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut force = false
+    let mut delete = false
+    let mut move = false
+    let mut dup = false
+    let mut unset = false
+    let mut describe = false
+    let mut submodules = false
+    let mut log = false
+    let mut follow: support_tracking.Follow = Usual
+    let mut upstream: Option[String] = None
+    for edit in given.options {
+        let set = !edit.off
+        match edit.name {
+            "force" => {
+                force = set
+            },
+            "delete" => {
+                delete = set
+            },
+            "D" => {
+                delete = true
+                force = true
+            },
+            "move" => {
+                move = set
+            },
+            "M" => {
+                move = true
+                force = true
+            },
+            "copy" => {
+                dup = set
+            },
+            "C" => {
+                dup = true
+                force = true
+            },
+            "unset-upstream" => {
+                unset = set
+            },
+            "edit-description" => {
+                describe = set
+            },
+            "recurse-submodules" => {
+                submodules = set
+            },
+            "create-reflog" => {
+                log = set
+            },
+            "set-upstream" => {
+                return Error(
+                    "the '--set-upstream' option is no longer supported. Please use '--track' or '--set-upstream-to' instead",
+                )
+            },
+            "set-upstream-to" => {
+                upstream = clone(edit.value)
+            },
+            "track" => {
+                follow = if edit.off {
+                    Nothing
+                } else if edit.value == Some("inherit") {
+                    Inherit
+                } else {
+                    Direct
+                }
+            },
+            _ => (),
+        }
+    }
+    let mut modes = 0u64
+    for used in [
+        delete,
+        move,
+        dup,
+        unset,
+        describe,
+        upstream != None,
+        given.shows_current,
+        given.listing,
+    ] {
+        if used {
+            modes += 1
+        }
+    }
+    if modes > 1 {
+        return support_errors.stop(mut diagnostics, 129, USAGE)
+    }
+    support_tracking.check(repo)?
+    let propagates = git.repository.config_switch(repo, "submodule.propagatebranches")?
+        == Some(true)
+    if submodules {
+        if !propagates {
+            return Error(
+                "branch with --recurse-submodules can only be used if submodule.propagateBranches is enabled",
+            )
+        }
+        return support_options.unsupported("branch", "--recurse-submodules")
+    }
+    let mut ask = Ask(
+        d,
+        cwd: clone(cwd),
+        names: clone(given.names),
+        force,
+        quiet: given.quiet,
+        remote: given.remote,
+    )
+    if delete {
+        if given.all {
+            return Error("cannot use -a with -d")
+        }
+        return remove(mut repo, ask, get, mut diagnostics)
+    }
+    if describe {
+        return describe_branch(mut repo, d, ask.names, get, mut diagnostics)
+    }
+    if move || dup {
+        return carry(mut repo, ask, dup, get, mut diagnostics)
+    }
+    if let Some(word) = upstream {
+        return set_upstream(mut repo, ask, word, get, mut diagnostics)
+    }
+    if unset {
+        return unset_upstream(mut repo, ask, get, mut diagnostics)
+    }
+    if given.all || given.remote {
+        return Error(
+            "the -a, and -r, options to 'git branch' do not take a branch name.\nTo list branches that match, run 'git branch -a --list <pattern>', or use -r.",
+        )
+    }
+    if list.len(given.names) > 2 {
+        return support_errors.stop(mut diagnostics, 129, USAGE)
+    }
+    if propagates && git.repository.config_switch(repo, "submodule.recurse")? == Some(true) {
+        return Error("unsupported setting submodule.propagateBranches")
+    }
+    create(mut repo, ask, follow, log, get, mut diagnostics)
+}
+
+pkg fn invalid(repo: git.repository.Repository, name: String, old: bool) -> Result[String, String] {
+    let whole = support_revision.invalid_branch(name)
+    let (_, hints) = option.unwrap(string.split_once(whole, "\n"))
+    let mut text = if old {
+        "invalid branch name: '\(name)'"
+    } else {
+        "'\(name)' is not a valid branch name"
+    }
+    if support_ref_changes.advised(repo, "refsyntax")? {
+        string.push(mut text, "\n")
+        string.push(mut text, hints)
+    }
+    Ok(take text)
+}
+
+fn valid(name: String) -> bool {
+    name != "HEAD"
+        && !string.starts_with(name, "-")
+        && git.repository.valid_ref("refs/heads/\(name)")
+}
+
+fn refuse_used(
+    mut repo: git.repository.Repository,
+    ask: Ask,
+    get: scoped fn(name: String) -> Result[String, String],
+    name: String,
+) -> Result[(), String] waits {
+    let users = git.repository.branch_users(repo, name)?
+    if list.is_empty(users) {
+        return Ok(())
+    }
+    let at = support_ref_changes.path_of(
+        support_ref_changes.paths(mut repo, ask.d, ask.cwd, get)?,
+        users[0].0,
+    )
+    Error("cannot force update the branch '\(name)' used by worktree at '\(at)'")
+}
+
+pkg fn create(
+    mut repo: git.repository.Repository,
+    ask: Ask,
+    follow: support_tracking.Follow,
+    log: bool,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let name = git.repository.expand_previous(mut repo, ask.names[0])?
+    if !valid(name) {
+        return Error(invalid(repo, name, false)?)
+    }
+    let full = "refs/heads/\(name)"
+    let old = support_ref_changes.value(mut repo, full)?
+    if old != None {
+        if !ask.force {
+            return Error("a branch named '\(name)' already exists")
+        }
+        refuse_used(mut repo, ask, get, name)?
+    }
+    let mut word = "HEAD"
+    if list.len(ask.names) == 2 {
+        word = clone(ask.names[1])
+    } else if let Some(target) = git.repository.symbolic_target(mut repo, "HEAD", true)? {
+        word = support_ref_changes.without(target, "refs/heads/")
+    }
+    let unknown = if follow == Direct {
+        no_upstream(repo, word)?
+    } else {
+        "not a valid object name: '\(word)'"
+    }
+    let start = support_tracking.start(mut repo, word, unknown, mut diagnostics)?
+    let upstream = support_tracking.plan(repo, name, word, start, follow, mut diagnostics)?
+    let how = if old == None {
+        "Created from"
+    } else {
+        "Reset to"
+    }
+    support_ref_changes.point(
+        mut repo,
+        ask.d,
+        ask.cwd,
+        get,
+        full,
+        old,
+        start.commit, "branch: \(how) \(word)",
+        log,
+    )?
+    let Some(followed) = upstream else {
+        return Ok([])
+    }
+    support_tracking.record(
+        mut repo,
+        ask.d,
+        ask.cwd,
+        get,
+        name,
+        followed,
+        ask.quiet,
+        mut diagnostics,
+    )
+}
+
+// Why a branch cannot follow a name that leads to nothing.
+fn no_upstream(repo: git.repository.Repository, word: String) -> Result[String, String] {
+    let mut unknown = "the requested upstream branch '\(word)' does not exist"
+    if support_ref_changes.advised(repo, "setupstreamfailure")? {
+        string.push(
+            mut unknown,
+            "\nhint:\nhint: To follow a branch that the remote already has,\nhint: fetch it first with 'git fetch'.\nhint:\nhint: To push a new branch and follow it from then on,\nhint: run 'git push -u <remote> <branch>'.\nhint: To hide this advice: git config advice.setUpstreamFailure false",
+        )
+    }
+    Ok(take unknown)
+}
+
+// The branch that a word stands for where HEAD means the one it is on.
+fn upstream_branch(
+    mut repo: git.repository.Repository,
+    word: String,
+    on: Option[String],
+) -> Result[String, String] waits {
+    if word == "HEAD" && on != None {
+        return Ok(option.unwrap(clone(on)))
+    }
+    git.repository.expand_previous(mut repo, word)
+}
+
+// The branch HEAD is on, born or not.
+fn current(mut repo: git.repository.Repository) -> Result[Option[String], String] waits {
+    let Some(target) = git.repository.symbolic_target(mut repo, "HEAD", true)? else {
+        return Ok(None)
+    }
+    Ok(
+        match string.strip_prefix(target, "refs/heads/") {
+            Some(name) => Some(clone(name)),
+            None => None,
+        },
+    )
+}
+
+fn set_upstream(
+    mut repo: git.repository.Repository,
+    ask: Ask,
+    word: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if list.len(ask.names) > 1 {
+        return Error("too many arguments to set new upstream")
+    }
+    let on = current(mut repo)?
+    let mut name = option.unwrap_or(clone(on), "")
+    if list.len(ask.names) == 1 && (ask.names[0] != "HEAD" || on != None) {
+        name = upstream_branch(mut repo, ask.names[0], on)?
+    } else if on == None {
+        return Error(
+            "could not set upstream of HEAD to \(word) when it does not point to any branch",
+        )
+    }
+    if !valid(name) || support_ref_changes.end_value(mut repo, "refs/heads/\(name)")? == None {
+        if on == Some(clone(name)) {
+            return Error("no commit on branch '\(name)' yet")
+        }
+        return Error("branch '\(name)' does not exist")
+    }
+    let unknown = no_upstream(repo, word)?
+    let start = support_tracking.start(mut repo, word, unknown, mut diagnostics)?
+    let Some(
+        followed,
+    ) = support_tracking.plan(repo, name, word, start, Direct, mut diagnostics)? else {
+        return Ok([])
+    }
+    support_tracking.record(
+        mut repo,
+        ask.d,
+        ask.cwd,
+        get,
+        name,
+        followed,
+        ask.quiet,
+        mut diagnostics,
+    )
+}
+
+fn unset_upstream(
+    mut repo: git.repository.Repository,
+    ask: Ask,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if list.len(ask.names) > 1 {
+        return Error("too many arguments to unset upstream")
+    }
+    let name = if list.len(ask.names) == 1 {
+        let on = current(mut repo)?
+        if ask.names[0] == "HEAD" && on == None {
+            return Error("could not unset upstream of HEAD when it does not point to any branch")
+        }
+        upstream_branch(mut repo, ask.names[0], on)?
+    } else if let Some(take on) = current(mut repo)? {
+        take on
+    } else {
+        return Error("could not unset upstream of HEAD when it does not point to any branch")
+    }
+    let (_, merges) = git.repository.recorded_upstream(repo, name)
+    if list.is_empty(merges) {
+        return Error("branch '\(name)' has no upstream information")
+    }
+    if let Error(why) = git.repository.record_upstream(mut repo, name, "", [], false) {
+        let mut reason = clone(why)
+        if string.starts_with(why, "could not lock config file") {
+            reason = "could not lock config file \(support_tracking.settings_path(mut repo, ask.d, ask.cwd, get)?): File exists"
+        }
+        return support_errors.stop(mut diagnostics, 128, "error: \(reason)\n")
+    }
+    Ok([])
+}
+
+fn describe_branch(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    names: List[String],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if list.len(names) > 1 {
+        return Error("cannot edit description of more than one branch")
+    }
+    let on = current(mut repo)?
+    let name = if list.len(names) == 1 {
+        git.repository.expand_previous(mut repo, names[0])?
+    } else if let Some(name) = on {
+        clone(name)
+    } else {
+        return Error("cannot give description to detached HEAD")
+    }
+    let full = "refs/heads/\(name)"
+    if !git.repository.valid_ref(full) || support_ref_changes.end_value(mut repo, full)? == None {
+        let why = if on == Some(clone(name)) {
+            "no commit on branch '\(name)' yet"
+        } else {
+            "no branch named '\(name)'"
+        }
+        return support_errors.command_error(mut diagnostics, why)
+    }
+    let mut draft = option.unwrap_or(
+        git.repository.config_value(repo, "branch.\(name).description"),
+        "",
+    )
+    if !string.ends_with(draft, "\n") {
+        string.push(mut draft, "\n")
+    }
+    string.push(
+        mut draft, "# Describe this branch:\n#   \(name)\n# Lines that start with '#' are left out.\n",
+    )
+    let raw = match support_programs.draft(
+        repo,
+        d,
+        "EDIT_DESCRIPTION",
+        string.as_bytes(draft),
+        get,
+        diagnostics,
+    ) {
+        Ok(take raw) => take raw,
+        Error(why) => return support_errors.stop(mut diagnostics, 1, "error: \(why)\n"),
+    }
+    git.repository.describe_branch(
+        mut repo,
+        name,
+        support_message.stripped(git.repository.raw_text(raw), "#"),
+    )?
+    Ok([])
+}
+
+// The commit whose history must hold a branch before `-d` deletes it, and what to call it.
+fn merged(
+    mut repo: git.repository.Repository,
+    name: String,
+    tip: git.object.Id,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    let hex = git.object.hex(tip)
+    let mut in_head: Option[bool] = None
+    if let Ok(_) = git.repository.resolve_object(mut repo, "HEAD^{commit}") {
+        in_head = Some(git.repository.is_ancestor(mut repo, hex, "HEAD")?)
+    }
+    let Ok(upstream) = git.repository.upstream(repo, name) else {
+        return Ok(in_head == Some(true))
+    }
+    if support_ref_changes.value(mut repo, upstream)? == None {
+        return Ok(in_head == Some(true))
+    }
+    let there = git.repository.is_ancestor(mut repo, hex, upstream)?
+    if in_head != None && in_head != Some(there) {
+        string.push(
+            mut diagnostics.stderr,
+            if there {
+                "warning: deleting branch '\(name)' that has been merged to\n         '\(upstream)', but not yet merged to HEAD\n"
+            } else {
+                "warning: not deleting branch '\(name)' that is not yet merged to\n         '\(upstream)', even though it is merged to HEAD\n"
+            },
+        )
+    }
+    Ok(there)
+}
+
+// Whether a branch may go. Tells why not.
+fn deletable(
+    mut repo: git.repository.Repository,
+    ask: Ask,
+    get: scoped fn(name: String) -> Result[String, String],
+    name: String,
+    full: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[git.repository.RawRef], String] waits {
+    let kind = if ask.remote {
+        "remote-tracking branch"
+    } else {
+        "branch"
+    }
+    let named = git.repository.valid_ref(full)
+    if named && !ask.remote {
+        let users = git.repository.branch_users(repo, name)?
+        if !list.is_empty(users) {
+            let at = support_ref_changes.path_of(
+                support_ref_changes.paths(mut repo, ask.d, ask.cwd, get)?,
+                users[0].0,
+            )
+            string.push(
+                mut diagnostics
+                    .stderr, "error: cannot delete branch '\(name)' used by worktree at '\(at)'\n",
+            )
+            return Ok(None)
+        }
+    }
+    let mut found: Option[git.repository.RawRef] = None
+    if named {
+        found = git.repository.readable_ref(repo, full)?
+    }
+    if option.is_none(found) {
+        string.push(mut diagnostics.stderr, "error: \(kind) '\(name)' not found")
+        if !ask.remote
+            && result.unwrap_or(
+                git.repository.reference_id(mut repo, "refs/remotes/\(name)"),
+                Ok(None),
+            )
+                != Ok(None) {
+            string.push(
+                mut diagnostics.stderr,
+                ".\nA remote-tracking branch has this name; to delete that one, add -r.",
+            )
+        }
+        string.push(mut diagnostics.stderr, "\n")
+        return Ok(None)
+    }
+    let held = support_ref_changes.end_value(mut repo, full)?
+    if held == None && string.starts_with(option.unwrap(clone(found)).value, "ref: ") {
+        // A link that leads nowhere has no commits to lose.
+        return Ok(take found)
+    }
+    if !ask.remote {
+        if let Some(id) = view held {
+            let kind = git.repository.object_kind(mut repo, id)
+            if let Ok(Some(what)) = kind && what != Commit && what != Tag {
+                string.push(
+                    mut diagnostics
+                        .stderr, "error: object \(git.object.hex(id)) is a \(git.object.name(what)), not a commit\n",
+                )
+            }
+        }
+    }
+    if ask.force || ask.remote {
+        return Ok(take found)
+    }
+    let mut tip: Option[git.object.Id] = None
+    if let Some(id) = held {
+        if let Ok(
+            take commit,
+        ) = git.repository.resolve_detailed(mut repo, "\(git.object.hex(id))^0") {
+            tip = Some(take commit)
+        }
+    }
+    let Some(commit) = tip else {
+        string.push(mut diagnostics.stderr, "error: couldn't look up commit object for '\(full)'\n")
+        return Ok(None)
+    }
+    if merged(mut repo, name, commit, mut diagnostics)? {
+        return Ok(take found)
+    }
+    string.push(mut diagnostics.stderr, "error: the branch '\(name)' is not fully merged\n")
+    if support_ref_changes.advised(repo, "forcedeletebranch")? {
+        string.push(
+            mut diagnostics
+                .stderr, "hint: To delete it and lose the commits that only it has, run 'git branch -D \(name)'.\nhint: To hide this advice: git config advice.forceDeleteBranch false\n",
+        )
+    }
+    Ok(None)
+}
+
+fn remove(
+    mut repo: git.repository.Repository,
+    ask: Ask,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if list.is_empty(ask.names) {
+        return Error("branch name required")
+    }
+    let mut refs: List[git.repository.RawRef] = []
+    let mut names: List[String] = []
+    for word in ask.names {
+        let mut name = clone(word)
+        let mut full = "refs/remotes/\(word)"
+        if !ask.remote {
+            name = git.repository.expand_previous(mut repo, word)?
+            full = "refs/heads/\(name)"
+        }
+        if let Some(take ref) = deletable(mut repo, ask, get, name, full, mut diagnostics)? {
+            list.push(mut refs, take ref)
+            list.push(mut names, take name)
+        }
+    }
+    let failed = list.len(refs) < list.len(ask.names)
+    let mut out = string.new()
+    if list.is_empty(refs) {
+        return support_ref_changes.partly(mut diagnostics, take out)
+    }
+    let mut held: List[String] = []
+    for ref in refs {
+        list.push(mut held, was(mut repo, ref)?)
+    }
+    if !support_ref_changes.delete(mut repo, ask.d, ask.cwd, get, refs, mut diagnostics)? {
+        return support_ref_changes.partly(mut diagnostics, take out)
+    }
+    let kind = if ask.remote {
+        "remote-tracking branch"
+    } else {
+        "branch"
+    }
+    for i in 0u64 .. list.len(names) {
+        if !ask.quiet {
+            string.push(mut out, "Deleted \(kind) \(names[i]) (was \(held[i])).\n")
+        }
+        if let Error(why) = git.repository.change_branch_settings(mut repo, names[i], None, false) {
+            let reason = locked_settings(mut repo, ask, get, why)?
+            string.push(
+                mut diagnostics.stderr, "error: \(reason)\nwarning: update of config-file failed\n",
+            )
+        }
+    }
+    if failed {
+        return support_ref_changes.partly(mut diagnostics, take out)
+    }
+    Ok(string.into_bytes(take out))
+}
+
+fn locked_settings(
+    mut repo: git.repository.Repository,
+    ask: Ask,
+    get: scoped fn(name: String) -> Result[String, String],
+    why: String,
+) -> Result[String, String] waits {
+    if string.starts_with(why, "could not lock config file") {
+        return Ok(
+            "could not lock config file \(support_tracking.settings_path(mut repo, ask.d, ask.cwd, get)?)",
+        )
+    }
+    Ok(clone(why))
+}
+
+/// What a deleted reference held, as messages show it.
+fn was(
+    mut repo: git.repository.Repository,
+    ref: git.repository.RawRef,
+) -> Result[String, String] waits {
+    if let Some(target) = string.strip_prefix(ref.value, "ref: ") {
+        return Ok(clone(target))
+    }
+    let Some(id) = git.object.parse(git.repository.format(repo), ref.value) else {
+        return Error("invalid Git reference \(ref.name)")
+    }
+    git.repository.abbreviate(mut repo, id)
+}
+
+fn carry(
+    mut repo: git.repository.Repository,
+    ask: Ask,
+    dup: bool,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let (verb, done, doing) = if dup {
+        ("copy", "copied", "copying")
+    } else {
+        ("rename", "renamed", "renaming")
+    }
+    let n = list.len(ask.names)
+    if n == 0 {
+        return Error("branch name required")
+    }
+    if n > 2 {
+        return Error(
+            if dup {
+                "too many branches for a copy operation"
+            } else {
+                "too many arguments for a rename operation"
+            },
+        )
+    }
+    let on = current(mut repo)?
+    let old = if n == 2 {
+        git.repository.expand_previous(mut repo, ask.names[0])?
+    } else if let Some(name) = on {
+        clone(name)
+    } else {
+        return Error("cannot \(verb) the current branch while not on any")
+    }
+    let new = git.repository.expand_previous(mut repo, ask.names[n - 1])?
+    let from = "refs/heads/\(old)"
+    let to = "refs/heads/\(new)"
+    let mut source: Option[git.repository.RawRef] = None
+    if git.repository.valid_ref(from) {
+        source = git.repository.readable_ref(repo, from)?
+    }
+    if !valid(old) && option.is_none(source) {
+        return Error(invalid(repo, old, true)?)
+    }
+    let unborn = option.is_none(source) && on == Some(clone(old))
+    if option.is_none(source) {
+        if !unborn {
+            return Error("no branch named '\(old)'")
+        }
+        if dup {
+            return Error("no commit on branch '\(old)' yet")
+        }
+    }
+    if let Some(held) = view source && string.starts_with(held.value, "ref: ") {
+        let leads = match git.repository.reference_id(mut repo, from) {
+            Ok(Ok(Some(_))) => true,
+            _ => false,
+        }
+        if !leads {
+            return Error("no branch named '\(old)'")
+        }
+    }
+    if !valid(new) {
+        return Error(invalid(repo, new, false)?)
+    }
+    let mut taken = false
+    if let Some(there) = git.repository.stored_ref(repo, to)? {
+        // A link that leads nowhere is no branch yet, so it gives way.
+        taken = !string.starts_with(there.value, "ref: ")
+            || support_ref_changes.end_value(mut repo, to)? != None
+    }
+    if old != new && taken {
+        if !ask.force {
+            return Error("a branch named '\(new)' already exists")
+        }
+        refuse_used(mut repo, ask, get, new)?
+    }
+    for (place, work) in git.repository.branch_users(repo, old)? {
+        if let Some(how) = work {
+            let at = support_ref_changes.path_of(
+                support_ref_changes.paths(mut repo, ask.d, ask.cwd, get)?,
+                place,
+            )
+            return Error("branch \(from) is being \(how) at \(at)")
+        }
+    }
+    if unborn {
+        if !git.repository.rename_unborn(mut repo, from, to)? {
+            return Error("cannot lock ref 'HEAD'")
+        }
+    } else {
+        if string.starts_with(option.unwrap(source).value, "ref: ") {
+            return Error(
+                "error: refname \(from) is a symbolic ref, \(doing) it is not supported\nfatal: branch \(verb) failed",
+            )
+        }
+        // Git stops here too, but has already lost the old name.
+        if let Some(id) = support_ref_changes.value(mut repo, from)? {
+            let known = git.repository.object_kind(mut repo, id)
+            if from != to && known == Ok(None) {
+                return Error(
+                    "error: unable to write current sha1 into \(to): trying to write ref '\(to)' with nonexistent object \(git.object.hex(id))\nfatal: branch \(verb) failed",
+                )
+            }
+        }
+        let who = support_identity.reflog_signature(get)?
+        if let Error(fault) = git.repository.carry_branch(mut repo, from, to, who, dup)? {
+            let why = if let Blocked(other) = fault.why {
+                "'\(other)' exists; cannot create '\(fault.name)'"
+            } else {
+                let places = support_ref_changes.paths(mut repo, ask.d, ask.cwd, get)?
+                let whole = support_ref_changes.fault_text(repo, places, fault.name, fault)
+                if fault.name == to {
+                    let rest = support_ref_changes.without(whole, "cannot lock ref '\(to)': ")
+                    "unable to \(verb) '\(from)' to '\(to)': \(rest)"
+                } else {
+                    take whole
+                }
+            }
+            return Error("error: \(why)\nfatal: branch \(verb) failed")
+        }
+    }
+    if !valid(old) {
+        string.push(
+            mut diagnostics.stderr,
+            if dup {
+                "warning: created a copy of a misnamed branch '\(old)'\n"
+            } else {
+                "warning: renamed a misnamed branch '\(old)' away\n"
+            },
+        )
+    }
+    // A branch copied to itself has no settings to change.
+    if !dup || old != new {
+        if let Error(
+            why,
+        ) = git.repository.change_branch_settings(mut repo, old, Some(clone(new)), dup) {
+            return Error(
+                "error: \(locked_settings(mut repo, ask, get, why)?)\nfatal: branch is \(done), but update of config-file failed",
+            )
+        }
+    }
+    Ok([])
+}

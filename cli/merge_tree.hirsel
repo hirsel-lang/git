@@ -1,0 +1,549 @@
+fn usage() -> List[String] {
+    [
+        "git merge-tree [--write-tree] [<options>] <branch1> <branch2>",
+        "git merge-tree [--trivial-merge] <base-tree> <branch1> <branch2>",
+    ]
+}
+
+fn options() -> List[String] {
+    [
+        "write-tree! do a real merge instead of a trivial merge",
+        "trivial-merge! do a trivial merge only",
+        "messages also show informational/conflict messages",
+        "quiet! suppress all output; only exit status wanted",
+        "z! separate paths with the NUL character",
+        "name-only! list filenames without modes/oids/stages",
+        "allow-unrelated-histories! allow merging unrelated histories",
+        "stdin! perform multiple merges, one per line of input",
+        "merge-base=tree-ish specify a merge-base for the merge",
+        "X,strategy-option=option=value option for selected merge strategy",
+    ]
+}
+
+type Form: key = Undecided | Real | Trivial
+
+type Request {
+    form: Form,
+    messages: Option[bool],
+    quiet: bool,
+    nul: bool,
+    names_only: bool,
+    unrelated: bool,
+    stdin: bool,
+    base: Option[String],
+    strategy: List[String],
+    // An option that the three-tree form does not take was given.
+    extra: bool,
+    names: List[String],
+}
+
+type Session {
+    request: Request,
+    rules: git.repository.MergeRules,
+    // How names are shown from the folder the command runs in.
+    names: support_print_format.NameStyle,
+}
+
+fn read_request(
+    words: List[String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Request, String] {
+    let (
+        given,
+        take names,
+    ) = support_parse_options.command(usage(), options(), words, mut diagnostics)?
+    let mut out = Request(
+        form: Undecided,
+        messages: None,
+        quiet: false,
+        nul: false,
+        names_only: false,
+        unrelated: false,
+        stdin: false,
+        base: None,
+        strategy: [],
+        extra: false,
+        names: take names,
+    )
+    for item in given {
+        let form: Form = match item.name {
+            "write-tree" => Real,
+            "trivial-merge" => Trivial,
+            _ => Undecided,
+        }
+        if form != Undecided {
+            if out.form != Undecided && out.form != form {
+                let (last, first) = if form == Real {
+                    ("--write-tree", "--trivial-merge")
+                } else {
+                    ("--trivial-merge", "--write-tree")
+                }
+                return support_errors.stop(
+                    mut diagnostics,
+                    129, "error: options '\(last)' and '\(first)' cannot be used together\n",
+                )
+            }
+            out.form = form
+            continue
+        }
+        out.extra = true
+        match item.name {
+            "messages" => {
+                out.messages = Some(!item.off)
+            },
+            "quiet" => {
+                out.quiet = true
+            },
+            "z" => {
+                out.nul = true
+            },
+            "name-only" => {
+                out.names_only = true
+            },
+            "allow-unrelated-histories" => {
+                out.unrelated = true
+            },
+            "stdin" => {
+                out.stdin = true
+            },
+            "merge-base" => {
+                out.base = if item.off {
+                    None
+                } else {
+                    clone(item.value)
+                }
+            },
+            _ => if item.off {
+                out.strategy = []
+            } else {
+                list.push(mut out.strategy, option.unwrap_or(clone(item.value), ""))
+            },
+        }
+    }
+    Ok(take out)
+}
+
+fn check_request(
+    request: Request,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] {
+    let mut clash: Option[(String, String)] = None
+    if request.quiet {
+        for (
+            name,
+            used,
+        ) in [
+            ("--messages", request.messages == Some(true)),
+            ("--name-only", request.names_only),
+            ("--stdin", request.stdin),
+            ("-z", request.nul),
+        ] {
+            if used && clash == None {
+                clash = Some(("--quiet", clone(name)))
+            }
+        }
+    }
+    if clash == None && request.stdin && request.base != None {
+        clash = Some(("--merge-base", "--stdin"))
+    }
+    if let Some((a, b)) = clash {
+        return support_errors.stop(
+            mut diagnostics,
+            128, "fatal: options '\(a)' and '\(b)' cannot be used together\n",
+        )
+    }
+    Ok(())
+}
+
+// The tree a name stands for. `missing` is the error for a name that stands for nothing.
+fn tree_named(
+    mut repo: git.repository.Repository,
+    name: String,
+    sought: git.repository.Sought,
+    missing: String,
+) -> Result[git.object.Id, String] waits {
+    let Ok(id) = git.repository.resolve_for(mut repo, name, sought) else {
+        return Error(clone(missing))
+    }
+    let hex = git.object.hex(id)
+    match git.repository.resolve_detailed(mut repo, "\(hex)^{tree}") {
+        Ok(take tree) => Ok(take tree),
+        Error(_) => Error("unable to read tree (\(hex))"),
+    }
+}
+
+fn commit_named(
+    mut repo: git.repository.Repository,
+    name: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[git.object.Id, String] waits {
+    if let Ok(id) = git.repository.resolve_detailed(mut repo, name) {
+        match git.repository.resolve_detailed(mut repo, "\(git.object.hex(id))^{commit}") {
+            Ok(take commit) => return Ok(take commit),
+            Error(
+                TypeMismatch(_, want, found),
+            ) => support_errors.show(
+                mut diagnostics, "error: \(name): expected \(git.object.name(want)) type, but the object dereferences to \(git.object.name(found)) type\n",
+            ),
+            Error(_) => (),
+        }
+    }
+    support_errors.stop(mut diagnostics, 1, "merge-tree: \(name) - not something we can merge\n")
+}
+
+// Merges once and adds what Git prints to `out`. Returns whether the merge was clean.
+fn merge_once(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    run: Session,
+    base: Option[String],
+    left: String,
+    right: String,
+    mut out: Bytes,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    let mut names = git.repository.SideNames(base: "", ours: clone(left), theirs: clone(right))
+    let merged = if let Some(word) = base {
+        names.base = clone(word)
+        let old = tree_named(mut repo, word, Toward(Tree), "could not parse as tree '\(word)'")?
+        let a = tree_named(mut repo, left, Toward(Tree), "could not parse as tree '\(left)'")?
+        let b = tree_named(mut repo, right, Toward(Tree), "could not parse as tree '\(right)'")?
+        git.repository.merge_with_base(mut repo, d, old, a, b, names, run.rules)?
+    } else {
+        let a = commit_named(mut repo, left, mut diagnostics)?
+        let b = commit_named(mut repo, right, mut diagnostics)?
+        git.repository.merge_tree(mut repo, d, a, b, names, run.rules, run.request.unrelated)?
+    }
+    for text in merged.warnings {
+        support_errors.show(mut diagnostics, "\(text)\n")
+    }
+    if run.request.quiet {
+        return Ok(merged.clean)
+    }
+    let nul = run.request.nul || run.request.stdin
+    let end = if nul {
+        0u8
+    } else {
+        b'\n'
+    }
+    if run.request.stdin {
+        list.push(
+            mut out,
+            if merged.clean {
+                b'1'
+            } else {
+                b'0'
+            },
+        )
+        list.push(mut out, 0)
+    }
+    list.append(mut out, string.as_bytes(git.object.hex(merged.root)))
+    list.push(mut out, end)
+    for i in 0u64 .. list.len(merged.conflicts) {
+        let entry = view merged.conflicts[i]
+        if run.request.names_only {
+            if i > 0 && merged.conflicts[i - 1].path == entry.path {
+                continue
+            }
+        } else {
+            support_output.emit_stage(mut out, entry)?
+        }
+        support_print_format.append_name(mut out, run.names, git.object.path_bytes(entry.path))
+        list.push(mut out, end)
+    }
+    if option.unwrap_or(run.request.messages, !merged.clean) {
+        list.push(mut out, end)
+        for note in merged.messages {
+            if nul {
+                support_output.append_decimal(mut out, 1 + list.len(note.others))
+                list.push(mut out, 0)
+                support_output.emit_path(mut out, note.path, true, run.names.high)
+                for path in note.others {
+                    support_output.emit_path(mut out, path, true, run.names.high)
+                }
+                list.append(mut out, string.as_bytes(note.kind))
+                list.push(mut out, 0)
+            }
+            list.append(mut out, git.repository.raw_bytes(note.text))
+            list.push(mut out, b'\n')
+            if nul {
+                list.push(mut out, 0)
+            }
+        }
+    }
+    if run.request.stdin {
+        list.push(mut out, 0)
+    }
+    Ok(merged.clean)
+}
+
+fn merge_line(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    run: Session,
+    raw: Bytes,
+    mut out: Bytes,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut words: List[String] = []
+    let text = string.lossy_utf8(raw)
+    let mut rest = clone(text)
+    loop {
+        let next = match string.split_once(rest, " ") {
+            Some((word, tail)) => {
+                if word != "" {
+                    list.push(mut words, clone(word))
+                }
+                Some(clone(tail))
+            },
+            None => None,
+        }
+        let Some(tail) = take next else {
+            break
+        }
+        rest = tail
+    }
+    list.push(mut words, clone(rest))
+    let _ = match list.len(words) {
+        2 => merge_once(mut repo, d, run, None, words[0], words[1], mut out, mut diagnostics)?,
+        4 if words[1]
+            == "--" => merge_once(
+            mut repo,
+            d,
+            run,
+            Some(clone(words[0])),
+            words[2],
+            words[3],
+            mut out,
+            mut diagnostics,
+        )?,
+        _ => return Error("malformed input line: '\(words[0])'."),
+    }
+    Ok(())
+}
+
+// Answers each line before it waits for the next, so another program can hold a conversation.
+fn merge_lines(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    run: Session,
+    data: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut out: Bytes = []
+    let mut failure: Option[String] = None
+    support_input.with_input(
+        streams,
+        data,
+        scoped fn(
+            next: scoped fn(mut Bytes) -> Result[(), String] waits,
+        ) -> Result[(), String] waits {
+            let mut held: Bytes = []
+            let mut ended = false
+            while !ended && failure == None {
+                let mut chunk: Bytes = list.with_capacity(4096)
+                next(mut chunk)?
+                ended = list.is_empty(chunk)
+                list.append(mut held, chunk)
+                if ended && !list.is_empty(held) && held[list.len(held) - 1] != b'\n' {
+                    list.push(mut held, b'\n')
+                }
+                let mut at = 0u64
+                while let Some(stop) = std.list.find_byte(held, at, list.len(held), b'\n') {
+                    if failure != None {
+                        break
+                    }
+                    let mut end = stop
+                    if end > at && held[end - 1] == b'\r' {
+                        end -= 1
+                    }
+                    let line = list.slice(held, at, end)
+                    if let Error(
+                        why,
+                    ) = merge_line(mut repo, d, run, line, mut out, mut diagnostics) {
+                        failure = Some(clone(why))
+                    }
+                    at = stop + 1
+                    if let Some((_, sink)) = streams {
+                        stdout.write_bytes(sink, out) ?=> |_| "cannot write standard output"
+                        out = []
+                    }
+                }
+                held = clone(list.slice(held, at, list.len(held)))
+            }
+            Ok(())
+        },
+    )?
+    if let Some(why) = failure {
+        diagnostics.output = take out
+        return Error(clone(why))
+    }
+    Ok(take out)
+}
+
+fn hunk_side(start: u64, size: u64) -> String {
+    let first = if size == 0 {
+        start
+    } else {
+        start + 1
+    }
+    if size == 1 {
+        "\(first)"
+    } else {
+        "\(first),\(size)"
+    }
+}
+
+// Git prints each line as a C string, so a line ends at its first NUL.
+fn hunk_lines(mut out: Bytes, data: Bytes, at: List[u64], from: u64, to: u64, mark: u8) {
+    for i in from .. to {
+        let mut line: Bytes = [mark]
+        list.append(mut line, list.slice(data, at[i], at[i + 1]))
+        let end = option.unwrap_or(std.list.find_byte(line, 0, list.len(line), 0), list.len(line))
+        list.append(mut out, list.slice(line, 0, end))
+        if line[list.len(line) - 1] != b'\n' {
+            list.append(mut out, b"\n\\ No newline at end of file\n")
+        }
+    }
+}
+
+fn show_row(mut out: Bytes, row: git.repository.TrivialRow) -> Result[(), String] {
+    list.append(mut out, string.as_bytes("\(row.title)\n"))
+    for (side, mode, id) in row.versions {
+        let mut label = clone(side)
+        while string.byte_len(label) < 6 {
+            string.push(mut label, " ")
+        }
+        let shown = if mode == Directory {
+            "40000"
+        } else {
+            support_output.file_mode(mode)
+        }
+        list.append(mut out, string.as_bytes("  \(label) \(shown) \(git.object.hex(id)) "))
+        list.append(mut out, git.object.path_bytes(row.path))
+        list.push(mut out, b'\n')
+    }
+    let diff = git.repository.compare_text(row.before, row.after, Myers, Exact, false, false)?
+    let old = list.len(diff.left) - 1
+    let mut at = 0u64
+    while at < list.len(diff.changes) {
+        let start = at
+        let first = view diff.changes[at]
+        let lead = order.min(3, first.before)
+        let mut end = first.before + first.removed
+        let mut new_end = first.after + first.added
+        at += 1
+        while at < list.len(diff.changes) && diff.changes[at].before <= end + 6 {
+            let item = view diff.changes[at]
+            end = item.before + item.removed
+            new_end = item.after + item.added
+            at += 1
+        }
+        let tail = order.min(3, old - end)
+        let mut pos = first.before - lead
+        let left = hunk_side(pos, end + tail - pos)
+        let right = hunk_side(first.after - lead, new_end + tail + lead - first.after)
+        list.append(mut out, string.as_bytes("@@ -\(left) +\(right) @@\n"))
+        for i in start .. at {
+            let edit = view diff.changes[i]
+            hunk_lines(mut out, row.before, diff.left, pos, edit.before, b' ')
+            pos = edit.before + edit.removed
+            hunk_lines(mut out, row.before, diff.left, edit.before, pos, b'-')
+            hunk_lines(mut out, row.after, diff.right, edit.after, edit.after + edit.added, b'+')
+        }
+        hunk_lines(mut out, row.before, diff.left, pos, end + tail, b' ')
+    }
+    Ok(())
+}
+
+fn compare_three(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    names: List[String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let base = tree_named(mut repo, names[0], AsConfigured, "unknown rev \(names[0])")?
+    let ours = tree_named(mut repo, names[1], AsConfigured, "unknown rev \(names[1])")?
+    let theirs = tree_named(mut repo, names[2], AsConfigured, "unknown rev \(names[2])")?
+    let done = git.repository.three_trees(mut repo, d, base, ours, theirs)?
+    for text in done.warnings {
+        support_errors.show(mut diagnostics, "warning: \(text)\n")
+    }
+    let mut out: Bytes = []
+    for row in done.rows {
+        show_row(mut out, row)?
+    }
+    Ok(take out)
+}
+
+pkg fn merge_tree(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    data: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut request = read_request(words, mut diagnostics)?
+    let mut rules = git.repository.merge_rules()
+    for word in request.strategy {
+        if !cmd_merge.strategy_option(mut rules, word)? {
+            return Error("unknown strategy option: -X\(word)")
+        }
+    }
+    check_request(request, mut diagnostics)?
+    let count = list.len(request.names)
+    if request.form == Undecided && !request.stdin && count == 3 {
+        request.form = Trivial
+    }
+    if request.form == Trivial {
+        if request.extra {
+            return Error("--trivial-merge is incompatible with all other options")
+        }
+        if count != 3 {
+            return support_parse_options.misuse(usage(), options(), "", mut diagnostics)
+        }
+        cmd_merge_file.set_style(
+            git.repository.repository_settings(repo),
+            mut rules.text,
+            mut diagnostics,
+        )?
+        return compare_three(mut repo, d, request.names, mut diagnostics)
+    }
+    cmd_merge_file.set_style(
+        git.repository.repository_settings(repo),
+        mut rules.text,
+        mut diagnostics,
+    )?
+    rules = git.repository.configured_merge(repo)?
+    for word in request.strategy {
+        let _ = cmd_merge.strategy_option(mut rules, word)?
+    }
+    if !request.stdin && count != 2 {
+        return support_parse_options.misuse(usage(), options(), "", mut diagnostics)
+    }
+    let (_, prefix) = git.repository.place(repo)
+    let nul = request.nul || request.stdin
+    let names = support_print_format.name_style(repo, prefix, nul)?
+    let run = Session(request: take request, rules, names: take names)
+    if run.request.stdin {
+        return merge_lines(mut repo, d, run, data, streams, mut diagnostics)
+    }
+    let mut out: Bytes = []
+    let clean = merge_once(
+        mut repo,
+        d,
+        run,
+        clone(run.request.base),
+        run.request.names[0],
+        run.request.names[1],
+        mut out,
+        mut diagnostics,
+    )?
+    if clean {
+        return Ok(take out)
+    }
+    diagnostics.output = take out
+    support_errors.stop(mut diagnostics, 1, "")
+}

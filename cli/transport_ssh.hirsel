@@ -1,0 +1,299 @@
+pkg opaque type Connection {
+    config: ssh_config.Config,
+    access: signing.Keys,
+    net: Net,
+    err: Stderr,
+    // What `GIT_PROTOCOL` asks of the server.
+    version: Option[String],
+    program: Option[String],
+    four: Option[bool],
+    cmd: Option[ssh.client.Command],
+    pending: Bytes,
+    // Whether the server has answered the open command.
+    heard: bool,
+    // Limits connecting and logging in. A transfer may take as long as it needs.
+    deadline: Until,
+}
+
+const LOGIN_NS: u64 = 120000000000
+
+// Shows what went wrong before Git's own words for an unreachable repository.
+fn unreachable_host[T](l: Connection, cause: String) -> Result[T, String] waits {
+    if !string.is_empty(cause) {
+        let _ = stderr.write_line(l.err, cause)
+    }
+    Error(clone(git.protocol.UNREADABLE))
+}
+
+pkg fn secure_shell(
+    a: signing.Keys,
+    net: Net,
+    err: Stderr,
+    vars: Env,
+    take target: git.repository.SshAddress,
+    take version: Option[String],
+    // What serves a fetch at the other end, if not `git-upload-pack`.
+    take program: Option[String],
+    // Only addresses of version 4, or only those of version 6.
+    four: Option[bool],
+) -> Result[Link, String] waits {
+    let mut address = take target
+    string.make_ascii_lower(mut address.host)
+    let text = signing.text_file(a, a.root, "~/.ssh/config", true)?
+    let login = result.unwrap_or(support_identity.environment(vars, 0, "USER"), "")
+    let config = ssh_config.configure(address, text, login)?
+    Ok(Ssh(Connection(
+        config: take config,
+        access: clone(a),
+        net,
+        err,
+        version: take version,
+        program: take program,
+        four,
+        cmd: None,
+        pending: [],
+        heard: false,
+        deadline: At(a.clock, host.mono_ns(a.clock) + LOGIN_NS),
+    )))
+}
+
+type Identity = AgentKey(Bytes) | FileKey(String)
+
+fn candidates(l: Connection) -> Result[List[Identity], String] waits {
+    let a = view l.access
+    let mut keys: List[Identity] = []
+    let mut available: List[Bytes] = []
+    if !string.is_empty(a.agent) {
+        if let Ok(take socket) = signing.agent(a, l.deadline) {
+            let mut agent = take socket
+            available = ssh.client.identities(mut agent, l.deadline)
+                ?=> |_| "cannot list SSH agent identities"
+        }
+    }
+    let mut files: List[String] = []
+    let mut used: List[Bytes] = []
+    for path in l.config.identities {
+        if path == "none" {
+            continue
+        }
+        let public = string.ends_with(path, ".pub")
+        if !list.is_empty(available) {
+            let pubfile = if public {
+                clone(path)
+            } else {
+                "\(path).pub"
+            }
+            let line = signing.text_file(a, a.root, pubfile, true)?
+            if !string.is_empty(line) {
+                let key = signing.public_blob(line)?
+                if list.contains(available, key) {
+                    list.push(mut keys, AgentKey(clone(key)))
+                    list.push(mut used, take key)
+                    continue
+                }
+            }
+        }
+        if !public {
+            let (dir, name) = signing.file(a, a.root, path)?
+            match host.stat(dir, name) {
+                Ok(Stat(kind: File, ..)) => {
+                    list.push(mut files, clone(path))
+                },
+                Error(NotFound) => (),
+                _ => return Error("cannot inspect SSH IdentityFile"),
+            }
+        }
+    }
+    if !l.config.only {
+        for key in available {
+            if !list.contains(used, key) {
+                list.push(mut keys, AgentKey(clone(key)))
+            }
+        }
+    }
+    for path in files {
+        list.push(mut keys, FileKey(clone(path)))
+    }
+    Ok(take keys)
+}
+
+fn dial(l: Connection) -> Result[Socket, String] waits {
+    let mut addresses: List[Ip] = []
+    let name = view l.config.host
+    if let Ok(ip) = std.net.parse_ip(name) {
+        list.push(mut addresses, ip)
+    } else {
+        if result.is_err(std.net.lookup(l.net, mut addresses, name, l.deadline)) {
+            return unreachable_host(l, "ssh: Could not resolve hostname \(name)")
+        }
+    }
+    let mut why = "Connection failed"
+    for ip in addresses {
+        let old = match ip {
+            V4(..) => true,
+            V6(..) => false,
+        }
+        if option.unwrap_or(l.four, old) != old {
+            continue
+        }
+        match host.connect(l.net, Addr(ip, port: l.config.port), l.deadline) {
+            Ok(take socket) => return Ok(take socket),
+            Error(Refused) => {
+                why = "Connection refused"
+            },
+            Error(_) => (),
+        }
+    }
+    unreachable_host(l, "ssh: connect to host \(name) port \(l.config.port): \(why)")
+}
+
+fn handshake(l: Connection, known: String) -> Result[ssh.client.Handshake, String] waits {
+    let a = view l.access
+    let cfg = view l.config
+    let policy = ssh.hosts.known_hosts(known, cfg.host, cfg.port)
+        ?=> |_| "invalid SSH known_hosts policy"
+    match ssh.client.handshake(dial(l)?, a.random, a.clock, take policy, l.deadline) {
+        Ok(take verified) => Ok(take verified),
+        Error(
+            Unpinned(fp),
+        ) => unreachable_host(
+            l, "unknown SSH host \(cfg.host) port \(cfg.port), fingerprint \(fp). Verify the fingerprint independently and add the verified host key to \(cfg.known).\nHost key verification failed.",
+        ),
+        Error(
+            Host(ChangedKey),
+        ) => unreachable_host(
+            l, "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nThe key of \(cfg.host) port \(cfg.port) differs from the one in \(cfg.known). Someone may be intercepting the connection, or the server has a new key.\nHost key verification failed.",
+        ),
+        Error(
+            Host(RevokedKey),
+        ) => unreachable_host(
+            l, "WARNING: REVOKED HOST KEY DETECTED!\nThe key of \(cfg.host) port \(cfg.port) is marked as revoked in \(cfg.known).\nHost key verification failed.",
+        ),
+        Error(_) => unreachable_host(l, "SSH handshake with \(cfg.host) port \(cfg.port) failed"),
+    }
+}
+
+fn session(l: Connection) -> Result[ssh.client.Session, String] waits {
+    let a = view l.access
+    let cfg = view l.config
+    let known = signing.text_file(a, a.root, cfg.known, true)?
+    let mut first = Some(handshake(l, known)?)
+    let identities = candidates(l)?
+    for id in identities {
+        let verified = match replace(mut first, None) {
+            Some(take verified) => take verified,
+            None => handshake(l, known)?,
+        }
+        let signer = match id {
+            AgentKey(blob) => ssh.client.ViaAgent(signing.agent(a, l.deadline)?, clone(blob)),
+            FileKey(
+                path,
+            ) => ssh.client.ed25519_signer(signing.private_key(a, a.root, path)?)
+                ?=> |_| "cannot load SSH identity",
+        }
+        match ssh.client.login(take verified, cfg.user, take signer, l.deadline) {
+            Ok(take s) => return Ok(take s),
+            Error(Authentication) | Error(Algorithm) | Error(AgentFailure) => continue,
+            Error(
+                _,
+            ) => return unreachable_host(l, "Connection closed by \(cfg.host) port \(cfg.port)"),
+        }
+    }
+    unreachable_host(l, "\(cfg.user)@\(cfg.host): Permission denied (publickey).")
+}
+
+fn ssh_open(mut l: Connection, service: Service) -> Result[(), String] waits {
+    l.cmd = None
+    list.clear(mut l.pending)
+    l.heard = false
+    let clock = l.access.clock
+    l.deadline = At(clock, host.mono_ns(clock) + LOGIN_NS)
+    let name = option.unwrap_or(clone(l.program), service_name(service))
+    let command = "\(name) \(support_parse_options.quoted(l.config.path, true))"
+    let mut variables: List[(String, String)] = []
+    if let Some(version) = l.version {
+        list.push(mut variables, ("GIT_PROTOCOL", clone(version)))
+    }
+    l
+        .cmd = Some(
+        ssh.client.execute_with_env(session(l)?, command, variables, l.deadline)
+            ?=> |_| "SSH exec failed",
+    )
+    l.deadline = Never
+    Ok(())
+}
+
+fn ssh_write(mut l: Connection, data: Bytes) -> Result[(), String] waits {
+    // The greeting came whole if there is something to answer.
+    l.heard = true
+    if let Some(mut cmd) = l.cmd {
+        let mut at = 0u64
+        while at < list.len(data) {
+            let n = ssh.client.write(mut cmd, list.slice(data, at, list.len(data)), l.deadline)
+                ?=> |_| "SSH write failed"
+            if n == 0 {
+                let event = ssh.client.receive(mut cmd, l.deadline)
+                    ?=> |_| "SSH window update failed"
+                match view event {
+                    Stdout(chunk) => {
+                        if list.len(chunk) + list.len(l.pending) > 16777216 {
+                            return Error("oversized early SSH response")
+                        }
+                        list.append(mut l.pending, chunk)
+                    },
+                    Stderr(text) => {
+                        let _ = stderr.write_bytes(l.err, text)
+                    },
+                    Finished(_) | Eof => return Error("the remote end hung up unexpectedly"),
+                    _ => (),
+                }
+            }
+            at += n
+        }
+        Ok(())
+    } else {
+        Error("missing SSH command")
+    }
+}
+
+fn ssh_read(mut l: Connection, mut into: Bytes) -> Result[u64, String] waits {
+    if !list.is_empty(l.pending) {
+        let n = list.len(l.pending)
+        list.append(mut into, l.pending)
+        list.clear(mut l.pending)
+        return Ok(n)
+    }
+    if let Some(mut cmd) = l.cmd {
+        loop {
+            let Ok(event) = ssh.client.receive(mut cmd, l.deadline) else {
+                let cause = "Connection to \(l.config.host) closed by remote host."
+                if !l.heard {
+                    return unreachable_host(l, cause)
+                }
+                let _ = stderr.write_line(l.err, cause)
+                return Error("the remote end hung up unexpectedly")
+            }
+            match view event {
+                Stdout(chunk) => {
+                    if !list.is_empty(chunk) {
+                        list.append(mut into, chunk)
+                        return Ok(list.len(chunk))
+                    }
+                },
+                Finished(Status(0)) => return Ok(0),
+                Stderr(text) => {
+                    let _ = stderr.write_bytes(l.err, text)
+                },
+                Finished(_) => {
+                    if l.heard {
+                        return Error("the remote end hung up unexpectedly")
+                    }
+                    return unreachable_host(l, "")
+                },
+                _ => (),
+            }
+        }
+    } else {
+        Error("missing SSH command")
+    }
+}

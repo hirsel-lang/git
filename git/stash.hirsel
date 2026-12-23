@@ -1,0 +1,397 @@
+const STASH_REF: String = "refs/stash"
+
+/// One entry of the stash list. The newest is number 0.
+pub type StashRow {
+    id: object.Id,
+    /// The person and time, as the log has them.
+    who: Bytes,
+    message: Bytes,
+}
+
+/// A commit with the shape of a stash.
+pub type Stash {
+    id: object.Id,
+    /// Its number in the stash list, when it was named by it.
+    number: Option[u64],
+    base: Revision,
+    tree: object.Id,
+    index: object.Id,
+    untracked: Option[object.Id],
+}
+
+pub type StashFault = NoEntries | NoSuch(String) | TooFew(u64) | NotStash(String)
+
+/// The stash list, newest first.
+pub fn stashes(mut repo: Repository) -> Result[List[StashRow], String] waits {
+    let mut out: List[StashRow] = []
+    if direct(repo, STASH_REF)? == None {
+        return Ok([])
+    }
+    let Some(log) = reflog(mut repo, STASH_REF)? else {
+        return Ok([])
+    }
+    let mut left = log_size(log)
+    while left > 0 {
+        left -= 1
+        let RefMove(after: take id, who: take who, message: take message, ..) = log_entry(log, left)
+        list.push(mut out, StashRow(id: take id, who: take who, message: take message))
+    }
+    Ok(take out)
+}
+
+/// Finds a stash by its number, `stash@{N}`, or any name of a commit shaped like one.
+pub fn find_stash(
+    mut repo: Repository,
+    word: Option[String],
+) -> Result[Result[Stash, StashFault], String] waits {
+    let mut number: Option[u64] = None
+    let mut shown = "refs/stash@{0}"
+    if let Some(given) = word {
+        shown = clone(given)
+        number = whole_number(given)
+        if number != None {
+            shown = "refs/stash@{\(given)}"
+        }
+        for prefix in ["stash", "refs/stash"] {
+            if given == prefix {
+                number = Some(0)
+            } else if let Some(tail) = string.strip_prefix(given, "\(prefix)@{") {
+                if let Some(
+                    digits,
+                ) = string.strip_suffix(tail, "}") && whole_number(digits) != None {
+                    number = whole_number(digits)
+                }
+            }
+        }
+    } else {
+        number = Some(0)
+    }
+    let mut id: Option[object.Id] = None
+    if let Some(at) = number {
+        let rows = stashes(mut repo)?
+        if at < list.len(rows) {
+            id = Some(clone(rows[at].id))
+        } else if word == None {
+            return Ok(Error(NoEntries))
+        } else if list.is_empty(rows) {
+            return Ok(Error(NoSuch(take shown)))
+        } else {
+            return Ok(Error(TooFew(list.len(rows))))
+        }
+    } else if let Ok(named) = resolve_object(mut repo, shown) {
+        let Ok(tip) = revision(mut repo, object.hex(named)) else {
+            // As in Git, a short name is looked up again as a commit, which may leave candidates.
+            let _ = resolve_for(mut repo, shown, Toward(Commit))
+            return Ok(Error(NotStash(take shown)))
+        }
+        id = Some(clone(tip.id))
+    }
+    let Some(commit_id) = id else {
+        return Ok(Error(NoSuch(take shown)))
+    }
+    match stash_at(mut repo, commit_id, number)? {
+        Some(take entry) => Ok(Ok(take entry)),
+        None => Ok(Error(NotStash(take shown))),
+    }
+}
+
+// None when the commit is not shaped like a stash.
+fn stash_at(
+    mut repo: Repository,
+    id: object.Id,
+    number: Option[u64],
+) -> Result[Option[Stash], String] waits {
+    let details = details_of(mut repo, id)?
+    let count = list.len(details.parents)
+    if count < 2 || count > 3 {
+        return Ok(None)
+    }
+    let base = pinned(mut repo, details.parents[0])?
+    let staged = pinned(mut repo, details.parents[1])?
+    let mut untracked: Option[object.Id] = None
+    if count == 3 {
+        untracked = Some(clone(pinned(mut repo, details.parents[2])?.tree))
+    }
+    Ok(Some(Stash(
+        id: clone(id),
+        number,
+        base: take base,
+        tree: clone(details.tree),
+        index: clone(staged.tree),
+        untracked: take untracked,
+    )))
+}
+
+type StashLogEdit = KeepLog | AddLog(String) | DropLog | ReplaceLog(Bytes)
+
+fn hold_stash(
+    mut repo: Repository,
+    operation: scoped fn(
+        mut repo: Repository,
+        old: Option[object.Id],
+        mut next: Option[object.Id],
+    ) -> Result[StashLogEdit, String] waits,
+) -> Result[(), String] waits {
+    let mut packed = Rows(packed_for_edit(repo, STASH_REF)?)
+    let parent = ref_parent(mut repo, STASH_REF)?
+    let mut lock = lockfile.open(parent, "stash.lock") ?=> |_| "cannot lock ref '\(STASH_REF)'"
+    let mut next: Option[object.Id] = None
+    let mut lines: Bytes = []
+    let staged = change_stash(mut repo, mut packed, mut lock.file, mut next, mut lines, operation)
+    if let Ok(_) = view staged && next == None {
+        // The packed value goes first, so that a crash cannot bring back an old one.
+        let dropped = if let Rows(rows) = view packed {
+            drop_packed(repo, rows, [STASH_REF])
+        } else {
+            Ok(())
+        }
+        dropped?
+        let removed = host.remove(parent, "stash")
+        lockfile.release(mut lock.held) ?=> |_| "cannot remove Git reference lock"
+        let result_of = match removed {
+            Ok(()) | Error(NotFound) => Ok(()),
+            Error(_) => Error("cannot delete Git reference"),
+        }
+        return settled_ref(mut repo, lines, take result_of)
+    }
+    let changed = finish_ref("stash", take lock, take staged, false)
+    let _ = settled_ref(mut repo, lines, take changed)?
+    Ok(())
+}
+
+fn change_stash(
+    mut repo: Repository,
+    mut packed: PackedNames,
+    mut lock: HostFile,
+    mut next: Option[object.Id],
+    mut lines: Bytes,
+    operation: scoped fn(
+        mut repo: Repository,
+        old: Option[object.Id],
+        mut next: Option[object.Id],
+    ) -> Result[StashLogEdit, String] waits,
+) -> Result[Publication, String] waits {
+    let old = direct_from(repo, STASH_REF, mut packed)?
+    let edit = operation(mut repo, old, mut next)?
+    let prepared = transaction_lines(
+        repo,
+        [HookMove(name: STASH_REF, old: clone(old), new: clone(next))],
+    )?
+    transaction_hook(mut repo, Prepared, prepared)?
+    lines = take prepared
+    if let Some(id) = next {
+        write_ref_lock(repo, mut lock, id)?
+    }
+    match edit {
+        KeepLog => (),
+        DropLog => remove_stash_log(repo)?,
+        AddLog(line) => {
+            if old == None {
+                remove_stash_log(repo)?
+            }
+            // The log is the list, so no setting turns it off.
+            let mut real = ref_places(repo)
+            append_line(log_dir(repo, STASH_REF), mut real, "logs/\(STASH_REF)", line)?
+        },
+        ReplaceLog(raw) => {
+            let dir = ref_parent(mut repo, "logs/refs/stash")?
+            swap_file(dir, "stash", raw) ?=> |_| "cannot write the stash list"
+        },
+    }
+    Ok(Applied)
+}
+
+// Puts a stash on top of the list. The caller holds the packed reference lock.
+fn record_stash(
+    mut repo: Repository,
+    id: object.Id,
+    message: String,
+    who: String,
+) -> Result[(), String] waits {
+    hold_stash(
+        mut repo,
+        scoped fn(
+            mut repo: Repository,
+            old: Option[object.Id],
+            mut next: Option[object.Id],
+        ) -> Result[StashLogEdit, String] waits {
+            if old == Some(clone(id)) {
+                next = Some(clone(id))
+                return Ok(KeepLog)
+            }
+            let before = if let Some(top) = old {
+                object.hex(top)
+            } else {
+                zero_id(repo)
+            }
+            let line = log_line(before, object.hex(id), who, message)
+            next = Some(clone(id))
+            Ok(AddLog(take line))
+        },
+    )
+}
+
+fn remove_stash_log(repo: Repository) -> Result[(), String] waits {
+    let (dir, at) = ref_spot(repo, "logs/refs/stash")
+    match host.remove(dir, at) {
+        Ok(()) | Error(NotFound) => Ok(()),
+        Error(_) => Error("cannot remove the stash list"),
+    }
+}
+
+/// Adds an existing stash commit to the list.
+pub fn store_stash(
+    mut repo: Repository,
+    id: object.Id,
+    message: String,
+    committer: Signature,
+) -> Result[(), String] waits {
+    let who = signature_line(committer)?
+    check_or_start(repo, "update Git references", ["reference-transaction"])?
+    hold_packed_refs(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            record_stash(mut repo, id, message, who)
+        },
+    )
+}
+
+/// Takes one entry off the list, unless another command changed what its number stands for.
+pub fn drop_stash(mut repo: Repository, number: u64, id: object.Id) -> Result[(), String] waits {
+    check_or_start(repo, "update Git references", ["reference-transaction"])?
+    hold_packed_refs(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            hold_stash(
+                mut repo,
+                scoped fn(
+                    mut repo: Repository,
+                    _: Option[object.Id],
+                    mut next: Option[object.Id],
+                ) -> Result[StashLogEdit, String] waits {
+                    remove_entry(mut repo, number, id, mut next)
+                },
+            )
+        },
+    )
+}
+
+fn remove_entry(
+    mut repo: Repository,
+    number: u64,
+    id: object.Id,
+    mut next: Option[object.Id],
+) -> Result[StashLogEdit, String] waits {
+    let changed = "stash@{\(number)} changed while the command ran"
+    let Some(log) = reflog(mut repo, STASH_REF)? else {
+        return Error(take changed)
+    }
+    let count = log_size(log)
+    if number >= count || log_after(log, count - 1 - number) != id {
+        return Error(take changed)
+    }
+    let skipped = count - 1 - number
+    let mut raw: Bytes = []
+    let mut before = zero_id(repo)
+    for i in 0u64 .. count {
+        if i == skipped {
+            continue
+        }
+        let row = log_entry(log, i)
+        let hex = object.hex(row.after)
+        list.append(mut raw, string.as_bytes("\(before) \(hex) "))
+        list.append(mut raw, row.who)
+        list.push(mut raw, b'\t')
+        list.append(mut raw, row.message)
+        list.push(mut raw, b'\n')
+        before = take hex
+        next = Some(clone(row.after))
+    }
+    if count == 1 {
+        return Ok(DropLog)
+    }
+    Ok(ReplaceLog(take raw))
+}
+
+/// Empties the stash list.
+pub fn clear_stashes(mut repo: Repository) -> Result[(), String] waits {
+    check_or_start(repo, "update Git references", ["reference-transaction"])?
+    hold_packed_refs(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            hold_stash(
+                mut repo,
+                scoped fn(
+                    mut repo: Repository,
+                    _: Option[object.Id],
+                    mut next: Option[object.Id],
+                ) -> Result[StashLogEdit, String] waits {
+                    next = None
+                    Ok(DropLog)
+                },
+            )
+        },
+    )
+}
+
+const EXPORT_NOTE: String = "git stash: "
+
+const EXPORT_ROOT: String = "git stash <git@stash> 1000684800 +0000"
+
+/// Writes a chain of commits that carries the stashes, given newest first, and returns its tip.
+pub fn export_stashes(
+    mut repo: Repository,
+    entries: List[Stash],
+    author: Signature,
+    committer: Signature,
+) -> Result[object.Id, String] waits {
+    let from = signature_line(author)?
+    let by = signature_line(committer)?
+    let empty = write_cached(mut repo, Tree, [])?
+    let mut tip = commit_object(mut repo, empty, [], EXPORT_ROOT, EXPORT_ROOT, "")?
+    let mut left = list.len(entries)
+    while left > 0 {
+        left -= 1
+        let details = details_of(mut repo, entries[left].id)?
+        let note = "\(EXPORT_NOTE)\(details.message)\n"
+        let parents: List[object.Id] = [clone(tip), clone(entries[left].id)]
+        tip = commit_object(mut repo, empty, parents, from, by, note)?
+    }
+    Ok(take tip)
+}
+
+/// Adds every stash of an exported chain to the list, the oldest first. None names a commit
+/// that is not part of such a chain.
+pub fn import_stashes(
+    mut repo: Repository,
+    tip: object.Id,
+    committer: Signature,
+) -> Result[Result[(), object.Id], String] waits {
+    let mut chain: List[(object.Id, String)] = []
+    let mut at = clone(tip)
+    loop {
+        let details = details_of(mut repo, at)?
+        if list.is_empty(details.parents) {
+            if details.author != EXPORT_ROOT || details.committer != EXPORT_ROOT {
+                return Ok(Error(take at))
+            }
+            break
+        }
+        if list.len(details.parents) != 2 || !string.starts_with(details.message, EXPORT_NOTE) {
+            return Ok(Error(take at))
+        }
+        let saved = clone(details.parents[1])
+        if option.is_none(stash_at(mut repo, saved, None)?) {
+            return Ok(Error(take at))
+        }
+        let text = details_of(mut repo, saved)?.message
+        list.push(mut chain, (take saved, clone(text)))
+        at = clone(details.parents[0])
+    }
+    let mut left = list.len(chain)
+    while left > 0 {
+        left -= 1
+        store_stash(mut repo, chain[left].0, chain[left].1, committer)?
+    }
+    Ok(Ok(()))
+}

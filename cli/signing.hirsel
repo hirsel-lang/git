@@ -1,0 +1,813 @@
+pkg type Keys: send {
+    root: Dir,
+    ssh_dir: Option[Dir],
+    home: String,
+    temp: String,
+    agent: String,
+    network: Option[Net],
+    clock: Clock,
+    random: Random,
+}
+
+pkg fn access(
+    root: Dir,
+    ssh_dir: Option[Dir],
+    routine: List[(String, String)],
+    network: Option[Net],
+    clock: Clock,
+    random: Random,
+) -> Keys {
+    Keys(
+        root,
+        ssh_dir,
+        temp: support_identity.given(routine, "TMPDIR"),
+        home: support_identity.given(routine, "HOME"),
+        agent: support_identity.given(routine, "SSH_AUTH_SOCK"),
+        network,
+        clock,
+        random,
+    )
+}
+
+pkg fn file(a: Keys, d: Dir, name: String) -> Result[(Dir, String), String] {
+    if let Some(dir) = a.ssh_dir {
+        if let Some(rel) = string.strip_prefix(name, "~/.ssh/") {
+            if !std.path.is_valid(rel) {
+                return Error("invalid SSH file path")
+            }
+            return Ok((dir, clone(rel)))
+        }
+        if let Some(rel) = std.host_path.strip_prefix(name, ssh_paths.DIRECTORY) {
+            if !std.path.is_valid(rel) {
+                return Error("invalid SSH file path")
+            }
+            return Ok((dir, clone(rel)))
+        }
+    }
+    let path = if let Some(rel) = string.strip_prefix(name, "~/") {
+        if string.is_empty(a.home) || !std.path.is_valid(rel) {
+            return Error("invalid SSH home path")
+        }
+        "\(a.home)/\(rel)"
+    } else {
+        clone(name)
+    }
+    if std.host_path.is_absolute(path) {
+        return Ok((a.root, support_location.within_root(path)?))
+    }
+    if !std.path.is_valid(path) {
+        return Error("invalid SSH file path")
+    }
+    Ok((d, take path))
+}
+
+pkg fn text_file(a: Keys, d: Dir, name: String, optional: bool) -> Result[String, String] waits {
+    let (parent, path) = file(a, d, name)?
+    let mut raw = string.new()
+    if let Error(NotFound) = host.stat(parent, path) && optional {
+        return Ok("")
+    }
+    std.file.read_string_bounded(parent, mut raw, path, 8388608) ?=> |_| "cannot read \(name)"
+    Ok(take raw)
+}
+
+pkg fn agent(a: Keys, until: Until) -> Result[ssh.client.Agent, String] waits {
+    if string.is_empty(a.agent) || a.agent != ssh_paths.SOCKET {
+        return Error("SSH_AUTH_SOCK does not match the installed agent socket")
+    }
+    let Some(net) = a.network else {
+        return Error("SSH_AUTH_SOCK requires a granted agent socket")
+    }
+    let socket = host.connect_unix(net, "agent", std.path.name(a.agent), until)
+        ?=> |_| "cannot connect to SSH_AUTH_SOCK"
+    Ok(ssh.client.agent(take socket))
+}
+
+pkg fn private_key(a: Keys, d: Dir, path: String) -> Result[Secret[Bytes], String] waits {
+    let (parent, name) = file(a, d, path)?
+    let mut raw: Bytes = list.with_capacity(65537)
+    std.file.read_bounded(parent, mut raw, name, 65536) ?=> |_| "cannot read SSH identity file"
+    Ok(
+        ssh.client.openssh_ed25519(take raw)
+            ?=> |_| "expected an unencrypted OpenSSH Ed25519 identity or an agent public key",
+    )
+}
+
+pkg fn public_blob(line: String) -> Result[Bytes, String] {
+    let key = ssh.parse_line(string.trim_ascii(line)) ?=> |_| "invalid SSH public key"
+    let mut blob: Bytes = []
+    let _ = ssh.encode(key, mut blob) ?=> |_| "unsupported SSH public key"
+    Ok(take blob)
+}
+
+pkg type Access: send {
+    keys: Keys,
+    runner: Option[Sender[support_programs.Filter]],
+}
+
+pkg fn hosted(keys: Keys, programs: Option[Sender[support_programs.Filter]]) -> Access {
+    let mut runner: Option[Sender[support_programs.Filter]] = None
+    if let Some(r) = view programs {
+        runner = Some(channel.sender(r))
+    }
+    Access(keys: clone(keys), runner: take runner)
+}
+
+pkg fn another(access: Access) -> Access {
+    hosted(access.keys, access.runner)
+}
+
+pkg fn copy_of(access: Option[Access]) -> Option[Access] {
+    if let Some(a) = view access {
+        return Some(another(a))
+    }
+    None
+}
+
+fn principal(allowed: String, key: ssh.Key) -> Result[Option[String], String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(allowed, at) {
+        at = next
+        let row = string.trim_ascii(line)
+        if string.is_empty(row) || string.starts_with(row, "#") {
+            continue
+        }
+        let mut end = 0u64
+        for c in string.as_bytes(row) {
+            if c == 32 || c == 9 {
+                break
+            }
+            if c < 32 || c == 127 {
+                return Error("invalid allowed signer")
+            }
+            end += 1
+        }
+        let id = string.slice(row, 0, end)
+        let rest = string.trim_ascii(string.slice(row, end, string.byte_len(row)))
+        let public = if let Some(tail) = string.strip_prefix(rest, "namespaces=\"git\"") {
+            string.trim_ascii(tail)
+        } else {
+            rest
+        }
+        if ssh.parse_line(public) == Ok(clone(key)) {
+            if let Some((first, _)) = string.split_once(id, ",") {
+                return Ok(Some(clone(first)))
+            }
+            return Ok(Some(clone(id)))
+        }
+    }
+    Ok(None)
+}
+
+pkg type Verdict {
+    valid: bool,
+    message: String,
+    raw: String,
+    status: String,
+    trust: String,
+    signer: String,
+    key: String,
+    fingerprint: String,
+    primary: String,
+}
+
+pkg fn empty() -> Verdict {
+    Verdict(
+        valid: false,
+        message: "",
+        raw: "",
+        status: "N",
+        trust: "undefined",
+        signer: "",
+        key: "",
+        fingerprint: "",
+        primary: "",
+    )
+}
+
+pkg fn refused(why: String) -> Verdict {
+    let mut v = empty()
+    v.status = "E"
+    v.message = clone(why)
+    take v
+}
+
+pkg fn verify(
+    access: Option[Access],
+    d: Dir,
+    policy: git.repository.Signing,
+    kind: git.object.Kind,
+    format: git.object.Format,
+    body: Bytes,
+) -> Result[Verdict, String] waits {
+    let Some(signed) = git.repository.signed_payload(format, kind, body)? else {
+        return Ok(empty())
+    }
+    if let Some(a) = view access && option.is_some(a.runner) {
+        return temporary(
+            a,
+            signed.armor,
+            scoped fn(path: String) -> Result[Verdict, String] waits {
+                if list.starts_with(signed.armor, b"-----BEGIN SSH SIGNATURE-----") {
+                    return verify_ssh(a, policy, signed, path)
+                }
+                let x509 = list.starts_with(signed.armor, b"-----BEGIN SIGNED MESSAGE-----")
+                if !x509
+                    && !list.starts_with(signed.armor, b"-----BEGIN PGP SIGNATURE-----")
+                    && !list.starts_with(signed.armor, b"-----BEGIN PGP MESSAGE-----") {
+                    return Error("unsupported signature format")
+                }
+                let program = if x509 {
+                    clone(policy.x509)
+                } else {
+                    clone(policy.openpgp)
+                }
+                let mut args: List[String] = ["--status-fd=1"]
+                if !x509 {
+                    list.push(mut args, "--keyid-format=long")
+                }
+                list.push(mut args, "--verify")
+                list.push(mut args, clone(path))
+                list.push(mut args, "-")
+                Ok(gpg_status(run(a, policy, program, args, signed.payload)?, policy.trust))
+            },
+        )
+    }
+    if policy.ssh != "ssh-keygen"
+        || !string.is_empty(policy.revoked)
+        || !list.starts_with(signed.armor, b"-----BEGIN SSH SIGNATURE-----") {
+        return Error("signature verification requires an external program")
+    }
+    let signature = ssh.sig.parse(signed.armor) ?=> |_| "Could not verify signature."
+    let verified = ssh.sig.verify(signature, "git", signed.payload)
+        ?=> |_| "Could not verify signature."
+    let Ed25519(_) = verified.key else {
+        return Error("unsupported SSH signature key")
+    }
+    let mut fp = string.new()
+    let _ = ssh.fingerprint(verified.key, mut fp) ?=> |_| "invalid SSH key"
+    if string.is_empty(policy.allowed) {
+        return Error(
+            "gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification",
+        )
+    }
+    let Some(a) = view access else {
+        return Error("missing SSH file access")
+    }
+    let allowed = text_file(a.keys, d, policy.allowed, false)?
+    let mut v = empty()
+    if let Some(who) = principal(allowed, verified.key)? {
+        v.message = "Good \"git\" signature for \(who) with ED25519 key \(fp)"
+        v.signer = clone(who)
+        v.trust = "fully"
+        v.status = "G"
+        v.valid = trusted(v.trust, policy.trust)
+    } else {
+        v.message = "Good \"git\" signature with ED25519 key \(fp)\nNo principal matched."
+        v.status = "U"
+    }
+    key_fields(mut v, fp)
+    Ok(take v)
+}
+
+pkg fn verify_object(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    access: Option[Access],
+    policy: git.repository.Signing,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let kind: git.object.Kind = if words[0] == "verify-tag" {
+        Tag
+    } else {
+        Commit
+    }
+    if list.len(words) == 1 {
+        return Error("expected an object to verify")
+    }
+    let mut raw = false
+    let mut verbose = false
+    let mut names: List[String] = []
+    let mut flags = true
+    let mut out: Bytes = []
+    for i in 1u64 .. list.len(words) {
+        let name = view words[i]
+        if flags && string.starts_with(name, "-") {
+            match name {
+                "--raw" => {
+                    raw = true
+                },
+                "--verbose" | "-v" => {
+                    verbose = true
+                },
+                "--" => {
+                    flags = false
+                },
+                _ => return Error("unsupported \(words[0]) option '\(name)'"),
+            }
+        } else {
+            list.push(mut names, clone(name))
+        }
+    }
+    if list.is_empty(names) {
+        return Error("expected an object to verify")
+    }
+    let mut ok = true
+    for name in names {
+        let Ok(id) = git.repository.resolve_detailed(mut repo, name) else {
+            support_object_names.tell_shared_digits(mut repo, mut diagnostics)
+            return support_errors.command_error(
+                mut diagnostics, "\(git.object.name(kind)) '\(name)' not found.",
+            )
+        }
+        let obj = git.repository.read(mut repo, id)?
+        if obj.kind != kind {
+            return support_errors.command_error(
+                mut diagnostics, "wrong object type for \(words[0])",
+            )
+        }
+        let verdict = match verify(access, d, policy, kind, git.object.format(id), obj.body) {
+            Ok(take v) => take v,
+            Error(take why) => refused(why),
+        }
+        ok = ok && verdict.valid
+        if verbose {
+            if let Some(
+                signed,
+            ) = git.repository.signed_payload(git.object.format(id), kind, obj.body)? {
+                list.append(mut out, signed.payload)
+            } else {
+                list.append(mut out, obj.body)
+            }
+        }
+        if raw && !string.is_empty(verdict.raw) {
+            string.push(mut diagnostics.stderr, verdict.raw)
+        } else if !string.is_empty(verdict.message) {
+            string.push(mut diagnostics.stderr, "\(verdict.message)\n")
+        } else if kind == Tag {
+            string.push(mut diagnostics.stderr, "error: no signature found\n")
+        }
+    }
+    if !ok {
+        diagnostics.output = take out
+        diagnostics.quiet = true
+        return Error("signature verification failed")
+    }
+    Ok(take out)
+}
+
+pkg fn check(policy: git.repository.Signing) -> Result[(), String] {
+    if !list.contains(["openpgp", "ssh", "x509"], policy.format) {
+        return Error("unsupported gpg.format '\(policy.format)'")
+    }
+    if policy.format == "ssh"
+        && string.is_empty(policy.key)
+        && string.is_empty(policy.default_key) {
+        return Error("either user.signingkey or gpg.ssh.defaultKeyCommand needs to be configured")
+    }
+    Ok(())
+}
+
+fn run(
+    a: Access,
+    policy: git.repository.Signing,
+    name: String,
+    args: List[String],
+    data: Bytes,
+) -> Result[support_programs.Captured, String] waits {
+    let Some(r) = view a.runner else {
+        return Error("cannot run signing program '\(name)'")
+    }
+    let (answer, done) = channel.new::[Result[support_programs.Captured, String]](1)
+    let request = support_programs.Filter(
+        cwd: clone(policy.cwd),
+        name: clone(name),
+        args: clone(args),
+        input: clone(data),
+        answer: take answer,
+    )
+    let _ = channel.send(r, take request)
+    channel.receive(done) ?=> |_| "cannot run \(name)"
+
+}
+
+fn temporary[T](
+    a: Access,
+    data: Bytes,
+    use_file: scoped fn(String) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    let path = if string.is_empty(a.keys.temp) {
+        "/tmp"
+    } else {
+        clone(a.keys.temp)
+    }
+    let place = support_location.physical(a.keys.root, ".", path)
+        ?=> |_| "cannot open temporary signature directory"
+    let dir = host.open_dir(a.keys.root, place) ?=> |_| "cannot open temporary signature directory"
+    let mut name = string.with_capacity(32 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, "git-sign-")
+    let mut file = std.file.create_temp(dir, mut name)
+        ?=> |_| "cannot create temporary signature file"
+    let wrote = host.write(mut file, data)
+    let closed = host.close(take file)
+    let result = if result.is_ok(wrote) && result.is_ok(closed) {
+        use_file("\(support_location.top(place))/\(name)")
+    } else {
+        Error("cannot write temporary signature file")
+    }
+    host.remove(dir, name) ?=> |_| "cannot remove temporary signature file"
+    take result
+}
+
+fn expanded(a: Access, key: String) -> String {
+    if let Some(tail) = string.strip_prefix(key, "~/") {
+        return "\(a.keys.home)/\(tail)"
+    }
+    clone(key)
+}
+
+fn first_line(text: String) -> String {
+    if let Some((line, _)) = string.next_line(text, 0) {
+        return clone(string.trim_ascii(line))
+    }
+    ""
+}
+
+fn ssh_key(a: Access, policy: git.repository.Signing) -> Result[String, String] waits {
+    if !string.is_empty(policy.key) {
+        return Ok(expanded(a, policy.key))
+    }
+    let words = support_command_line.split(policy.default_key)?
+    if list.is_empty(words) {
+        return Error("empty gpg.ssh.defaultKeyCommand")
+    }
+    let result = run(a, policy, words[0], list.slice(words, 1, list.len(words)), [])?
+    let line = first_line(string.lossy_utf8(result.out))
+    if !result.success || !string.starts_with(line, "key::") && !string.starts_with(line, "ssh-") {
+        return Error("gpg.ssh.defaultKeyCommand returned no public key")
+    }
+    Ok(take line)
+}
+
+fn armor(result: support_programs.Captured, kind: String) -> Result[String, String] {
+    let log = string.lossy_utf8(result.err)
+    let prefix = "-----BEGIN \(kind)-----\n"
+    let end = "-----END \(kind)-----"
+    let text = string.from_utf8(clone(result.out)) ?=> |_| "invalid signature output"
+    if !result.success
+        || !string.starts_with(text, prefix)
+        || !string.ends_with(string.trim_ascii(text), end)
+        || string.contains(text, "\0")
+        || kind != "SSH SIGNATURE" && !string.contains("\n\(log)", "\n[GNUPG:] SIG_CREATED ") {
+        return Error("gpg failed to sign the data:\n\(string.trim_ascii(log))")
+    }
+    Ok("\(string.trim_ascii(text))\n")
+}
+
+fn identity(body: Bytes) -> String {
+    let mut at = 0u64
+    let n = list.len(body)
+    while at < n {
+        let end = option.unwrap_or(list.find_byte(body, at, n, b'\n'), n)
+        if at == end {
+            break
+        }
+        let line = string.lossy_utf8(list.slice(body, at, end))
+        for key in ["committer ", "tagger ", "pusher "] {
+            if let Some(value) = string.strip_prefix(line, key) {
+                if let Some((person, _)) = string.split_once(value, "> ") {
+                    return "\(person)>"
+                }
+            }
+        }
+        at = end + 1
+    }
+    ""
+}
+
+pkg fn sign(
+    a: Access,
+    _: Dir,
+    policy: git.repository.Signing,
+    body: Bytes,
+) -> Result[String, String] waits {
+    check(policy)?
+    if policy.format == "ssh" {
+        let key = ssh_key(a, policy)?
+        if string.starts_with(key, "key::") || string.starts_with(key, "ssh-") {
+            let public = if let Some(line) = string.strip_prefix(key, "key::") {
+                clone(line)
+            } else {
+                clone(key)
+            }
+            return temporary(
+                a,
+                string.as_bytes("\(public)\n"),
+                scoped fn(file: String) -> Result[String, String] waits {
+                    armor(
+                        run(
+                            a,
+                            policy,
+                            policy.ssh,
+                            ["-Y", "sign", "-n", "git", "-f", clone(file), "-U"],
+                            body,
+                        )?,
+                        "SSH SIGNATURE",
+                    )
+                },
+            )
+        }
+        return armor(
+            run(a, policy, policy.ssh, ["-Y", "sign", "-n", "git", "-f", take key], body)?,
+            "SSH SIGNATURE",
+        )
+    }
+    let key = if string.is_empty(policy.key) {
+        identity(body)
+    } else {
+        clone(policy.key)
+    }
+    let x509 = policy.format == "x509"
+    let program = if x509 {
+        clone(policy.x509)
+    } else {
+        clone(policy.openpgp)
+    }
+    armor(
+        run(a, policy, program, ["--status-fd=2", "-bsau", take key], body)?,
+        if x509 {
+            "SIGNED MESSAGE"
+        } else {
+            "PGP SIGNATURE"
+        },
+    )
+}
+
+fn rank(name: String) -> u8 {
+    match name {
+        "ultimate" => 4,
+        "fully" => 3,
+        "marginal" => 2,
+        "never" => 1,
+        _ => 0,
+    }
+}
+
+fn trusted(name: String, minimum: String) -> bool {
+    rank(name) >= rank(minimum)
+}
+
+fn key_fields(mut v: Verdict, fingerprint: String) {
+    v.key = clone(fingerprint)
+    v.fingerprint = clone(fingerprint)
+}
+
+fn fields(text: String) -> List[String] {
+    let mut out: List[String] = []
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(text, at, " ") {
+        if !string.is_empty(part) {
+            list.push(mut out, clone(part))
+        }
+        at = next
+    }
+    take out
+}
+
+fn gpg_status(done: support_programs.Captured, minimum: String) -> Verdict {
+    let mut v = refused(string.trim_ascii(string.lossy_utf8(done.err)))
+    v.raw = string.lossy_utf8(done.out)
+    let mut at = 0u64
+    let mut seen = false
+    while let Some((line, next)) = string.next_line(v.raw, at) {
+        at = next
+        let Some(row) = string.strip_prefix(line, "[GNUPG:] ") else {
+            continue
+        }
+        let Some((code, data)) = string.split_once(row, " ") else {
+            continue
+        }
+        match code {
+            "GOODSIG" | "BADSIG" | "ERRSIG" | "EXPSIG" | "EXPKEYSIG" | "REVKEYSIG" => {
+                if seen {
+                    return refused("multiple signatures")
+                }
+                seen = true
+                v.status = match code {
+                    "GOODSIG" => "G",
+                    "BADSIG" => "B",
+                    "EXPSIG" => "X",
+                    "EXPKEYSIG" => "Y",
+                    "REVKEYSIG" => "R",
+                    _ => "E",
+                }
+                if let Some((key, person)) = string.split_once(data, " ") {
+                    v.key = clone(key)
+                    if code != "ERRSIG" {
+                        v.signer = clone(person)
+                    }
+                }
+            },
+            "VALIDSIG" => {
+                let info = fields(data)
+                if !string.is_empty(v.fingerprint) || list.len(info) < 9 {
+                    return refused("invalid VALIDSIG")
+                }
+                v.fingerprint = clone(info[0])
+                if list.len(info) > 9 {
+                    v.primary = clone(info[9])
+                }
+            },
+            "TRUST_UNDEFINED"
+                | "TRUST_NEVER"
+                | "TRUST_MARGINAL"
+                | "TRUST_FULLY"
+                | "TRUST_ULTIMATE" => {
+                v.trust = clone(string.slice(code, 6, string.byte_len(code)))
+                string.make_ascii_lower(mut v.trust)
+            },
+            _ => (),
+        }
+    }
+    if v.status == "G" {
+        if !done.success || string.is_empty(v.fingerprint) || string.is_empty(v.key) {
+            v.status = "E"
+        } else {
+            v.valid = trusted(v.trust, minimum)
+            if rank(v.trust) < 2 {
+                v.status = "U"
+            }
+        }
+    }
+    take v
+}
+
+fn verification_time(payload: Bytes) -> Result[Option[String], String] {
+    let n = list.len(payload)
+    let mut start = 0u64
+    while start < n {
+        let end = option.unwrap_or(list.find_byte(payload, start, n, b'\n'), n)
+        if end == start {
+            break
+        }
+        let line = list.slice(payload, start, end)
+        if list.starts_with(line, b"committer ") || list.starts_with(line, b"tagger ") {
+            let text = string.lossy_utf8(line)
+            if let Some((_, tail)) = string.rsplit_once(text, "> ") {
+                if let Some((stamp, _)) = string.split_once(tail, " ") {
+                    let seconds = int.parse::[u64](stamp) ?=> |_| "invalid signature timestamp"
+                    let style = git.dates.DateStyle(form: Custom("%Y%m%d%H%M%SZ"), local: false)
+                    return Ok(Some(
+                        "-Overify-time=\(git.dates.show_stamp(seconds,0,style,git.dates.utc(0))?)",
+                    ))
+                }
+            }
+            return Error("invalid signature timestamp")
+        }
+        start = end + 1
+    }
+    Ok(None)
+}
+
+fn verify_ssh(
+    a: Access,
+    policy: git.repository.Signing,
+    signed: git.repository.Signed,
+    path: String,
+) -> Result[Verdict, String] waits {
+    if string.is_empty(policy.allowed) {
+        return Error(
+            "gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification",
+        )
+    }
+    let allowed = expanded(a, policy.allowed)
+    let moment = verification_time(signed.payload)?
+    let mut find: List[String] = ["-Y", "find-principals", "-f", clone(allowed), "-s", clone(path)]
+    if let Some(when) = moment {
+        list.push(mut find, clone(when))
+    }
+    let found = run(a, policy, policy.ssh, find, [])?
+    let principal = first_line(string.lossy_utf8(found.out))
+    let matched = found.success && !string.is_empty(principal)
+    let mut args: List[String] = if matched {
+        [
+            "-Y",
+            "verify",
+            "-n",
+            "git",
+            "-f",
+            clone(allowed),
+            "-I",
+            clone(principal),
+            "-s",
+            clone(path),
+        ]
+    } else {
+        ["-Y", "check-novalidate", "-n", "git", "-s", clone(path)]
+    }
+    if let Some(when) = moment {
+        list.push(mut args, clone(when))
+    }
+    if !string.is_empty(policy.revoked) {
+        list.push(mut args, "-r")
+        list.push(mut args, expanded(a, policy.revoked))
+    }
+    let done = run(a, policy, policy.ssh, args, signed.payload)?
+    let mut v = empty()
+    let out = string.lossy_utf8(done.out)
+    let err = string.lossy_utf8(done.err)
+    v.message = clone(string.trim_ascii("\(out)\(err)"))
+    if !matched {
+        string.push(mut v.message, "\nNo principal matched.")
+    }
+    v.raw = "\(v.message)\n"
+    if done.success && string.starts_with(out, "Good \"git\" signature ") {
+        let parts = fields(first_line(out))
+        key_fields(mut v, parts[list.len(parts) - 1])
+        if matched {
+            v.signer = take principal
+            v.status = "G"
+            v.trust = "fully"
+            v.valid = trusted(v.trust, policy.trust)
+        } else {
+            v.status = "U"
+        }
+    } else {
+        v.status = "B"
+        v.trust = "never"
+        v.message = "Could not verify signature."
+        v.raw = "\(v.message)\n"
+    }
+    Ok(take v)
+}
+
+pkg fn select(policy: git.repository.Signing, key: Option[String]) -> git.repository.Signing {
+    let mut signer = clone(policy)
+    if let Some(value) = key && !string.is_empty(value) {
+        signer.key = clone(value)
+    }
+    take signer
+}
+
+fn fingerprint(
+    a: Access,
+    policy: git.repository.Signing,
+    key: String,
+) -> Result[String, String] waits {
+    let output = run(a, policy, policy.ssh, ["-lf", clone(key)], [])?
+    let parts = fields(first_line(string.lossy_utf8(output.out)))
+    if !output.success || list.len(parts) < 2 {
+        return Error("cannot read SSH signing key fingerprint")
+    }
+    Ok(clone(parts[1]))
+}
+
+pkg fn certificate(
+    a: Access,
+    d: Dir,
+    repo: git.repository.Repository,
+    person: git.repository.Signature,
+    url: String,
+    nonce: String,
+    options: List[String],
+    commands: List[git.protocol.Command],
+) -> Result[String, String] waits {
+    let mut policy = git.repository.signing(repo)?
+    check(policy)?
+    let who = if policy.format == "ssh" {
+        let key = ssh_key(a, policy)?
+        policy.key = clone(key)
+        let id = if string.starts_with(key, "key::") || string.starts_with(key, "ssh-") {
+            let public = if let Some(line) = string.strip_prefix(key, "key::") {
+                clone(line)
+            } else {
+                clone(key)
+            }
+            temporary(
+                a,
+                string.as_bytes("\(public)\n"),
+                scoped fn(file: String) -> Result[String, String] waits {
+                    fingerprint(a, policy, file)
+                },
+            )?
+        } else {
+            fingerprint(a, policy, key)?
+        }
+        "\(id) \(person.seconds) \(person.zone)"
+    } else if string.is_empty(policy.key) {
+        git.repository.commit_line(person)?
+    } else {
+        "\(policy.key) \(person.seconds) \(person.zone)"
+    }
+    let text = git.protocol.certificate_payload(
+        git.repository.format(repo),
+        commands,
+        who,
+        url,
+        nonce,
+        options,
+    )?
+    let armor = sign(a, d, policy, string.as_bytes(text))?
+    Ok("\(text)\(armor)")
+}

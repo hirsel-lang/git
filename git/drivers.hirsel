@@ -1,0 +1,529 @@
+/// The current side travels in DriverRequest.input. A conflicted reply still carries its file.
+pub type MergeCall: send {
+    name: String,
+    base: Bytes,
+    theirs: Bytes,
+    ancestor_label: Bytes,
+    our_label: Bytes,
+    their_label: Bytes,
+    marker: u64,
+}
+
+/// `NameRecent` runs a `gc.recentObjectsHook` command and wants what it prints.
+pub type DriverAction: send =
+    Convert(bool, bool)
+    | CheckoutSmudge
+    | ListAvailable
+    | ResumeSmudge
+    | Textconv(bool)
+    // The number says which comparison of the whole run this is.
+    | ExternalDiff(ExternalCall, u64)
+    | NameRecent
+    | MergeContent(MergeCall)
+
+pub type DriverReply: send =
+    Filtered(Bytes)
+    // Whether the file differs, or None from a program that failed, and what it printed.
+    | Compared(Option[bool], Bytes)
+    | Merged(bool, Bytes)
+    | MergeUnavailable
+    | NotFiltered
+    | FilterDelayed
+    | AvailableBlobs(List[Bytes])
+
+pub const FILTER_INCOMPLETE: String = "filter did not return all delayed files"
+
+pub type DriverRequest: send {
+    cwd: String,
+    command: String,
+    action: DriverAction,
+    path: Bytes,
+    input: Bytes,
+    answer: Sender[Result[DriverReply, String]],
+}
+
+type Drivers {
+    cwd: String,
+    ask: Sender[DriverRequest],
+    signatures: Option[(Signature, Signature)],
+    // How many times a program has compared files.
+    compared: u64,
+    // The last algorithm that a driver chose.
+    algorithm: Option[String],
+}
+
+pub fn use_drivers(mut repo: Repository, cwd: String, ask: Sender[DriverRequest]) {
+    repo
+        .drivers = Some(Drivers(
+        cwd: clone(cwd),
+        ask: channel.sender(ask),
+        signatures: None,
+        compared: 0,
+        algorithm: None,
+    ))
+}
+
+fn request_driver(
+    repo: Repository,
+    command: String,
+    take action: DriverAction,
+    path: Bytes,
+    take input: Bytes,
+) -> Result[DriverReply, String] waits {
+    let Some(driver) = view repo.drivers else {
+        return Error("unsupported program '\(command)'")
+    }
+    let (answer, done) = channel.new::[Result[DriverReply, String]](1)
+    let request = DriverRequest(
+        cwd: clone(driver.cwd),
+        command: clone(command),
+        action: take action,
+        path: clone(path),
+        input: take input,
+        answer: take answer,
+    )
+    let _ = channel.send(driver.ask, take request)
+    channel.receive(done) ?=> |_| "cannot run '\(command)'"
+}
+
+type FileFilter {
+    name: String,
+    command: String,
+    process: bool,
+    required: bool,
+}
+
+fn file_filter(
+    repo: Repository,
+    state: AttributeState,
+    writing: bool,
+    path: Bytes,
+) -> Result[Option[FileFilter], String] {
+    let Value(driver) = view state else {
+        return Ok(None)
+    }
+    if !configured(repo, "filter", driver, ["clean", "smudge", "process", "required"]) {
+        return Ok(None)
+    }
+    let name = string.lossy_utf8(driver)
+    let key = "filter.\(name)"
+    let required = switch_value(repo.settings, "\(key).required")? == Some(true)
+    let mut command = option.unwrap_or(setting(repo.settings, "\(key).process")?, "")
+    let process = !string.is_empty(command)
+    if !process {
+        let direction = if writing {
+            "smudge"
+        } else {
+            "clean"
+        }
+        command = option.unwrap_or(setting(repo.settings, "\(key).\(direction)")?, "")
+    }
+    if !required && string.is_empty(command) {
+        return Ok(None)
+    }
+    if option.is_none(repo.drivers) {
+        return Error(unsupported_attribute("filter", state, path))
+    }
+    Ok(Some(FileFilter(name: take name, command: take command, process, required)))
+}
+
+fn apply_filter(
+    repo: Repository,
+    rule: Conversion,
+    path: Bytes,
+    take body: Bytes,
+    writing: bool,
+) -> Result[Bytes, String] waits {
+    let Some(filter) = view rule.filter else {
+        return Ok(take body)
+    }
+    let Some(
+        take data,
+    ) = filter_contents(repo, filter, path, take body, Convert(writing, filter.process))? else {
+        return Error("unexpected delayed filter result")
+    }
+    Ok(take data)
+}
+
+fn filter_contents(
+    repo: Repository,
+    filter: FileFilter,
+    path: Bytes,
+    take body: Bytes,
+    take action: DriverAction,
+) -> Result[Option[Bytes], String] waits {
+    let clean = match view action {
+        Convert(false, _) => true,
+        _ => false,
+    }
+    let mut original = take body
+    if !string.is_empty(filter.command) {
+        let input = if filter.required {
+            replace(mut original, [])
+        } else {
+            clone(original)
+        }
+        match request_driver(repo, filter.command, take action, path, take input) {
+            Ok(Filtered(take data)) => return Ok(Some(take data)),
+            Ok(FilterDelayed) => return Ok(None),
+            Ok(NotFiltered) => (),
+            Ok(Merged(_, _))
+                | Ok(MergeUnavailable)
+                | Ok(Compared(_, _))
+                | Ok(AvailableBlobs(_)) => return Error("unexpected filter pathname list"),
+            Error(why) => warn_about(warner(repo), string.into_bytes("error: \(why)\n")),
+        }
+    }
+    if filter.required {
+        let name = string.lossy_utf8(path)
+        if clean {
+            return Error("\(name): clean filter '\(filter.name)' failed")
+        }
+        return Error("\(name): smudge filter \(filter.name) failed")
+    }
+    Ok(Some(take original))
+}
+
+pub fn filtered_blob(
+    mut repo: Repository,
+    path: Bytes,
+    id: object.Id,
+    take data: Bytes,
+) -> Result[Bytes, String] waits {
+    let rule = resolve_conversion(mut repo, path, true, false)?
+    let body = into_worktree(repo, rule, string.lossy_utf8(path), take data, Some(clone(id)), false)
+    apply_filter(repo, rule, path, take body, true)
+}
+
+pub fn blob_bytes(take large: LongBlob) -> Result[Bytes, String] waits {
+    let Object(body: take data, ..) = whole_content(take large)?
+    Ok(take data)
+}
+
+// A later required filter must not fail after an earlier forced edit discarded local data.
+// Keep all results in one unlinked file, even when thousands of paths have a filter.
+type Smudged {
+    file: Option[HostFile],
+    writer: Option[HostFile],
+    end: u64,
+    ranges: Map[u64, (u64, u64)],
+}
+
+fn stage_smudge(
+    mut ready: Smudged,
+    repo: Repository,
+    at: u64,
+    data: Bytes,
+) -> Result[(), String] waits {
+    if option.is_none(ready.file) {
+        let mut name = string.with_capacity(24 + host.TEMP_NAME_SPARE_BYTES)
+        string.push(mut name, "checkout-")
+        let mut file = std.file.create_temp(repo.head, mut name)
+            ?=> |_| "cannot stage filtered files"
+        let opened = host.open(repo.head, name, Read)
+        host.remove(repo.head, name) ?=> |_| "cannot unlink filtered files"
+        let mut reader = opened ?=> |_| "cannot open staged filter output"
+        let written = host.stat_file(mut file) ?=> |_| "cannot inspect staged filter output"
+        let read = host.stat_file(mut reader) ?=> |_| "cannot inspect staged filter input"
+        if written.inode != read.inode {
+            return Error("staged filter file changed while opening")
+        }
+        ready.file = Some(take reader)
+        ready.writer = Some(take file)
+    }
+    if let Some(mut file) = ready.writer {
+        host.write(mut file, data) ?=> |_| "cannot stage filtered content"
+    }
+    map.insert(mut ready.ranges, at, (ready.end, list.len(data)))
+    ready.end += list.len(data)
+    Ok(())
+}
+
+type WaitingFilter {
+    paths: Map[Bytes, (u64, FileFilter)],
+}
+
+fn finish_smudges(
+    mut ready: Smudged,
+    repo: Repository,
+    command: String,
+    mut waiting: WaitingFilter,
+) -> Result[(), String] waits {
+    loop {
+        let AvailableBlobs(
+            take batch,
+        ) = request_driver(repo, command, ListAvailable, [], [])? else {
+            return Error("missing filter pathname list")
+        }
+        let mut paths = take batch
+        if list.is_empty(paths) {
+            for (name, _) in waiting.paths {
+                say(repo, "error: '", name, "' was not filtered properly")
+            }
+            if map.len(waiting.paths) != 0 {
+                return Error(FILTER_INCOMPLETE)
+            }
+            return Ok(())
+        }
+        list.sort_ordered(mut paths)
+        for path in paths {
+            let Some((at, take filter)) = map.remove(mut waiting.paths, path) else {
+                return Error("filter returned an unexpected pathname")
+            }
+            let Some(take data) = filter_contents(repo, filter, path, [], ResumeSmudge)? else {
+                return Error("filter delayed the same file twice")
+            }
+            stage_smudge(mut ready, repo, at, data)?
+        }
+    }
+}
+
+fn prepare_smudges(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    plan: WorkPlan,
+) -> Result[Smudged, String] waits {
+    let mut ready = Smudged(file: None, writer: None, end: 0, ranges: map.new())
+    if !list.any(
+        repo.settings.rows,
+        fn(row: settings.Row) -> bool {
+            string.starts_with(row.key, "filter.")
+                && (string.ends_with(row.key, ".required") || string.ends_with(row.key, ".process"))
+        },
+    ) {
+        return Ok(take ready)
+    }
+    let mut pending: Map[String, WaitingFilter] = map.new()
+    for edit in plan.edits {
+        let Some(at) = edit.target else {
+            continue
+        }
+        let row = view plan.rows[at]
+        if !regular_mode(row.mode) || row.intent_to_add {
+            continue
+        }
+        let name = object.path_bytes(row.path)
+        let rule = conversion_in(mut repo, mut work.dirs.real, name, true)?
+        let Some(filter) = view rule.filter else {
+            continue
+        }
+        let Object(kind, body: take body) = match open_content(mut repo, row.id)? {
+            Held(take obj) => take obj,
+            Long(take large) => whole_content(take large)?,
+        }
+        if kind != Blob {
+            return Error("invalid blob for '\(string.lossy_utf8(name))'")
+        }
+        let data = into_worktree(
+            repo,
+            rule,
+            string.lossy_utf8(name),
+            take body,
+            Some(clone(row.id)),
+            true,
+        )
+        let action = if filter.process {
+            CheckoutSmudge
+        } else {
+            Convert(true, false)
+        }
+        if let Some(take result) = filter_contents(repo, filter, name, take data, take action)? {
+            stage_smudge(mut ready, repo, at, result)?
+        } else {
+            let mut waiting = match map.remove(mut pending, filter.command) {
+                Some(take prior) => take prior,
+                None => WaitingFilter(paths: map.new()),
+            }
+            map.insert(mut waiting.paths, clone(name), (at, clone(filter)))
+            map.insert(mut pending, clone(filter.command), take waiting)
+        }
+    }
+    let mut commands: List[String] = []
+    for (command, _) in pending {
+        list.push(mut commands, clone(command))
+    }
+    for command in commands {
+        let mut waiting = option.unwrap(map.remove(mut pending, command))
+        finish_smudges(mut ready, repo, command, mut waiting)?
+    }
+    if let Some(take file) = replace(mut ready.writer, None) {
+        host.close(take file) ?=> |_| "cannot finish staged filter output"
+    }
+    Ok(take ready)
+}
+
+fn prepared_blob(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut ready: Smudged,
+    at: u64,
+    row: index.Entry,
+) -> Result[Content, String] waits {
+    if let Some((offset, size)) = map.get(ready.ranges, at) {
+        if let Some(mut file) = ready.file {
+            let body = read_exact(mut file, offset, size) ?=> |_| "cannot read staged filter output"
+            return Ok(Held(Object(kind: Blob, body: take body)))
+        }
+        return Error("missing prepared filter output")
+    }
+    blob_for(mut work, mut repo, row)
+}
+
+pub type DiffInput: send {
+    path: Bytes,
+    live: bool,
+    data: Bytes,
+    id: String,
+    mode: String,
+}
+
+pub type ExternalCall: send {
+    before: Option[DiffInput],
+    after: Option[DiffInput],
+    extra: List[Bytes],
+    total: u64,
+    trust: bool,
+}
+
+/// The diff algorithm that the driver of `path` names, if it is a `known` one. As in Git, a file
+/// whose driver names none is compared like the one before it.
+pub fn driver_algorithm(
+    mut repo: Repository,
+    path: Bytes,
+    known: scoped fn(name: String) -> bool,
+) -> Result[Option[String], String] waits {
+    let mut found = clone(diff_driver(mut repo, path)?.algorithm)
+    if let Some(mut drivers) = repo.drivers {
+        let fits = if let Some(name) = view found {
+            known(name)
+        } else {
+            false
+        }
+        if fits {
+            drivers.algorithm = take found
+        }
+        found = clone(drivers.algorithm)
+    }
+    Ok(take found)
+}
+
+/// Has a program compare a file. Says whether the file differs, or None when the program failed,
+/// and what the program printed.
+pub fn external_diff(
+    mut repo: Repository,
+    command: String,
+    path: Bytes,
+    take call: ExternalCall,
+) -> Result[(Option[bool], Bytes), String] waits {
+    let mut counter = 0u64
+    if let Some(mut drivers) = repo.drivers {
+        drivers.compared += 1
+        counter = drivers.compared
+    }
+    let Compared(
+        changed,
+        take out,
+    ) = request_driver(repo, command, ExternalDiff(take call, counter), path, [])? else {
+        return Error("unexpected external diff result")
+    }
+    Ok((changed, take out))
+}
+
+pub fn cache_identity(mut repo: Repository, author: Signature, who: Signature) {
+    if let Some(mut drivers) = repo.drivers {
+        drivers.signatures = Some((clone(author), clone(who)))
+    }
+}
+
+fn conversion_notes(
+    mut repo: Repository,
+    name: String,
+    command: String,
+) -> Result[(Option[object.Id], Notes), String] waits {
+    if !valid_ref(name) {
+        return Error("invalid textconv cache reference '\(name)'")
+    }
+    let (target, tip) = notes_ref(mut repo, name)?
+    if target != Some(clone(name)) {
+        return Error("invalid symbolic textconv cache '\(name)'")
+    }
+    if let Some(id) = tip {
+        let obj = load_id(mut repo, id)?
+        if let Some(text) = string.view_utf8(obj.body) && obj.kind == Commit {
+            if let Some((_, message)) = string.split_once(text, "\n\n") && message == command {
+                return Ok((clone(tip), notes_at(mut repo, id)?))
+            }
+        }
+    }
+    Ok((take tip, empty_notes(repo.format)))
+}
+
+fn cache_text(
+    mut repo: Repository,
+    name: String,
+    command: String,
+    old: Option[object.Id],
+    mut notes: Notes,
+    id: object.Id,
+    data: Bytes,
+    who: (Signature, Signature),
+) -> Result[(), String] waits {
+    let blob = write(repo, Blob, data)?
+    let _ = set_note(mut repo, mut notes, id, Some(take blob))?
+    let root = write_notes(mut repo, mut notes)?
+    let commit = notes_commit(mut repo, root, [], commit_line(who.0)?, who.1, command)?
+    let change = RefChange(
+        name: clone(name),
+        old: clone(old),
+        next: Some(take commit),
+        note: "textconv",
+        log: false,
+    )
+    if let Some(_) = change_through(mut repo, name, change, who.1)? {
+        return Error("cannot update textconv cache '\(name)'")
+    }
+    Ok(())
+}
+
+pub fn textconv(
+    mut repo: Repository,
+    path: Bytes,
+    id: Option[object.Id],
+    live: bool,
+    data: Bytes,
+) -> Result[Option[Bytes], String] waits {
+    let driver = diff_driver(mut repo, path)?
+    let Some(command) = view driver.textconv else {
+        return Ok(None)
+    }
+    let who = if let Some(hosted) = view repo.drivers {
+        clone(hosted.signatures)
+    } else {
+        return Error(
+            "unsupported setting diff.\(driver.name).textconv (diff=\(driver.name)) for '\(string.lossy_utf8(path))'",
+        )
+    }
+    let name = "refs/notes/textconv/\(driver.name)"
+    let mut store: Option[(Option[object.Id], Notes)] = None
+    if let Some(blob) = id && driver.cached {
+        let (old, mut notes) = conversion_notes(mut repo, name, command)?
+        if let Some(take hit) = read_note(mut repo, mut notes, blob)? {
+            return Ok(Some(take hit))
+        }
+        store = Some((take old, take notes))
+    }
+    let body = if let Some(blob) = id {
+        filtered_blob(mut repo, path, blob, clone(data))?
+    } else if live {
+        []
+    } else {
+        clone(data)
+    }
+    let Filtered(take text) = request_driver(repo, command, Textconv(live), path, take body)? else {
+        return Error("unable to read files to diff")
+    }
+    if let (Some((old, mut notes)), Some(blob), Some(person)) = (take store, id, who) {
+        cache_text(mut repo, name, command, old, mut notes, blob, text, person)?
+    }
+    Ok(Some(take text))
+}

@@ -1,0 +1,973 @@
+/// What a merge that only moved the branch forward says about the message it was given.
+pub const FORWARD_UNTOLD: String = "Fast-forward (no commit created; -m option ignored)"
+
+/// Whether a merge may, may not, or must only move the branch forward.
+pub type FastForward: key + send = Allowed | Never | Required
+
+/// A commit to merge and the name that conflict markers show for it.
+pub type MergeHead {
+    id: object.Id,
+    // The object named: the commit, or an annotated tag of it. MERGE_HEAD holds this.
+    named: object.Id,
+    shown: String,
+}
+
+/// How far a merge is that a program of the caller's makes instead of a strategy of this library.
+/// `ProgramNext` does what comes before the program and stops with `ProgramDue`. The caller runs
+/// it and merges again: `ProgramRan` takes what the index holds by then as the result, if HEAD is
+/// still at `start`, the commit it was on before the program, and is refused otherwise. `settled`
+/// tells whether the program left nothing to resolve. `ProgramFailed` puts the index and the files
+/// back to HEAD without the local changes, so the caller records those before it runs the program
+/// and applies them again afterwards.
+pub type OutsideMerge =
+    NoProgram
+    | ProgramNext
+    | ProgramRan(start: object.Id, settled: bool)
+    | ProgramFailed
+
+pub type MergeRequest {
+    heads: List[MergeHead],
+    // The name of the strategy, or of the program that takes its place.
+    strategy: String,
+    outside: OutsideMerge,
+    message: String,
+    // The message before cleanup, which MERGE_MSG keeps when the merge stops.
+    draft: String,
+    // What MERGE_MSG holds for the hooks and the editor.
+    offered: String,
+    // Conflicts are listed below a scissors line.
+    scissors: bool,
+    // The first words of the reflog entry.
+    action: String,
+    forward: FastForward,
+    // The caller chose the message, which goes unused when the branch only moves forward.
+    told: bool,
+    // Leave HEAD where it is when the branch could move forward.
+    stay: bool,
+    commit: bool,
+    edited: bool,
+    // The SQUASH_MSG text when the merge must not record its second parent.
+    squash: Option[String],
+    unrelated: bool,
+    keep_ignored: bool,
+    verify: bool,
+    // Stop with `Ready` before changing any file, so the caller can set local changes aside.
+    pause: bool,
+    rules: MergeRules,
+    // Why the ort strategy refuses its options, which only a merge that runs it reports.
+    refusal: Option[String],
+    author: Signature,
+    committer: Signature,
+}
+
+pub type MergeEnd =
+    UpToDate
+    | Diverged
+    | Ready
+    // The program can start. Holds the commits that the merged ones have in common.
+    | ProgramDue(List[object.Id])
+    | Forwarded
+    | Merged
+    | Prepared
+    | Conflicted
+    // Staged paths, and whether the in-index attempt met them first.
+    | Uncommitted(List[Block], bool)
+    | Failed
+    | Overwrites(List[Block], bool)
+    // Why a changed file could not be saved before the merge.
+    | Unsaved(String)
+    | MergeRefused
+
+type DeferredMerge {
+    position: Position,
+    parents: List[object.Id],
+    trivial: bool,
+}
+
+pub type MergeOutcome {
+    end: MergeEnd,
+    messages: List[String],
+    // What the strategy reports on stderr.
+    alarms: List[String],
+    // Whether every change merged without reading a file.
+    trivial: bool,
+    local: LocalChanges,
+    // The commit merged into and the resulting tree.
+    before: Option[Revision],
+    target: Option[object.Id],
+    after: Option[object.Id],
+}
+
+// The hooks around the commit of a merge. `verify` is off where --no-verify skips two of them.
+fn merge_hooks(verify: bool) -> List[String] {
+    if verify {
+        ["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"]
+    } else {
+        ["prepare-commit-msg", "post-merge"]
+    }
+}
+
+fn conflict_message(
+    message: String,
+    conflicts: List[index.Entry],
+    scissors: bool,
+    mark: String,
+) -> Result[String, String] {
+    let mut out = "\(message)\n"
+    if scissors {
+        string.push(
+            mut out, "\(mark) ------------------------ >8 ------------------------\n\(mark) Do not modify or remove the line above.\n\(mark) Everything below it will be ignored.\n\(mark)\n",
+        )
+    }
+    string.push(mut out, "\(mark) Conflicts:\n")
+    for i in 0u64 .. list.len(conflicts) {
+        if i > 0 && conflicts[i].path == conflicts[i - 1].path {
+            continue
+        }
+        let path = shown_path(conflicts[i].path)
+        if string.contains(path, "\n") || string.contains(path, "\r") {
+            return Error("unsupported conflict path")
+        }
+        string.push(mut out, "\(mark)\t\(path)\n")
+    }
+    Ok(take out)
+}
+
+fn state_id(repo: Repository, file: String) -> Result[object.Id, String] waits {
+    let Some(raw) = text(repo.head, file)? else {
+        return Error("missing Git \(file)")
+    }
+    let Some(take id) = object.parse(repo.format, raw) else {
+        return Error("invalid Git \(file)")
+    }
+    Ok(take id)
+}
+
+/// Merges a commit into the current branch or detached HEAD.
+pub fn merge(
+    base: Repository,
+    worktree: Dir,
+    request: MergeRequest,
+    edit: scoped fn(HookSite) -> bool waits,
+    clean: scoped fn(String) -> String,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+) -> Result[MergeOutcome, String] waits {
+    let outside = match request.outside {
+        NoProgram => false,
+        _ => true,
+    }
+    if (request.edited || outside) && option.is_none(base.hook_site) {
+        return Error("missing merge message location")
+    }
+    let mut deferred: Option[DeferredMerge] = None
+    let mut outcome = with_idle_index(
+        base,
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            mut index: Option[lockfile.Lock],
+        ) -> Result[MergeOutcome, String] waits {
+            merge_target(mut repo, worktree, mut index, request, sign, mut deferred)
+        },
+    )?
+    if let Some(pending) = deferred {
+        let mut after = reopen(base, worktree)?
+        let site = option.unwrap(clone(after.hook_site))
+        let mut place = hook_place(after)
+        place.index = clone(site.index)
+        place.edits = request.edited
+        place.action = Some(log_action(after, request.action))
+        let msg_file = "\(site.git_dir)/MERGE_MSG"
+        let mut ok = true
+        if request.verify {
+            ok = run_hook(mut after, "merge", PreMergeCommit, place)?
+        }
+        if ok {
+            swap_file(after.head, "MERGE_MSG", raw_bytes(request.offered))
+                ?=> |_| "cannot write MERGE_MSG"
+            ok = run_hook(mut after, "merge", PrepareMessage(clone(msg_file), MergeSource), place)?
+        }
+        if ok && request.edited {
+            ok = edit(site)
+        }
+        if ok && request.verify {
+            ok = run_hook(mut after, "merge", CheckMessage(clone(msg_file)), place)?
+        }
+        let mut text = string.new()
+        if ok {
+            let mut raw_msg: Bytes = []
+            read_whole(after.head, mut raw_msg, "MERGE_MSG") ?=> |_| "could not read MERGE_MSG"
+            text = clean(raw_text(raw_msg))
+            if string.is_empty(text) {
+                list.push(mut outcome.alarms, "error: Empty commit message.")
+            }
+        }
+        if string.is_empty(text) {
+            swap_file(after.head, "MERGE_MSG", raw_bytes(request.draft))
+                ?=> |_| "cannot write MERGE_MSG"
+            outcome.end = MergeRefused
+            return Ok(take outcome)
+        }
+        let who = commit_line(request.committer)?
+        let author = commit_line(request.author)?
+        let how = if pending.trivial {
+            "In-index merge"
+        } else {
+            "Merge made by the '\(request.strategy)' strategy."
+        }
+        let note = "\(log_action(after, request.action)): \(how)"
+        let _ = hold_packed_refs(
+            mut after,
+            scoped fn(mut repo: Repository) -> Result[(), String] waits {
+                with_head(
+                    mut repo,
+                    scoped fn(
+                        mut repo: Repository,
+                        at: Position,
+                    ) -> Result[((), Option[object.Id]), String] waits {
+                        same_position(at, pending.position)?
+                        let tree = write_tree(mut repo, None, false)?
+                        let id = write_signed_commit(
+                            mut repo,
+                            tree,
+                            pending.parents,
+                            author,
+                            who,
+                            text,
+                            sign,
+                        )?
+                        log_move(mut repo, at, id, who, note)?
+                        Ok(((), Some(take id)))
+                    },
+                )
+            },
+        )?
+        remove_merge_ref(
+            mut after,
+            ["MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"],
+        )?
+        outcome.end = Merged
+    }
+    let post_merge = match outcome.end {
+        Forwarded | Merged => true,
+        Prepared => request.squash != None,
+        _ => false,
+    }
+    if post_merge && starts_hooks(base, "merge", ["post-merge"])? {
+        let mut after = reopen(base, worktree)?
+        let mut place = hook_place(after)
+        place.action = Some(log_action(after, request.action))
+        let _ = run_hook(mut after, "merge", PostMerge(request.squash != None), place)?
+    }
+    Ok(take outcome)
+}
+
+fn merge_target(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index_file: Option[lockfile.Lock],
+    request: MergeRequest,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+    mut deferred: Option[DeferredMerge],
+) -> Result[MergeOutcome, String] waits {
+    for byte in string.as_bytes(request.action) {
+        if byte < 32 || byte == 127 {
+            return Error("invalid Git reflog message")
+        }
+    }
+    check_or_start(repo, "merge", ["reference-transaction"])?
+    for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+        let Error(NotFound) = host.stat(repo.head, name) else {
+            return Error("cannot merge with \(name)")
+        }
+    }
+    with_head(
+        mut repo,
+        scoped fn(
+            mut repo: Repository,
+            at: Position,
+        ) -> Result[(MergeOutcome, Option[object.Id]), String] waits {
+            check_logs(repo, at)?
+            logs_as(mut repo, request.committer, "", "")
+            merge_at(mut repo, worktree, mut index_file, at, request, sign, mut deferred)
+        },
+    )
+}
+
+fn merge_at(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index_file: Option[lockfile.Lock],
+    at: Position,
+    request: MergeRequest,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+    mut deferred: Option[DeferredMerge],
+) -> Result[(MergeOutcome, Option[object.Id]), String] waits {
+    let next = pinned(mut repo, request.heads[0].id)?
+    let several = list.len(request.heads) > 1
+    let (coming, done) = match request.outside {
+        ProgramNext => (true, false),
+        ProgramRan(..) | ProgramFailed => (false, true),
+        NoProgram => (false, false),
+    }
+    let mut outcome = MergeOutcome(
+        end: UpToDate,
+        messages: [],
+        alarms: [],
+        trivial: false,
+        local: NotSaved,
+        before: None,
+        target: Some(clone(next.id)),
+        after: None,
+    )
+    let input = index_data(mut repo)?
+    let rows = rows_to_edit(repo, input)?
+    check_rows(rows)?
+    if !done
+        && list.any(
+            rows,
+            fn(row: index.Entry) -> bool {
+                row.stage != 0
+            },
+        ) {
+        return Error("cannot merge with unmerged files")
+    }
+    let mut work = work_files(repo, worktree, "", rows)
+    let Some(tip) = at.tip else {
+        if several {
+            return Error("Can merge only exactly one commit into empty head")
+        }
+        if request.squash != None || request.forward == Never {
+            return Error(
+                if request.squash != None {
+                    "Squash commit into empty head not supported yet"
+                } else {
+                    "Non-fast-forward commit does not make sense into an empty head"
+                },
+            )
+        }
+        let to = Some(clone(next.tree))
+        let mut plan = carry_plan(mut work, mut repo, rows, None, to, request.keep_ignored, [])?
+        outcome.after = Some(clone(next.tree))
+        if !list.is_empty(plan.blocked) {
+            outcome.end = Overwrites(clone(plan.blocked), false)
+            return Ok((take outcome, None))
+        }
+        let who = signature_line(request.committer)?
+        check_or_start(repo, "merge", ["post-merge"])?
+        apply_commit_work(mut work, mut repo, mut plan)?
+        let raw = index.write_rows(repo.format, input, plan.rows, false)?
+        finish_index(mut repo, option.unwrap(replace(mut index_file, None)), Ok(Some(take raw)))?
+        if string.starts_with(request.action, "pull")
+            && request.heads[0].named != request.heads[0].id {
+            if let Some(refname) = at.branch {
+                return Error(
+                    "update_ref failed for ref 'HEAD': cannot update ref '\(refname)': trying to write non-commit object \(object.hex(request.heads[0].named)) to branch '\(refname)'",
+                )
+            }
+        }
+        log_move(mut repo, at, next.id, who, "initial pull")?
+        outcome.end = Forwarded
+        return Ok((take outcome, Some(clone(next.id))))
+    }
+    let start = match request.outside {
+        ProgramRan(start, ..) => clone(start),
+        _ => clone(tip),
+    }
+    let base = pinned(mut repo, start)?
+    let before = object.hex(base.id)
+    outcome.before = Some(clone(base))
+    if let ProgramFailed = request.outside {
+        let back = ResetRequest(
+            mode: Hard,
+            target: Some(clone(base)),
+            shown: "HEAD",
+            here: ".",
+            announce: false,
+            refresh: false,
+        )
+        if let Refused(_) = reset_tree(mut repo, worktree, mut index_file, back)? {
+            return Error("cannot put back the files that the merge changed")
+        }
+        outcome.end = Failed
+        return Ok((take outcome, None))
+    }
+    let common = if several && coming {
+        // Each base so far is joined with the next head, so one can come more than once.
+        let mut found: List[object.Id] = [clone(base.id)]
+        for row in request.heads {
+            let other = pinned(mut repo, row.id)?
+            let mut bases: List[object.Id] = []
+            for id in found {
+                let one = pinned(mut repo, id)?
+                list.append(mut bases, merge_pair_bases(mut repo, one, other)?)
+            }
+            found = take bases
+        }
+        take found
+    } else if several {
+        []
+    } else {
+        merge_pair_bases(mut repo, base, next)?
+    }
+    let current = !several && list.len(common) == 1 && common[0] == next.id
+    if !current {
+        check_index_hook(repo)?
+    }
+    if !done {
+        write_hooked_ref(mut repo, "ORIG_HEAD", before)?
+    }
+    if current {
+        return Ok((take outcome, None))
+    }
+    let joins = request.strategy == "ours" || request.strategy == "subtree"
+    let mut ahead = !several && list.len(common) == 1 && common[0] == base.id
+    if several {
+        for row in request.heads {
+            ahead = ahead || is_ancestor(mut repo, before, object.hex(row.id))?
+        }
+    }
+    ahead = ahead && !joins && request.forward != Never
+    if request.forward == Required && (several || !ahead) {
+        outcome.end = Diverged
+        return Ok((take outcome, None))
+    }
+    if request.pause {
+        let related = several && !coming || request.unrelated || !list.is_empty(common)
+        if !related {
+            return Error("refusing to merge unrelated histories")
+        }
+        outcome.end = Ready
+        return Ok((take outcome, None))
+    }
+    let from = Some(clone(base.tree))
+    if ahead && !several {
+        outcome.after = Some(clone(next.tree))
+        let to = Some(clone(next.tree))
+        let mut plan = carry_plan(mut work, mut repo, rows, from, to, request.keep_ignored, [])?
+        if !list.is_empty(plan.blocked) {
+            outcome.end = Overwrites(clone(plan.blocked), true)
+            return Ok((take outcome, None))
+        }
+        let who = if request.squash == None {
+            signature_line(request.committer)?
+        } else {
+            ""
+        }
+        left_alarms(plan, [], mut outcome.alarms)
+        check_or_start(repo, "merge", ["post-merge"])?
+        apply_commit_work(mut work, mut repo, mut plan)?
+        let raw = index.write_rows(repo.format, input, plan.rows, false)?
+        finish_index(mut repo, option.unwrap(replace(mut index_file, None)), Ok(Some(take raw)))?
+        outcome.end = Forwarded
+        if let Some(text) = request.squash {
+            swap_file(repo.head, "SQUASH_MSG", raw_bytes(text)) ?=> |_| "cannot write SQUASH_MSG"
+            return Ok((take outcome, None))
+        }
+        if request.stay {
+            return Ok((take outcome, None))
+        }
+        let how = if request.told {
+            FORWARD_UNTOLD
+        } else {
+            "Fast-forward"
+        }
+        let note = "\(log_action(repo, request.action)): \(how)"
+        log_move(mut repo, at, next.id, who, note)?
+        return Ok((take outcome, Some(clone(next.id))))
+    }
+    if coming {
+        if list.is_empty(common) && !request.unrelated {
+            return Error("refusing to merge unrelated histories")
+        }
+        outcome.end = if let Some(take why) = unsaved_change(mut repo, worktree, rows)? {
+            Unsaved(take why)
+        } else {
+            ProgramDue(take common)
+        }
+        return Ok((take outcome, None))
+    }
+    if let ProgramRan(settled, ..) = request.outside {
+        let mut parents: List[object.Id] = []
+        if !ahead {
+            list.push(mut parents, clone(base.id))
+        }
+        keep_program_result(
+            mut repo,
+            rows,
+            at,
+            base,
+            request,
+            settled,
+            take parents,
+            mut outcome,
+            mut deferred,
+        )?
+        return Ok((take outcome, None))
+    }
+    let staged = staged_paths(mut repo, rows, from, input)?
+    let simple = request.strategy == "resolve" || request.strategy == "octopus"
+    let any_staged = !list.is_empty(staged)
+    let records = request.commit && request.squash == None
+    let quick = records && request.forward != Required
+    if several || !simple || !quick {
+        let unsaved = unsaved_change(mut repo, worktree, rows)
+        forget_attributes(mut repo)
+        if let Some(take why) = unsaved? {
+            outcome.end = Unsaved(take why)
+            return Ok((take outcome, None))
+        }
+    }
+    let bases = list.len(common)
+    if !several && (any_staged || request.refusal != None || joins) {
+        if bases == 0 && !request.unrelated {
+            return Error("refusing to merge unrelated histories")
+        }
+    }
+    if several && !simple && request.strategy != "ours" {
+        list.push(mut outcome.alarms, "error: Not handling anything other than two heads merge.")
+        outcome.end = Failed
+        outcome
+            .local = save_local(
+            mut work,
+            mut repo,
+            rows,
+            at,
+            base,
+            any_staged,
+            request.committer,
+            request.action,
+        )?
+        return Ok((take outcome, None))
+    }
+    if let Some(why) = request.refusal && !simple && request.strategy != "ours" {
+        return Error(clone(why))
+    }
+    if any_staged {
+        // Git tries the in-index merge before it saves anything.
+        let tried = simple && !several && quick && bases == 1
+        outcome.end = Uncommitted(take staged, tried)
+        if !tried {
+            outcome
+                .local = save_local(
+                mut work,
+                mut repo,
+                rows,
+                at,
+                base,
+                true,
+                request.committer,
+                request.action,
+            )?
+        }
+        return Ok((take outcome, None))
+    }
+    let mut merged = MergeTree(
+        root: clone(base.tree),
+        conflicts: [],
+        clean: true,
+        messages: [],
+        warnings: [],
+    )
+    if simple {
+        let made = merge_heads(
+            mut repo,
+            base,
+            request.heads,
+            request.strategy,
+            request.rules.text,
+            request.unrelated,
+            quick,
+        )?
+        outcome.messages = clone(made.merged.messages)
+        outcome.alarms = clone(made.merged.alarms)
+        outcome.trivial = made.trivial
+        for (root, count) in made.steps {
+            let plan = carry_plan(
+                mut work,
+                mut repo,
+                rows,
+                from,
+                Some(clone(root)),
+                request.keep_ignored,
+                [],
+            )?
+            if !list.is_empty(plan.blocked) {
+                outcome.messages = clone(list.slice(outcome.messages, 0, count))
+                if request.strategy == "resolve" && count > 0 {
+                    list.push(mut outcome.messages, "Nope.")
+                }
+                outcome.alarms = []
+                outcome.trivial = false
+                outcome.end = Overwrites(clone(plan.blocked), false)
+                outcome
+                    .local = save_local(
+                    mut work,
+                    mut repo,
+                    rows,
+                    at,
+                    base,
+                    false,
+                    request.committer,
+                    request.action,
+                )?
+                return Ok((take outcome, None))
+            }
+        }
+        let disconnected = several && request.strategy == "octopus" && disconnected_octopus(made)
+        if made.failed && !disconnected {
+            outcome.end = Failed
+            outcome
+                .local = save_local(
+                mut work,
+                mut repo,
+                rows,
+                at,
+                base,
+                false,
+                request.committer,
+                request.action,
+            )?
+            return Ok((take outcome, None))
+        }
+        merged.root = clone(made.merged.root)
+        merged.conflicts = clone(made.merged.conflicts)
+        merged.clean = !disconnected && list.is_empty(merged.conflicts)
+    } else if request.strategy != "ours" {
+        merged = match merge_with_bases(
+            mut repo,
+            base,
+            next,
+            common,
+            "HEAD",
+            request.heads[0].shown,
+            request.rules,
+            request.unrelated,
+        ) {
+            Ok(take done) => take done,
+            Error(why) if string.starts_with(why, "failed to execute internal merge for ") => {
+                list.push(mut outcome.alarms, "error: \(why)")
+                outcome.end = Failed
+                return Ok((take outcome, None))
+            },
+            Error(take why) => return Error(take why),
+        }
+        for note in merged.messages {
+            let line = view note.text
+            list.push(mut outcome.messages, clone(line))
+        }
+        for line in merged.warnings {
+            list.push(mut outcome.alarms, clone(line))
+        }
+    }
+    outcome.after = Some(clone(merged.root))
+    let to = Some(clone(merged.root))
+    let mut plan = carry_plan(
+        mut work,
+        mut repo,
+        rows,
+        from,
+        to,
+        request.keep_ignored,
+        merged.conflicts,
+    )?
+    if !list.is_empty(plan.blocked) {
+        outcome.messages = []
+        outcome.end = Overwrites(clone(plan.blocked), false)
+        outcome
+            .local = save_local(
+            mut work,
+            mut repo,
+            rows,
+            at,
+            base,
+            false,
+            request.committer,
+            request.action,
+        )?
+        return Ok((take outcome, None))
+    }
+    left_alarms(plan, [], mut outcome.alarms)
+    if merged.clean && records {
+        check_or_start(repo, "merge", merge_hooks(request.verify))?
+    } else if merged.clean && request.squash != None {
+        check_or_start(repo, "merge", ["post-merge"])?
+    }
+    let prepared = stopped_message(repo, request, merged)?
+    let mut made: Option[object.Id] = None
+    let mut who = ""
+    let pre_hooks: List[String] = if request.verify {
+        ["pre-merge-commit", "prepare-commit-msg", "commit-msg"]
+    } else {
+        ["prepare-commit-msg"]
+    }
+    let hook_commit = merged.clean
+        && records
+        && (
+            request.edited
+                || string.is_empty(request.message)
+                || starts_hooks(repo, "merge", pre_hooks)?
+        )
+    if (!merged.clean || !records || hook_commit) && !simple && request.strategy != "ours" {
+        write_hooked_ref(mut repo, "AUTO_MERGE", object.hex(merged.root))?
+    }
+    if merged.clean && records {
+        let mut parents: List[object.Id] = []
+        if !ahead {
+            list.push(mut parents, clone(base.id))
+        }
+        for row in request.heads {
+            list.push(mut parents, clone(row.id))
+        }
+        who = commit_line(request.committer)?
+        let tree = if replaces_objects(mut repo) {
+            let kept = trees_for(repo, input, plan.rows)
+            index_tree(mut repo, merged.root, kept)?
+        } else {
+            clone(merged.root)
+        }
+        if hook_commit {
+            deferred = Some(DeferredMerge(
+                position: clone(at),
+                parents: take parents,
+                trivial: outcome.trivial,
+            ))
+        } else {
+            made = Some(
+                write_signed_commit(
+                    mut repo,
+                    tree,
+                    parents,
+                    commit_line(request.author)?,
+                    who,
+                    request.message,
+                    sign,
+                )?,
+            )
+        }
+    }
+    apply_commit_work(mut work, mut repo, mut plan)?
+    let raw = index.write_contested(repo.format, input, plan.rows, merged.conflicts)?
+    finish_index(mut repo, option.unwrap(replace(mut index_file, None)), Ok(Some(take raw)))?
+    let Some(take id) = made else {
+        outcome.end = if merged.clean {
+            Prepared
+        } else {
+            Conflicted
+        }
+        let kept = if hook_commit {
+            None
+        } else {
+            Some(take prepared)
+        }
+        save_merge(repo, request, joins, merged.clean, kept)?
+        return Ok((take outcome, None))
+    }
+    let how = if outcome.trivial {
+        "In-index merge"
+    } else {
+        "Merge made by the '\(request.strategy)' strategy."
+    }
+    let note = "\(log_action(repo, request.action)): \(how)"
+    log_move(mut repo, at, id, who, note)?
+    outcome.end = Merged
+    Ok((take outcome, Some(take id)))
+}
+
+// Prepares the commit of what a program left in the index, or the files that let a later commit
+// conclude the merge.
+fn keep_program_result(
+    mut repo: Repository,
+    rows: List[index.Entry],
+    at: Position,
+    base: Revision,
+    request: MergeRequest,
+    settled: bool,
+    take parents: List[object.Id],
+    mut outcome: MergeOutcome,
+    mut deferred: Option[DeferredMerge],
+) -> Result[(), String] waits {
+    let commits = settled && request.commit && request.squash == None
+    let moved = at.tip != Some(clone(base.id))
+    if moved && !commits {
+        return Error("HEAD is no longer at \(object.hex(base.id)), where the merge began")
+    }
+    let mut merged = MergeTree(
+        root: clone(base.tree),
+        conflicts: [],
+        clean: settled,
+        messages: [],
+        warnings: [],
+    )
+    for row in rows {
+        if row.stage != 0 {
+            list.push(mut merged.conflicts, clone(row))
+        }
+    }
+    if commits {
+        check_or_start(repo, "merge", merge_hooks(request.verify))?
+        merged.root = write_tree(mut repo, None, false)?
+    } else if settled && request.squash != None {
+        check_or_start(repo, "merge", ["post-merge"])?
+    }
+    let message = stopped_message(repo, request, merged)?
+    outcome.after = Some(clone(merged.root))
+    outcome.end = if settled {
+        Prepared
+    } else {
+        Conflicted
+    }
+    let kept = if moved {
+        // Git leaves out the last line feed here.
+        Some(
+            if let Some(short) = string.strip_suffix(message, "\n") {
+                clone(short)
+            } else {
+                clone(message)
+            },
+        )
+    } else if commits {
+        None
+    } else {
+        Some(clone(message))
+    }
+    save_merge(repo, request, false, settled, kept)?
+    if !commits {
+        return Ok(())
+    }
+    if let Some(tip) = at.tip && moved {
+        return Error(
+            "update_ref failed for ref 'HEAD': cannot lock ref 'HEAD': is at \(object.hex(tip)) but expected \(object.hex(base.id))",
+        )
+    }
+    let mut every = take parents
+    for row in request.heads {
+        list.push(mut every, clone(row.id))
+    }
+    deferred = Some(DeferredMerge(position: clone(at), parents: take every, trivial: false))
+    Ok(())
+}
+
+fn stopped_message(
+    repo: Repository,
+    request: MergeRequest,
+    merged: MergeTree,
+) -> Result[String, String] {
+    let message = if request.squash == None {
+        view request.draft
+    } else {
+        ""
+    }
+    if merged.clean {
+        return Ok(clone(message))
+    }
+    conflict_message(message, merged.conflicts, request.scissors, comment_prefix(repo))
+}
+
+// Leaves the files a later commit concludes the merge from. The index already holds the
+// result, and MERGE_HEAD comes last, so an interruption never records an unmerged tree.
+fn save_merge(
+    repo: Repository,
+    request: MergeRequest,
+    joins: bool,
+    clean: bool,
+    // None while the first hook has yet to run, which sees no message.
+    message: Option[String],
+) -> Result[(), String] waits {
+    if let Some(text) = request.squash {
+        swap_file(repo.head, "SQUASH_MSG", raw_bytes(text)) ?=> |_| "cannot write SQUASH_MSG"
+        if clean {
+            return Ok(())
+        }
+    }
+    if let Some(text) = message {
+        swap_file(repo.head, "MERGE_MSG", raw_bytes(text)) ?=> |_| "cannot write MERGE_MSG"
+    }
+    if request.squash == None {
+        let mode = if joins || request.forward == Never {
+            b"no-ff"
+        } else {
+            b""
+        }
+        swap_file(repo.head, "MERGE_MODE", mode) ?=> |_| "cannot write MERGE_MODE"
+        let mut lines = string.new()
+        for row in request.heads {
+            if !string.is_empty(lines) {
+                string.push(mut lines, "\n")
+            }
+            string.push(mut lines, object.hex(row.named))
+        }
+        write_pseudoref(repo, "MERGE_HEAD", lines)?
+    }
+    Ok(())
+}
+
+// Paths whose staged version differs from a tree.
+fn staged_paths(
+    mut repo: Repository,
+    rows: List[index.Entry],
+    root: Option[object.Id],
+    input: Option[(Bytes, i64)],
+) -> Result[List[Block], String] waits {
+    let mut out: List[Block] = []
+    let plain = !list.any(
+        rows,
+        fn(row: index.Entry) -> bool {
+            row.stage != 0 || row.intent_to_add
+        },
+    )
+    if let Some((data, _)) = input && plain {
+        let (known, counts) = index.cached_tree_counts(repo.format, data)
+        let versions = versions_since(mut repo, root, whole_tree(), take known)?
+        for change in changes_since(mut repo, take versions, rows, whole_tree(), false, counts)? {
+            block(mut out, object.path_bytes(change.path), StagedChange)
+        }
+        return Ok(take out)
+    }
+    let files = root_files(mut repo, root)?
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(rows) || j < list.len(files) {
+        let side = if i == list.len(rows) {
+            Greater
+        } else if j == list.len(files) {
+            Less
+        } else {
+            path_order(rows[i].path, files[j].0)
+        }
+        let changed = side != Equal || !same_blob(rows[i], files[j].1.mode, files[j].1.id)
+        if changed {
+            let path = if side == Greater {
+                view files[j].0
+            } else {
+                view rows[i].path
+            }
+            block(mut out, object.path_bytes(path), StagedChange)
+        }
+        if side != Greater {
+            i += 1
+        }
+        if side != Less {
+            j += 1
+        }
+    }
+    Ok(take out)
+}
+
+/// Ends a merge without touching the index or worktree.
+pub fn quit_merge(base: Repository, worktree: Dir) -> Result[(), String] waits {
+    with_idle_index(
+        base,
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            mut index: Option[lockfile.Lock],
+        ) -> Result[(), String] waits {
+            check_or_start(repo, "quit merge", ["reference-transaction"])?
+            remove_merge_ref(
+                mut repo,
+                ["MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"],
+            )
+        },
+    )
+}

@@ -1,0 +1,226 @@
+/// What fetching missing objects needs. `run` answers beside the command that waits for them.
+pkg type Errand: send {
+    err: Stderr,
+    grant: Dir,
+    cwd: String,
+    root: String,
+    found: git.settings.Settings,
+    // The checkout's own directory and the one that every checkout shares.
+    places: (Dir, Dir),
+    by: network.Rules,
+    stores: git.repository.Stores,
+    wanted: Receiver[git.repository.Wanted],
+}
+
+/// The memory that a task for `run` may use.
+pkg const ERRAND_BYTES: u64 = 2147483648
+
+/// The settings that a connection to a server follows.
+pkg fn logins(found: git.settings.Settings) -> git.settings.Settings {
+    git.settings.only(
+        found,
+        [
+            "credential.",
+            "credentialstore.",
+            "http.",
+            "core.askpass",
+            "transfer.credentialsinurl",
+            "protocol.version",
+            "color.ui",
+            "color.remote",
+        ],
+    )
+}
+
+/// The rules for fetching what a remote promised to keep, if any did.
+pkg fn rules(
+    repo: git.repository.Repository,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Option[network.Rules] {
+    if !git.repository.is_partial(repo) {
+        return None
+    }
+    Some(network.rules(git.repository.repository_settings(repo), get))
+}
+
+/// Lets `repo` ask for the objects that a remote promised to keep, if there are `rules` for it. The
+/// caller starts a task that answers with `run`.
+pkg fn attach(
+    err: Stderr,
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    cwd: String,
+    root: String,
+    by: Option[network.Rules],
+) -> Option[Errand] waits {
+    let Some(by) = by else {
+        return None
+    }
+    let (ask, wanted) = channel.new::[git.repository.Wanted](1)
+    git.repository.use_promises(mut repo, ask, git.repository.ask_and_wait)
+    Some(Errand(
+        err,
+        grant,
+        cwd: clone(cwd),
+        root: clone(root),
+        found: clone(git.repository.repository_settings(repo)),
+        places: git.repository.directories(repo),
+        by: clone(by),
+        stores: git.repository.stores(repo),
+        wanted: take wanted,
+    ))
+}
+
+/// Fetches what is asked for until the command ends. `serve` reaches a remote on a server.
+pkg fn run(
+    errand: Errand,
+    serve: scoped fn(
+        network.Place,
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+) waits {
+    let mut opened: Option[git.repository.Repository] = None
+    let mut near: Option[(String, git.repository.Repository)] = None
+    while let Ok(take wanted) = channel.receive(errand.wanted) {
+        let mut diagnostics = support_errors.new_diagnostics()
+        let done = supply(errand, mut opened, mut near, wanted.ids, mut diagnostics, serve)
+        let _ = stderr.write_bytes(errand.err, string.as_bytes(diagnostics.stderr))
+        if let Error(why) = done {
+            let _ = stderr.write_line(errand.err, support_errors.fatal(why))
+        }
+        let _ = channel.send(wanted.done, result.is_ok(done))
+    }
+}
+
+fn supply(
+    errand: Errand,
+    mut opened: Option[git.repository.Repository],
+    mut near: Option[(String, git.repository.Repository)],
+    ids: List[git.object.Id],
+    mut diagnostics: support_errors.Diagnostics,
+    serve: scoped fn(
+        network.Place,
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut repo = match replace(mut opened, None) {
+        Some(take known) => take known,
+        None => {
+            let (head, common) = errand.places
+            let mut fresh = git.repository.open_with(head, common, Appending, clone(errand.found))?
+            git.repository.use_stores(mut fresh, clone(errand.stores))
+            take fresh
+        },
+    }
+    let mut left = clone(ids)
+    for remote in git.repository.promisors(repo)? {
+        let source = cmd_fetch.source_of(repo, remote.name)?
+        let mut inner = support_errors.new_diagnostics()
+        if let Error(
+            why,
+        ) = ask(errand, mut repo, mut near, source.name, source.url, left, mut inner, serve) {
+            string.push(mut diagnostics.stderr, inner.stderr)
+            if inner.status == None {
+                string.push(mut diagnostics.stderr, "\(support_errors.fatal(why))\n")
+            }
+        }
+        let mut rest: List[git.object.Id] = []
+        for id in left {
+            if !git.repository.all_present(mut repo, [clone(id)])? {
+                list.push(mut rest, clone(id))
+            }
+        }
+        left = take rest
+        if list.is_empty(left) {
+            break
+        }
+    }
+    opened = Some(take repo)
+    Ok(())
+}
+
+// Asks one remote. A tree brings the trees below it but no files.
+fn ask(
+    errand: Errand,
+    mut repo: git.repository.Repository,
+    mut near: Option[(String, git.repository.Repository)],
+    name: String,
+    url: String,
+    ids: List[git.object.Id],
+    mut diagnostics: support_errors.Diagnostics,
+    serve: scoped fn(
+        network.Place,
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut reach = git.repository.FetchReach(
+        depth: Unchanged,
+        since: None,
+        without: [],
+        tips: None,
+        filter: Some("blob:none"),
+        promised: Some(""),
+        again: true,
+        progress: false,
+        shallow_ok: true,
+        unpack: 0,
+        limits: git.wire.local_limits(git.wire.NO_LIMIT),
+    )
+    let mut found: Option[git.repository.Repository] = None
+    if let Some((take known, take peer)) = replace(mut near, None) && known == url {
+        found = Some(take peer)
+    } else {
+        found = network.near(
+            errand.grant,
+            support_location.INSTALL_ROOT,
+            errand.cwd,
+            url,
+            Structural,
+            errand.by,
+            mut diagnostics,
+        )?
+    }
+    if let Some(take kept) = found {
+        let mut peer = take kept
+        let refs = git.repository.advertised(mut peer, "uploadpack")?
+        let _ = git.repository.copy_objects(mut peer, mut repo, refs, ids, false, reach)?
+        near = Some((clone(url), take peer))
+        return Ok(())
+    }
+    serve(
+        network.Place(grant: errand.grant, root: clone(errand.root), found: logins(errand.found)),
+        network.Call(
+            bypass: proxy.check(errand.by.routes, url, name)?,
+            url: clone(url),
+            typed: false,
+            quiet: false,
+            verbose: false,
+            service: UploadPack,
+            manner: network.usual(),
+            by: clone(errand.by),
+        ),
+        scoped fn(
+            talk: scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            stateless: bool,
+        ) -> Result[(), String] waits {
+            let mut session = git.protocol.greet(talk, stateless)?
+            if !git.protocol.can_filter(session) {
+                reach.filter = None
+            }
+            let _ = git.repository.receive(talk, mut session, mut repo, ids, false, reach)?
+            Ok(())
+        },
+    )
+}

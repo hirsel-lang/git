@@ -1,0 +1,332 @@
+fn usage() -> List[String] {
+    ["git merge-file [<options>] [-L <name1> [-L <orig> [-L <name2>]]] <file1> <orig-file> <file2>"]
+}
+
+fn options() -> List[String] {
+    [
+        "p,stdout send results to standard output",
+        "object-id use object IDs instead of filenames",
+        "diff3 use a diff3 based merge",
+        "zdiff3 use a zealous diff3 based merge",
+        "ours for conflicts, use our version",
+        "theirs for conflicts, use their version",
+        "union for conflicts, use a union version",
+        "diff-algorithm=!algorithm choose a diff algorithm",
+        "marker-size=n for conflicts, use this marker size",
+        "q,quiet do not warn about conflicts",
+        "L=name set labels for file1/orig-file/file2",
+    ]
+}
+
+/// Where the command runs: the directory it started in, and the repository around it, if any.
+pkg type Place {
+    grant: Dir,
+    cwd: String,
+    d: Dir,
+    root: String,
+    stores: support_opening.Stores,
+    // Where the references are that replace objects.
+    replaced: Option[String],
+}
+
+type Request {
+    print: bool,
+    objects: bool,
+    quiet: bool,
+    rules: git.repository.TextRules,
+    labels: List[String],
+    names: List[String],
+}
+
+type Source {
+    repo: git.repository.Repository,
+    names: support_object_names.Names,
+}
+
+fn stop[T](mut diagnostics: support_errors.Diagnostics, why: String) -> Result[T, String] {
+    support_errors.stop(mut diagnostics, 255, "error: \(why)\n")
+}
+
+/// Reads `merge.conflictStyle`, and stops as Git does at one it does not know.
+pkg fn set_style(
+    found: git.settings.Settings,
+    mut rules: git.repository.TextRules,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] {
+    let Some(row) = git.settings.last(found, "merge.conflictstyle") else {
+        return Ok(())
+    }
+    let detail = match row.value {
+        Some("merge") => return Ok(()),
+        Some("diff3") => {
+            rules.style = Diff3
+            return Ok(())
+        },
+        Some("zdiff3") => {
+            rules.style = Zdiff3
+            return Ok(())
+        },
+        Some(style) => "unknown style '\(style)' given for 'merge.conflictstyle'",
+        None => "missing value for 'merge.conflictstyle'",
+    }
+    support_errors.stop(
+        mut diagnostics,
+        128, "error: \(detail)\nfatal: \(git.settings.bad_variable(found, row))\n",
+    )
+}
+
+fn read_request(
+    found: git.settings.Settings,
+    words: List[String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Request, String] {
+    let mut rules = git.repository.text_rules()
+    rules.algorithm = Myers
+    rules.join_symbols = true
+    set_style(found, mut rules, mut diagnostics)?
+    let mut out = Request(print: false, objects: false, quiet: false, rules, labels: [], names: [])
+    let (
+        given,
+        take names,
+    ) = support_parse_options.command(usage(), options(), words, mut diagnostics)?
+    for item in given {
+        let value = option.unwrap_or(clone(item.value), "")
+        match item.name {
+            "stdout" => {
+                out.print = !item.off
+            },
+            "object-id" => {
+                out.objects = !item.off
+            },
+            "quiet" => {
+                out.quiet = !item.off
+            },
+            "diff3" | "zdiff3" => {
+                out.rules.style = if item.off {
+                    TwoSides
+                } else if item.name == "diff3" {
+                    Diff3
+                } else {
+                    Zdiff3
+                }
+            },
+            "ours" | "theirs" | "union" => {
+                out.rules.favor = if item.off {
+                    Neither
+                } else if item.name == "ours" {
+                    Ours
+                } else if item.name == "theirs" {
+                    Theirs
+                } else {
+                    Union
+                }
+            },
+            "marker-size" => {
+                let size = if item.off {
+                    0
+                } else {
+                    support_parse_options.integer("marker-size", value, mut diagnostics)?
+                }
+                out.rules.marker = if size > 0 {
+                    int.narrow::[i64, u64](size)
+                } else {
+                    7
+                }
+            },
+            "diff-algorithm" => {
+                let Some(chosen) = cmd_diff.algorithm_named(value) else {
+                    return support_errors.stop(
+                        mut diagnostics,
+                        129,
+                        "error: option diff-algorithm accepts \"myers\", \"minimal\", \"patience\" and \"histogram\"\n",
+                    )
+                }
+                out.rules.algorithm = chosen
+            },
+            _ => {
+                if list.len(out.labels) == 3 {
+                    return support_errors.stop(
+                        mut diagnostics,
+                        129,
+                        "error: too many labels on the command line\n",
+                    )
+                }
+                list.push(mut out.labels, take value)
+            },
+        }
+    }
+    if list.len(names) != 3 {
+        return support_parse_options.misuse(usage(), options(), "", mut diagnostics)
+    }
+    out.names = take names
+    Ok(take out)
+}
+
+fn reason(why: IoError) -> String {
+    match why {
+        NotFound => "No such file or directory",
+        Denied => "Permission denied",
+        NoSpace => "No space left on device",
+        Other(20) => "Not a directory",
+        Other(21) => "Is a directory",
+        _ => "Input/output error",
+    }
+}
+
+fn read_file(
+    at: Place,
+    name: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if name == "" {
+        return stop(mut diagnostics, "Could not stat : No such file or directory")
+    }
+    if name == "/dev/null" {
+        return Ok([])
+    }
+    let path = support_config.resolve(at.grant, support_config.inside(at.cwd, name)?)?
+    match host.stat(at.grant, path) {
+        Ok(Stat(kind: Directory, ..)) => {
+            return stop(mut diagnostics, "Could not open \(name): Is a directory")
+        },
+        Ok(_) => (),
+        Error(why) => return stop(mut diagnostics, "Could not stat \(name): \(reason(why))"),
+    }
+    let mut out: Bytes = []
+    match std.file.read(at.grant, mut out, path) {
+        Ok(_) => Ok(take out),
+        Error(_) => stop(mut diagnostics, "Could not open \(name): Permission denied"),
+    }
+}
+
+fn read_blob(
+    mut from: Source,
+    name: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let found = support_object_names.find(
+        mut from.repo,
+        mut from.names,
+        string.as_bytes(name),
+        mut diagnostics,
+    )?
+    let Object(id, _) = found else {
+        return stop(mut diagnostics, "object '\(name)' does not exist")
+    }
+    if git.object.is_zero(id) {
+        return Ok([])
+    }
+    if git.repository.object_kind(mut from.repo, id)? != Some(Blob) {
+        return support_errors.stop(
+            mut diagnostics,
+            128, "fatal: unable to read blob object \(git.object.hex(id))\n",
+        )
+    }
+    let git.repository.Object(body: take body, ..) = git.repository.read(mut from.repo, id)?
+    Ok(take body)
+}
+
+fn merge(
+    at: Place,
+    request: Request,
+    take found: git.settings.Settings,
+    top: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut source: Option[Source] = None
+    if request.objects {
+        let trust: git.repository.Trust = if request.print {
+            Structural
+        } else {
+            Appending
+        }
+        let mut opened = support_opening.open_found(
+            at.grant,
+            at.d,
+            at.root,
+            trust,
+            take found,
+            at.stores,
+        )
+            ?=> |why| if why == "not a git repository" {
+                "not a git repository (or any of the parent directories): .git"
+            } else {
+                clone(why)
+            }
+        if let Some(base) = at.replaced {
+            git.repository.use_replacements(mut opened, base)
+        }
+        // Git takes relative names here from the top of the worktree, wherever it runs.
+        let names = support_object_names.new_names(opened, ".", top, false)?
+        source = Some(Source(repo: take opened, names))
+    }
+    let mut texts: List[Bytes] = []
+    for name in request.names {
+        let text = if let Some(mut from) = source {
+            read_blob(mut from, name, mut diagnostics)?
+        } else {
+            read_file(at, name, mut diagnostics)?
+        }
+        if git.repository.is_binary(text) {
+            return stop(mut diagnostics, "Cannot merge binary files: \(name)")
+        }
+        list.push(mut texts, take text)
+    }
+    let mut labels = clone(request.labels)
+    for i in list.len(labels) .. 3 {
+        list.push(mut labels, clone(request.names[i]))
+    }
+    let sides = git.repository.SideNames(
+        ours: clone(labels[0]),
+        base: clone(labels[1]),
+        theirs: clone(labels[2]),
+    )
+    let (
+        take merged,
+        conflicts,
+    ) = git.repository.merge_text(texts[1], texts[0], texts[2], sides, request.rules)?
+    let out = if request.print {
+        take merged
+    } else if let Some(target) = source {
+        let id = git.repository.write(target.repo, Blob, merged)?
+        string.into_bytes("\(git.object.hex(id))\n")
+    } else {
+        // Git writes into the file itself, so its links and mode stay as they are.
+        let name = view request.names[0]
+        let path = support_config.resolve(at.grant, support_config.inside(at.cwd, name)?)?
+        let mut file = match host.open(at.grant, path, Write) {
+            Ok(take file) => take file,
+            Error(why) => {
+                return stop(mut diagnostics, "Could not open \(name) for writing: \(reason(why))")
+            },
+        }
+        if result.is_err(std.file.write_all(mut file, merged))
+            || result.is_err(host.close(take file)) {
+            return stop(mut diagnostics, "Could not write to \(name)")
+        }
+        []
+    }
+    if conflicts == 0 {
+        return Ok(take out)
+    }
+    diagnostics.output = take out
+    support_errors.stop(mut diagnostics, int.narrow::[u64, u8](order.min(conflicts, 127)), "")
+}
+
+pkg fn merge_file(
+    at: Place,
+    words: List[String],
+    take found: git.settings.Settings,
+    top: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let request = read_request(found, words, mut diagnostics)?
+    let merged = merge(at, request, take found, top, mut diagnostics)
+    if request.quiet && result.is_err(merged) {
+        if diagnostics.status == None {
+            diagnostics.status = Some(128)
+        }
+        diagnostics.stderr = ""
+    }
+    take merged
+}

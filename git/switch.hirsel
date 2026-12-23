@@ -1,0 +1,1296 @@
+pub const CHECKOUT_REFUSED: String = "post-checkout hook failed"
+
+/// What a switch does with the branch it names. `Replace` also creates a missing branch,
+/// `Unborn` leaves it without a commit, and `Stay` does not move HEAD at all.
+pub type BranchUse: key + send = Existing | Create | Replace | Unborn | Stay
+
+pub type SwitchRequest {
+    /// The short branch name, or None to detach HEAD.
+    branch: Option[String],
+    make: BranchUse,
+    /// The commit to move to. None is an empty tree.
+    target: Option[Revision],
+    /// How the reflogs name the destination.
+    shown: String,
+    force: bool,
+    /// Refuse to overwrite ignored files too.
+    keep_ignored: bool,
+    /// Three-way merge local unstaged changes across differing files (`-m`).
+    merge: bool,
+    conflict_style: ConflictStyle,
+    /// Change only HEAD and the branch.
+    tree: bool,
+    /// Whether Git writes the index even when no row of it changes.
+    writes_index: bool,
+    /// The remote and branch a created branch follows. "." is this repository.
+    track: Option[(String, String)],
+    /// Start a reflog for a branch being made even where the settings keep none (`-l`).
+    log: bool,
+    here: String,
+    /// What the reflog records in place of `checkout: moving from ... to ...`.
+    note: Option[String],
+}
+
+/// Where HEAD was before a switch.
+pub type Departure {
+    branch: Option[String],
+    from: Option[object.Id],
+    /// Whether the named branch was there already.
+    existed: bool,
+    /// Warnings about files outside a sparse checkout's patterns that stay.
+    alarms: List[String],
+}
+
+pub type SwitchOutcome = Switched(Departure) | Blocked(List[Block]) | Unresolved(List[String])
+
+// Refuses a branch whose name needs a directory where a branch is, or the reverse.
+fn check_branch_room(mut repo: Repository, full: String) -> Result[(), String] waits {
+    let refs = readable_refs(mut repo, AllRefs, None, "", false, [])?
+    let mut names: List[String] = []
+    for entry in refs.entries {
+        list.push(mut names, clone(entry.name))
+    }
+    for name in refs.broken {
+        list.push(mut names, clone(name))
+    }
+    for name in names {
+        if string.starts_with(name, "\(full)/") || string.starts_with(full, "\(name)/") {
+            let why = "'\(name)' exists; cannot create '\(full)'"
+            if loose_ref(repo, name) {
+                return Error("cannot lock ref '\(full)': \(why)")
+            }
+            return Error(take why)
+        }
+    }
+    Ok(())
+}
+
+/// Moves HEAD to a branch or commit, bringing the index and worktree along and carrying local
+/// changes that the move does not touch.
+pub fn switch_to(
+    base: Repository,
+    worktree: Dir,
+    request: SwitchRequest,
+    committer: Signature,
+) -> Result[SwitchOutcome, String] waits {
+    let outcome = switch_files(base, worktree, request, committer, true)?
+    if let Switched(dep) = view outcome && starts_hooks(base, "switch", ["post-checkout"])? {
+        let mut after = reopen(base, worktree)?
+        let to = head_id(mut after)?
+        let place = hook_place(after)
+        if !run_hook(mut after, "switch", PostCheckout(clone(dep.from), take to, true), place)? {
+            return Error(CHECKOUT_REFUSED)
+        }
+    }
+    Ok(take outcome)
+}
+
+// As `switch_to`, without the `post-checkout` hook. With `ends` it ends an unfinished merge.
+fn switch_files(
+    base: Repository,
+    worktree: Dir,
+    request: SwitchRequest,
+    committer: Signature,
+    ends: bool,
+) -> Result[SwitchOutcome, String] waits {
+    if let Some(name) = request.branch {
+        if !valid_ref("refs/heads/\(name)")
+            || string.starts_with(name, "-")
+            || name == "HEAD" && request.make != Existing {
+            return Error("invalid Git branch name")
+        }
+    }
+    let who = signature_line(committer)?
+    with_idle_index(
+        base,
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            mut held: Option[lockfile.Lock],
+        ) -> Result[SwitchOutcome, String] waits {
+            check_or_start(repo, "switch", ["reference-transaction"])?
+            check_or_start(repo, "switch", ["post-checkout"])?
+            if request.writes_index {
+                check_index_hook(repo)?
+            }
+            let mut lock = lockfile.open(repo.head, "HEAD.lock") ?=> |_| "cannot lock ref 'HEAD'"
+            let mut outcome: SwitchOutcome = Blocked([])
+            let mut lines: Bytes = []
+            let staged = stage_switch(
+                mut repo,
+                worktree,
+                mut held,
+                request,
+                who,
+                mut lock.file,
+                mut lines,
+                mut outcome,
+            )
+            let settled = if let Switched(_) = outcome {
+                true
+            } else {
+                false
+            }
+            let finished = finish_ref("HEAD", take lock, take staged, false)
+            let moved = settled_ref(mut repo, lines, take finished)?
+            let applied = if let Applied = moved {
+                true
+            } else {
+                false
+            }
+            if ends && (applied || request.make == Stay && settled) {
+                forget_merge(mut repo)?
+            }
+            Ok(take outcome)
+        },
+    )
+}
+
+fn stage_switch(
+    mut repo: Repository,
+    worktree: Dir,
+    mut held: Option[lockfile.Lock],
+    request: SwitchRequest,
+    who: String,
+    mut lock: HostFile,
+    mut lines: Bytes,
+    mut outcome: SwitchOutcome,
+) -> Result[Publication, String] waits {
+    let current = symbolic_target(mut repo, "HEAD", true)?
+    let mut from: Option[Revision] = None
+    if let Some(tip) = head(mut repo)? {
+        from = Some(pinned(mut repo, tip.id)?)
+    }
+    let mut existed = false
+    if let Some(name) = request.branch {
+        let full = "refs/heads/\(name)"
+        if request.make == Create || request.make == Replace {
+            check_branch_room(mut repo, full)?
+        }
+        let mut packed = Rows(packed_for_edit(repo, full)?)
+        let mut tip: Option[object.Id] = None
+        if request.make == Existing {
+            // The branch may be a symbolic reference to another one.
+            let (_, value) = follow_ref(repo, repo.head, full, true, mut packed)?
+            if let Some(raw) = value {
+                tip = object.parse(repo.format, raw)
+            }
+        } else {
+            match follow_ref(repo, repo.head, full, true, mut packed) {
+                Ok((last, value)) => {
+                    if let Some(raw) = value {
+                        tip = object.parse(repo.format, raw)
+                    }
+                    if last != full && request.make != Unborn {
+                        // The new value goes to where the links lead.
+                        if !string.starts_with(last, "refs/") || private_ref(last) {
+                            return Error("symbolic Git reference \(full)")
+                        }
+                        check_branch_room(mut repo, last)?
+                    }
+                },
+                // An unborn branch leaves its links alone, wherever they lead.
+                Error(_) if request.make == Unborn => (),
+                Error(why) => {
+                    if let Some((again, by)) = symbolic_loop(mut repo, full)? {
+                        return Error(
+                            "multiple updates for '\(again)' (including one via symref '\(by)') are not allowed",
+                        )
+                    }
+                    return Error(clone(why))
+                },
+            }
+        }
+        existed = tip != None
+        match request.make {
+            Existing => {
+                let Some(wanted) = view request.target else {
+                    return Error("invalid reference: \(name)")
+                }
+                if tip != Some(clone(wanted.id)) {
+                    return Error("cannot lock ref '\(full)': the branch moved")
+                }
+            },
+            Create | Unborn => if existed {
+                return Error("a branch named '\(name)' already exists")
+            },
+            Replace | Stay => (),
+        }
+    }
+    let mut alarms: List[String] = []
+    if request.tree {
+        let before = if let Some(tip) = view from {
+            Some(clone(tip.tree))
+        } else {
+            None
+        }
+        // A new branch at the current commit leaves the worktree alone.
+        if let (Some(tip), Some(wanted)) = (view from, view request.target) {
+            if request.make == Create && !request.force && tip.id == wanted.id {
+                repo.sparse = None
+            }
+        }
+        let base_label = if let Some(full) = view current {
+            if let Some(short) = string.strip_prefix(full, "refs/heads/") {
+                clone(short)
+            } else {
+                clone(full)
+            }
+        } else if let Some(tip) = view from {
+            clone(string.slice(object.hex(tip.id), 0, 7))
+        } else {
+            "HEAD"
+        }
+        if let Some(
+            take stopped,
+        ) = switch_tree(mut repo, worktree, mut held, request, before, base_label, mut alarms)? {
+            outcome = take stopped
+            return Ok(Already)
+        }
+    } else if request.writes_index {
+        if request.make == Unborn && !request.force {
+            let unmerged = unmerged_names(index.read_rows(repo.format, index_data(mut repo)?)?)?
+            if !list.is_empty(unmerged) {
+                outcome = Unresolved(take unmerged)
+                return Ok(Already)
+            }
+        }
+        index_changed(mut repo, false, false)?
+    }
+    let mut branch: Option[String] = None
+    if let Some(full) = view current {
+        branch = if let Some(short) = string.strip_prefix(full, "refs/heads/") {
+            Some(clone(short))
+        } else {
+            Some(clone(full))
+        }
+    }
+    let old_id = if let Some(tip) = view from {
+        Some(clone(tip.id))
+    } else {
+        None
+    }
+    if let (Some(name), Some(_)) = (view request.branch, view request.track) {
+        for key in doubled_settings(repo.config, name, false) {
+            list.push(mut alarms, "warning: \(key) has multiple values")
+        }
+    }
+    outcome = Switched(Departure(
+        branch: clone(branch),
+        from: clone(old_id),
+        existed,
+        alarms: take alarms,
+    ))
+    if request.make == Stay {
+        return Ok(Already)
+    }
+    let next = match (view request.branch, view request.target) {
+        (Some(branch), _) => "ref: refs/heads/\(branch)",
+        (None, Some(tip)) => object.hex(tip.id),
+        _ => return Error("cannot detach HEAD without a commit"),
+    }
+    let prepared = ref_line(repo, "HEAD", next)?
+    transaction_hook(mut repo, Prepared, prepared)?
+    lines = take prepared
+    let mut zero = string.new()
+    string.push_repeat(mut zero, "0", repo.width * 2)
+    let mut before = clone(zero)
+    if let Some(id) = view old_id {
+        before = object.hex(id)
+    }
+    if let Some(name) = request.branch {
+        let full = "refs/heads/\(name)"
+        if request.log
+            && request.make != Existing
+            && from != None
+            && !log_by_rule(log_rule(repo), full) {
+            let mut real = ref_places(repo)
+            append_line(log_dir(repo, full), mut real, "logs/\(full)", "")?
+        }
+        if request.make == Unborn {
+            write_ref_line(repo, mut lock, "ref: \(full)")?
+            return Ok(Applied)
+        }
+        if let Some(tip) = request.target && request.make != Existing {
+            let on = symbolic_target(mut repo, "HEAD", false)?
+            let placed = place_branch(mut repo, full, tip.id, request.shown, who)?
+            // As in Git, HEAD hears of the change only from the reference it names itself.
+            if on != None && list.contains(placed, option.unwrap(on)) {
+                let id = object.hex(tip.id)
+                record_movement(
+                    mut repo,
+                    "HEAD",
+                    log_line(before, id, who, "branch: Reset to \(request.shown)"),
+                )?
+                before = object.hex(tip.id)
+            }
+            if let Some((remote, merge)) = request.track {
+                let _ = record_upstream(mut repo, name, remote, [clone(merge)], false)?
+            }
+        }
+        write_ref_line(repo, mut lock, "ref: \(full)")?
+        if request.target == None {
+            return Ok(Applied)
+        }
+    }
+    let Some(tip) = request.target else {
+        return Error("cannot detach HEAD without a commit")
+    }
+    let after = object.hex(tip.id)
+    if request.branch == None {
+        write_ref_line(repo, mut lock, after)?
+        if current == None && before == after {
+            return Ok(Applied)
+        }
+    }
+    let left = option.unwrap_or(take branch, clone(before))
+    let to = if let Some(name) = request.branch {
+        clone(name)
+    } else {
+        clone(request.shown)
+    }
+    let note = option.unwrap_or(
+        clone(request.note),
+        log_action(repo, "checkout: moving from \(left) to \(to)"),
+    )
+    record_movement(mut repo, "HEAD", log_line(before, after, who, note))?
+    // A branch that never got a commit leaves no log behind when another one takes its place.
+    if let (Some(full), Some(name)) = (view current, view request.branch) {
+        if from == None && full != "refs/heads/\(name)" {
+            let mut real = ref_places(repo)
+            let _ = ref_remove(log_dir(repo, full), mut real, "logs/\(full)")
+        }
+    }
+    Ok(Applied)
+}
+
+// Returns why the move cannot go ahead, having changed nothing.
+fn switch_tree(
+    mut repo: Repository,
+    worktree: Dir,
+    mut held: Option[lockfile.Lock],
+    request: SwitchRequest,
+    head: Option[object.Id],
+    base_label: String,
+    mut alarms: List[String],
+) -> Result[Option[SwitchOutcome], String] waits {
+    let input = index_data(mut repo)?
+    // Without an index nothing is checked out yet, so every file is still to come.
+    let before = if option.is_some(input) {
+        clone(head)
+    } else {
+        None
+    }
+    let after = if let Some(tip) = request.target {
+        Some(clone(tip.tree))
+    } else {
+        None
+    }
+    if !request.force && !request.merge && !repo.ignore_case && option.is_some(input) {
+        return switch_stream(
+            mut repo,
+            worktree,
+            mut held,
+            request.here,
+            request.keep_ignored,
+            request.writes_index,
+            before,
+            after,
+            input,
+            mut alarms,
+        )
+    }
+    let rows = rows_to_edit(repo, input)?
+    check_rows(rows)?
+    if !request.force {
+        let unmerged = unmerged_names(rows)?
+        if !list.is_empty(unmerged) {
+            return Ok(Some(Unresolved(take unmerged)))
+        }
+    }
+    let mut work = work_files(repo, worktree, request.here, rows)
+    let mut merged: List[MergedFile] = []
+    let mut plan = if request.force {
+        replace_plan(mut work, mut repo, rows, after, Overwrite)?
+    } else if request.merge {
+        let sw = SwitchMerge(
+            names: SideNames(base: clone(base_label), ours: clone(request.shown), theirs: "local"),
+            style: request.conflict_style,
+        )
+        let (
+            take p,
+            take m,
+        ) = merge_switch_plan(mut work, mut repo, rows, before, after, request.keep_ignored, sw)?
+        merged = take m
+        take p
+    } else {
+        carry_plan(mut work, mut repo, rows, before, after, request.keep_ignored, [])?
+    }
+    let has_staged_block = if request.merge {
+        let mut found = false
+        for row in plan.blocked {
+            if row.loss == StagedChange {
+                found = true
+                break
+            }
+        }
+        found
+    } else {
+        false
+    }
+    if request.merge && (!list.is_empty(merged) || has_staged_block) {
+        let versions = versions_since(mut repo, before, whole_tree(), map.new())?
+        let staged = changes_since(mut repo, take versions, rows, whole_tree(), true, map.new())?
+        if !list.is_empty(staged) {
+            let mut blocks: List[Block] = []
+            for change in staged {
+                list.push(
+                    mut blocks,
+                    Block(path: clone(object.path_bytes(change.path)), loss: StagedChange),
+                )
+            }
+            return Ok(Some(Blocked(take blocks)))
+        }
+        for i in 0u64 .. list.len(plan.rows) {
+            if plan.rows[i].stage == 0 && plan.rows[i].intent_to_add {
+                plan.rows[i].intent_to_add = false
+            }
+        }
+    }
+    if !list.is_empty(plan.blocked) {
+        return Ok(Some(Blocked(clone(plan.blocked))))
+    }
+    left_alarms(plan, [], mut alarms)
+    if !request.force && list.is_empty(plan.edits) && list.is_empty(merged) && plan.rows == rows {
+        if request.writes_index {
+            index_changed(mut repo, false, false)?
+        }
+        return Ok(None)
+    }
+    apply_work(mut work, mut repo, mut plan, None)?
+    if !list.is_empty(merged) {
+        attributes_with(mut repo, plan.rows, true)
+        for file in merged {
+            let written = if file.mode == Link {
+                Held(Object(kind: Blob, body: clone(file.body)))
+            } else {
+                content_for_worktree(
+                    mut repo,
+                    mut work.dirs.real,
+                    file.path,
+                    Held(Object(kind: Blob, body: clone(file.body))),
+                    None,
+                    false,
+                )?
+            }
+            let body = match take written {
+                Held(Object(body: take held, ..)) => Some(take held),
+                Long(take blob) => {
+                    stage_long(work.root, mut work.dirs.real, file.path, file.mode, take blob)?
+                    None
+                },
+            }
+            remove_path(work.root, mut work.dirs.real, file.path)
+                ?=> |_| "cannot replace '\(string.lossy_utf8(file.path))'"
+            let _ = put_file(mut work, file.path, file.mode, body)?
+        }
+        forget_attributes(mut repo)
+    }
+    let raw = index.write_rows(repo.format, input, plan.rows, false)?
+    let file = option.unwrap(replace(mut held, None))
+    finish_index_with_tree(mut repo, take file, take raw, None, false)?
+    Ok(None)
+}
+
+fn switch_stream(
+    mut repo: Repository,
+    worktree: Dir,
+    mut held: Option[lockfile.Lock],
+    here: String,
+    keep_ignored: bool,
+    writes_index: bool,
+    before: Option[object.Id],
+    after: Option[object.Id],
+    input: Option[(Bytes, i64)],
+    mut alarms: List[String],
+) -> Result[Option[SwitchOutcome], String] waits {
+    let Some((raw_index, modified_ns)) = input else {
+        return Ok(None)
+    }
+    let changes = root_changes(mut repo, clone(before), clone(after), whole_tree())?
+    let mut cand_files: Map[Bytes, ()] = map.new()
+    let mut cand_dirs: Map[Bytes, ()] = map.new()
+    for change in changes {
+        if change.before == None && change.after != None {
+            let name = object.path_bytes(change.path)
+            map.insert(mut cand_files, clone(name), ())
+            let mut start = 0u64
+            while let Some(end) = next_slash(name, start) {
+                map.insert(mut cand_dirs, clone(list.slice(name, 0, end)), ())
+                start = end + 1
+            }
+        }
+    }
+    let check_cands = !map.is_empty(cand_files)
+    let sparse_cone = match view repo.sparse {
+        Some(rules) => clone(rules.cone),
+        None => None,
+    }
+    let has_sparse = option.is_some(repo.sparse)
+
+    let mut unmerged: List[String] = []
+    let mut attr_rows: List[index.Entry] = []
+    let mut ignore_rows: List[index.Entry] = []
+    let mut matched: Map[Bytes, index.Entry] = map.new()
+    let mut matched_revealed: Map[Bytes, ()] = map.new()
+    let mut sparse_rows: List[(index.Entry, bool)] = []
+    let mut shape_conflicts: List[Bytes] = []
+    let mut reveal_state = Reveal(real: folders(), missing: [])
+    let mut kept_folder: Bytes = []
+    let mut kept_dir = true
+    let mut ci = 0u64
+
+    let mut scan = index.scan(repo.format, raw_index, modified_ns)?
+    let v4 = index.scan_version(scan) == 4
+    while index.scan_step(mut scan, raw_index)? {
+        let path = if v4 {
+            index.scan_path(scan)
+        } else {
+            index.scan_name(scan, raw_index)
+        }
+        if !object.is_index_path(path) {
+            return Error("invalid Git index path")
+        }
+        let mode = index.scan_mode(scan)
+        if mode == Submodule {
+            let _ = row_name(index.scan_row_in(scan, raw_index)?)?
+        }
+        if index.scan_stage(scan) != 0 {
+            let name = string.lossy_utf8(path)
+            if list.is_empty(unmerged) || unmerged[list.len(unmerged) - 1] != name {
+                list.push(mut unmerged, take name)
+            }
+            continue
+        }
+        let plen = list.len(path)
+        if plen >= 14 && path[plen - 1] == b's' && list.ends_with(path, b".gitattributes") {
+            list.push(mut attr_rows, index.scan_row_in(scan, raw_index)?)
+        }
+        if plen >= 10 && path[plen - 1] == b'e' && list.ends_with(path, b".gitignore") {
+            list.push(mut ignore_rows, index.scan_row_in(scan, raw_index)?)
+        }
+        if check_cands {
+            let mut hit = map.contains(cand_dirs, path)
+            if !hit {
+                let mut start = 0u64
+                while let Some(end) = next_slash(path, start) {
+                    if map.contains(cand_files, list.slice(path, 0, end)) {
+                        hit = true
+                        break
+                    }
+                    start = end + 1
+                }
+            }
+            if hit {
+                list.push(mut shape_conflicts, clone(path))
+            }
+        }
+        while ci < list.len(changes)
+            && list.compare_bytes(object.path_bytes(changes[ci].path), path) == Less {
+            ci += 1
+        }
+        let in_changes = ci < list.len(changes) && object.path_bytes(changes[ci].path) == path
+        let orig_skip = index.scan_skip_worktree(scan)
+        let mut skip = orig_skip
+        if skip && !repo.sparse_shown && mode != Directory {
+            if let Some(root) = repo.sparse_root {
+                if (
+                    list.is_empty(reveal_state.missing)
+                        || !list.starts_with(path, reveal_state.missing)
+                )
+                    && reveal_one(root, mut reveal_state, path)? {
+                    skip = false
+                }
+            }
+        }
+        if in_changes {
+            let mut row = index.scan_row_in(scan, raw_index)?
+            row.skip_worktree = skip
+            map.insert(mut matched, clone(path), take row)
+            if skip != orig_skip {
+                map.insert(mut matched_revealed, clone(path), ())
+            }
+            ci += 1
+            continue
+        }
+        if has_sparse {
+            let kept = match view sparse_cone {
+                Some(c) => {
+                    let above = list.slice(path, 0, parent_length(path))
+                    if above != kept_folder {
+                        kept_dir = keeps_folder(c, above)
+                        list.clear(mut kept_folder)
+                        list.append(mut kept_folder, above)
+                    }
+                    kept_dir || lists_path(c, path)
+                },
+                None => match view repo.sparse {
+                    Some(from) => sparse_keeps(from, path),
+                    None => true,
+                },
+            }
+            let intent = index.scan_intent_to_add(scan)
+            let needs_fit = skip != orig_skip
+                || !intent && (kept == skip || !kept && repo.sparse_shown)
+            if needs_fit {
+                let mut row = index.scan_row_in(scan, raw_index)?
+                row.skip_worktree = skip
+                list.push(mut sparse_rows, (take row, kept))
+            }
+        } else if skip != orig_skip {
+            let mut row = index.scan_row_in(scan, raw_index)?
+            row.skip_worktree = skip
+            list.push(mut sparse_rows, (take row, true))
+        }
+    }
+    if !list.is_empty(unmerged) {
+        return Ok(Some(Unresolved(take unmerged)))
+    }
+    reveal(repo, mut attr_rows)?
+    reveal(repo, mut ignore_rows)?
+
+    let mut work = work_files(repo, worktree, here, ignore_rows)
+    let mut plan = empty_plan()
+    // Maps each touched path to its replacement row (or None if deleted).
+    let mut updates: Map[Bytes, Option[index.Entry]] = map.new()
+    // Edit index in `plan.edits` for paths whose edit writes `plan.rows[target]`.
+    let mut edit_of: Map[Bytes, u64] = map.new()
+    let mut added_paths: List[Bytes] = []
+
+    for change in changes {
+        let name = object.path_bytes(change.path)
+        let mut guard: Guard = Vacant
+        if let Some(row) = map.get(matched, name) {
+            if let Some((mode, id)) = change.after && same_blob(row, mode, id) {
+                if map.contains(matched_revealed, name) {
+                    map.insert(mut updates, clone(name), Some(clone(row)))
+                }
+                continue
+            }
+            let mut clean = false
+            if let Some((mode, id)) = change.before {
+                clean = same_blob(row, mode, id)
+            }
+            let mut loss: Loss = if clean {
+                LocalChange
+            } else {
+                StagedChange
+            }
+            if clean {
+                if row.mode == Submodule && change.after == None {
+                    map.insert(mut updates, clone(name), None)
+                    list.push(
+                        mut plan.edits,
+                        WorkEdit(path: clone(name), guard: Module, target: None),
+                    )
+                    continue
+                }
+                match replaced_entry_state(mut work, mut repo, row)? {
+                    Same(seen) => {
+                        guard = Recorded(seen)
+                        if let Some((mode, _)) = change.after && row.mode == Submodule {
+                            check_module(mut work, name, mode, mut plan.blocked)?
+                            guard = Module
+                        }
+                    },
+                    Differs(_, _) => {
+                        clean = false
+                    },
+                    Gone => if leaves_alone(repo, row) {
+                        ()
+                    } else if let Some(
+                        why,
+                    ) = displaced_data(
+                        mut work,
+                        mut repo,
+                        raw_index,
+                        modified_ns,
+                        name,
+                        change.after == None,
+                    )? {
+                        clean = false
+                        loss = why
+                    },
+                }
+            }
+            if !clean {
+                block(mut plan.blocked, name, loss)
+                continue
+            }
+            if let Some((mode, id)) = change.after {
+                let target = list.len(plan.rows)
+                let mut next = new_row(repo, change.path, mode, id)?
+                index.keep_bits(mut next, row, true)
+                list.push(mut plan.rows, take next)
+                map.insert(mut edit_of, clone(name), list.len(plan.edits))
+                list.push(mut plan.edits, WorkEdit(path: clone(name), guard, target: Some(target)))
+            } else {
+                map.insert(mut updates, clone(name), None)
+                list.push(mut plan.edits, WorkEdit(path: clone(name), guard, target: None))
+            }
+            continue
+        }
+        if change.after == None {
+            if let Some((Submodule, _)) = change.before {
+                continue
+            }
+            let mut found: List[Block] = []
+            check_vacant(mut work, mut repo, [], name, keep_ignored, mut found)?
+            for row in found {
+                let loss: Loss = if row.loss == UntrackedFile {
+                    RemovedFile
+                } else {
+                    row.loss
+                }
+                list.push(mut plan.blocked, Block(path: clone(row.path), loss))
+            }
+            continue
+        }
+        if change.before != None {
+            block(mut plan.blocked, name, StagedChange)
+            continue
+        }
+        if !holds_module(mut work, change.after, name)? && !outside_sparse(repo, name) {
+            check_vacant_data(
+                mut work,
+                mut repo,
+                raw_index,
+                modified_ns,
+                clone(name),
+                keep_ignored,
+                mut plan.blocked,
+            )?
+        }
+        if let Some((mode, id)) = change.after {
+            let target = list.len(plan.rows)
+            let next = new_row(repo, change.path, mode, id)?
+            list.push(mut plan.rows, take next)
+            map.insert(mut edit_of, clone(name), list.len(plan.edits))
+            list.push(
+                mut plan.edits,
+                WorkEdit(path: clone(name), guard: Vacant, target: Some(target)),
+            )
+            list.push(mut added_paths, clone(name))
+        }
+    }
+
+    if list.is_empty(plan.blocked) && !list.is_empty(added_paths) {
+        // Verify no file/directory conflict between newly added paths and surviving rows.
+        for conflict in shape_conflicts {
+            let removed = match map.get(updates, conflict) {
+                Some(None) => true,
+                _ => false,
+            }
+            if !removed {
+                return Error("Git index file and directory conflict")
+            }
+        }
+        let mut added_set: Map[Bytes, ()] = map.new()
+        for p in added_paths {
+            map.insert(mut added_set, clone(p), ())
+        }
+        for p in added_paths {
+            let mut start = 0u64
+            while let Some(end) = next_slash(p, start) {
+                if map.contains(added_set, list.slice(p, 0, end)) {
+                    return Error("Git index file and directory conflict")
+                }
+                start = end + 1
+            }
+        }
+    }
+
+    // Fit sparse rules on changed rows (`plan.rows`) and any sparse-transitioning rows.
+    warn_sparse_oversized(repo)
+    if list.is_empty(plan.blocked) && has_sparse {
+        let mut dropped: List[bool] = []
+        for _ in plan.edits {
+            list.push(mut dropped, false)
+        }
+        let mut more: List[WorkEdit] = []
+        for at in 0u64 .. list.len(plan.rows) {
+            if plan.rows[at].stage != 0 || plan.rows[at].intent_to_add {
+                continue
+            }
+            let name = clone(object.path_bytes(plan.rows[at].path))
+            let kept = !outside_sparse(repo, name)
+            if kept && !plan.rows[at].skip_worktree {
+                continue
+            }
+            if plan.rows[at].mode == Submodule {
+                if kept != plan.rows[at].skip_worktree {
+                    continue
+                }
+                match look(work.root, mut work.dirs.real, name)? {
+                    Some(stat) => if kept {
+                        plan.rows[at].skip_worktree = false
+                    } else if is_directory(stat.kind)
+                        && has_no_names(path_entries(work.root, mut work.dirs.real, name)) {
+                        plan.rows[at].skip_worktree = true
+                        list.push(mut plan.vacated, take name)
+                    },
+                    None => {
+                        plan.rows[at].skip_worktree = !kept
+                        if let Some(i) = map.get(edit_of, name) {
+                            dropped[i] = !kept
+                        } else if kept {
+                            list.push(
+                                mut more,
+                                WorkEdit(path: take name, guard: Vacant, target: Some(at)),
+                            )
+                        }
+                    },
+                }
+                continue
+            }
+            if kept {
+                plan.rows[at].skip_worktree = false
+                continue
+            }
+            if let Some(i) = map.get(edit_of, name) {
+                let tracked = map.contains(matched, name)
+                plan.rows[at].skip_worktree = true
+                if tracked && plan.edits[i].guard != Vacant {
+                    plan.edits[i].target = None
+                } else {
+                    dropped[i] = true
+                }
+            }
+        }
+        for take (take srow, kept) in take sparse_rows {
+            let mut row = take srow
+            if row.stage != 0 || row.intent_to_add {
+                continue
+            }
+            let name = clone(object.path_bytes(row.path))
+            if row.mode == Submodule {
+                if kept == row.skip_worktree {
+                    match look(work.root, mut work.dirs.real, name)? {
+                        Some(stat) => if kept {
+                            row.skip_worktree = false
+                            map.insert(mut updates, take name, Some(take row))
+                        } else if is_directory(stat.kind)
+                            && has_no_names(path_entries(work.root, mut work.dirs.real, name)) {
+                            row.skip_worktree = true
+                            map.insert(mut updates, clone(name), Some(take row))
+                            list.push(mut plan.vacated, take name)
+                        },
+                        None => {
+                            row.skip_worktree = !kept
+                            if kept {
+                                let target = list.len(plan.rows)
+                                list.push(mut plan.rows, take row)
+                                list.push(
+                                    mut more,
+                                    WorkEdit(path: take name, guard: Vacant, target: Some(target)),
+                                )
+                            } else {
+                                map.insert(mut updates, take name, Some(take row))
+                            }
+                        },
+                    }
+                } else {
+                    map.insert(mut updates, take name, Some(take row))
+                }
+                continue
+            }
+            if kept {
+                row.skip_worktree = false
+                let mut there: List[Block] = []
+                check_vacant_data(
+                    mut work,
+                    mut repo,
+                    raw_index,
+                    modified_ns,
+                    clone(name),
+                    true,
+                    mut there,
+                )?
+                if list.is_empty(there) {
+                    let target = list.len(plan.rows)
+                    list.push(mut plan.rows, take row)
+                    list.push(
+                        mut more,
+                        WorkEdit(path: take name, guard: Vacant, target: Some(target)),
+                    )
+                } else {
+                    map.insert(mut updates, take name, Some(take row))
+                }
+                continue
+            }
+            if row.skip_worktree && !repo.sparse_shown {
+                continue
+            }
+            match entry_state(mut work, mut repo, row)? {
+                Same(seen) => {
+                    row.skip_worktree = true
+                    map.insert(mut updates, clone(name), Some(take row))
+                    list.push(
+                        mut more,
+                        WorkEdit(path: take name, guard: Recorded(seen), target: None),
+                    )
+                },
+                Gone => {
+                    row.skip_worktree = true
+                    map.insert(mut updates, take name, Some(take row))
+                },
+                Differs(_, _) => if row.skip_worktree {
+                    list.push(mut plan.hidden, take name)
+                } else {
+                    list.push(mut plan.left, clone(name))
+                    map.insert(mut updates, take name, Some(take row))
+                },
+            }
+        }
+        let mut edits: List[WorkEdit] = []
+        for i in 0u64 .. list.len(plan.edits) {
+            if !dropped[i] {
+                list.push(mut edits, clone(plan.edits[i]))
+            }
+        }
+        for take edit in take more {
+            list.push(mut edits, take edit)
+        }
+        plan.edits = take edits
+    } else if !has_sparse {
+        for take (take srow, _) in take sparse_rows {
+            let name = clone(object.path_bytes(srow.path))
+            map.insert(mut updates, take name, Some(take srow))
+        }
+    }
+
+    if !list.is_empty(plan.blocked) {
+        return Ok(Some(Blocked(clone(plan.blocked))))
+    }
+    left_alarms(plan, [], mut alarms)
+    if list.is_empty(plan.edits) && map.is_empty(updates) && list.is_empty(plan.rows) {
+        if writes_index {
+            index_changed(mut repo, false, false)?
+        }
+        return Ok(None)
+    }
+
+    // Build updated `.gitattributes` list for `apply_work`.
+    let mut next_attrs: List[index.Entry] = []
+    for row in attr_rows {
+        let name = object.path_bytes(row.path)
+        if !map.contains(updates, name) && !map.contains(edit_of, name) {
+            list.push(mut next_attrs, clone(row))
+        }
+    }
+    for row in plan.rows {
+        if list.ends_with(object.path_bytes(row.path), b".gitattributes") {
+            list.push(mut next_attrs, clone(row))
+        }
+    }
+    for (_, val) in updates {
+        if let Some(row) = val && list.ends_with(object.path_bytes(row.path), b".gitattributes") {
+            list.push(mut next_attrs, clone(row))
+        }
+    }
+    if list.len(next_attrs) > 1 {
+        list.sort_stable(
+            mut next_attrs,
+            fn(a: index.Entry, b: index.Entry) -> Order {
+                list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+            },
+        )
+    }
+
+    apply_work(mut work, mut repo, mut plan, Some(next_attrs))?
+
+    for row in plan.rows {
+        map.insert(mut updates, clone(object.path_bytes(row.path)), Some(clone(row)))
+    }
+    let mut final_edits: List[(Bytes, Option[index.Entry])] = list.with_capacity(map.len(updates))
+    for (k, v) in updates {
+        list.push(mut final_edits, (clone(k), clone(v)))
+    }
+    list.sort_stable(
+        mut final_edits,
+        fn(a: (Bytes, Option[index.Entry]), b: (Bytes, Option[index.Entry])) -> Order {
+            list.compare_bytes(a.0, b.0)
+        },
+    )
+
+    let mut d = index.draft_same(repo.format, raw_index, room_beside(input))?
+    let mut from = index.scan(repo.format, raw_index, modified_ns)?
+    let mut touched: Map[Bytes, bool] = map.new()
+    let mut prev_path: Bytes = []
+    let mut deleted: List[(Bytes, Bytes)] = []
+    let mut ei = 0u64
+    while index.scan_step(mut from, raw_index)? {
+        let path = if v4 {
+            index.scan_path(from)
+        } else {
+            index.scan_name(from, raw_index)
+        }
+        while ei < list.len(final_edits) && list.compare_bytes(final_edits[ei].0, path) == Less {
+            if let Some(row) = view final_edits[ei].1 {
+                for (del, before_del) in deleted {
+                    index.touch_folders(mut touched, del, before_del, final_edits[ei].0)
+                }
+                list.clear(mut deleted)
+                index.touch_folders(
+                    mut touched,
+                    final_edits[ei].0,
+                    final_edits[ei].0,
+                    final_edits[ei].0,
+                )
+                index.put_same(mut d, clone(row))?
+                list.clear(mut prev_path)
+                list.append(mut prev_path, final_edits[ei].0)
+            }
+            ei += 1
+        }
+        if ei < list.len(final_edits) && final_edits[ei].0 == path {
+            if let Some(row) = view final_edits[ei].1 {
+                for (del, before_del) in deleted {
+                    index.touch_folders(mut touched, del, before_del, path)
+                }
+                list.clear(mut deleted)
+                let same_entry = index.scan_stage(from) == 0
+                    && row.stage == 0
+                    && index.scan_intent_to_add(from) == row.intent_to_add
+                    && index.scan_mode(from) == row.mode
+                    && index.scan_raw_id(from, raw_index)
+                        == list.slice(
+                            inline.as_list(object.raw_bytes(row.id)),
+                            0,
+                            object.size(row.id),
+                        )
+                if !same_entry {
+                    index.touch_folders(mut touched, path, path, path)
+                }
+                index.put_same(mut d, clone(row))?
+                list.clear(mut prev_path)
+                list.append(mut prev_path, path)
+            } else {
+                list.push(mut deleted, (clone(path), clone(prev_path)))
+            }
+            ei += 1
+        } else {
+            if !list.is_empty(deleted) {
+                for (del, before_del) in deleted {
+                    index.touch_folders(mut touched, del, before_del, path)
+                }
+                list.clear(mut deleted)
+            }
+            index.copy_patched(mut d, from, raw_index)?
+            list.clear(mut prev_path)
+            list.append(mut prev_path, path)
+        }
+    }
+    while ei < list.len(final_edits) {
+        if let Some(row) = view final_edits[ei].1 {
+            for (del, before_del) in deleted {
+                index.touch_folders(mut touched, del, before_del, final_edits[ei].0)
+            }
+            list.clear(mut deleted)
+            index.touch_folders(
+                mut touched,
+                final_edits[ei].0,
+                final_edits[ei].0,
+                final_edits[ei].0,
+            )
+            index.put_same(mut d, clone(row))?
+        }
+        ei += 1
+    }
+    for (del, before_del) in deleted {
+        index.touch_folders(mut touched, del, before_del, [])
+    }
+    let raw = index.sealed_patched(
+        take d,
+        raw_index,
+        index.scan_tail(from),
+        false,
+        take touched,
+        false,
+    )?
+    let file = option.unwrap(replace(mut held, None))
+    finish_index_with_tree(mut repo, take file, take raw, None, false)?
+    Ok(None)
+}
+
+// Points a branch at a commit, through any symbolic links. Returns the links and where they lead.
+fn place_branch(
+    mut repo: Repository,
+    full: String,
+    id: object.Id,
+    shown: String,
+    who: String,
+) -> Result[List[String], String] waits {
+    let mut names: List[String] = [clone(full)]
+    while let Some(take next) = symbolic_target(mut repo, names[list.len(names) - 1], false)? {
+        if list.contains(names, next) {
+            return Error(REF_LOOP)
+        }
+        list.push(mut names, take next)
+    }
+    let mut held = ref_locks(repo)
+    let outcome = place_linked(mut repo, names, id, shown, who, mut held)
+    release_refs(repo, take held)
+    outcome?
+    Ok(take names)
+}
+
+fn place_linked(
+    mut repo: Repository,
+    names: List[String],
+    id: object.Id,
+    shown: String,
+    who: String,
+    mut held: RefLocks,
+) -> Result[(), String] waits {
+    let end = list.len(names) - 1
+    for i in 0 .. end {
+        if !hold_ref(mut repo, names[i], None, mut held)? {
+            return Error("cannot lock ref '\(names[i])'")
+        }
+        if symbolic_target(mut repo, names[i], false)? != Some(clone(names[i + 1])) {
+            return Error("cannot lock ref '\(names[i])': the branch moved")
+        }
+    }
+    let full = clone(names[end])
+    let mut packed = Rows(packed_for_edit(repo, full)?)
+    let mut real = ref_places(repo)
+    ref_folders(repo.common, mut real, full)?
+    let mut lock = ref_lock(repo.common, mut real, full) ?=> |_| "cannot lock ref '\(full)'"
+    let lines = ref_line(repo, full, object.hex(id))?
+    transaction_hook(mut repo, Prepared, lines)?
+    let staged = stage_placement(mut repo, names, id, shown, who, mut packed, mut lock.file)
+    let result_of = finish_raw_ref(repo.common, mut real, full, take lock, take staged)
+    let _ = settled_ref(mut repo, lines, take result_of)?
+    Ok(())
+}
+
+fn stage_placement(
+    mut repo: Repository,
+    names: List[String],
+    id: object.Id,
+    shown: String,
+    who: String,
+    mut packed: PackedNames,
+    mut lock: HostFile,
+) -> Result[Publication, String] waits {
+    let end = list.len(names) - 1
+    let old = direct_from(repo, names[end], mut packed)?
+    let mut before = string.new()
+    let mut verb = "Created from"
+    if let Some(at) = view old {
+        before = object.hex(at)
+        verb = "Reset to"
+    } else {
+        string.push_repeat(mut before, "0", repo.width * 2)
+    }
+    let text = log_line(before, object.hex(id), who, "branch: \(verb) \(shown)")
+    // As in Git, a link logs even a change to the same value.
+    for i in 0 .. end {
+        record_movement(mut repo, names[i], text)?
+    }
+    if old == Some(clone(id)) {
+        return Ok(Already)
+    }
+    write_ref_line(repo, mut lock, object.hex(id))?
+    record_movement(mut repo, names[end], text)?
+    Ok(Applied)
+}
+
+type LogSource {
+    who: String,
+    // What the operation calls itself, and what it calls the commit it stops at.
+    verb: String,
+    stop: String,
+}
+
+fn logs_as(mut repo: Repository, committer: Signature, verb: String, stop: String) {
+    repo.log_source = if let Ok(take who) = signature_line(committer) {
+        Some(LogSource(who: take who, verb: clone(verb), stop: clone(stop)))
+    } else {
+        None
+    }
+}
+
+// Logs a reference beside HEAD that is about to change. Only `always` or a log that exists asks
+// for it. MERGE_HEAD, which can hold several commits, and MERGE_AUTOSTASH have none.
+fn log_pseudoref(repo: Repository, name: String, line: String) -> Result[(), String] waits {
+    let mut real = ref_places(repo)
+    if name == "MERGE_HEAD" || name == "MERGE_AUTOSTASH" {
+        return Ok(())
+    }
+    if !keeps_log(repo, mut real, log_rule(repo), name) {
+        return Ok(())
+    }
+    let Some(source) = view repo.log_source else {
+        return Ok(())
+    }
+    let note = match name {
+        "ORIG_HEAD" => match view source.verb {
+            "am" => "am",
+            "" => "updating ORIG_HEAD",
+            verb => "\(log_action(repo, verb)): updating ORIG_HEAD",
+        },
+        "REBASE_HEAD" => clone(source.stop),
+        _ => "",
+    }
+    let width = repo.width * 2
+    let mut before = zero_id(repo)
+    if let Ok(Some(old)) = text(repo.head, name) && string.byte_len(old) >= width {
+        before = clone(string.slice(old, 0, width))
+    }
+    if before == line {
+        return Ok(())
+    }
+    let row = log_line(before, line, source.who, note)
+    append_line(repo.head, mut real, "logs/\(name)", row)
+}
+
+fn write_pseudoref(repo: Repository, name: String, line: String) -> Result[(), String] waits {
+    let path = "\(name).lock"
+    let mut lock = lockfile.open(repo.head, path) ?=> |_| "cannot lock \(name)"
+    let staged: Result[Publication, String] = match write_ref_line(repo, mut lock.file, line) {
+        Ok(()) => match log_pseudoref(repo, name, line) {
+            Ok(()) => Ok(Applied),
+            Error(take why) => Error(take why),
+        },
+        Error(why) => Error(clone(why)),
+    }
+    let _ = finish_ref(name, take lock, take staged, false)?
+    Ok(())
+}
+
+// Notes where HEAD was. False means that another process holds the note or that a folder is in its
+// place, which stops no move.
+fn note_original(repo: Repository, line: String) -> Result[bool, String] waits {
+    if let Ok(Stat(kind: Directory, ..)) = host.stat(repo.head, "ORIG_HEAD") {
+        let mut real = folders()
+        if !vacate(repo.head, mut real, "ORIG_HEAD") {
+            return Ok(false)
+        }
+    }
+    match write_pseudoref(repo, "ORIG_HEAD", line) {
+        Ok(()) => Ok(true),
+        Error("cannot lock ORIG_HEAD") => Ok(false),
+        Error(why) => Error(clone(why)),
+    }
+}
+
+// Logs a change where the settings keep a log for `name` or one exists.
+fn record_movement(mut repo: Repository, name: String, line: String) -> Result[(), String] waits {
+    let mut real = ref_places(repo)
+    if !keeps_log(repo, mut real, log_rule(repo), name) {
+        return Ok(())
+    }
+    append_line(log_dir(repo, name), mut real, "logs/\(name)", line)
+}

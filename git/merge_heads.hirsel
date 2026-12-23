@@ -1,0 +1,606 @@
+/// The heads worth merging: each once, and none that another one or HEAD already contains.
+pub fn needed_heads(
+    mut repo: Repository,
+    ids: List[object.Id],
+) -> Result[List[object.Id], String] waits {
+    if list.len(ids) < 2 {
+        return Ok(clone(ids))
+    }
+    let mut all = clone(ids)
+    let mut tip: Option[object.Id] = None
+    if let Some(row) = head(mut repo)? {
+        list.push(mut all, clone(row.id))
+        tip = Some(clone(row.id))
+    }
+    let mut out: List[object.Id] = []
+    for id in independent(mut repo, all)? {
+        if tip != Some(clone(id)) {
+            list.push(mut out, clone(id))
+        }
+    }
+    Ok(take out)
+}
+
+// A merge made path by path, without following renames, as `resolve` and `octopus` do it.
+type PathMerge {
+    root: object.Id,
+    conflicts: List[index.Entry],
+    messages: List[String],
+    alarms: List[String],
+    // Whether some file changed on both sides.
+    met: bool,
+}
+
+type Versions {
+    // What each common ancestor holds, in order.
+    bases: List[Option[Leaf]],
+    ours: Option[Leaf],
+    theirs: Option[Leaf],
+}
+
+fn change_leaf(side: Option[(tree.Mode, object.Id)]) -> Option[Leaf] {
+    if let Some((mode, id)) = side {
+        return Some(Leaf(mode: plain(mode), id: clone(id)))
+    }
+    None
+}
+
+fn changes_by_path(rows: List[Change]) -> Map[object.Path, u64] {
+    let mut out: Map[object.Path, u64] = map.new()
+    for i in 0u64 .. list.len(rows) {
+        map.insert(mut out, clone(rows[i].path), i)
+    }
+    take out
+}
+
+fn root_leaf(
+    mut repo: Repository,
+    root: object.Id,
+    path: object.Path,
+) -> Result[Option[Leaf], String] waits {
+    Ok(file_leaf(lookup(mut repo, root, path)?))
+}
+
+// Every path that either side changed since any of the common ancestors.
+fn path_versions(
+    mut repo: Repository,
+    bases: List[object.Id],
+    ours: object.Id,
+    theirs: object.Id,
+) -> Result[List[(object.Path, Versions)], String] waits {
+    let mut lists: List[(List[Change], List[Change])] = []
+    let mut paths: Map[object.Path, ()] = map.new()
+    for base in bases {
+        let left = tree_changes(mut repo, base, ours, whole_tree())?
+        let right = tree_changes(mut repo, base, theirs, whole_tree())?
+        for row in right {
+            map.insert(mut paths, clone(row.path), ())
+        }
+        if list.len(bases) > 1 {
+            for row in left {
+                map.insert(mut paths, clone(row.path), ())
+            }
+        }
+        list.push(mut lists, (take left, take right))
+    }
+    let mut found: Map[object.Path, Versions] = map.new()
+    for (left, right) in lists {
+        let ours_at = changes_by_path(left)
+        let theirs_at = changes_by_path(right)
+        for (path, _) in paths {
+            let mut row = if let Some(take known) = map.remove(mut found, path) {
+                take known
+            } else {
+                Versions(bases: [], ours: None, theirs: None)
+            }
+            let i = map.get(ours_at, path)
+            let j = map.get(theirs_at, path)
+            let mut base: Option[Leaf] = None
+            if let Some(at) = j {
+                base = change_leaf(right[at].before)
+                row.theirs = change_leaf(right[at].after)
+                row.ours = clone(base)
+            }
+            if let Some(at) = i {
+                base = change_leaf(left[at].before)
+                row.ours = change_leaf(left[at].after)
+                if j == None {
+                    row.theirs = clone(base)
+                }
+            }
+            if i == None && j == None {
+                base = root_leaf(mut repo, ours, path)?
+                row.ours = clone(base)
+                row.theirs = clone(base)
+            }
+            list.push(mut row.bases, take base)
+            map.insert(mut found, clone(path), take row)
+        }
+    }
+    let mut out: List[(object.Path, Versions)] = []
+    for (path, _) in paths {
+        list.push(mut out, (clone(path), option.unwrap(map.remove(mut found, path))))
+    }
+    list.sort_stable(
+        mut out,
+        fn(a: (object.Path, Versions), b: (object.Path, Versions)) -> Order {
+            path_order(a.0, b.0)
+        },
+    )
+    Ok(take out)
+}
+
+fn leaf_hex(leaf: Option[Leaf]) -> String {
+    if let Some(value) = leaf {
+        return object.hex(value.id)
+    }
+    ""
+}
+
+fn leaf_mode(leaf: Option[Leaf]) -> String {
+    let Some(value) = leaf else {
+        return ""
+    }
+    mode_text(value.mode)
+}
+
+fn mode_text(mode: tree.Mode) -> String {
+    match mode {
+        Executable => "100755",
+        Link => "120000",
+        Submodule => "160000",
+        _ => "100644",
+    }
+}
+
+// Whether a file added at `path` takes the place of a directory of ours, or the reverse.
+// Paths in `ours` that stay in the way are recorded in `blocked` so the merge can stop with
+// conflicts instead of refusing.
+fn check_added_shape(
+    mut repo: Repository,
+    ours: object.Id,
+    path: object.Path,
+    edits: Map[object.Path, Option[Leaf]],
+    mut blocked: List[(object.Path, Leaf)],
+) -> Result[bool, String] waits {
+    let name = object.path_bytes(path)
+    let mut start = 0u64
+    let mut swaps = false
+    while let Some(end) = next_slash(name, start) {
+        start = end + 1
+        let parent = joined([], list.slice(name, 0, end))?
+        if let Some(leaf) = root_leaf(mut repo, ours, parent)? {
+            swaps = true
+            if !map.contains(edits, parent) {
+                list.push(mut blocked, (take parent, take leaf))
+            }
+        }
+    }
+    if let Some(found) = lookup(mut repo, ours, path)? && found.mode == Directory {
+        swaps = true
+        let folder = Some(clone(found.id))
+        for row in root_changes(mut repo, take folder, None, whole_tree())? {
+            let mut below = clone(object.path_bytes(path))
+            list.push(mut below, b'/')
+            let child = joined(below, object.path_bytes(row.path))?
+            if !map.contains(edits, child) {
+                if let Some(leaf) = change_leaf(row.before) {
+                    list.push(mut blocked, (take child, take leaf))
+                }
+            }
+        }
+    }
+    Ok(swaps)
+}
+
+fn merge_file(
+    mut repo: Repository,
+    mut messages: List[String],
+    mut alarms: List[String],
+    mut conflicts: List[index.Entry],
+    path: object.Path,
+    row: Versions,
+    names: SideNames,
+    rules: TextRules,
+) -> Result[Option[Leaf], String] waits {
+    let name = shown_path(path)
+    let base = view row.bases[0]
+    let mut stage = 1u16
+    let mut stages: List[index.Entry] = []
+    for leaf in [clone(base), clone(row.ours), clone(row.theirs)] {
+        if let Some(value) = leaf {
+            list.push(mut stages, index.staged(repo.format, path, value.mode, value.id, stage)?)
+        }
+        stage += 1
+    }
+    let mut why = string.new()
+    let mut result = clone(row.ours)
+    if let (Some(a), Some(b)) = (view row.ours, view row.theirs) {
+        if a.mode == Link || b.mode == Link {
+            why = "\(name): Not merging symbolic link changes."
+        } else if a.mode == Submodule || b.mode == Submodule {
+            why = "\(name): Not merging conflicting submodule changes."
+        } else {
+            let mut kinds: List[String] = []
+            if let Some(old) = base {
+                list.push(mut messages, "Auto-merging \(name)")
+                if a.id != b.id && a.id != old.id && b.id != old.id {
+                    let files: List[
+                        Bytes,
+                    ] = [blob(mut repo, old.id)?, blob(mut repo, a.id)?, blob(mut repo, b.id)?]
+                    if list.any(files, is_binary) {
+                        list.push(mut alarms, "error: Cannot merge binary files: \(name)")
+                        list.push(mut kinds, "content conflict")
+                    } else {
+                        let (data, clash) = merge_text(files[0], files[1], files[2], names, rules)?
+                        result = Some(Leaf(mode: a.mode, id: write_cached(mut repo, Blob, data)?))
+                        if clash > 0 {
+                            list.push(mut kinds, "content conflict")
+                        }
+                    }
+                } else if a.id == old.id {
+                    result = Some(Leaf(mode: a.mode, id: clone(b.id)))
+                }
+            } else {
+                list.push(mut messages, "Added \(name) in both, but differently.")
+                if a.id != b.id {
+                    let empty = object.identify(repo.format, Blob, [])
+                    if option.is_none(find_object(mut repo, empty)?) {
+                        list.push(
+                            mut alarms, "fatal: unable to read blob object \(object.hex(empty))",
+                        )
+                        list.push(mut alarms, "error: Could not stat : No such file or directory")
+                    } else {
+                        let ours = blob(mut repo, a.id)?
+                        let theirs = blob(mut repo, b.id)?
+                        if !is_binary(ours) && !is_binary(theirs) {
+                            let (data, _) = merge_text([], ours, theirs, names, rules)?
+                            result = Some(Leaf(
+                                mode: a.mode,
+                                id: write_cached(mut repo, Blob, data)?,
+                            ))
+                        }
+                    }
+                    list.push(mut kinds, "content conflict")
+                }
+            }
+            if a.mode != b.mode {
+                let modes = "\(leaf_mode(base))->\(leaf_mode(row.ours)),\(leaf_mode(row.theirs))"
+                list.push(mut kinds, "permissions conflict: \(modes)")
+            }
+            if !list.is_empty(kinds) {
+                string.join(mut why, kinds, ", ")
+                string.push(mut why, " in \(name)")
+            }
+        }
+    } else {
+        let ids = "\(leaf_hex(base)) -> \(leaf_hex(row.ours)) -> \(leaf_hex(row.theirs))"
+        why = "\(name): Not handling case \(ids)"
+    }
+    if !string.is_empty(why) {
+        list.push(mut alarms, "ERROR: \(why)")
+        for value in stages {
+            list.push(mut conflicts, clone(value))
+        }
+    }
+    Ok(take result)
+}
+
+fn merge_paths(
+    mut repo: Repository,
+    bases: List[object.Id],
+    ours: object.Id,
+    theirs: object.Id,
+    names: SideNames,
+    rules: TextRules,
+) -> Result[PathMerge, String] waits {
+    let mut out = PathMerge(root: clone(ours), conflicts: [], messages: [], alarms: [], met: false)
+    let rows = path_versions(mut repo, bases, ours, theirs)?
+    let mut edits: Map[object.Path, Option[Leaf]] = map.new()
+    let mut added: List[u64] = []
+    let mut rest: List[u64] = []
+    for i in 0u64 .. list.len(rows) {
+        let (path, row) = view rows[i]
+        if row.ours == row.theirs {
+            continue
+        }
+        let left = list.contains(row.bases, row.ours)
+        let right = list.contains(row.bases, row.theirs)
+        if right && !left {
+            continue
+        }
+        if left && !right {
+            map.insert(mut edits, clone(path), clone(row.theirs))
+            if row.ours == None {
+                list.push(mut added, i)
+            }
+            continue
+        }
+        list.push(mut rest, i)
+    }
+    let mut blocked: Map[object.Path, Leaf] = map.new()
+    for i in added {
+        let mut hit: List[(object.Path, Leaf)] = []
+        if check_added_shape(mut repo, ours, rows[i].0, edits, mut hit)? {
+            list.push(mut rest, i)
+            for (path, leaf) in hit {
+                map.insert(mut blocked, clone(path), clone(leaf))
+            }
+        }
+    }
+    list.sort_ordered(mut rest)
+    out.met = !list.is_empty(rest)
+    for i in rest {
+        let (path, row) = view rows[i]
+        if map.contains(edits, path) {
+            list.push(mut out.messages, "Adding \(shown_path(path))")
+            continue
+        }
+        let made = merge_file(
+            mut repo,
+            mut out.messages,
+            mut out.alarms,
+            mut out.conflicts,
+            path,
+            row,
+            names,
+            rules,
+        )?
+        if map.contains(blocked, path) {
+            let _ = map.remove(mut blocked, path)
+            map.insert(mut edits, clone(path), None)
+        } else if made != row.ours {
+            map.insert(mut edits, clone(path), take made)
+        }
+    }
+    if !map.is_empty(blocked) {
+        let mut extras: List[(object.Path, Leaf)] = []
+        for (path, leaf) in blocked {
+            list.push(mut extras, (clone(path), clone(leaf)))
+        }
+        list.sort_stable(
+            mut extras,
+            fn(a: (object.Path, Leaf), b: (object.Path, Leaf)) -> Order {
+                path_order(a.0, b.0)
+            },
+        )
+        for (path, leaf) in extras {
+            let name = shown_path(path)
+            list.push(mut out.alarms, "error: '\(name)' appears as both a file and as a directory")
+            list.push(
+                mut out.alarms, "error: \(name): cannot add to the index - missing --add option?",
+            )
+            list.push(mut out.alarms, "fatal: git update-index: --cacheinfo cannot add \(name)")
+            list.push(mut out.conflicts, index.staged(repo.format, path, leaf.mode, leaf.id, 2)?)
+            map.insert(mut edits, clone(path), None)
+        }
+        list.sort_stable(
+            mut out.conflicts,
+            fn(a: index.Entry, b: index.Entry) -> Order {
+                let side = list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+                if side != Equal {
+                    side
+                } else {
+                    std.order.compare(a.stage, b.stage)
+                }
+            },
+        )
+    }
+    if !list.is_empty(out.conflicts) {
+        list.push(mut out.alarms, "fatal: merge program failed")
+    }
+    out.root = edited_root(mut repo, ours, tree_edits(edits), [])?
+    Ok(take out)
+}
+
+// Whether nothing was removed and no path changed differently on the two sides.
+fn trivial_merge(
+    mut repo: Repository,
+    base: object.Id,
+    ours: object.Id,
+    theirs: object.Id,
+) -> Result[bool, String] waits {
+    let left = tree_changes(mut repo, base, ours, whole_tree())?
+    let right = tree_changes(mut repo, base, theirs, whole_tree())?
+    let at = changes_by_path(left)
+    for row in left {
+        if row.after == None {
+            return Ok(false)
+        }
+    }
+    for row in right {
+        if row.after == None {
+            return Ok(false)
+        }
+        if let Some(i) = map.get(at, row.path) {
+            if change_leaf(left[i].after) != change_leaf(row.after) {
+                return Ok(false)
+            }
+        }
+    }
+    Ok(true)
+}
+
+type HeadsMerge {
+    merged: PathMerge,
+    // The strategy gave up before the last head.
+    failed: bool,
+    trivial: bool,
+    // The tree after each head, and how many messages came before it was read.
+    steps: List[(object.Id, u64)],
+}
+
+fn ancestor_trees(
+    mut repo: Repository,
+    ids: List[object.Id],
+) -> Result[List[object.Id], String] waits {
+    let mut out: List[object.Id] = []
+    for id in ids {
+        list.push(mut out, clone(pinned(mut repo, id)?.tree))
+    }
+    if list.is_empty(ids) {
+        list.push(mut out, write_entries(mut repo, [])?)
+    }
+    Ok(take out)
+}
+
+// `resolve` and `octopus` merge text without the options ort has, and join conflicts as
+// `merge-file` does.
+fn plain_rules(rules: TextRules) -> TextRules {
+    let mut text = rules
+    text.favor = Neither
+    text.algorithm = Myers
+    text.join_symbols = true
+    text
+}
+
+fn merge_heads(
+    mut repo: Repository,
+    ours: Revision,
+    heads: List[MergeHead],
+    strategy: String,
+    rules: TextRules,
+    unrelated: bool,
+    quick: bool,
+) -> Result[HeadsMerge, String] waits {
+    let mut result = HeadsMerge(
+        merged: PathMerge(
+            root: clone(ours.tree),
+            conflicts: [],
+            messages: [],
+            alarms: [],
+            met: false,
+        ),
+        failed: false,
+        trivial: false,
+        steps: [],
+    )
+    if list.len(heads) == 1 {
+        let next = pinned(mut repo, heads[0].id)?
+        let common = merge_pair_bases(mut repo, ours, next)?
+        if list.is_empty(common) {
+            if !unrelated {
+                return Error("refusing to merge unrelated histories")
+            }
+            result.failed = true
+            return Ok(take result)
+        }
+        let trees = ancestor_trees(mut repo, common)?
+        let attempt = quick && list.len(trees) == 1
+        if attempt {
+            list.push(mut result.merged.messages, "Trying really trivial in-index merge...")
+            result.trivial = trivial_merge(mut repo, trees[0], ours.tree, next.tree)?
+            if !result.trivial {
+                list.push(mut result.merged.messages, "Nope.")
+                list.push(mut result.merged.alarms, "error: Merge requires file-level merging")
+            }
+        }
+        if !result.trivial && strategy != "resolve" {
+            result.failed = true
+            return Ok(take result)
+        }
+        let count = if attempt {
+            1u64
+        } else {
+            0u64
+        }
+        let names = SideNames(base: "base", ours: "HEAD", theirs: clone(heads[0].shown))
+        let paths = merge_paths(mut repo, trees, ours.tree, next.tree, names, plain_rules(rules))?
+        list.push(mut result.steps, (clone(paths.root), count))
+        if result.trivial {
+            list.push(mut result.merged.messages, "Wonderful.")
+        } else {
+            list.push(mut result.merged.messages, "Trying simple merge.")
+            if paths.met {
+                list.push(
+                    mut result.merged.messages,
+                    "Simple merge failed, trying Automatic merge.",
+                )
+            }
+        }
+        collect_head_paths(mut result.merged, paths)
+        return Ok(take result)
+    }
+    if strategy != "octopus" || list.is_empty(heads) {
+        result.failed = true
+        return Ok(take result)
+    }
+    let mut linear = Some(object.hex(ours.id))
+    let mut history: List[String] = ["", object.hex(ours.id)]
+    for i in 0u64 .. list.len(heads) {
+        let head = view heads[i]
+        history[0] = object.hex(head.id)
+        let common = merge_bases(mut repo, history)?
+        if list.is_empty(common) {
+            if !unrelated {
+                return Error("refusing to merge unrelated histories")
+            }
+            list.push(mut result.merged.alarms, "Unable to find common commit with \(head.shown)")
+            result.failed = true
+            break
+        }
+        let single = list.len(common) == 1
+        if single && object.hex(common[0]) == head.shown {
+            list.push(mut result.merged.messages, "Already up to date with \(head.shown)")
+            continue
+        }
+        let next = pinned(mut repo, head.id)?
+        if single && linear == Some(object.hex(common[0])) {
+            list.push(mut result.merged.messages, "Fast-forwarding to: \(head.shown)")
+            result.merged.root = clone(next.tree)
+            linear = Some(clone(head.shown))
+            history = ["", object.hex(head.id)]
+            list.push(mut result.steps, (clone(next.tree), list.len(result.merged.messages)))
+            continue
+        }
+        linear = None
+        list.push(mut history, object.hex(head.id))
+        list.push(mut result.merged.messages, "Trying simple merge with \(head.shown)")
+        let count = list.len(result.merged.messages)
+        let trees = ancestor_trees(mut repo, common)?
+        let names = SideNames(base: "base", ours: "HEAD", theirs: clone(head.shown))
+        let paths = merge_paths(
+            mut repo,
+            trees,
+            result.merged.root,
+            next.tree,
+            names,
+            plain_rules(rules),
+        )?
+        list.push(mut result.steps, (clone(paths.root), count))
+        if paths.met {
+            list.push(
+                mut result.merged.messages,
+                "Simple merge did not work, trying automatic merge.",
+            )
+        }
+        collect_head_paths(mut result.merged, paths)
+        if !list.is_empty(result.merged.conflicts) {
+            if i + 1 < list.len(heads) {
+                list.push(mut result.merged.messages, "Automated merge did not work.")
+                list.push(mut result.merged.messages, "Should not be doing an octopus.")
+                result.failed = true
+            }
+            break
+        }
+    }
+    Ok(take result)
+}
+
+// A disconnected head stops the strategy with the previous tree intact and no
+// unmerged paths. An intermediate content conflict rejects the whole merge.
+fn disconnected_octopus(result: HeadsMerge) -> bool {
+    result.failed && list.is_empty(result.merged.conflicts)
+}
+
+fn collect_head_paths(mut merged: PathMerge, paths: PathMerge) {
+    merged.root = clone(paths.root)
+    merged.met = merged.met || paths.met
+    merged.conflicts = clone(paths.conflicts)
+    for line in paths.messages {
+        list.push(mut merged.messages, clone(line))
+    }
+    for line in paths.alarms {
+        list.push(mut merged.alarms, clone(line))
+    }
+}

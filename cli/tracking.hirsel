@@ -1,0 +1,362 @@
+/// What a new branch follows, from `--track`, `--set-upstream-to` and the `branch.auto*` settings.
+pkg type Follow: key = Usual | Direct | Inherit | Nothing
+
+pkg type Upstream {
+    remote: String,
+    merges: List[String],
+    rebase: bool,
+    // Another branch of this repository.
+    local: bool,
+}
+
+pkg type Start {
+    commit: git.object.Id,
+    // The reference it names, if it is one.
+    full: Option[String],
+}
+
+/// Spells out `@`, `@{-N}` and `@{upstream}`.
+pkg fn expand(mut repo: git.repository.Repository, word: String) -> Result[String, String] waits {
+    if word == "@" {
+        return Ok("HEAD")
+    }
+    for suffix in ["@{upstream}", "@{u}"] {
+        if let Some(name) = string.strip_suffix(word, suffix) {
+            let branch = if string.is_empty(name) || name == "@" || name == "HEAD" {
+                support_revision.branch_name(mut repo)?
+            } else {
+                git.repository.expand_previous(mut repo, name)?
+            }
+            return git.repository.upstream(repo, branch)
+        }
+    }
+    git.repository.expand_previous(mut repo, word)
+}
+
+/// The object a name leads to, and the name that several refs share, HEAD included, unless
+/// `core.warnAmbiguousRefs` is off.
+pkg fn look_up(
+    mut repo: git.repository.Repository,
+    name: String,
+) -> Result[Option[(git.object.Id, Option[String])], String] waits {
+    let Ok((take id, take shared)) = git.repository.ref_source(mut repo, name) else {
+        return Ok(None)
+    }
+    if git.repository.config_switch(repo, "core.warnambiguousrefs")? == Some(false) {
+        return Ok(Some((take id, None)))
+    }
+    Ok(Some((take id, take shared)))
+}
+
+/// Refuses a start point whose whole name several refs share.
+pkg fn check_shared(shared: Option[String], name: String, word: String) -> Result[(), String] {
+    if let Some(base) = shared && base == name {
+        return Error("ambiguous object name: '\(word)'")
+    }
+    Ok(())
+}
+
+/// Finds the commit a branch starts at.
+pkg fn start(
+    mut repo: git.repository.Repository,
+    word: String,
+    // Why the name cannot be followed when nothing has it.
+    unknown: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Start, String] waits {
+    let Ok(take name) = expand(mut repo, word) else {
+        return Error(clone(unknown))
+    }
+    let Some((take id, shared)) = look_up(mut repo, name)? else {
+        if let Some((left, right)) = string.split_once(name, "...") {
+            let mut sides: List[String] = []
+            for side in [clone(left), clone(right)] {
+                list.push(
+                    mut sides,
+                    if string.is_empty(side) {
+                        "HEAD"
+                    } else {
+                        clone(side)
+                    },
+                )
+            }
+            if let Ok(bases) = git.repository.merge_bases(mut repo, sides) && list.len(bases) == 1 {
+                return Ok(Start(commit: clone(bases[0]), full: None))
+            }
+        }
+        return Error(clone(unknown))
+    }
+    check_shared(shared, name, word)?
+    if string.starts_with(name, "refs/") && name != word {
+        // A mark's reference goes by its short name, and one that others share is refused.
+        let _ = look_up(mut repo, word)?
+        let told = git.repository.config_switch(repo, "core.warnambiguousrefs")? != Some(false)
+        if told
+            && git.repository.shorten_ref(mut repo, name, Some(false))?
+                != git.repository.shorten_ref(mut repo, name, Some(true))? {
+            return Error("ambiguous object name: '\(word)'")
+        }
+    }
+    let commit = match git.repository.resolve_detailed(mut repo, "\(git.object.hex(id))^0") {
+        Ok(take commit) => take commit,
+        Error(why) => {
+            if let NotCommit(hex, kind) = why {
+                string.push(
+                    mut diagnostics
+                        .stderr, "error: object \(hex) is a \(git.object.name(kind)), not a commit\n",
+                )
+            }
+            return Error("not a valid branch point: '\(word)'")
+        },
+    }
+    let full = match git.repository.full_name(mut repo, name)? {
+        Some(take found) if string.starts_with(found, "refs/") => Some(take found),
+        _ => None,
+    }
+    Ok(Start(commit: take commit, full: take full))
+}
+
+fn rebases(repo: git.repository.Repository, local: bool) -> Result[bool, String] {
+    let from = git.repository.repository_settings(repo)
+    let key = "branch.autosetuprebase"
+    let Some(text) = git.repository.config_value(repo, key) else {
+        return Ok(false)
+    }
+    match text {
+        "never" => Ok(false),
+        "always" => Ok(true),
+        "local" => Ok(local),
+        "remote" => Ok(!local),
+        _ => {
+            let mut why = "malformed value for \(key)"
+            for row in from.rows {
+                if row.key == key {
+                    why = "error: malformed value for \(key)\nfatal: \(git.settings.bad_variable(from, row))"
+                }
+            }
+            Error(take why)
+        },
+    }
+}
+
+fn usual(repo: git.repository.Repository) -> Result[String, String] {
+    let key = "branch.autosetupmerge"
+    let text = option.unwrap_or(git.repository.config_value(repo, key), "true")
+    if list.contains(["always", "simple", "inherit"], text) {
+        return Ok(clone(text))
+    }
+    Ok(
+        if git.repository.config_switch(repo, key)? == Some(false) {
+            "false"
+        } else {
+            "true"
+        },
+    )
+}
+
+/// Stops at settings no command here can use.
+pkg fn check(repo: git.repository.Repository) -> Result[(), String] {
+    let _ = usual(repo)?
+    let _ = rebases(repo, true)?
+    Ok(())
+}
+
+fn inherited(
+    repo: git.repository.Repository,
+    full: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[Upstream], String] {
+    let from = support_ref_changes.without(full, "refs/heads/")
+    if from == full && !string.starts_with(full, "refs/remotes/") {
+        return Ok(None)
+    }
+    let (remote, take merges) = git.repository.recorded_upstream(repo, from)
+    let missing = if remote == None {
+        "remote"
+    } else {
+        "merge configuration"
+    }
+    if remote == None || list.is_empty(merges) {
+        string.push(
+            mut diagnostics
+                .stderr, "warning: asked to inherit tracking from '\(from)', but no \(missing) is set\n",
+        )
+        return Ok(None)
+    }
+    Ok(Some(Upstream(
+        remote: option.unwrap_or(remote, ""),
+        merges: take merges,
+        rebase: rebases(repo, false)?,
+        local: false,
+    )))
+}
+
+/// Decides what a branch that starts at `start` follows.
+pkg fn plan(
+    repo: git.repository.Repository,
+    branch: String,
+    word: String,
+    start: Start,
+    follow: Follow,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[Upstream], String] {
+    let explicit = follow == Direct
+    let mode = usual(repo)?
+    if follow == Nothing || follow == Usual && mode == "false" {
+        return Ok(None)
+    }
+    if let Some((key, why)) = git.repository.valueless_upstream(repo, branch) {
+        return support_errors.stop(
+            mut diagnostics,
+            128, "error: missing value for '\(key)'\nfatal: \(why)\n",
+        )
+    }
+    let Some(full) = view start.full else {
+        if explicit {
+            return Error(not_followed(word))
+        }
+        return Ok(None)
+    }
+    if follow == Inherit || follow == Usual && mode == "inherit" {
+        return inherited(repo, full, mut diagnostics)
+    }
+    let found = git.repository.all_fetched_from(repo, full)?
+    if list.len(found) > 1 {
+        let mut text = "not tracking: ambiguous information for ref '\(full)'"
+        if support_ref_changes.advised(repo, "ambiguousfetchrefspec")? {
+            string.push(mut text, "\nhint: More than one remote fetches into\nhint: '\(full)':\n")
+            for (name, _) in found {
+                string.push(mut text, "hint:   \(name)\n")
+            }
+            string.push(
+                mut text,
+                "hint:\nhint: An upstream needs remotes that fetch into refs of their own.\nhint:\nhint: Run 'git config --edit' and change the target in\nhint: remote.<name>.fetch for all but one of them.",
+            )
+        }
+        return Error(take text)
+    }
+    let own = "refs/heads/\(branch)"
+    if list.len(found) == 1 {
+        let (remote, merge) = view found[0]
+        if !explicit && mode == "simple" && merge != own {
+            return Ok(None)
+        }
+        return Ok(Some(Upstream(
+            remote: clone(remote),
+            merges: [clone(merge)],
+            rebase: rebases(repo, false)?,
+            local: false,
+        )))
+    }
+    let local = string.starts_with(full, "refs/heads/")
+    if !local && explicit {
+        return Error(not_followed(word))
+    }
+    if !local || !explicit && mode != "always" {
+        return Ok(None)
+    }
+    if full == own {
+        string.push(
+            mut diagnostics.stderr, "warning: not setting branch '\(branch)' as its own upstream\n",
+        )
+        return Ok(None)
+    }
+    Ok(Some(Upstream(
+        remote: ".",
+        merges: [clone(full)],
+        rebase: rebases(repo, true)?,
+        local: true,
+    )))
+}
+
+fn not_followed(word: String) -> String {
+    "cannot set up tracking information; starting point '\(word)' is not a branch"
+}
+
+/// The path messages give the shared settings file.
+pkg fn settings_path(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[String, String] waits {
+    if let Some(home) = git.repository.home(repo) {
+        return Ok("\(home.name)/config")
+    }
+    if git.repository.is_worktree(repo) && !git.repository.is_linked(repo) {
+        return Ok(".git/config")
+    }
+    let shared = support_ref_changes.paths(mut repo, d, cwd, get)?.shared
+    if support_location.top(cwd) == shared {
+        return Ok("config")
+    }
+    Ok("\(shared)/config")
+}
+
+/// Records what a branch follows and returns the line that tells so.
+pkg fn record(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    branch: String,
+    upstream: Upstream,
+    quiet: bool,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let wrote = git.repository.record_upstream(
+        mut repo,
+        branch,
+        upstream.remote,
+        upstream.merges,
+        upstream.rebase,
+    )
+    for key in result.unwrap_or(clone(wrote), []) {
+        string.push(mut diagnostics.stderr, "warning: \(key) has multiple values\n")
+    }
+    if let Error(why) = wrote {
+        let mut reason = clone(why)
+        if string.starts_with(why, "could not lock config file") {
+            reason = "could not lock config file \(settings_path(mut repo, d, cwd, get)?): File exists"
+        }
+        let origin = if upstream.local {
+            ""
+        } else {
+            "\(upstream.remote)/"
+        }
+        return support_errors.stop(
+            mut diagnostics,
+            1, "error: \(reason)\nerror: unable to write upstream branch configuration\nhint:\nhint: When the cause is gone, set the upstream with:\nhint:   git branch --set-upstream-to=\(origin)\(upstream.merges[0])\n",
+        )
+    }
+    if quiet {
+        return Ok([])
+    }
+    let mut shown: List[String] = []
+    for merge in upstream.merges {
+        let name = support_ref_changes.without(merge, "refs/heads/")
+        list.push(
+            mut shown,
+            if upstream.local {
+                clone(name)
+            } else {
+                "\(upstream.remote)/\(name)"
+            },
+        )
+    }
+    let how = if upstream.rebase {
+        " by rebasing"
+    } else {
+        ""
+    }
+    let mut out = "branch '\(branch)' set up to track"
+    if list.len(shown) == 1 {
+        string.push(mut out, " '\(shown[0])'\(how).\n")
+    } else {
+        string.push(mut out, "\(how):\n")
+        for name in shown {
+            string.push(mut out, "  \(name)\n")
+        }
+    }
+    Ok(string.into_bytes(take out))
+}

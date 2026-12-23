@@ -1,0 +1,471 @@
+/// One move in a conversation. `Open` starts the service, `Send` adds request bytes, `Receive`
+/// appends response bytes and returns how many, `Settle` ends a complete response, `Finish`
+/// the last one, after which the server must end well, and `Note`
+/// hands over text the server wants the user to see. `Refused` asks what became of the last
+/// request: 1 if the server turned it down, 2 if it wants a login nobody has, otherwise 0.
+/// As a receiver, 'VerifyPush' asks the caller to verify a push certificate in the supplied
+/// bytes. Append exactly three NUL-terminated fields (Git signature status, signer and key)
+/// and return the byte count, or return an error if verification is unavailable.
+pub type Step: key = Open | Send | Receive | Settle | Finish | Note | Refused | VerifyPush
+
+pub type Ref {
+    name: String,
+    id: object.Id,
+    peeled: Option[object.Id],
+    target: Option[String],
+}
+
+const HUNG_UP: String = "the remote end hung up unexpectedly"
+
+/// What Git says when a server gives no usable greeting.
+pub const UNREADABLE: String =
+    "Could not read from remote repository.\n\nCheck that the repository exists\nand that you have access to it."
+
+/// What a server said about itself. Version 2 lists references only when asked.
+pub opaque type Session {
+    version: u64,
+    format: object.Format,
+    named: bool,
+    stateless: bool,
+    features: Map[String, String],
+    refs: List[Ref],
+    unborn: Option[String],
+    // What every request passes on from the user.
+    options: List[String],
+    haves: List[object.Id],
+    // Where a shallow server of versions 0 and 1 says its history ends.
+    roots: List[object.Id],
+    input: Bytes,
+    at: u64,
+}
+
+type Packet: key = Data(u64, u64) | Flush | Delimiter | End
+
+pub fn format(s: Session) -> object.Format noalloc {
+    s.format
+}
+
+pub fn refs(s: Session) -> View[List[Ref]] in s noalloc {
+    view s.refs
+}
+
+/// The branch an empty repository's HEAD names, when the server says so.
+pub fn unborn(s: Session) -> Option[String] {
+    clone(s.unborn)
+}
+
+/// Objects the server has without a reference of its own.
+pub fn extra_haves(s: Session) -> View[List[object.Id]] in s noalloc {
+    view s.haves
+}
+
+/// Where a shallow server of versions 0 and 1 says its history ends. Version 2 says so with
+/// each transfer.
+pub fn roots(s: Session) -> View[List[object.Id]] in s noalloc {
+    view s.roots
+}
+
+pub fn version(s: Session) -> u64 noalloc {
+    s.version
+}
+
+pub fn supports(s: Session, name: String) -> bool {
+    map.contains(s.features, name)
+}
+
+fn fetch_supports(s: Session, name: String) -> bool {
+    if s.version != 2 {
+        return map.contains(s.features, name)
+    }
+    let Some(words) = map.get(s.features, "fetch") else {
+        return false
+    }
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(words, at, " ") {
+        if word == name {
+            return true
+        }
+        at = next
+    }
+    false
+}
+
+fn packet(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+) -> Result[Packet, String] waits {
+    loop {
+        let ready = list.len(s.input) - s.at
+        if ready >= 4 {
+            let Some(size) = wire.packet_size(list.slice(s.input, s.at, s.at + 4)) else {
+                return Error(
+                    "protocol error: bad line length character: \(wire.quote(list.slice(s.input, s.at, s.at + 4)))",
+                )
+            }
+            if size < 4 {
+                s.at += 4
+                return match size {
+                    0 => Ok(Flush),
+                    1 => Ok(Delimiter),
+                    2 => Ok(End),
+                    _ => Error("protocol error: bad line length \(size)"),
+                }
+            }
+            if size > 65520 {
+                return Error("protocol error: bad line length \(size)")
+            }
+            if ready >= size {
+                let start = s.at + 4
+                s.at += size
+                let data = list.slice(s.input, start, s.at)
+                if std.list.starts_with(data, b"ERR ") {
+                    return Error("remote error: \(plain(list.slice(data, 4, list.len(data))))")
+                }
+                return Ok(Data(start, s.at))
+            }
+        }
+        if s.at > 0 {
+            let rest = clone(list.slice(s.input, s.at, list.len(s.input)))
+            list.clear(mut s.input)
+            list.append(mut s.input, rest)
+            s.at = 0
+        }
+        list.reserve(mut s.input, 65536)
+        if talk(Receive, [], mut s.input)? == 0 {
+            return Error(HUNG_UP)
+        }
+    }
+}
+
+fn plain(data: Bytes) -> String {
+    clone(string.trim_ascii(string.lossy_utf8(data)))
+}
+
+fn row(s: Session, start: u64, end: u64) -> Result[String, String] {
+    let mut stop = end
+    if stop > start && s.input[stop - 1] == b'\n' {
+        stop -= 1
+    }
+    Ok(repository.raw_text(list.slice(s.input, start, stop)))
+}
+
+fn identifier(format: object.Format, text: String) -> Result[object.Id, String] {
+    let Some(take id) = object.parse(format, text) else {
+        return Error("protocol error: unexpected object ID '\(text)'")
+    }
+    Ok(take id)
+}
+
+fn add_feature(mut s: Session, word: String, wide: bool) -> Result[(), String] {
+    let (name, value) = if let Some((left, right)) = string.split_once(word, "=") {
+        (clone(left), clone(right))
+    } else {
+        (clone(word), "")
+    }
+    if name == "object-format" && !s.named {
+        s.format = match value {
+            "sha1" => Sha1,
+            "sha256" => Sha256,
+            _ => return Error("unknown object format '\(value)' specified by server"),
+        }
+        s.named = true
+    }
+    if name == "symref" && !wide {
+        if let Some((from, target)) = string.split_once(value, ":") {
+            map.insert(mut s.features, "symref:\(from)", clone(target))
+        }
+        return Ok(())
+    }
+    map.insert(mut s.features, take name, take value)
+    Ok(())
+}
+
+// Versions 0 and 1 name features after the first reference.
+fn old_reference(mut s: Session, take text: String, first: bool) -> Result[(), String] {
+    let mut line = take text
+    if first {
+        let head = {
+            let Some((head, words)) = string.split_once(line, "\0") else {
+                return Error("protocol error: expected capabilities")
+            }
+            let mut at = 0u64
+            while let Some((word, next)) = string.next_split(words, at, " ") {
+                if !string.is_empty(word) {
+                    add_feature(mut s, word, false)?
+                }
+                at = next
+            }
+            clone(head)
+        }
+        line = head
+    }
+    if let Some(hex) = string.strip_prefix(line, "shallow ") {
+        let id = identifier(s.format, hex)?
+        list.push(mut s.roots, take id)
+        return Ok(())
+    }
+    let Some((hex, name)) = string.split_once(line, " ") else {
+        return Error("protocol error: unexpected '\(line)'")
+    }
+    if name == "capabilities^{}" {
+        return Ok(())
+    }
+    let id = identifier(s.format, hex)?
+    if name == ".have" {
+        list.push(mut s.haves, take id)
+        return Ok(())
+    }
+    if let Some(base) = string.strip_suffix(name, "^{}") {
+        let n = list.len(s.refs)
+        if n > 0 && s.refs[n - 1].name == base {
+            s.refs[n - 1].peeled = Some(take id)
+        }
+        return Ok(())
+    }
+    let target = if let Some(value) = map.get(s.features, "symref:\(name)") {
+        Some(clone(value))
+    } else {
+        None
+    }
+    push_ref(mut s, name, take id, None, take target)
+}
+
+// Names Git would refuse to store are left out, as Git does.
+fn push_ref(
+    mut s: Session,
+    name: String,
+    take id: object.Id,
+    take peeled: Option[object.Id],
+    take target: Option[String],
+) -> Result[(), String] {
+    if name == "HEAD" || repository.valid_ref(name) {
+        list.push(
+            mut s.refs,
+            Ref(name: clone(name), id: take id, peeled: take peeled, target: take target),
+        )
+    }
+    Ok(())
+}
+
+pkg fn new_session(stateless: bool) -> Session {
+    Session(
+        version: 0,
+        format: Sha1,
+        named: false,
+        stateless,
+        features: map.new(),
+        refs: [],
+        unborn: None,
+        options: [],
+        haves: [],
+        roots: [],
+        input: [],
+        at: 0,
+    )
+}
+
+pkg type RequestLine = Text(String) | Flush | Delimiter | Eof
+
+pkg fn request_line(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+) -> Result[RequestLine, String] waits {
+    match packet(talk, mut s) {
+        Error(why) if why == HUNG_UP && s.at == list.len(s.input) => Ok(Eof),
+        Error(take why) => Error(take why),
+        Ok(Flush) => Ok(Flush),
+        Ok(Delimiter) => Ok(Delimiter),
+        Ok(End) => Error("unexpected response end"),
+        Ok(Data(start, end)) => {
+            let text = row(s, start, end)?
+            if string.is_empty(text)
+                || string.contains(text, "\0")
+                || string.contains(text, "\n")
+                || string.contains(text, "\r") {
+                return Error("invalid request line")
+            }
+            Ok(Text(take text))
+        },
+    }
+}
+
+/// Opens a service and reads what the server offers.
+pub fn greet(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    stateless: bool,
+) -> Result[Session, String] waits {
+    let mut none: Bytes = []
+    let _ = talk(Open, [], mut none)?
+    let mut s = new_session(stateless)
+    let mut lines = 0u64
+    let mut preamble = true
+    loop {
+        let next = packet(talk, mut s) ?=> |why| ungreeted(s, why)
+        match next {
+            Data(start, end) => {
+                let text = row(s, start, end)?
+                if preamble && lines == 0 && string.starts_with(text, "# service=") {
+                    let Flush = packet(talk, mut s)? else {
+                        return Error("protocol error: expected a flush after the service name")
+                    }
+                    preamble = false
+                    continue
+                }
+                if lines == 0 && string.starts_with(text, "version ") {
+                    s.version = match text {
+                        "version 2" => 2,
+                        "version 1" => 1,
+                        _ => return Error("unknown Git protocol '\(text)'"),
+                    }
+                    preamble = false
+                    if s.version == 1 {
+                        continue
+                    }
+                } else if s.version == 2 {
+                    add_feature(mut s, text, true)?
+                } else {
+                    old_reference(mut s, take text, lines == 0)?
+                }
+                lines += 1
+            },
+            Flush => break,
+            _ => return Error("protocol error: unexpected packet in the server's greeting"),
+        }
+    }
+    let _ = talk(Settle, [], mut none)?
+    Ok(take s)
+}
+
+fn begin(s: Session, name: String) -> Bytes {
+    let mut out: Bytes = []
+    wire.line(mut out, "command=\(name)")
+    if s.named {
+        wire.line(mut out, "object-format=\(wire.format_name(s.format))")
+    }
+    for text in s.options {
+        wire.line(mut out, "server-option=\(text)")
+    }
+    list.append(mut out, b"0001")
+    take out
+}
+
+/// Has every later request pass on what `git fetch --server-option` gave.
+pub fn set_options(mut s: Session, options: List[String]) -> Result[(), String] {
+    if list.is_empty(options) {
+        return Ok(())
+    }
+    if s.version != 2 {
+        return Error("server options require protocol version 2 or later")
+    }
+    if !supports(s, "server-option") {
+        return Error("server doesn't support 'server-option'")
+    }
+    s.options = clone(options)
+    Ok(())
+}
+
+// What is missing when the server turned a request down. Whoever carries the request has
+// already told the user why.
+fn missing(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    why: String,
+    awaited: String,
+) -> String waits {
+    let mut none: Bytes = []
+    match talk(Refused, [], mut none) {
+        Ok(1 | 2) => clone(awaited),
+        _ => clone(why),
+    }
+}
+
+// What Git says when the connection ends before the server's greeting does.
+fn ungreeted(s: Session, why: String) -> String {
+    if s.stateless || why != HUNG_UP {
+        clone(why)
+    } else if s.version == 2 {
+        "expected flush after capabilities"
+    } else {
+        clone(UNREADABLE)
+    }
+}
+
+/// Fills `refs`. A version 2 server may leave out references that match no prefix.
+pub fn list_refs(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    prefixes: List[String],
+) -> Result[(), String] waits {
+    let listed = read_refs(talk, mut s, prefixes)
+    if let Error(why) = listed {
+        let awaited = "expected flush after ref listing"
+        if !s.stateless && why == HUNG_UP {
+            return Error(awaited)
+        }
+        return Error(missing(talk, why, awaited))
+    }
+    Ok(())
+}
+
+fn read_refs(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    prefixes: List[String],
+) -> Result[(), String] waits {
+    if s.version != 2 {
+        return Ok(())
+    }
+    let mut body = begin(s, "ls-refs")
+    wire.line(mut body, "peel")
+    wire.line(mut body, "symrefs")
+    if let Some(words) = map.get(s.features, "ls-refs") && string.contains(words, "unborn") {
+        wire.line(mut body, "unborn")
+    }
+    // A server may ignore a long list, so a long one asks for everything.
+    if list.len(prefixes) <= 100 {
+        for prefix in prefixes {
+            wire.line(mut body, "ref-prefix \(prefix)")
+        }
+    }
+    list.append(mut body, b"0000")
+    let mut none: Bytes = []
+    let _ = talk(Send, body, mut none)?
+    list.clear(mut s.refs)
+    s.unborn = None
+    loop {
+        match packet(talk, mut s)? {
+            Data(start, end) => {
+                let text = row(s, start, end)?
+                let mut at = 0u64
+                let mut words: List[String] = []
+                while let Some((word, next)) = string.next_split(text, at, " ") {
+                    list.push(mut words, clone(word))
+                    at = next
+                }
+                if list.len(words) < 2 {
+                    return Error("protocol error: unexpected '\(text)'")
+                }
+                let mut peeled: Option[object.Id] = None
+                let mut target: Option[String] = None
+                for word in list.slice(words, 2, list.len(words)) {
+                    if let Some(hex) = string.strip_prefix(word, "peeled:") {
+                        peeled = Some(identifier(s.format, hex)?)
+                    } else if let Some(name) = string.strip_prefix(word, "symref-target:") {
+                        target = Some(clone(name))
+                    }
+                }
+                if words[0] == "unborn" {
+                    if words[1] == "HEAD" {
+                        s.unborn = take target
+                    }
+                    continue
+                }
+                let id = identifier(s.format, words[0])?
+                push_ref(mut s, words[1], take id, take peeled, take target)?
+            },
+            Flush => break,
+            _ => return Error("protocol error: unexpected packet in the reference list"),
+        }
+    }
+    let _ = talk(Settle, [], mut none)?
+    Ok(())
+}

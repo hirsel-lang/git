@@ -1,0 +1,624 @@
+pub type NameSource: key = AnnotatedTags | EveryTag | EveryRef
+
+pub type DescribeOptions {
+    names: NameSource,
+    wanted: List[String],
+    unwanted: List[String],
+    candidates: u64,
+    first_parent: bool,
+    digits: Option[u64],
+    long: bool,
+    always: bool,
+    traced: bool,
+}
+
+pub type Description = Described(String) | Nameless | Inexact | Undescribed(bool)
+
+type LabelSource: key = BranchLabel | SimpleLabel | AnnotatedLabel(object.Id)
+
+type HistoryLabel {
+    name: String,
+    source: LabelSource,
+}
+
+pub opaque type Describer {
+    how: DescribeOptions,
+    labels: Map[object.Id, HistoryLabel],
+    index: Option[DescriptionIndex],
+    warned: Map[object.Id, ()],
+    warnings: List[String],
+    trace: String,
+}
+
+pub fn describe_options() -> DescribeOptions {
+    DescribeOptions(
+        names: AnnotatedTags,
+        wanted: [],
+        unwanted: [],
+        candidates: 10,
+        first_parent: false,
+        digits: None,
+        long: false,
+        always: false,
+        traced: false,
+    )
+}
+
+fn accepts_label(patterns: List[String], text: String) -> bool {
+    for pattern in patterns {
+        if glob.matches(string.as_bytes(pattern), string.as_bytes(text), false, false) {
+            return true
+        }
+    }
+    false
+}
+
+fn visible_label(how: DescribeOptions, name: String) -> bool {
+    if list.len(how.wanted) == 0 && list.len(how.unwanted) == 0 {
+        return true
+    }
+    for prefix in ["refs/tags/", "refs/heads/", "refs/remotes/"] {
+        if let Some(short) = string.strip_prefix(name, prefix) {
+            return (list.len(how.wanted) == 0 || accepts_label(how.wanted, short))
+                && !accepts_label(how.unwanted, short)
+        }
+    }
+    false
+}
+
+fn label_date(mut repo: Repository, id: object.Id) -> Result[u64, String] waits {
+    let obj = read_walked(mut repo, id)?
+    let Some(line) = header(obj.body, "tagger ", 1)? else {
+        return Ok(0)
+    }
+    Ok(stamp(string.as_bytes(line)))
+}
+
+fn preferred_label(
+    mut repo: Repository,
+    old: LabelSource,
+    incoming: LabelSource,
+) -> Result[bool, String] waits {
+    match incoming {
+        BranchLabel => Ok(false),
+        SimpleLabel => Ok(old == BranchLabel),
+        AnnotatedLabel(id) => {
+            let AnnotatedLabel(previous) = old else {
+                return Ok(true)
+            }
+            let prior = label_date(mut repo, previous)?
+            Ok(label_date(mut repo, id)? > prior)
+        },
+    }
+}
+
+fn annotation_target(repo: Repository, body: Bytes) -> Result[object.Id, String] {
+    let Some(next) = object.parse(repo.format, field(body, "object ", 1)?) else {
+        return Error("invalid tag target")
+    }
+    Ok(next)
+}
+
+fn label_destination(mut repo: Repository, entry: NamedRef) -> Result[object.Id, String] waits {
+    match entry.peels {
+        Itself => return Ok(entry.id),
+        To(id) => return Ok(id),
+        Unknown => (),
+    }
+    if let Never = view repo.replaced {
+        let check = walk_check(repo)
+        if let Ok(take obj) = load_once(mut repo, entry.id, 0, SHORT, check) {
+            if obj.kind != Tag {
+                return Ok(entry.id)
+            }
+            if field(obj.body, "type ", 1)? != "tag" {
+                return annotation_target(repo, obj.body)
+            }
+        }
+    }
+    if object_kind(mut repo, entry.id)? == Some(Tag) {
+        return resolve_object(mut repo, "\(object.hex(entry.id))^{}")
+    }
+    Ok(entry.id)
+}
+
+pub fn describer(
+    mut repo: Repository,
+    take options: DescribeOptions,
+) -> Result[Describer, String] waits {
+    let all = options.names == EveryRef
+    let roots: List[String] = if all {
+        ["refs"]
+    } else {
+        ["refs/tags"]
+    }
+    let mut scan = scan_refs(
+        mut repo,
+        roots,
+        fn(name: String) -> bool {
+            visible_label(options, name)
+        },
+        None,
+    )?
+    let mut labels: Map[object.Id, HistoryLabel] = map.new()
+    for entry in scan.entries {
+        let id = label_destination(mut repo, entry)?
+        let source = if entry.id != id {
+            AnnotatedLabel(entry.id)
+        } else if string.starts_with(entry.name, "refs/tags/") {
+            SimpleLabel
+        } else {
+            BranchLabel
+        }
+        if let Some(old) = map.get(labels, id) {
+            if !preferred_label(mut repo, old.source, source)? {
+                continue
+            }
+        }
+        let prefix = if all {
+            "refs/"
+        } else {
+            "refs/tags/"
+        }
+        let Some(short) = string.strip_prefix(entry.name, prefix) else {
+            continue
+        }
+        map.insert(mut labels, id, HistoryLabel(name: clone(short), source: source))
+    }
+    Ok(Describer(
+        how: take options,
+        labels: take labels,
+        warned: map.new(),
+        index: None,
+        warnings: replace(mut scan.warnings, []),
+        trace: "",
+    ))
+}
+
+pub fn has_names(d: Describer) -> bool {
+    map.len(d.labels) != 0
+}
+
+pub fn take_trace(mut d: Describer) -> String {
+    replace(mut d.trace, "")
+}
+
+pub fn take_name_warnings(mut d: Describer) -> List[String] {
+    replace(mut d.warnings, [])
+}
+
+fn describe_digits(
+    mut repo: Repository,
+    id: object.Id,
+    digits: Option[u64],
+) -> Result[String, String] waits {
+    if digits == Some(0) {
+        return Ok(object.hex(id))
+    }
+    abbreviate_to(mut repo, id, digits)
+}
+
+fn show_label(
+    mut repo: Repository,
+    mut d: Describer,
+    tip: object.Id,
+    target: object.Id,
+    distance: u64,
+) -> Result[Description, String] waits {
+    let label = option.unwrap(map.get(d.labels, target))
+    let mut name = clone(label.name)
+    let mut alias = false
+    let mut suffix = tip
+    if let AnnotatedLabel(tag) = label.source {
+        let obj = read_walked(mut repo, tag)?
+        let internal = field(obj.body, "tag ", 1)?
+        if distance == 0 {
+            suffix = annotation_target(repo, obj.body)?
+        }
+        let printed = if d.how.names == EveryRef {
+            "tags/\(internal)"
+        } else {
+            clone(internal)
+        }
+        if name != printed {
+            if !map.contains(d.warned, target) {
+                list.push(mut d.warnings, "tag '\(name)' is externally known as '\(internal)'")
+                map.insert(mut d.warned, target, ())
+            }
+            name = take printed
+            alias = true
+        }
+    }
+    if alias || d.how.long || distance != 0 && d.how.digits != Some(0) {
+        let short = describe_digits(mut repo, suffix, d.how.digits)?
+        string.push(mut name, "-\(distance)-g\(short)")
+    }
+    Ok(Described(take name))
+}
+
+fn blob_history(mut repo: Repository, id: object.Id) -> Result[CommitWalk, String] waits {
+    let mut how = plain_history()
+    how.trees = true
+    walk_commits(
+        mut repo,
+        [WalkTip(id: id, exclude: false, left: false, source: 0)],
+        WalkOptions(
+            order: Newest,
+            first: false,
+            roots: whole_tree(),
+            rewrite: false,
+            bodies: false,
+            parents: false,
+            oldest: None,
+            whole: false,
+            simplify: take how,
+        ),
+    )
+}
+
+type LabelScore {
+    id: object.Id,
+    membership: u32,
+    distance: u64,
+}
+
+fn lead_group(scores: List[LabelScore]) -> u32 {
+    let mut best = scores[0].distance
+    let mut group = 0u32
+    for s in scores {
+        if s.distance < best {
+            best = s.distance
+            group = 0
+        }
+        if s.distance == best {
+            group |= s.membership
+        }
+    }
+    group
+}
+
+type DescriptionIndex {
+    past: History,
+    named: Bytes,
+    rows: List[u64],
+    links: List[u64],
+    dates: List[u64],
+}
+
+fn index_labels(
+    mut repo: Repository,
+    labels: Map[object.Id, HistoryLabel],
+) -> Result[DescriptionIndex, String] waits {
+    let mut past = open_history(mut repo)?
+    let mut named = list.filled(history_size(past), 0u8)
+    for (id, _) in labels {
+        let pos = history_add(mut past, id)?
+        if pos == list.len(named) {
+            list.push(mut named, 1)
+        } else {
+            named[pos] = 1
+        }
+    }
+    let size = past.graph.count
+    Ok(DescriptionIndex(
+        past: take past,
+        named: take named,
+        rows: list.filled(size, 0),
+        links: [],
+        dates: list.filled(size, 0),
+    ))
+}
+
+type DatedPosition {
+    date: u64,
+    pos: u64,
+}
+
+fn queue_position(mut pending: List[DatedPosition], item: DatedPosition) {
+    let mut at = list.len(pending)
+    list.push(mut pending, item)
+    while at > 0 && pending[at - 1].date >= item.date {
+        pending[at] = pending[at - 1]
+        at -= 1
+    }
+    pending[at] = item
+}
+
+fn label_links(
+    mut repo: Repository,
+    mut index: DescriptionIndex,
+    pos: u64,
+    mut parents: List[u64],
+) -> Result[(), String] waits {
+    if pos >= list.len(index.rows) {
+        return history_links(mut repo, mut index.past, pos, mut parents)
+    }
+    let row = index.rows[pos]
+    let size = list.len(index.rows)
+    if row == 0 {
+        history_links(mut repo, mut index.past, pos, mut parents)?
+        if list.len(parents) == 1 && parents[0] < size {
+            index.rows[pos] = parents[0] + 1
+        } else {
+            list.push(mut index.links, list.len(parents))
+            index.rows[pos] = size + list.len(index.links)
+            list.append(mut index.links, parents)
+        }
+    } else {
+        list.clear(mut parents)
+        if row <= size {
+            list.push(mut parents, row - 1)
+        } else {
+            let at = row - size
+            list.append(mut parents, list.slice(index.links, at, at + index.links[at - 1]))
+        }
+    }
+    Ok(())
+}
+
+fn next_label_date(
+    mut repo: Repository,
+    mut index: DescriptionIndex,
+    pos: u64,
+) -> Result[u64, String] waits {
+    if pos < list.len(index.dates) {
+        if index.dates[pos] == 0 {
+            index.dates[pos] = graph_date(mut index.past.graph, pos)?
+        }
+        return Ok(index.dates[pos])
+    }
+    let at = pos - index.past.graph.count
+    read_missing(mut repo, mut index.past, at)?
+    Ok(index.past.dates[at])
+}
+
+fn under_label(pending: List[DatedPosition], reached: List[u32], bit: u32) -> bool {
+    for entry in pending {
+        if reached[entry.pos] & bit == 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn trace_labels(
+    mut d: Describer,
+    scores: List[LabelScore],
+    count: u64,
+    stopped: Option[object.Id],
+) {
+    for s in scores {
+        let label = option.unwrap(map.get(d.labels, s.id))
+        let kind = match label.source {
+            BranchLabel => "head",
+            SimpleLabel => "lightweight",
+            AnnotatedLabel(_) => "annotated",
+        }
+        let digits = "\(s.distance)"
+        string.push(mut d.trace, " \(kind)")
+        for _ in string.byte_len(kind) + string.byte_len(digits) .. 20u64 {
+            string.push(mut d.trace, " ")
+        }
+        string.push(mut d.trace, "\(digits) \(label.name)\n")
+    }
+    string.push(mut d.trace, "traversed \(count) commits\n")
+    if let Some(id) = stopped {
+        let limit = order.min(d.how.candidates, 27)
+        string.push(mut d.trace, "found \(limit) tags; gave up search at \(object.hex(id))\n")
+    }
+}
+
+fn rank_labels(mut scores: List[LabelScore]) {
+    list.sort_stable(
+        mut scores,
+        fn(a: LabelScore, b: LabelScore) -> Order {
+            order.compare(a.distance, b.distance)
+        },
+    )
+}
+
+pub fn describe_commit(
+    mut repo: Repository,
+    mut d: Describer,
+    id: object.Id,
+) -> Result[Description, String] waits {
+    if !has_names(d) && !d.how.always {
+        return Ok(Nameless)
+    }
+    let exact = match map.get(d.labels, id) {
+        Some(label) => label.source != SimpleLabel || d.how.names != AnnotatedTags,
+        None => false,
+    }
+    if exact {
+        return show_label(mut repo, mut d, id, id, 0)
+    }
+    if d.how.candidates == 0 {
+        return Ok(Inexact)
+    }
+    if d.how.traced {
+        string.push(mut d.trace, "No exact match on refs or tags, searching to describe\n")
+    }
+    if !has_names(d) {
+        return Ok(Described(describe_digits(mut repo, id, d.how.digits)?))
+    }
+    let mut index = match replace(mut d.index, None) {
+        Some(take held) => take held,
+        None => index_labels(mut repo, d.labels)?,
+    }
+    let answer = search_labels(mut repo, mut d, mut index, id)
+    d.index = Some(take index)
+    take answer
+}
+
+fn search_labels(
+    mut repo: Repository,
+    mut d: Describer,
+    mut index: DescriptionIndex,
+    id: object.Id,
+) -> Result[Description, String] waits {
+    let limit = order.min(map.len(d.labels), order.min(d.how.candidates, 27))
+    let tip = history_add(mut index.past, id)?
+    let mut pending: List[DatedPosition] = [DatedPosition(date: 0, pos: tip)]
+    let mut reached = list.filled(history_size(index.past), 0u32)
+    // The low bit records discovery even before any label reaches this position.
+    reached[tip] = 1
+    let mut parents: List[u64] = []
+    let mut scores: List[LabelScore] = []
+    let mut next_bit = 2u32
+    let mut count = 0u64
+    let mut skipped = false
+    let mut annotated = false
+    let mut stopped: Option[object.Id] = None
+    while let Some(item) = list.pop(mut pending) {
+        let pos = item.pos
+        let mut membership = reached[pos]
+        if stopped == None && list.len(scores) == limit {
+            // At the cutoff the order freezes, but the winning distance can still grow.
+            rank_labels(mut scores)
+            stopped = Some(history_id(mut index.past, pos)?)
+            queue_position(mut pending, item)
+            continue
+        }
+        if stopped != None {
+            if membership & scores[0].membership == 0 {
+                scores[0].distance += 1
+            } else if under_label(pending, reached, scores[0].membership) {
+                count += 1
+                break
+            }
+        } else {
+            if pos < list.len(index.named) && index.named[pos] != 0 {
+                let current = history_id(mut index.past, pos)?
+                let label = option.unwrap(map.get(d.labels, current))
+                if label.source == SimpleLabel && d.how.names == AnnotatedTags {
+                    skipped = true
+                } else {
+                    if let AnnotatedLabel(_) = label.source {
+                        annotated = true
+                    }
+                    let bit = next_bit
+                    next_bit <<= 1
+                    membership |= bit
+                    list.push(mut scores, LabelScore(id: current, membership: bit, distance: count))
+                }
+            }
+            for i in 0u64 .. list.len(scores) {
+                if membership & scores[i].membership == 0 {
+                    scores[i].distance += 1
+                }
+            }
+            if annotated && list.len(pending) == 0 {
+                let leaders = lead_group(scores)
+                if membership & leaders == leaders {
+                    if d.how.traced {
+                        string.push(
+                            mut d
+                                .trace, "finished search at \(object.hex(history_id(mut index.past, pos)?))\n",
+                        )
+                    }
+                    count += 1
+                    break
+                }
+            }
+        }
+        count += 1
+        label_links(mut repo, mut index, pos, mut parents)?
+        let alone = list.len(pending) == 0 && (list.len(parents) == 1 || d.how.first_parent)
+        for parent in parents {
+            while parent >= list.len(reached) {
+                list.push(mut reached, 0)
+            }
+            if reached[parent] == 0 {
+                let date = if alone {
+                    0
+                } else {
+                    next_label_date(mut repo, mut index, parent)?
+                }
+                queue_position(mut pending, DatedPosition(date: date, pos: parent))
+            }
+            reached[parent] |= membership
+            if d.how.first_parent {
+                break
+            }
+        }
+    }
+    if list.len(scores) == 0 {
+        if d.how.always {
+            return Ok(Described(describe_digits(mut repo, id, d.how.digits)?))
+        }
+        return Ok(Undescribed(skipped))
+    }
+    if stopped == None {
+        rank_labels(mut scores)
+    }
+    if d.how.traced {
+        trace_labels(mut d, scores, count, stopped)
+    }
+    show_label(mut repo, mut d, id, scores[0].id, scores[0].distance)
+}
+
+fn find_labeled_blob(
+    mut repo: Repository,
+    tree_id: object.Id,
+    blob: object.Id,
+    mut absent: Map[object.Id, ()],
+) -> Result[Option[Bytes], String] waits {
+    if map.contains(absent, tree_id) {
+        return Ok(None)
+    }
+    let obj = read_walked(mut repo, tree_id)?
+    let Ok(take entries) = tree.decode(repo.format, obj.body) else {
+        return Error("invalid tree \(object.hex(tree_id))")
+    }
+    for entry in entries {
+        if entry.mode == Directory {
+            if let Some(rest) = find_labeled_blob(mut repo, entry.id, blob, mut absent)? {
+                let mut path = clone(entry.name)
+                list.push(mut path, b'/')
+                list.append(mut path, rest)
+                return Ok(Some(take path))
+            }
+        } else if entry.id == blob && entry.mode != Submodule {
+            return Ok(Some(clone(entry.name)))
+        }
+    }
+    map.insert(mut absent, tree_id, ())
+    Ok(None)
+}
+
+pub fn blob_origin(
+    mut repo: Repository,
+    blob: object.Id,
+) -> Result[Option[(object.Id, Bytes)], String] waits {
+    let tip = resolve_object(mut repo, "HEAD")?
+    let mut walk = blob_history(mut repo, tip)?
+    let mut history: List[(object.Id, object.Id)] = []
+    while let Some(row) = next_unread(mut repo, mut walk)? {
+        let tree_id = match row.tree {
+            Some(id) => id,
+            None => tree_of(mut repo, row.id)?,
+        }
+        list.push(mut history, (row.id, tree_id))
+    }
+    let mut absent: Map[object.Id, ()] = map.new()
+    while let Some((id, tree_id)) = list.pop(mut history) {
+        if let Some(take path) = find_labeled_blob(mut repo, tree_id, blob, mut absent)? {
+            return Ok(Some((id, take path)))
+        }
+    }
+    Ok(None)
+}
+
+pub fn describe_quietly(
+    mut repo: Repository,
+    mut d: Describer,
+    id: object.Id,
+) -> Result[Option[String], String] waits {
+    let Ok(commit) = resolve_object(mut repo, "\(object.hex(id))^{commit}") else {
+        return Ok(None)
+    }
+    match describe_commit(mut repo, mut d, commit)? {
+        Described(take name) => Ok(Some(take name)),
+        _ => Ok(None),
+    }
+}

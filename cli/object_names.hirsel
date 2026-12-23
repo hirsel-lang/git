@@ -1,0 +1,550 @@
+/// What an object name stands for.
+pkg type Found =
+// The object, with the mode of the tree or index entry that named it.
+    Object(git.object.Id, Option[git.tree.Mode])
+    | Missing
+    | Ambiguous
+    // A path that the revision before the colon lacks. An empty revision is the index.
+    | NoPath(Bytes, String)
+    | NoRevision(String)
+    // A link that leads nowhere: how it fails, and the text to show for it.
+    | Stray(String, Bytes)
+
+/// Settings and state shared by every name that one command looks up.
+pkg opaque type Names {
+    index: Option[List[git.index.Entry]],
+    prefix: String,
+    top: String,
+    warn: bool,
+    // Whether a whole ID that is also a ref name is worth a warning, and with what advice.
+    whole: Option[String],
+    notes: bool,
+    // Whether a word that is no revision is tried as a path, for which Git looks it up again.
+    retry_path: Option[bool],
+    follow: bool,
+    // What a short name without an ending may stand for.
+    sought: git.repository.Sought,
+}
+
+pkg fn new_names(
+    repo: git.repository.Repository,
+    prefix: String,
+    top: String,
+    follow: bool,
+) -> Result[Names, String] {
+    let warn = git.settings.flag(
+        git.repository.repository_settings(repo),
+        "core.warnambiguousrefs",
+        true,
+    )
+        ?=> |failure| clone(failure.why)
+    Ok(Names(
+        index: None,
+        prefix: clone(prefix),
+        top: clone(top),
+        warn,
+        whole: None,
+        notes: true,
+        retry_path: None,
+        follow,
+        sought: AsConfigured,
+    ))
+}
+
+/// Whether a whole ID stands for its object and nothing needs to be said about it.
+pkg fn takes_whole_ids(names: Names) -> bool noalloc {
+    option.is_none(names.whole)
+}
+
+/// Also warns about refs that a whole ID hides, which takes several lookups for each ID.
+pkg fn check_whole_ids(repo: git.repository.Repository, mut names: Names) -> Result[(), String] {
+    let advise = git.settings.flag(
+        git.repository.repository_settings(repo),
+        "advice.objectnamewarning",
+        true,
+    )
+        ?=> |failure| clone(failure.why)
+    if names.warn {
+        names.whole = Some(
+            if advise {
+                WHOLE_ID_ADVICE
+            } else {
+                ""
+            },
+        )
+    }
+    Ok(())
+}
+
+pkg const WHOLE_ID_ADVICE: String =
+    "The name you gave is a full object ID, and a ref has the same name.\nThe object was used and the ref was not. Such a ref usually comes from\na script that passed an ID where a branch name belonged. List your refs\nand delete it if you do not need it.\nTo hide this advice, run\n\"git config set advice.objectNameWarning false\"\n"
+
+/// For words that may also be paths.
+pkg fn rev_parse_paths(mut names: Names, retry: bool) {
+    names.retry_path = Some(retry)
+}
+
+/// Leaves out warnings, except about whole IDs, as Git does.
+pkg fn hush(mut names: Names) {
+    names.warn = false
+    names.notes = false
+}
+
+/// Says which objects the short names that follow may stand for.
+pkg fn seek(mut names: Names, sought: git.repository.Sought) {
+    names.sought = clone(sought)
+}
+
+fn staged_at(
+    mut repo: git.repository.Repository,
+    mut names: Names,
+    stage: u16,
+    path: Bytes,
+) -> Result[Found, String] waits {
+    if option.is_none(names.index) {
+        names.index = Some(git.repository.staged(mut repo)?)
+    }
+    if let Some(rows) = view names.index {
+        let mut low = 0u64
+        let mut high = list.len(rows)
+        while low < high {
+            let mid = low + (high - low) / 2
+            let row = view rows[mid]
+            let order = list.compare_bytes(git.object.path_bytes(row.path), path)
+            if order == Equal && row.stage == stage {
+                return Ok(Object(clone(row.id), Some(clone(row.mode))))
+            }
+            if order == Less || order == Equal && row.stage < stage {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+    }
+    Ok(NoPath(clone(path), ""))
+}
+
+/// Says which objects a short name could stand for, where the last lookup found several.
+pkg fn tell_shared_digits(
+    mut repo: git.repository.Repository,
+    mut diagnostics: support_errors.Diagnostics,
+) waits {
+    if let Some(shared) = git.repository.take_shared_digits(mut repo) {
+        if let Ok(text) = candidates(mut repo, shared) {
+            support_errors.show(mut diagnostics, text)
+        }
+    }
+}
+
+fn candidates(
+    mut repo: git.repository.Repository,
+    shared: git.repository.SharedDigits,
+) -> Result[String, String] waits {
+    let digits = view shared.digits
+    let mut text = "error: short object ID \(digits) is ambiguous\nhint: It can stand for each of these:\n"
+    let mut tags = string.new()
+    let mut commits = string.new()
+    let mut trees = string.new()
+    let mut blobs = string.new()
+    for id in shared.ids {
+        let short = git.repository.abbreviate(mut repo, id)?
+        let (kind, _) = git.repository.unverified_header(mut repo, id)?
+        match kind {
+            Blob => string.push(mut blobs, "hint:   \(short) blob\n"),
+            Tree => string.push(mut trees, "hint:   \(short) tree\n"),
+            Commit => {
+                let raw = git.repository.read_walked(mut repo, id)?.body
+                let parsed = support_pretty.parse(raw)
+                let (from, to) = parsed.author
+                let day = short_date(support_pretty.person(list.slice(raw, from, to)).when)?
+                let subject = string
+                    .lossy_utf8(support_pretty
+                    .subject(list.slice(
+                    raw,
+                    order.min(parsed.message, list.len(raw)),
+                    list.len(raw),
+                )))
+                string.push(mut commits, "hint:   \(short) commit \(day) - \(subject)\n")
+            },
+            Tag => {
+                let raw = git.repository.read_walked(mut repo, id)?.body
+                let mut when = support_pretty.person(header_line(raw, b"tagger ")).when
+                when.zone = 0
+                let day = short_date(when)?
+                let label = string.lossy_utf8(header_line(raw, b"tag "))
+                string.push(mut tags, "hint:   \(short) tag \(day) - \(label)\n")
+            },
+        }
+    }
+    for part in [take tags, take commits, take trees, take blobs] {
+        string.push(mut text, part)
+    }
+    Ok(take text)
+}
+
+pkg fn short_date(when: git.dates.Moment) -> Result[String, String] {
+    git.dates.show(when, git.dates.plain(Short), git.dates.utc(0))
+}
+
+fn header_line(raw: Bytes, key: Bytes) -> Bytes {
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let end = support_pretty.line_end(raw, at)
+        if end == at {
+            break
+        }
+        let row = list.slice(raw, at, end)
+        if list.starts_with(row, key) {
+            return clone(list.slice(row, list.len(key), list.len(row)))
+        }
+        at = end + 1
+    }
+    []
+}
+
+fn base_name(revision: String) -> View[String] in revision {
+    let raw = string.as_bytes(revision)
+    if list.starts_with(raw, b":") {
+        return string.slice(revision, 0, 0)
+    }
+    let mut at = 0u64
+    while at < list.len(raw) && raw[at] != b'^' && raw[at] != b'~' {
+        at += 1
+    }
+    string.slice(revision, 0, at)
+}
+
+fn unknown(why: String) -> bool {
+    list.contains(
+        [
+            "unknown revision",
+            "invalid Git reference",
+            "invalid object name",
+            "missing Git parent record",
+            "shallow Git commit has no parents",
+            "unterminated revision suffix",
+            "unsupported revision suffix",
+            "invalid parent count",
+        ],
+        why,
+    )
+        || string.starts_with(why, "missing Git object ")
+        || string.starts_with(why, "could not step past Git commit ")
+}
+
+// Leaves the notes on a name before it is looked up, in the order Git gives them, and returns the
+// object if that settles which one it is.
+fn note_hidden(
+    mut repo: git.repository.Repository,
+    names: Names,
+    base: String,
+) -> Option[git.object.Id] waits {
+    let width = 2 * git.object.width(git.repository.format(repo))
+    let whole = string.byte_len(base) == width
+        && option.is_some(git.object.parse(git.repository.format(repo), base))
+    let advice = if whole {
+        clone(names.whole)
+    } else if names.warn {
+        Some("")
+    } else {
+        None
+    }
+    // What stands before `@{` is looked up on the way.
+    if base == "" || advice == None || string.contains(base, "@{") {
+        return None
+    }
+    let text = option.unwrap_or(take advice, "")
+    let earlier = git.repository.note_shared_names(mut repo, Some(clone(string.trim_ascii(text))))
+    let found = git.repository.note_name(mut repo, base)
+    let _ = git.repository.note_shared_names(mut repo, take earlier)
+    take found
+}
+
+fn damaged_ref(note: String) -> bool {
+    string.starts_with(note, "ignoring dangling symref ")
+        || string.starts_with(note, "ignoring broken ref ")
+}
+
+fn look(
+    mut repo: git.repository.Repository,
+    names: Names,
+    name: String,
+    root: bool,
+) -> Result[git.object.Id, git.repository.ResolutionError] waits {
+    if root {
+        git.repository.resolve_root(mut repo, name)
+    } else {
+        git.repository.resolve_for(mut repo, name, names.sought)
+    }
+}
+
+// What a name stands for once the object before its ending is known.
+fn ending(
+    mut repo: git.repository.Repository,
+    names: Names,
+    name: String,
+    at: u64,
+    id: git.object.Id,
+    root: bool,
+) -> Result[git.object.Id, git.repository.ResolutionError] waits {
+    if at == string.byte_len(name) && !root {
+        return Ok(clone(id))
+    }
+    let rest = string.slice(name, at, string.byte_len(name))
+    let found = look(mut repo, names, "\(git.object.hex(id))\(rest)", root)
+    let settled = match found {
+        Ok(_) => true,
+        // Already told, and it names the commit that is missing.
+        Error(InvalidName(why)) => string.starts_with(why, "could not step past Git commit "),
+        Error(_) => false,
+    }
+    if settled {
+        return take found
+    }
+    // The error tells of the name as it was given.
+    let _ = git.repository.take_notes(mut repo)
+    look(mut repo, names, name, root)
+}
+
+fn revision(
+    mut repo: git.repository.Repository,
+    names: Names,
+    name: String,
+    root: bool,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Found, String] waits {
+    let base = base_name(name)
+    let known = note_hidden(mut repo, names, base)
+    let early = git.repository.take_notes(mut repo)
+    let marked = names.warn && string.contains(base, "@{")
+    if marked {
+        let _ = git.repository.note_shared_names(mut repo, Some(""))
+    }
+    let resolved = if let Some(id) = known {
+        ending(mut repo, names, name, string.byte_len(base), id, root)
+    } else {
+        look(mut repo, names, name, root)
+    }
+    if marked {
+        let _ = git.repository.note_shared_names(mut repo, None)
+    }
+    let late = git.repository.take_notes(mut repo)
+    // Git tells of an unreadable reference each time it looks.
+    let twice = match resolved {
+        Error(InvalidName(why)) => option.is_some(names.retry_path) && unknown(why),
+        _ => false,
+    }
+    for note in if twice || list.is_empty(early) {
+        view late
+    } else {
+        view early
+    } {
+        if names.notes || option.is_some(names.retry_path) && damaged_ref(note) {
+            support_errors.show(mut diagnostics, "warning: \(note)\n")
+        }
+    }
+    if twice {
+        for note in late {
+            let show = if damaged_ref(note) {
+                names.retry_path == Some(true)
+            } else {
+                names.notes
+            }
+            if show {
+                support_errors.show(mut diagnostics, "warning: \(note)\n")
+            }
+        }
+    }
+    match resolved {
+        Ok(take id) => Ok(Object(take id, None)),
+        Error(Fatal(why)) => Error(clone(why)),
+        Error(InvalidName(why)) => {
+            if why == "ambiguous revision" {
+                if names.notes {
+                    tell_shared_digits(mut repo, mut diagnostics)
+                }
+                return Ok(
+                    if !string.contains(name, "^{") {
+                        Ambiguous
+                    } else {
+                        Missing
+                    },
+                )
+            }
+            // A parent named last may be missing, and then no path is in it.
+            if root
+                && string.starts_with(why, "missing Git object ")
+                && result.is_ok(git.repository.resolve_detailed(mut repo, name)) {
+                return Ok(NoPath([], clone(name)))
+            }
+            if !unknown(why) {
+                support_errors.show(mut diagnostics, "error: \(why)\n")
+            }
+            Ok(Missing)
+        },
+        Error(TypeMismatch(shown, want, found)) => {
+            if !root {
+                // A commit stands for its tree when neither is wanted.
+                let kind = if found == Commit {
+                    "tree"
+                } else {
+                    git.object.name(found)
+                }
+                support_errors.show(
+                    mut diagnostics, "error: \(shown): expected \(git.object.name(want)) type, but the object dereferences to \(kind) type\n",
+                )
+            }
+            Ok(Missing)
+        },
+        Error(NotCommit(id, found)) => {
+            support_errors.show(
+                mut diagnostics, "error: object \(id) is a \(git.object.name(found)), not a commit\n",
+            )
+            Ok(Missing)
+        },
+    }
+}
+
+/// Looks up one name. Notes about it go to the user as they arise, and an error ends the command.
+pkg fn find(
+    mut repo: git.repository.Repository,
+    mut names: Names,
+    name: Bytes,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Found, String] waits {
+    let format = git.repository.format(repo)
+    if list.len(name) == 2 * git.object.width(format) {
+        if let Some(text) = string.view_utf8(name) {
+            if let Some(take id) = git.object.parse(format, text) {
+                if option.is_some(names.whole) {
+                    let _ = note_hidden(mut repo, names, text)
+                    support_select.tell_notes(mut repo, mut diagnostics)
+                }
+                return Ok(Object(take id, None))
+            }
+        }
+    }
+    let n = list.len(name)
+    if n > 0 && name[0] == b':' {
+        if n > 1 && name[1] == b'/' {
+            let text = git.repository.raw_text(name)
+            return revision(mut repo, names, text, false, mut diagnostics)
+        }
+        let mut from = 1u64
+        let mut stage = 0u16
+        if n > 2 && name[1] >= b'0' && name[1] <= b'3' && name[2] == b':' {
+            stage = int.widen(name[1] - b'0')
+            from = 3
+        }
+        let path = git.repository.from_folder(names.prefix, names.top, list.slice(name, from, n))?
+        return staged_at(mut repo, mut names, stage, path)
+    }
+    let Some(colon) = git.repository.path_colon(name) else {
+        // Only the text to search messages for may be of any bytes.
+        if string.view_utf8(name) == None && std.list.find_slice(name, b"^{/") == None {
+            return Ok(Missing)
+        }
+        let text = git.repository.raw_text(name)
+        return revision(mut repo, names, text, false, mut diagnostics)
+    }
+    let Some(rev) = string.view_utf8(list.slice(name, 0, colon)) else {
+        return Ok(Missing)
+    }
+    let root = match revision(mut repo, names, rev, true, mut diagnostics)? {
+        Object(take id, _) => take id,
+        NoPath(_, _) => {
+            let path = list.slice(name, colon + 1, n)
+            return Ok(NoPath(
+                git.repository.from_folder(names.prefix, names.top, path)?,
+                clone(rev),
+            ))
+        },
+        _ => return Ok(NoRevision(clone(rev))),
+    }
+    let path = git.repository.from_folder(names.prefix, names.top, list.slice(name, colon + 1, n))?
+    match git.repository.walk_path(mut repo, root, path, names.follow) {
+        Ok(Entry(take id, take mode)) => Ok(Object(take id, take mode)),
+        Ok(Absent) => Ok(NoPath(take path, clone(rev))),
+        Ok(Dangling) => Ok(Stray("dangling", clone(name))),
+        Ok(Looping) => Ok(Stray("loop", clone(name))),
+        Ok(NotDirectory) => Ok(Stray("notdir", clone(name))),
+        Ok(Outside(take rest)) => Ok(Stray("symlink", take rest)),
+        Error(why) => {
+            support_errors.show(mut diagnostics, "error: \(why)\n")
+            Ok(Missing)
+        },
+    }
+}
+
+/// Why a command that needs this one object must stop.
+pkg fn refusal(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    mut names: Names,
+    name: Bytes,
+    found: Found,
+) -> String waits {
+    match found {
+        NoRevision(rev) => "invalid object name '\(rev)'.",
+        NoPath(raw, rev) => {
+            let path = string.lossy_utf8(raw)
+            if rev == "" {
+                if let Some(rows) = view names.index {
+                    for row in rows {
+                        if git.object.path_bytes(row.path) == raw {
+                            let wanted = if list.len(name) > 2 && name[2] == b':' {
+                                name[1] - b'0'
+                            } else {
+                                0u8
+                            }
+                            return "path '\(path)' is in the index, but not at stage \(wanted)\nhint: To name that one, write ':\(row.stage):\(path)'."
+                        }
+                    }
+                }
+            }
+            if names.prefix != "." && path != "" {
+                let full = "\(names.prefix)/\(path)"
+                if rev == "" {
+                    if let Ok(
+                        Object(_, _),
+                    ) = staged_at(mut repo, mut names, 0, string.as_bytes(full)) {
+                        return "path '\(full)' is in the index, but not '\(path)'\nhint: Write ':0:\(full)' or ':0:./\(path)'."
+                    }
+                } else if let Ok(root) = git.repository.resolve_object(mut repo, "\(rev)^{tree}") {
+                    if let Ok(
+                        Entry(_, mode),
+                    ) = git.repository.walk_path(
+                        mut repo,
+                        root,
+                        string.as_bytes(full),
+                        false,
+                    ) && mode != Some(Directory) {
+                        return "path '\(full)' exists, but not '\(path)'\nhint: Write '\(rev):\(full)' or '\(rev):./\(path)'."
+                    }
+                }
+            }
+            let mut clean = string.new()
+            std.host_path.normalize(mut clean, path)
+            let seen = path != ""
+                && match host.stat(d, clean) {
+                    Ok(meta) => match meta.kind {
+                        Directory => true,
+                        _ => !string.ends_with(path, "/"),
+                    },
+                    Error(_) => clean == ".",
+                }
+            if rev == "" {
+                if seen {
+                    "path '\(path)' exists on disk, but not in the index"
+                } else {
+                    "path '\(path)' does not exist (neither on disk nor in the index)"
+                }
+            } else if seen {
+                "path '\(path)' exists on disk, but not in '\(rev)'"
+            } else {
+                "path '\(path)' does not exist in '\(rev)'"
+            }
+        },
+        _ => "Not a valid object name \(string.lossy_utf8(name))",
+    }
+}

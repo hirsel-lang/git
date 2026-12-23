@@ -1,0 +1,738 @@
+// Writes .bitmap files: for some of a pack's commits, a compressed row of bits that says which of
+// the pack's objects the commit reaches. The bits follow the order of the pack.
+
+// One commit's bits, compressed at `at` as the difference from those of the commit `back` places
+// before it, or on their own when that is zero.
+type SavedBits: plain {
+    row: u32,
+    back: u8,
+    // How many others have to be read first.
+    depth: u8,
+    at: u64,
+}
+
+type Bitmaps {
+    saved: List[SavedBits],
+    data: Bytes,
+}
+
+type Mapped = Whole(Bitmaps) | Lacks(object.Id)
+
+// The commits of a set, numbered in the order of the pack.
+type CommitLinks {
+    rows: List[u32],
+    trees: List[u32],
+    // Where the parents of each start, and one more for the end.
+    starts: List[u32],
+    parents: List[u32],
+}
+
+// Bits kept as they are, because the next commit probably differs little from them.
+type HeldBits {
+    entry: u64,
+    bits: List[u64],
+}
+
+const HELD_BITS: u64 = 8
+
+// Readers take no longer chain than 160.
+const BITS_DEPTH: u8 = 150
+
+const ALL_ONES: u64 = 0xffffffffffffffff
+
+type Mapping {
+    w: Reaching,
+    links: CommitLinks,
+    // The bit of each row.
+    places: List[u32],
+    near: NearTrees,
+    // The bit of the tree at each of those places.
+    owners: List[u64],
+    fresh: List[u64],
+    steps: List[TreeStep],
+    lacks: Option[object.Id],
+}
+
+// Appends the difference of two rows of words, compressed. A marker holds a bit, how many whole
+// words repeat it, and how many plain words follow.
+fn put_ewah(mut out: Bytes, bits: u64, a: List[u64], b: List[u64]) {
+    let words = (bits + 63) / 64
+    list.put_word_be(mut out, int.narrow::[u64, u32](bits))
+    let start = list.len(out)
+    list.put_word_be(mut out, 0u32)
+    let mut marker = list.len(out)
+    list.put_word_be(mut out, 0u64)
+    let mut value = 0u64
+    let mut run = 0u64
+    let mut plain = 0u64
+    for i in 0u64 .. words {
+        let word = a[i] ^ b[i]
+        if word == 0 || word == ALL_ONES {
+            if plain > 0 || run > 0 && word != value {
+                list.set_word_be(mut out, marker, value & 1 | run << 1 | plain << 33)
+                marker = list.len(out)
+                list.put_word_be(mut out, 0u64)
+                run = 0
+                plain = 0
+            }
+            value = word
+            run += 1
+        } else {
+            list.put_word_be(mut out, word)
+            plain += 1
+        }
+    }
+    list.set_word_be(mut out, marker, value & 1 | run << 1 | plain << 33)
+    list.set_word_be(mut out, start, int.narrow::[u64, u32]((list.len(out) - start - 4) / 8))
+    list.put_word_be(mut out, int.narrow::[u64, u32]((marker - start - 4) / 8))
+}
+
+// How many words the difference takes, or some number over `most`.
+fn ewah_words(a: List[u64], b: List[u64], most: u64) -> u64 noalloc {
+    let mut n = 1u64
+    let mut value = 0u64
+    let mut run = true
+    for i in 0u64 .. list.len(a) {
+        let word = a[i] ^ b[i]
+        if word == 0 || word == ALL_ONES {
+            if !run || word != value {
+                n += 1
+            }
+            value = word
+            run = true
+        } else {
+            n += 1
+            run = false
+            if n > most {
+                return n
+            }
+        }
+    }
+    n
+}
+
+fn or_bits(mut into: List[u64], from: List[u64]) noalloc {
+    for i in 0u64 .. list.len(into) {
+        into[i] |= from[i]
+    }
+}
+
+fn bit_places(set: PackSet) -> List[u32] {
+    let mut places: List[u32] = list.filled(list.len(set.entries), NO_ROW)
+    for i in 0u64 .. list.len(set.order) {
+        places[set.order[i]] = int.narrow(i)
+    }
+    take places
+}
+
+fn parse_link(format: object.Format, body: Bytes, mut at: u64, key: Bytes) -> Option[object.Id] {
+    let digits = 2 * object.width(format)
+    let from = at + list.len(key)
+    if from + digits >= list.len(body)
+        || list.slice(body, at, from) != key
+        || body[from + digits] != b'\n' {
+        return None
+    }
+    at = from + digits + 1
+    object.parse(format, string.view_utf8(list.slice(body, from, from + digits))?)
+}
+
+fn row_named(set: PackSet, id: object.Id) -> Option[u64] {
+    find_entry(set, list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)))
+}
+
+// Reads every commit of the set for its tree and parents.
+fn commit_links(mut repo: Repository, mut m: Mapping, set: PackSet) -> Result[(), String] waits {
+    let mut count = 0u64
+    // How many commits come before each 64 bits.
+    let mut before: List[u32] = list.with_capacity(list.len(set.order) / 64 + 1)
+    let mut commits: List[u64] = list.filled(list.len(set.order) / 64 + 1, 0)
+    for i in 0u64 .. list.len(set.order) {
+        if i % 64 == 0 {
+            list.push(mut before, int.narrow(count))
+        }
+        if kind_of(set, int.widen(set.order[i])) == 1 {
+            set_bit(mut commits, i)
+            count += 1
+            list.push(mut m.links.rows, set.order[i])
+        }
+    }
+    list.reserve(mut m.links.trees, count)
+    list.reserve(mut m.links.starts, count + 1)
+    list.reserve(mut m.links.parents, count)
+    for i in 0u64 .. count {
+        let row: u64 = int.widen(m.links.rows[i])
+        list.push(mut m.links.starts, int.narrow(list.len(m.links.parents)))
+        ensure_indexes(mut repo) ?=> |fault| load_error(fault)
+        let place = locate_name(mut repo, entry_name(set, row)) ?=> |fault| load_error(fault)
+        let spot = if let Some((pack, pos)) = place {
+            Some((pack, pos, repo.scans))
+        } else {
+            None
+        }
+        let Some(
+            (take obj, pos, height),
+        ) = walk_object(mut repo, mut m.w, entry_name(set, row), spot)? else {
+            return Error("missing Git object \(object.hex(entry_oid(set, row)))")
+        }
+        let mut at = 0u64
+        let Some(take top) = parse_link(repo.format, obj.body, mut at, b"tree ") else {
+            return Error("invalid Git commit tree")
+        }
+        let Some(tree) = row_named(set, top) else {
+            m.lacks = Some(take top)
+            return Ok(())
+        }
+        list.push(mut m.links.trees, int.narrow(tree))
+        while let Some(take parent) = parse_link(repo.format, obj.body, mut at, b"parent ") {
+            let Some(up) = row_named(set, parent) else {
+                m.lacks = Some(take parent)
+                return Ok(())
+            }
+            if kind_of(set, up) != 1 {
+                return Error("invalid Git parent")
+            }
+            let bit: u64 = int.widen(m.places[up])
+            let below = commits[bit / 64] & (1u64 << (bit & 63)) - 1
+            let ahead: u64 = int.widen(before[bit / 64])
+            list.push(
+                mut m.links.parents,
+                int.narrow(ahead + int.widen::[u32, u64](int.count_ones(below))),
+            )
+        }
+        if let Some(mut reader) = m.w.reader && pos > 0 {
+            keep_base(mut reader, repo.recent, pos, obj.kind, obj.body, height)
+        }
+    }
+    list.push(mut m.links.starts, int.narrow(list.len(m.links.parents)))
+    Ok(())
+}
+
+// Numbers the commits so that every one comes after its parents. The second list has the commits
+// by that number.
+fn parents_first(links: CommitLinks) -> (List[u32], List[u32]) {
+    let n = list.len(links.rows)
+    let mut when: List[u32] = list.filled(n, NO_ROW)
+    let mut line: List[u32] = list.with_capacity(n)
+    let mut met: Bytes = list.filled(n, 0u8)
+    let mut open: List[(u32, u32)] = []
+    for first in 0u64 .. n {
+        if met[first] != 0 {
+            continue
+        }
+        met[first] = 1
+        list.push(mut open, (int.narrow(first), links.starts[first + 1]))
+        while let Some((at, next)) = list.pop(mut open) {
+            if next == links.starts[at] {
+                when[at] = int.narrow(list.len(line))
+                list.push(mut line, at)
+                continue
+            }
+            // The first parent goes last, which puts it right before its child.
+            list.push(mut open, (at, next - 1))
+            let parent = links.parents[next - 1]
+            if met[parent] == 0 {
+                met[parent] = 1
+                list.push(mut open, (parent, links.starts[int.widen::[u32, u64](parent) + 1]))
+            }
+        }
+    }
+    (take when, take line)
+}
+
+// The numbers of the commits that get bits, parents first: tips that no other commit leads to,
+// those asked for, and some on the way back from each along first parents. The gaps grow with the
+// distance, so that from any commit it's a short way to one with bits.
+fn choose_commits(
+    links: CommitLinks,
+    when: List[u32],
+    line: List[u32],
+    tips: List[(u32, bool)],
+    words: u64,
+) -> List[u64] {
+    let n = list.len(line)
+    let mut led: Bytes = list.filled(n, 0u8)
+    for parent in links.parents {
+        led[parent] = 1
+    }
+    let mut tops: List[u64] = []
+    let mut chosen: Bytes = list.filled(n, 0u8)
+    let mut left = order.clamp(536870912 / (words + 1), 256, 16384)
+    for (tip, asked) in tips {
+        if (asked || led[tip] == 0) && left > 0 {
+            left -= 1
+            chosen[when[tip]] = 1
+        }
+        list.push(mut tops, int.widen(when[tip]))
+    }
+    let mut seen: Bytes = list.filled(n, 0u8)
+    let mut least = 1u64
+    for top in tops {
+        let mut at = top
+        let mut last = top
+        while seen[at] == 0 {
+            seen[at] = 1
+            if last - at >= order.max(least, (top - at) / 32) && left > 0 {
+                left -= 1
+                chosen[at] = 1
+                last = at
+            }
+            let commit: u64 = int.widen(line[at])
+            if links.starts[commit] == links.starts[commit + 1] {
+                break
+            }
+            at = int.widen(when[links.parents[links.starts[commit]]])
+        }
+        // Only the first line gets bits right behind its tip.
+        least = 32
+    }
+    let mut out: List[u64] = []
+    for at in 0u64 .. n {
+        if chosen[at] != 0 {
+            list.push(mut out, at)
+        }
+    }
+    take out
+}
+
+fn push_heap(mut heap: List[u64], value: u64) {
+    let mut at = list.len(heap)
+    list.push(mut heap, value)
+    while at > 0 && heap[(at - 1) / 2] < heap[at] {
+        list.swap(mut heap, at, (at - 1) / 2)
+        at = (at - 1) / 2
+    }
+}
+
+fn pop_heap(mut heap: List[u64]) -> Option[u64] {
+    if list.is_empty(heap) {
+        return None
+    }
+    let top = list.swap_remove(mut heap, 0)
+    let mut at = 0u64
+    loop {
+        let mut best = at
+        for child in at * 2 + 1 .. order.min(at * 2 + 3, list.len(heap)) {
+            if heap[child] > heap[best] {
+                best = child
+            }
+        }
+        if best == at {
+            return Some(top)
+        }
+        list.swap(mut heap, at, best)
+        at = best
+    }
+}
+
+// Adds the bits of one that is done.
+fn add_saved(maps: Bitmaps, held: List[HeldBits], entry: u64, mut bits: List[u64]) {
+    for h in 0u64 .. list.len(held) {
+        if held[h].entry == entry {
+            or_bits(mut bits, held[h].bits)
+            return
+        }
+    }
+    let mut whole: List[u64] = list.filled(list.len(bits), 0)
+    let mut at = entry
+    loop {
+        let _ = xor_ewah(maps.data, maps.saved[at].at, mut whole)
+        let back: u64 = int.widen(maps.saved[at].back)
+        if back == 0 {
+            break
+        }
+        at -= back
+    }
+    or_bits(mut bits, whole)
+}
+
+// Sets the bits of everything the open trees hold. Trees with a bit are done already. Notes the
+// path that leads to each object the first time.
+fn reach_bits(
+    mut repo: Repository,
+    mut m: Mapping,
+    mut set: PackSet,
+    mut bits: List[u64],
+) -> Result[(), String] waits {
+    let width = set.width
+    while !list.is_empty(m.w.trees) {
+        ensure_indexes(mut repo) ?=> |fault| load_error(fault)
+        let scan = repo.scans
+        let mut wave: List[TreeSpot] = list.with_capacity(list.len(m.w.trees))
+        for row in m.w.trees {
+            let place = locate_name(mut repo, entry_name(set, row)) ?=> |fault| load_error(fault)
+            list.push(mut wave, TreeSpot(place, tree: row))
+        }
+        list.clear(mut m.w.trees)
+        for i in pack_order(wave) {
+            task.check_cancel()
+            let row = wave[i].tree
+            let place = if let Some((pack, pos)) = wave[i].place {
+                Some((pack, pos, scan))
+            } else {
+                None
+            }
+            let Some(
+                (take obj, pos, height),
+            ) = walk_object(mut repo, mut m.w, entry_name(set, row), place)? else {
+                return Error("missing Git object \(object.hex(entry_oid(set, row)))")
+            }
+            if obj.kind != Tree {
+                return Error("invalid Git tree")
+            }
+            let hint: u32 = int.narrow(set.entries[row].marks >> 32)
+            let above = if hint == 0 {
+                0u32
+            } else {
+                path_hint(hint, b"/")
+            }
+            m.owners[near_slot(hint)] = int.widen(m.places[row])
+            new_steps(mut m.near, mut m.fresh, mut m.steps, obj.body, hint, width)?
+            for step in m.steps {
+                if step.kind == 1 {
+                    continue
+                }
+                let name = list.slice(obj.body, step.end + 1, step.end + 1 + width)
+                let Some(found) = find_entry(set, name) else {
+                    m.lacks = object.from_bytes(repo.format, name)
+                    return Ok(())
+                }
+                let bit: u64 = int.widen(m.places[found])
+                if has_bit(bits, bit) {
+                    continue
+                }
+                set_bit(mut bits, bit)
+                if set.entries[found].marks >> 32 == 0 {
+                    let below = path_hint(above, list.slice(obj.body, step.start, step.end))
+                    set.entries[found].marks |= int.widen::[u32, u64](below) << 32
+                }
+                if step.kind == 2 {
+                    list.push(mut m.w.trees, found)
+                }
+            }
+            if let Some(mut reader) = m.w.reader && pos > 0 {
+                keep_base(mut reader, repo.recent, pos, obj.kind, obj.body, height)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn save_bits(mut maps: Bitmaps, mut held: List[HeldBits], row: u32, take bits: List[u64]) {
+    let entry = list.len(maps.saved)
+    let zero: List[u64] = list.filled(list.len(bits), 0)
+    let mut best = ewah_words(bits, zero, ALL_ONES - 1)
+    let mut base: Option[u64] = None
+    let mut back = list.len(held)
+    while back > 0 {
+        back -= 1
+        if maps.saved[held[back].entry].depth >= BITS_DEPTH {
+            continue
+        }
+        let words = ewah_words(bits, held[back].bits, best)
+        if words < best {
+            best = words
+            base = Some(back)
+        }
+    }
+    let at = list.len(maps.data)
+    let mut kept = SavedBits(row, back: 0, depth: 0, at)
+    let size = 64 * list.len(bits)
+    if let Some(h) = base {
+        put_ewah(mut maps.data, size, bits, held[h].bits)
+        kept.back = int.narrow(entry - held[h].entry)
+        kept.depth = maps.saved[held[h].entry].depth + 1
+    } else {
+        put_ewah(mut maps.data, size, bits, zero)
+    }
+    list.push(mut maps.saved, kept)
+    if list.len(held) == HELD_BITS {
+        let _ = list.remove(mut held, 0)
+    }
+    list.push(mut held, HeldBits(entry, bits: take bits))
+}
+
+// The commits that refs lead to, as rows, with the one of HEAD first. The flag marks those that
+// must get bits.
+fn bitmap_tips(mut repo: Repository, set: PackSet) -> Result[List[u64], String] waits {
+    let mut wanted: List[String] = []
+    for row in repo.settings.rows {
+        if row.key == "pack.preferbitmaptips" {
+            if let Some(prefix) = view row.value {
+                list.push(mut wanted, clone(prefix))
+            }
+        }
+    }
+    let mut rows: List[u64] = []
+    let mut asked: List[u64] = []
+    for root in find_roots(mut repo, false)? {
+        if root.origin == Staged || root.origin == State {
+            continue
+        }
+        let mut at = row_named(set, root.id)
+        while let Some(row) = at {
+            if kind_of(set, row) != 4 {
+                break
+            }
+            let mut obj = load_entry(mut repo, set, row)?
+            let Some(take next) = object.parse(repo.format, field(obj.body, "object ", 1)?) else {
+                return Error("invalid Git tag target")
+            }
+            at = row_named(set, next)
+        }
+        let Some(row) = at else {
+            continue
+        }
+        if kind_of(set, row) != 1 {
+            continue
+        }
+        if root.origin == Head
+            || list.any(
+                wanted,
+                scoped fn(prefix: String) -> bool {
+                    string.starts_with(root.name, prefix)
+                },
+            ) {
+            list.push(mut asked, row << 1 | 1)
+        } else {
+            list.push(mut rows, row << 1)
+        }
+    }
+    list.append(mut asked, rows)
+    Ok(take asked)
+}
+
+// Works out the bitmaps of a set whose packs exist already or whose sources still do. `order` and
+// the kinds must be known. Says what is missing when the set lacks something a commit reaches.
+fn make_bitmaps(mut repo: Repository, mut set: PackSet) -> Result[Mapped, String] waits {
+    let mut m = Mapping(
+        w: Reaching(
+            history: open_history(mut repo)?,
+            met: [],
+            commits: [],
+            trees: [],
+            gaps: false,
+            lost: [],
+            reader: None,
+        ),
+        links: CommitLinks(rows: [], trees: [], starts: [], parents: []),
+        places: bit_places(set),
+        near: no_trees(),
+        owners: list.filled(NEAR_SLOTS, NO_PLACE),
+        fresh: [],
+        steps: [],
+        lacks: None,
+    )
+    commit_links(mut repo, mut m, set)?
+    if let Some(id) = view m.lacks {
+        return Ok(Lacks(clone(id)))
+    }
+    let words = (list.len(set.order) + 63) / 64
+    let (when, line) = parents_first(m.links)
+    let mut number: Map[u64, u32] = map.new()
+    let tips = bitmap_tips(mut repo, set)?
+    for tip in tips {
+        map.insert(mut number, tip >> 1, NO_ROW)
+    }
+    for i in 0u64 .. list.len(m.links.rows) {
+        let row: u64 = int.widen(m.links.rows[i])
+        if map.contains(number, row) {
+            map.insert(mut number, row, int.narrow(i))
+        }
+    }
+    let mut starts: List[(u32, bool)] = []
+    for tip in tips {
+        list.push(mut starts, (option.unwrap(map.get(number, tip >> 1)), tip & 1 != 0))
+    }
+    let picks = choose_commits(m.links, when, line, starts, words)
+    let mut maps = Bitmaps(saved: [], data: [])
+    let mut held: List[HeldBits] = []
+    let mut done: Map[u64, u64] = map.new()
+    let mut heap: List[u64] = []
+    let mut fresh: List[u64] = []
+    for pick in picks {
+        let mut bits: List[u64] = list.filled(words, 0)
+        push_heap(mut heap, pick)
+        while let Some(at) = pop_heap(mut heap) {
+            let commit: u64 = int.widen(line[at])
+            let bit: u64 = int.widen(m.places[m.links.rows[commit]])
+            if has_bit(bits, bit) {
+                continue
+            }
+            if let Some(entry) = map.get(done, at) {
+                add_saved(maps, held, entry, mut bits)
+                continue
+            }
+            set_bit(mut bits, bit)
+            list.push(mut fresh, commit)
+            for i in m.links.starts[commit] .. m.links.starts[commit + 1] {
+                push_heap(mut heap, int.widen(when[m.links.parents[i]]))
+            }
+        }
+        // An earlier tree stands for its entries only if they all have their bits already.
+        for slot in 0u64 .. NEAR_SLOTS {
+            if !has_bit(bits, m.owners[slot]) {
+                m.near.held -= list.len(m.near.slots[slot].body)
+                m.near.slots[slot] = no_tree()
+            }
+        }
+        while let Some(commit) = list.pop(mut fresh) {
+            let tree: u64 = int.widen(m.links.trees[commit])
+            let bit: u64 = int.widen(m.places[tree])
+            if !has_bit(bits, bit) {
+                set_bit(mut bits, bit)
+                list.push(mut m.w.trees, tree)
+            }
+        }
+        reach_bits(mut repo, mut m, mut set, mut bits)?
+        if let Some(id) = view m.lacks {
+            return Ok(Lacks(clone(id)))
+        }
+        map.insert(mut done, pick, list.len(maps.saved))
+        save_bits(mut maps, mut held, m.links.rows[line[pick]], take bits)
+    }
+    let Mapping(w: Reaching(history: History(graph: take graph, ..), ..), ..) = take m
+    repo.graph = Some(take graph)
+    Ok(Whole(take maps))
+}
+
+// The place of a row among the set's names. None for `by_name` says the rows follow the names.
+fn name_place(set: PackSet, by_name: Option[List[Candidate]], row: u32) -> u64 noalloc {
+    let Some(rows) = view by_name else {
+        return int.widen(row)
+    }
+    let group: u64 = list.word_be(entry_name(set, int.widen(row)), 0)
+    let mut lo = 0u64
+    let mut hi = list.len(rows)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if rows[mid].group < group {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    while rows[lo].rank != int.widen(row) {
+        lo += 1
+    }
+    lo
+}
+
+// Writes the file for a pack or a multi-pack index with this checksum.
+fn emit_bitmaps(
+    repo: Repository,
+    set: PackSet,
+    by_name: Option[List[Candidate]],
+    maps: Bitmaps,
+    sum: Bytes,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let hashes = option.unwrap_or(config_switch(repo, "pack.writebitmaphashcache")?, true)
+    let table = option.unwrap_or(config_switch(repo, "pack.writebitmaplookuptable")?, false)
+    let mut flags = 1u16
+    if hashes {
+        flags |= 4
+    }
+    if table {
+        flags |= 16
+    }
+    let mut out = new_out(repo.format)
+    list.append(mut out.data, b"BITM\0\x01")
+    list.put_word_be(mut out.data, flags)
+    list.put_word_be(mut out.data, int.narrow::[u64, u32](list.len(maps.saved)))
+    list.append(mut out.data, sum)
+    let words = (list.len(set.order) + 63) / 64
+    let zero: List[u64] = list.filled(words, 0)
+    for kind in [1u8, 2u8, 3u8, 4u8] {
+        let mut bits: List[u64] = list.filled(words, 0)
+        let mut size = 0u64
+        for i in 0u64 .. list.len(set.order) {
+            if kind_of(set, int.widen(set.order[i])) == kind {
+                set_bit(mut bits, i)
+                size = i + 1
+            }
+        }
+        put_ewah(mut out.data, size, bits, zero)
+        send_out(mut out, put)?
+    }
+    let mut spots: List[(u64, u64, u64)] = []
+    for e in 0u64 .. list.len(maps.saved) {
+        let one = maps.saved[e]
+        let place = name_place(set, by_name, one.row)
+        list.push(mut spots, (place, e, out.sent + list.len(out.data)))
+        list.put_word_be(mut out.data, int.narrow::[u64, u32](place))
+        list.push(mut out.data, one.back)
+        list.push(mut out.data, 0)
+        let end = if e + 1 < list.len(maps.saved) {
+            maps.saved[e + 1].at
+        } else {
+            list.len(maps.data)
+        }
+        list.append(mut out.data, list.slice(maps.data, one.at, end))
+        if list.len(out.data) >= SPAN {
+            send_out(mut out, put)?
+        }
+    }
+    if table {
+        list.sort_ordered(mut spots)
+        let mut rank: List[u32] = list.filled(list.len(spots), 0)
+        for i in 0u64 .. list.len(spots) {
+            rank[spots[i].1] = int.narrow(i)
+        }
+        for (place, e, offset) in spots {
+            list.put_word_be(mut out.data, int.narrow::[u64, u32](place))
+            list.put_word_be(mut out.data, offset)
+            let back: u64 = int.widen(maps.saved[e].back)
+            let base = if back == 0 {
+                NO_ROW
+            } else {
+                rank[e - back]
+            }
+            list.put_word_be(mut out.data, base)
+        }
+    }
+    if hashes {
+        for i in 0u64 .. list.len(set.entries) {
+            let row = if let Some(rows) = view by_name {
+                rows[i].rank
+            } else {
+                i
+            }
+            let hint: u32 = int.narrow(set.entries[row].marks >> 32)
+            list.put_word_be(mut out.data, hint)
+            if list.len(out.data) >= SPAN {
+                send_out(mut out, put)?
+            }
+        }
+    }
+    let _ = finish_out(mut out, put)?
+    Ok(())
+}
+
+// Writes the file under a temporary name.
+fn stage_bitmaps(
+    repo: Repository,
+    dir: Dir,
+    mut staged: List[lockfile.Held],
+    set: PackSet,
+    by_name: Option[List[Candidate]],
+    maps: Bitmaps,
+    sum: Bytes,
+) -> Result[String, String] waits {
+    let mut path = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut path, "tmp_bitmap_")
+    let mut file = wire.create_unused(dir, mut path) ?=> |e| pack_file_error(e)
+    list.push(mut staged, held_temporary(dir, path)?)
+    emit_bitmaps(
+        repo,
+        set,
+        by_name,
+        maps,
+        sum,
+        scoped fn(part: Bytes) -> Result[(), String] waits {
+            host.write(mut file, part) ?=> |e| pack_file_error(e.error)
+            Ok(())
+        },
+    )?
+    Ok(take path)
+}

@@ -1,0 +1,454 @@
+/// An object to read. A long blob is left in its file and read with `next_content`.
+pub type Content = Held(Object) | Long(LongBlob)
+
+pub opaque type LongBlob {
+    file: HostFile,
+    id: object.Id,
+    kind: object.Kind,
+    size: u64,
+    seen: u64,
+    decoder: std.flate.Decoder,
+    // What the decoder has yet to take starts at `used`, and `at` is the file position after it.
+    input: Bytes,
+    used: u64,
+    at: u64,
+    // Content that arrived with a loose object's header.
+    early: Bytes,
+    // Absent when the content is shown without checking its name.
+    name: Option[wire.PackSum],
+    // The compressed data must end with the file.
+    alone: bool,
+    // The data ends where the compressed data does, whatever length the header gives.
+    as_stored: bool,
+    // The header came with the whole content.
+    ended: bool,
+}
+
+/// Opens an object. Only a blob of several megabytes that is stored whole is left in its file.
+pub fn open_content(mut repo: Repository, id: object.Id) -> Result[Content, String] waits {
+    open_as(mut repo, id, Named, false)
+}
+
+/// Takes back content that is no longer needed, so that its memory serves the next objects.
+pub fn recycle(mut repo: Repository, take used: Object) {
+    let Object(body: take body, ..) = take used
+    recycle_pack_buffer(mut repo, take body)
+}
+
+/// Opens an object to show it, as Git does, without checking that the content matches its name or
+/// has the length that a loose blob's header gives.
+pub fn open_unverified(mut repo: Repository, id: object.Id) -> Result[Content, String] waits {
+    open_as(mut repo, id, Unverified, true)
+}
+
+fn open_as(
+    mut repo: Repository,
+    id: object.Id,
+    check: Check,
+    as_stored: bool,
+) -> Result[Content, String] waits {
+    if object.format(id) != repo.format {
+        return Error("wrong Git object format")
+    }
+    if let Some(other) = replacement(mut repo, id)? {
+        return open_stored(mut repo, other, check, as_stored, Some(clone(id)))
+    }
+    open_stored(mut repo, id, check, as_stored, None)
+}
+
+// `asked` is the object that this one stands for.
+fn open_stored(
+    mut repo: Repository,
+    id: object.Id,
+    check: Check,
+    as_stored: bool,
+    asked: Option[object.Id],
+) -> Result[Content, String] waits {
+    let first = load_once(mut repo, id, 0, SHORT, check)
+    match retry_load(mut repo, id, take first, SHORT, check) {
+        Ok(take obj) => Ok(Held(take obj)),
+        Error(MissingObject(name)) if name == object.hex(id) => Error(
+            if let Some(other) = asked {
+                unfound(other, id)
+            } else {
+                "missing Git object \(name)"
+            },
+        ),
+        Error(TooLong) => match open_long(mut repo, id, check)? {
+            Some(take blob) => {
+                let mut long = blob
+                long.as_stored = as_stored && long.alone
+                Ok(Long(take long))
+            },
+            None => Ok(Held(load_as(mut repo, id, check)?)),
+        },
+        Error(fault) => {
+            if as_stored && is_invalid(fault) {
+                if let Ok(Some(take blob)) = open_loose(repo, id, check) {
+                    if blob.kind == Blob {
+                        let mut found = blob
+                        found.as_stored = true
+                        return Ok(Long(take found))
+                    }
+                }
+            }
+            Error(explained(mut repo, id, fault))
+        },
+    }
+}
+
+fn is_invalid(fault: LoadFault) -> bool {
+    match fault {
+        Invalid(_) => true,
+        _ => false,
+    }
+}
+
+fn open_long(
+    mut repo: Repository,
+    id: object.Id,
+    check: Check,
+) -> Result[Option[LongBlob], String] waits {
+    if let Some(take blob) = open_loose(repo, id, check)? {
+        if blob.kind == Blob {
+            return Ok(Some(take blob))
+        }
+        return Ok(None)
+    }
+    ensure_indexes(mut repo) ?=> |fault| load_error(fault)
+    let (pack, pos) = locate(mut repo, id) ?=> |fault| load_error(fault)
+    open_packed(repo, id, pack, pos, check)
+}
+
+fn open_packed(
+    repo: Repository,
+    id: object.Id,
+    pack: u64,
+    pos: u64,
+    check: Check,
+) -> Result[Option[LongBlob], String] waits {
+    let reader = open_pack(repo, pack, 1) ?=> |fault| load_error(fault)
+    let PackReader(file: take opened, ..) = take reader
+    let mut file = take opened
+    let mut input: Bytes = list.with_capacity(PART)
+    let n = host.read_at(mut file, pos, mut input) ?=> |_| "cannot read Git pack"
+    let (base, size, start) = pack_header(input, pos, repo.width)?
+    let Full(Blob) = base else {
+        return Ok(None)
+    }
+    Ok(Some(LongBlob(
+        file: take file,
+        id: clone(id),
+        kind: Blob,
+        size,
+        seen: 0,
+        decoder: std.flate.decoder(Zlib),
+        input: take input,
+        used: start,
+        at: pos + n,
+        early: [],
+        name: name_check(repo.format, Blob, size, check),
+        alone: false,
+        as_stored: false,
+        ended: false,
+    )))
+}
+
+// Opens a loose object of any kind to read in parts.
+fn open_loose(
+    repo: Repository,
+    id: object.Id,
+    check: Check,
+) -> Result[Option[LongBlob], String] waits {
+    let hex = object.hex(id)
+    for (db, base) in repo.databases {
+        let mut file = match host.open(db, "\(base)\(loose_path(id))", Read) {
+            Ok(take opened) => take opened,
+            Error(NotFound) => continue,
+            Error(_) => return Error("cannot read Git object \(hex)"),
+        }
+        let mut input: Bytes = list.with_capacity(PART)
+        let n = host.read_at(mut file, 0, mut input) ?=> |_| "cannot read Git object \(hex)"
+        let mut decoder = std.flate.decoder(Zlib)
+        let mut head: Bytes = list.with_capacity(LOOSE_HEADER)
+        let step = std.flate.decode_step(mut decoder, mut head, input, 0, n)
+            ?=> |_| "invalid loose Git object"
+        if step.stop == NeedInput {
+            return Error("invalid loose Git object")
+        }
+        let (kind, size, start) = loose_start(head)?
+        return Ok(Some(LongBlob(
+            file: take file,
+            id: clone(id),
+            kind: clone(kind),
+            size,
+            seen: 0,
+            decoder: take decoder,
+            input: take input,
+            used: step.consumed,
+            at: n,
+            early: clone(list.slice(head, start, list.len(head))),
+            name: name_check(repo.format, kind, size, check),
+            alone: true,
+            as_stored: false,
+            ended: step.stop == Done,
+        )))
+    }
+    Ok(None)
+}
+
+fn name_check(
+    format: object.Format,
+    kind: object.Kind,
+    size: u64,
+    check: Check,
+) -> Option[wire.PackSum] {
+    match check {
+        Named => Some(start_name(format, kind, size)),
+        Unverified => None,
+    }
+}
+
+/// Adds content to the spare room of `out`. True after the last of it, once the whole content
+/// has matched the object's name unless it was opened unverified.
+pub fn next_content(mut blob: LongBlob, mut out: Bytes) -> Result[bool, String] waits {
+    let from = list.len(out)
+    if !list.is_empty(blob.early) {
+        list.append(mut out, blob.early)
+        blob.seen += list.len(blob.early)
+        list.clear(mut blob.early)
+    }
+    let mut done = blob.ended
+    while !done && list.len(out) < list.capacity(out) {
+        if blob.used == list.len(blob.input) {
+            list.clear(mut blob.input)
+            blob.used = 0
+            let n = host.read_at(mut blob.file, blob.at, mut blob.input)
+                ?=> |_| "cannot read Git object \(object.hex(blob.id))"
+            if n == 0 {
+                return Error("truncated Git object \(object.hex(blob.id))")
+            }
+            blob.at += n
+        }
+        let step = std.flate.decode_step(
+            mut blob.decoder,
+            mut out,
+            blob.input,
+            blob.used,
+            list.len(blob.input),
+        )
+            ?=> |_| "invalid Git object \(object.hex(blob.id))"
+        blob.used += step.consumed
+        blob.seen += step.produced
+        done = step.stop == Done
+        if !blob.as_stored && (blob.seen > blob.size || done && blob.seen != blob.size) {
+            return Error("wrong Git object size")
+        }
+    }
+    if let Some(mut sum) = blob.name {
+        wire.add_sum(mut sum, list.slice(out, from, list.len(out)), list.len(out) - from)
+    }
+    if !done {
+        return Ok(false)
+    }
+    if blob.alone && !blob.as_stored {
+        let info = host.stat_file(mut blob.file) ?=> |_| "cannot read Git object"
+        if blob.at - list.len(blob.input) + blob.used != info.size {
+            return Error("invalid loose Git object")
+        }
+    }
+    if let Some(sum) = view blob.name && finished_name(object.format(blob.id), sum) != blob.id {
+        return Error(MISNAMED)
+    }
+    Ok(true)
+}
+
+fn whole_content(take blob: LongBlob) -> Result[Object, String] waits {
+    let mut source = take blob
+    let mut body: Bytes = []
+    list.try_reserve(mut body, source.size + RECORD_SPARE)
+        ?=> |_| "not enough memory for a Git object"
+    while !next_content(mut source, mut body)? {
+        if list.len(body) == list.capacity(body) {
+            return Error("wrong Git object size")
+        }
+    }
+    Ok(Object(kind: clone(source.kind), body: take body))
+}
+
+// A loose object whose header gives it more content than it has. Nothing says whether that is right.
+fn cut_short(repo: Repository, id: object.Id) -> Option[Object] waits {
+    let Ok(Some(take found)) = open_loose(repo, id, Unverified) else {
+        return None
+    }
+    let mut source = found
+    source.as_stored = true
+    let mut body: Bytes = []
+    while true {
+        list.reserve(mut body, PART)
+        let Ok(done) = next_content(mut source, mut body) else {
+            return None
+        }
+        if source.seen >= source.size {
+            return None
+        }
+        if done {
+            return Some(Object(kind: clone(source.kind), body: take body))
+        }
+    }
+    None
+}
+
+// Holds a long file while it is written. The index lock covers it, and a later checkout
+// replaces what an interrupted one left.
+const PARTIAL: String = ".git/checkout-file"
+
+// A linked worktree has no Git folder on its own filesystem, so the file is held in the worktree,
+// under a name that nothing uses.
+const LINKED_PARTIAL: String = ".git-checkout-file"
+
+fn holds_git(root: Dir) -> bool waits {
+    match host.stat(root, ".git") {
+        Ok(Stat(kind: Directory, ..)) => true,
+        _ => false,
+    }
+}
+
+// The name to hold the next file under, with nothing there.
+fn free_partial(root: Dir) -> Result[String, String] waits {
+    if holds_git(root) {
+        match host.remove(root, PARTIAL) {
+            Ok(()) | Error(NotFound) => return Ok(PARTIAL),
+            Error(_) => return Error("cannot remove '\(PARTIAL)'"),
+        }
+    }
+    let mut name = clone(LINKED_PARTIAL)
+    let mut next = 1u64
+    loop {
+        match host.stat(root, name) {
+            Error(NotFound) => return Ok(take name),
+            Ok(_) => (),
+            Error(_) => return Error("cannot inspect '\(name)'"),
+        }
+        name = "\(LINKED_PARTIAL)-\(next)"
+        next += 1
+    }
+}
+
+// Writes a long blob beside the worktree, then moves it to a name that must be free. The
+// worktree never shows part of it.
+fn stage_long(
+    root: Dir,
+    mut real: Folders,
+    name: Bytes,
+    mode: tree.Mode,
+    take blob: LongBlob,
+) -> Result[(), String] waits {
+    let partial = free_partial(root)?
+    real.partial = clone(partial)
+    let mut file = match mode {
+        File => host.open(root, partial, CreateNew)
+            ?=> |_| "cannot create file '\(string.lossy_utf8(name))'",
+        Executable => {
+            let dir = parent_handle(root, mut real, string.as_bytes(partial))?
+            host.create_executable(dir, filename(string.as_bytes(partial))?)
+                ?=> |_| "cannot create file '\(string.lossy_utf8(name))'"
+        }
+        _ => return Error("unsupported checkout mode"),
+    }
+    let mut outcome = copy_long(mut file, name, take blob)
+    if result.is_err(host.close(take file)) && result.is_ok(outcome) {
+        outcome = Error("cannot write '\(string.lossy_utf8(name))'")
+    }
+    if let Error(take why) = take outcome {
+        host.remove(root, partial) ?=> |_| "\(why), and cannot remove '\(partial)'"
+        return Error(take why)
+    }
+    Ok(())
+}
+
+fn copy_long(mut file: HostFile, name: Bytes, take blob: LongBlob) -> Result[(), String] waits {
+    let mut source = take blob
+    let mut part: Bytes = list.with_capacity(PART)
+    loop {
+        list.clear(mut part)
+        let done = next_content(mut source, mut part)?
+        host.write(mut file, part) ?=> |_| "cannot write '\(string.lossy_utf8(name))'"
+        if done {
+            return Ok(())
+        }
+    }
+}
+
+fn place_partial(root: Dir, mut real: Folders, name: Bytes) -> Result[(), String] waits {
+    let partial = clone(real.partial)
+    // Claiming the name first keeps a file that appeared there meanwhile.
+    let mut outcome: Result[(), String] = Ok(())
+    if let Some(text) = string.view_utf8(name) {
+        match host.open(root, text, CreateNew) {
+            Ok(take claimed) => {
+                let _ = host.close(take claimed)
+                if result.is_err(host.rename(root, partial, text)) {
+                    let _ = host.remove(root, text)
+                    outcome = Error("cannot create file '\(text)'")
+                }
+            },
+            Error(_) => {
+                outcome = Error("cannot create file '\(text)'")
+            },
+        }
+    } else {
+        outcome = copy_partial(root, mut real, partial, name)
+        if result.is_ok(outcome) {
+            host.remove(root, partial) ?=> |_| "cannot remove '\(partial)'"
+            return Ok(())
+        }
+    }
+    if let Error(take why) = take outcome {
+        host.remove(root, partial) ?=> |_| "\(why), and cannot remove '\(partial)'"
+        return Error(take why)
+    }
+    Ok(())
+}
+
+// The host moves a file between folders only under text names.
+fn copy_partial(
+    root: Dir,
+    mut real: Folders,
+    partial: String,
+    name: Bytes,
+) -> Result[(), String] waits {
+    let shown = string.lossy_utf8(name)
+    let mut source = host.open(root, partial, Read) ?=> |_| "cannot create file '\(shown)'"
+    let run = host.classify_executable(mut source) ?=> |_| "cannot create file '\(shown)'"
+    let mut file = if run {
+        let dir = parent_handle(root, mut real, name)?
+        host.create_executable(dir, filename(name)?) ?=> |_| "cannot create file '\(shown)'"
+    } else {
+        create_path_file(root, mut real, name) ?=> |_| "cannot create file '\(shown)'"
+    }
+    let mut part: Bytes = list.with_capacity(PART)
+    let mut done = false
+    let mut failed = false
+    while !done && !failed {
+        list.clear(mut part)
+        match host.read(mut source, mut part) {
+            Ok(0) => {
+                done = true
+            },
+            Ok(_) => {
+                failed = result.is_err(host.write(mut file, part))
+            },
+            Error(_) => {
+                failed = true
+            },
+        }
+    }
+    let closed_src = host.close(take source)
+    if result.is_err(host.close(take file)) || result.is_err(closed_src) || failed {
+        remove_path(root, mut real, name)
+            ?=> |_| "cannot write '\(shown)', or remove what was written"
+        return Error("cannot write '\(shown)'")
+    }
+    Ok(())
+}

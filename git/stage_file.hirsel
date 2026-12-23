@@ -1,0 +1,414 @@
+pub fn diff_file(worktree: Dir, name: String) -> Result[(tree.Mode, Bytes), String] waits {
+    let mode = result.is_ok(host.restrict(worktree, [host.ClassifyExecutable]))
+    let mut real = folders()
+    let Some(take file) = read_path(worktree, mut real, string.as_bytes(name), None, mode)? else {
+        return Error("missing file '\(name)'")
+    }
+    Ok(take file)
+}
+
+// An open worktree file, or a link's target.
+type Opened = Target(Bytes) | Regular(tree.Mode, HostFile, Stat) | Special
+
+fn open_path(
+    worktree: Dir,
+    mut real: Folders,
+    name: Bytes,
+    previous: Option[tree.Mode],
+    trust_filemode: bool,
+) -> Result[Option[Opened], String] waits {
+    let Some(meta) = look(worktree, mut real, name)? else {
+        return Ok(None)
+    }
+    if is_directory(meta.kind) {
+        return Ok(None)
+    }
+    if let Symlink = meta.kind {
+        let dir = parent_handle(worktree, mut real, name)?
+        let mut target: Bytes = list.with_capacity(4096)
+        let _ = host.read_link(dir, filename(name)?, mut target) ?=> |_| "cannot read worktree link"
+        return Ok(Some(Target(take target)))
+    }
+    let File = meta.kind else {
+        return Ok(Some(Special))
+    }
+    let mut file = read_path_file(worktree, mut real, name) ?=> |_| "cannot open worktree file"
+    let runs = if trust_filemode {
+        host.classify_executable(mut file) ?=> |_| "cannot inspect worktree mode"
+    } else {
+        previous == Some(Executable)
+    }
+    let mode: tree.Mode = if runs {
+        Executable
+    } else {
+        File
+    }
+    Ok(Some(Regular(mode, take file, meta)))
+}
+
+fn close_unchanged(take file: HostFile, meta: Stat) -> Result[(), String] waits {
+    let mut done = take file
+    let after = host.stat_file(mut done) ?=> |_| "cannot verify worktree file"
+    host.close(take done) ?=> |_| "cannot close worktree file"
+    if after.inode != meta.inode
+        || after.modified_ns != meta.modified_ns
+        || after.size != meta.size {
+        return Error("worktree file changed while reading")
+    }
+    Ok(())
+}
+
+fn read_path(
+    worktree: Dir,
+    mut real: Folders,
+    name: Bytes,
+    previous: Option[tree.Mode],
+    trust_filemode: bool,
+) -> Result[Option[(tree.Mode, Bytes)], String] waits {
+    let Some(take opened) = open_path(worktree, mut real, name, previous, trust_filemode)? else {
+        return Ok(None)
+    }
+    match take opened {
+        Special => Error("expected a regular worktree file"),
+        Target(take body) => Ok(Some((Link, take body))),
+        Regular(mode, take file, meta) => {
+            let mut source = take file
+            let mut body: Bytes = []
+            list.try_reserve(mut body, meta.size + 1)
+                ?=> |_| "not enough memory for worktree file '\(string.lossy_utf8(name))'"
+            while list.len(body) <= meta.size {
+                if host.read(mut source, mut body) ?=> |_| "cannot read worktree file" == 0 {
+                    break
+                }
+            }
+            if list.len(body) != meta.size {
+                return Error("worktree file changed while reading")
+            }
+            close_unchanged(take source, meta)?
+            Ok(Some((mode, take body)))
+        },
+    }
+}
+
+// Names what a worktree path holds once it is in Git. `old` is the path's blob in the index.
+fn staged_path(
+    mut repo: Repository,
+    worktree: Dir,
+    mut real: Folders,
+    name: Bytes,
+    previous: Option[tree.Mode],
+    old: Option[object.Id],
+    care: Care,
+) -> Result[Option[Staged], String] waits {
+    staged_from(mut repo, worktree, mut real, name, name, previous, old, care)
+}
+
+// As `staged_path`, for the content of `name` that is at `place` for now.
+fn staged_from(
+    mut repo: Repository,
+    worktree: Dir,
+    mut real: Folders,
+    place: Bytes,
+    name: Bytes,
+    previous: Option[tree.Mode],
+    old: Option[object.Id],
+    care: Care,
+) -> Result[Option[Staged], String] waits {
+    let opened = open_path(worktree, mut real, place, previous, repo.trust_filemode)?
+    let Some(take found) = take opened else {
+        return Ok(None)
+    }
+    match take found {
+        Special => Error("\(not_stageable(name))\nfatal: updating files failed"),
+        Target(take body) => {
+            let id = object.identify(repo.format, Blob, body)
+            Ok(Some(Staged(
+                mode: Link,
+                id: take id,
+                size: list.len(body),
+                body: Some(take body),
+                converted: false,
+            )))
+        },
+        Regular(mode, take file, meta) => {
+            let mut source = take file
+            let mut found = name_file(mut repo, mut real, mut source, meta.size, name, old, care)?
+            close_unchanged(take source, meta)?
+            found.mode = mode
+            Ok(Some(take found))
+        },
+    }
+}
+
+// Whether staging the path drops a row above it or rows below it.
+fn replaces_rows(rows: List[index.Entry], name: Bytes) -> bool {
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        if find_row(rows, list.slice(name, 0, end)) != None {
+            return true
+        }
+        start = end + 1
+    }
+    has_rows_below(rows, name)
+}
+
+// Refuses to stage a path through a link, as Git does.
+fn check_reach(worktree: Dir, mut real: Folders, name: Bytes) -> Result[(), String] waits {
+    if let Linked = above(worktree, mut real, name)? {
+        return Error(beyond_link(string.lossy_utf8(name)))
+    }
+    Ok(())
+}
+
+// As `check_reach`, for a word of the command. A slash after a link leads through it.
+fn check_item(worktree: Dir, mut real: Folders, item: PathspecItem) -> Result[(), String] waits {
+    let through = match above(worktree, mut real, item.path)? {
+        Linked => true,
+        Real if item.directory => match stat_path(worktree, mut real, item.path) {
+            Ok(Stat(kind: Symlink, ..)) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+    if through {
+        return Error(beyond_link(item.shown))
+    }
+    Ok(())
+}
+
+fn beyond_link(shown: String) -> String {
+    "pathspec '\(shown)' is beyond a symbolic link"
+}
+
+// Where a path leads through the links above it, which the host does not follow. None when nothing
+// can be there.
+fn place_through(
+    worktree: Dir,
+    mut real: Folders,
+    name: Bytes,
+) -> Result[Option[Bytes], String] waits {
+    match above(worktree, mut real, name)? {
+        Real => return Ok(Some(clone(name))),
+        Missing | Occupied => return Ok(None),
+        Linked => (),
+    }
+    let mut place: Bytes = []
+    let mut rest = clone(name)
+    let mut links = 0u64
+    while !list.is_empty(rest) {
+        let end = option.unwrap_or(next_slash(rest, 0), list.len(rest))
+        let part = clone(list.slice(rest, 0, end))
+        let mut after: Bytes = []
+        list.append(mut after, list.slice(rest, order.min(end + 1, list.len(rest)), list.len(rest)))
+        rest = take after
+        if list.is_empty(part) || part == b"." {
+            continue
+        }
+        if part == b".." {
+            if list.is_empty(place) {
+                return Error(leads_out(name))
+            }
+            let size = list.len(parent_of(place))
+            list.truncate(mut place, size)
+            continue
+        }
+        let next = if list.is_empty(place) {
+            clone(part)
+        } else {
+            path_in(place, part)
+        }
+        if list.is_empty(rest) {
+            return Ok(Some(take next))
+        }
+        match stat_path(worktree, mut real, next) {
+            Ok(Stat(kind: Directory, ..)) => {
+                place = take next
+            },
+            Ok(Stat(kind: Symlink, ..)) => {
+                links += 1
+                if links > 40 {
+                    return Ok(None)
+                }
+                let mut target: Bytes = list.with_capacity(4096)
+                let dir = parent_handle(worktree, mut real, next)?
+                let _ = host.read_link(dir, filename(next)?, mut target)
+                    ?=> |_| "cannot read worktree link"
+                if list.starts_with(target, b"/") {
+                    return Error(leads_out(name))
+                }
+                list.push(mut target, b'/')
+                list.append(mut target, rest)
+                rest = take target
+            },
+            Ok(_) | Error(NotFound) => return Ok(None),
+            Error(_) => return Error("cannot inspect '\(string.lossy_utf8(next))'"),
+        }
+    }
+    Ok(Some(take place))
+}
+
+fn leads_out(name: Bytes) -> String {
+    "cannot commit '\(string.lossy_utf8(name))' through a link that leaves the worktree"
+}
+
+// Attributes are read by a file's name, so those kept in the folder that a link leads to would be
+// missed.
+fn check_linked_rules(
+    worktree: Dir,
+    mut real: Folders,
+    name: Bytes,
+    place: Bytes,
+) -> Result[(), String] waits {
+    if place == name {
+        return Ok(())
+    }
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        start = end + 1
+        let rules = path_in(list.slice(name, 0, end), b".gitattributes")
+        let Some(at) = place_through(worktree, mut real, rules)? else {
+            continue
+        }
+        if at == rules {
+            continue
+        }
+        let Error(NotFound) = stat_path(worktree, mut real, at) else {
+            return Error(
+                "cannot commit '\(string.lossy_utf8(name))' through a link to a folder with .gitattributes",
+            )
+        }
+    }
+    Ok(())
+}
+
+// Whether a repository that ignores case has the file, or a folder above it, in another spelling.
+fn respelled(repo: Repository, rows: List[index.Entry], name: Bytes) -> bool {
+    if !repo.ignore_case {
+        return false
+    }
+    let mut known = no_paths(repo)
+    for row in rows {
+        track(mut known, object.path_bytes(row.path))
+    }
+    spelled(known.files, true, name) != None || recorded_name(known, name) != name
+}
+
+// Stages one file by itself. Returns nothing if that takes `prepare_paths`.
+fn stage_file(
+    mut repo: Repository,
+    worktree: Dir,
+    path: object.Path,
+    force: bool,
+    sparse_too: bool,
+    mut done: Added,
+) -> Result[Option[Option[Bytes]], String] waits {
+    check_folded(mut repo, exact_path(path))?
+    let (take input, aside) = index_beside(mut repo, exact_path(path))?
+    let written = if let Some((_, modified_ns)) = view input {
+        modified_ns
+    } else {
+        0
+    }
+    let draft = index.editable(repo.format, input, path)?
+    let mut kept: List[index.Entry] = []
+    let name = object.path_bytes(path)
+    let mut previous: Option[tree.Mode] = None
+    let mut old: Option[object.Id] = None
+    let mut real = folders()
+    let found = look(worktree, mut real, name)?
+    let there = option.is_some(found)
+    if let Some(Stat(kind: Other, ..)) = found {
+        return Ok(None)
+    }
+    let shown = there && option.is_some(repo.sparse_root) && !repo.sparse_shown
+    for row in index.entries(draft) {
+        if row.path == path {
+            if row.mode == Submodule {
+                return Ok(None)
+            }
+            if row.skip_worktree && !shown {
+                done.skipped = [string.lossy_utf8(name)]
+                return Ok(Some(None))
+            }
+            if row.assume_valid {
+                return Ok(Some(None))
+            }
+            previous = Some(row.mode)
+            if row.stage == 0 || row.stage == 2 {
+                old = Some(clone(row.id))
+            }
+            if row.stage == 0 && !row.intent_to_add {
+                list.push(mut kept, clone(row))
+            }
+        }
+    }
+    if !there && previous == None
+        || previous == None && respelled(repo, index.entries(draft), name)
+        || replaces_rows(index.entries(draft), name) {
+        return Ok(None)
+    }
+    check_reach(worktree, mut real, name)?
+    let outside = !sparse_too && outside_sparse(repo, name)
+    if outside && previous != None {
+        done.skipped = [string.lossy_utf8(name)]
+        return Ok(Some(None))
+    }
+    attributes_below(mut repo, worktree)
+    attributes_with(mut repo, index.entries(draft), false)
+    let mut seen = visited_dirs()
+    if result.is_err(check_nested(worktree, name, mut seen)) {
+        return Ok(None)
+    }
+    if !force {
+        let mut rules = ignores(repo, index.entries(draft))
+        if let Some(take excluded) = ignored_path(mut rules, mut repo, worktree, name, false)? {
+            if previous == None {
+                done.ignored = [take excluded]
+                return Ok(Some(None))
+            }
+            if excluded != name {
+                done.ignored = [take excluded]
+            }
+        }
+    }
+    if outside {
+        done.skipped = [string.lossy_utf8(name)]
+        return Ok(Some(None))
+    }
+    // A file that is as recorded is not converted again, even if the rules have changed.
+    if !list.is_empty(kept) {
+        let _ = index.distrust(mut kept, written)
+        let mut work = work_files(repo, worktree, ".", index.entries(draft))
+        work.sizes = Reading
+        if let Same(seen) = inspect_entry(mut work, mut repo, kept[0], true)? {
+            // New times take a look at the other rows, which may be unproven.
+            return Ok(
+                if option.is_some(fresh_stat(work, kept[0].stat, seen)) {
+                    None
+                } else {
+                    Some(None)
+                },
+            )
+        }
+    }
+    let read = staged_path(mut repo, worktree, mut seen.real, name, previous, old, Enforce)
+    if result.is_err(read) {
+        if let Error(Denied) = read_path_file(worktree, mut seen.real, name) {
+            return Ok(None)
+        }
+    }
+    let Some(take found) = read? else {
+        return Ok(Some(rejoined(repo, index.edited(take draft, Remove)?, aside)?))
+    }
+    if previous == None {
+        check_name(repo, name, found.mode)?
+    }
+    let updated = index.edited(take draft, CacheInfo(found.mode, clone(found.id), true))?
+    store_blobs(mut repo, worktree, [new_blob(name, take found)])?
+    Ok(Some(rejoined(repo, take updated, aside)?))
+}
+
+fn new_blob(name: Bytes, take found: Staged) -> NewBlob {
+    let Staged(id: take id, size, body: take body, converted, ..) = take found
+    NewBlob(name: clone(name), id: take id, size, body: take body, converted)
+}

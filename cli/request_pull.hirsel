@@ -1,0 +1,355 @@
+pkg const USAGE: String =
+    "usage: git request-pull [options] start url [end]\n\n    -p                    add the whole patch\n\n"
+
+fn iso_from_person(person: String) -> String {
+    let raw = string.as_bytes(person)
+    let n = list.len(raw)
+    let mut gt = n
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        if raw[i] == b'>' {
+            gt = i
+            break
+        }
+    }
+    if gt >= n {
+        return ""
+    }
+    let mut at = gt + 1
+    while at < n && raw[at] == b' ' {
+        at += 1
+    }
+    let Some((from, to, zone)) = git.dates.written(raw, at) else {
+        return ""
+    }
+    let Ok(stamp) = int.parse::[u64](string.lossy_utf8(list.slice(raw, from, to))) else {
+        return ""
+    }
+    match git.dates.show_stamp(stamp, zone, git.dates.plain(Iso), git.dates.utc(0)) {
+        Ok(s) => s,
+        Error(_) => "",
+    }
+}
+
+fn tag_body_message(raw: Bytes) -> String {
+    let n = list.len(raw)
+    let mut i = 0u64
+    while i + 1 < n {
+        if raw[i] == b'\n' && raw[i + 1] == b'\n' {
+            let mut body = string.lossy_utf8(list.slice(raw, i + 2, n))
+            while string.ends_with(body, "\n") {
+                let bn = string.byte_len(body)
+                body = clone(string.slice(body, 0, bn - 1))
+            }
+            return take body
+        }
+        i += 1
+    }
+    ""
+}
+
+fn parse_ls_remote_lines(raw: Bytes) -> List[(String, String)] {
+    let mut out: List[(String, String)] = []
+    let n = list.len(raw)
+    let mut at = 0u64
+    while at < n {
+        let mut end = at
+        while end < n && raw[end] != b'\n' {
+            end += 1
+        }
+        let line = list.slice(raw, at, end)
+        at = if end < n {
+            end + 1
+        } else {
+            n
+        }
+        let mut tab = 0u64
+        let ln = list.len(line)
+        while tab < ln && line[tab] != b'\t' {
+            tab += 1
+        }
+        if tab < ln {
+            let oid = string.lossy_utf8(list.slice(line, 0, tab))
+            let rname = string.lossy_utf8(list.slice(line, tab + 1, ln))
+            list.push(mut out, (oid, rname))
+        }
+    }
+    take out
+}
+
+fn display_remote_ref(rname: String) -> String {
+    if let Some(b) = string.strip_prefix(rname, "refs/heads/") {
+        return clone(b)
+    }
+    if let Some(t) = string.strip_prefix(rname, "refs/tags/") {
+        return "tags/\(t)"
+    }
+    if let Some(r) = string.strip_prefix(rname, "refs/") {
+        return clone(r)
+    }
+    clone(rname)
+}
+
+fn find_remote_match(
+    refs: List[(String, String)],
+    target_oid: String,
+    end_spec: String,
+    peeled_oid: String,
+) -> Option[String] {
+    // Prefer exact ref match (matching end_spec or refs/heads/end_spec or refs/tags/end_spec).
+    for (oid, rname) in refs {
+        if string.ends_with(rname, "^{}") {
+            continue
+        }
+        if (oid == target_oid || oid == peeled_oid)
+            && (
+                rname == end_spec
+                    || rname == "refs/heads/\(end_spec)"
+                    || rname == "refs/tags/\(end_spec)"
+            ) {
+            return Some(display_remote_ref(rname))
+        }
+    }
+    for (oid, rname) in refs {
+        if string.ends_with(rname, "^{}") || rname == "HEAD" {
+            continue
+        }
+        if oid == target_oid || oid == peeled_oid {
+            return Some(display_remote_ref(rname))
+        }
+    }
+    None
+}
+
+pkg fn request_pull(
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    prefix: String,
+    found: git.settings.Settings,
+    mut repo: git.repository.Repository,
+    words: List[String],
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    serve: scoped fn(
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut show_patch = false
+    let mut args: List[String] = []
+    let n = list.len(words)
+    let mut i = 1u64
+    let mut literal = false
+    while i < n {
+        let word = words[i]
+        i += 1
+        if !literal && word == "--" {
+            literal = true
+            continue
+        }
+        if !literal && string.starts_with(word, "-") && word != "-" {
+            match word {
+                "-h" | "--help-all" => {
+                    diagnostics.progress = USAGE
+                    return support_errors.stop(mut diagnostics, 129, "")
+                },
+                "-p" => {
+                    show_patch = true
+                },
+                _ => {
+                    let bad = if let Some(rest) = string.strip_prefix(word, "--") {
+                        "error: unknown option `\(rest)'\n"
+                    } else {
+                        "error: unknown switch `\(string.slice(word, 1, 2))'\n"
+                    }
+                    return support_errors.stop(mut diagnostics, 129, "\(bad)\(USAGE)")
+                },
+            }
+        } else {
+            list.push(mut args, clone(word))
+        }
+    }
+
+    let argc = list.len(args)
+    if argc < 2 || argc > 3 {
+        return support_errors.stop(mut diagnostics, 1, USAGE)
+    }
+    let start_spec = clone(args[0])
+    let url = clone(args[1])
+    let end_spec = if argc == 3 {
+        clone(args[2])
+    } else {
+        "HEAD"
+    }
+
+    let start_rev = match support_revision.find_commit_end(mut repo, start_spec) {
+        Some(take found) => take found,
+        None => {
+            return support_errors.stop(
+                mut diagnostics,
+                1, "fatal: Not a valid revision: \(start_spec)\n",
+            )
+        },
+    }
+    let end_rev = match git.repository.revision(mut repo, end_spec) {
+        Ok(r) => r,
+        Error(_) => {
+            // Git keeps quiet about a shared short name here.
+            let _ = git.repository.take_shared_digits(mut repo)
+            return support_errors.stop(
+                mut diagnostics,
+                1, "fatal: Not a valid revision: \(end_spec)\n",
+            )
+        },
+    }
+
+    // Check if end_spec resolves directly to an annotated tag object.
+    let mut tag_oid_hex = git.object.hex(end_rev.id)
+    let mut tag_msg: Option[String] = None
+    if let Ok(
+        listed,
+    ) = git.repository.readable_refs(
+        mut repo,
+        AllRefs,
+        None,
+        "",
+        false,
+        ["refs/tags/\(end_spec)"],
+    ) {
+        for entry in listed.entries {
+            if entry.name == "refs/tags/\(end_spec)" {
+                if let Ok(obj) = git.repository.read(mut repo, entry.id) {
+                    if obj.kind == Tag {
+                        tag_oid_hex = git.object.hex(entry.id)
+                        tag_msg = Some(tag_body_message(obj.body))
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    let bases = git.repository.merge_bases(
+        mut repo,
+        [git.object.hex(start_rev.id), git.object.hex(end_rev.id)],
+    )?
+    let Some(base_id) = list.first(bases) else {
+        return support_errors.stop(
+            mut diagnostics,
+            1, "fatal: No commits in common between \(start_spec) and \(end_spec)\n",
+        )
+    }
+    let base_hex = git.object.hex(base_id)
+    let end_hex = git.object.hex(end_rev.id)
+
+    let base_det = git.repository.commit_details(mut repo, clone(base_hex))?
+    let end_det = git.repository.commit_details(mut repo, clone(end_hex))?
+    let base_subj = string.lossy_utf8(support_pretty.subject(string.as_bytes(base_det.message)))
+    let end_subj = string.lossy_utf8(support_pretty.subject(string.as_bytes(end_det.message)))
+    let base_date = iso_from_person(base_det.committer)
+    let end_date = iso_from_person(end_det.committer)
+
+    // Probe remote refs via ls-remote.
+    let mut remote_diag = support_errors.new_diagnostics()
+    let remote_ref = match cmd_ls_remote.ls_remote(
+        grant,
+        support_location.INSTALL_ROOT,
+        d,
+        cwd,
+        ["ls-remote", clone(url)],
+        None,
+        found,
+        get,
+        serve,
+        mut remote_diag,
+    ) {
+        Ok(raw) => {
+            let parsed = parse_ls_remote_lines(raw)
+            find_remote_match(parsed, tag_oid_hex, end_spec, end_hex)
+        },
+        Error(why) => {
+            string.push(mut diagnostics.stderr, remote_diag.stderr)
+            if remote_diag.stderr == "" && why != "" {
+                string.push(mut diagnostics.stderr, "\(support_errors.fatal(why))\n")
+            }
+            None
+        },
+    }
+    if remote_ref == None {
+        string.push(
+            mut diagnostics
+                .stderr, "warn: No match for commit \(end_hex) found at \(url)\nwarn: Are you sure you pushed '\(end_spec)' there?\n",
+        )
+    }
+
+    // Git reads these for each of the three commands that it runs, and stops at the first.
+    for _ in 0u64 .. 3 {
+        if let Error(why) = support_default_rules.recheck_diffs(found, Every, mut diagnostics) {
+            return support_errors.stop(mut diagnostics, 1, "\(support_errors.fatal(why))\n")
+        }
+    }
+
+    let mut out = string.new()
+    string.push(mut out, "The following changes since commit \(base_hex):\n\n")
+    string.push(mut out, "  \(base_subj) (\(base_date))\n\n")
+    string.push(mut out, "are available in the Git repository at:\n\n")
+    // A request that names no end leaves the name empty.
+    let shown = if argc == 3 {
+        option.unwrap_or(clone(remote_ref), clone(end_spec))
+    } else {
+        ""
+    }
+    string.push(mut out, "  \(url) \(shown)\n\n")
+    string.push(mut out, "for you to fetch changes up to \(end_hex):\n\n")
+    string.push(mut out, "  \(end_subj) (\(end_date))\n\n")
+    string.push(mut out, "----------------------------------------------------------------\n")
+    if let Some(msg) = tag_msg {
+        string.push(mut out, "\(msg)\n\n")
+        string.push(mut out, "----------------------------------------------------------------\n")
+    }
+
+    let people = support_mailmap.load(mut repo, d, Some((grant, clone(cwd))), get)?
+    let mut sl_diag = support_errors.new_diagnostics()
+    let sl_bytes = cmd_shortlog.shortlog(
+        mut repo,
+        d,
+        ["shortlog", "\(base_hex)..\(end_hex)"],
+        prefix,
+        take people,
+        None,
+        get,
+        mut sl_diag,
+    )?
+    let mut result = git.repository.raw_bytes(out)
+    list.append(mut result, sl_bytes)
+
+    let mut diff_diag = support_errors.new_diagnostics()
+    let diff_args: List[String] = if show_patch {
+        ["diff", "-M", "--stat", "--summary", "-p", clone(base_hex), clone(end_hex)]
+    } else {
+        ["diff", "-M", "--stat", "--summary", clone(base_hex), clone(end_hex)]
+    }
+    let stat_bytes = cmd_diff.diff(
+        mut repo,
+        d,
+        diff_args,
+        prefix,
+        mut modules,
+        None,
+        get,
+        mut diff_diag,
+    )?
+    list.append(mut result, stat_bytes)
+
+    if remote_ref == None {
+        diagnostics.output = take result
+        return support_errors.stop(mut diagnostics, 1, "")
+    }
+    Ok(take result)
+}

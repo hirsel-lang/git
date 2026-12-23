@@ -1,0 +1,857 @@
+/// Why a path stops a command that would otherwise lose something there.
+pub type Loss: key + send =
+    StagedChange
+    | LocalChange
+    | UntrackedFile
+    | UntrackedDirectory
+    | RemovedFile
+
+/// A path that stops a command, in path order.
+pub type Block {
+    path: Bytes,
+    loss: Loss,
+}
+
+// `Module` is a submodule: its folder goes only when it is empty.
+type Guard: key = Anything | Vacant | Recorded(Seen) | Alias(Seen) | Module
+
+type WorkEdit {
+    path: Bytes,
+    guard: Guard,
+    target: Option[u64],
+}
+
+type WorkPlan {
+    rows: List[index.Entry],
+    edits: List[WorkEdit],
+    blocked: List[Block],
+    // Changed files outside a sparse checkout's patterns, which stay, and those among them that
+    // Git was told not to show.
+    left: List[Bytes],
+    hidden: List[Bytes],
+    // Folders to remove once they hold nothing but folders.
+    vacated: List[Bytes],
+    // Whether a path takes the place of a removed one that differs only in case.
+    respelled: bool,
+}
+
+fn block(mut blocked: List[Block], path: Bytes, loss: Loss) {
+    for old in blocked {
+        if old.path == path && old.loss == loss {
+            return
+        }
+    }
+    list.push(mut blocked, Block(path: clone(path), loss))
+}
+
+// Refuses rows this client cannot rewrite faithfully.
+fn check_rows(rows: List[index.Entry]) -> Result[(), String] {
+    for row in rows {
+        if row.mode == Submodule {
+            let _ = row_name(row)?
+        }
+    }
+    Ok(())
+}
+
+// Whether a directory holds something that is neither tracked nor ignored.
+fn holds_untracked(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    name: Bytes,
+    ignored_too: bool,
+) -> Result[bool, String] waits {
+    let mut scan = walk_below(work.root, name)
+    while let Some(kind) = walk_on(mut scan, mut work.dirs.real)? {
+        if is_directory(kind) {
+            if !ignored_too && is_ignored(mut work.ignores, mut repo, work.root, scan.path, true)? {
+                walk_past(mut scan)
+            }
+            continue
+        }
+        if find_row(rows, scan.path) != None {
+            continue
+        }
+        if ignored_too || !is_ignored(mut work.ignores, mut repo, work.root, scan.path, false)? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// Whether the index has a file where the path has a folder. Its own row stops the command.
+fn under_tracked(rows: List[index.Entry], name: Bytes) -> bool {
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        if let Some(at) = find_row(rows, list.slice(name, 0, end)) {
+            return rows[at].stage == 0
+        }
+        start = end + 1
+    }
+    false
+}
+
+// Checks a path a tree adds where nothing is tracked. Ignored files do not count.
+fn check_vacant(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    name: Bytes,
+    keep_ignored: bool,
+    mut blocked: List[Block],
+) -> Result[(), String] waits {
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        let dir = list.slice(name, 0, end)
+        start = end + 1
+        if map.contains(work.dirs.real.known, dir) {
+            continue
+        }
+        let Some(stat) = look(work.root, mut work.dirs.real, dir)? else {
+            return Ok(())
+        }
+        if is_directory(stat.kind) {
+            map.insert(mut work.dirs.real.known, clone(dir), ())
+            continue
+        }
+        if find_row(rows, dir) == None
+            && (keep_ignored || !is_ignored(mut work.ignores, mut repo, work.root, dir, false)?) {
+            // Git names the file once for each path it stands in the way of.
+            list.push(mut blocked, Block(path: clone(dir), loss: UntrackedFile))
+        }
+        return Ok(())
+    }
+    let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+        return Ok(())
+    }
+    if under_tracked(rows, name) {
+        return Ok(())
+    }
+    if is_directory(stat.kind) {
+        if holds_untracked(mut work, mut repo, rows, name, keep_ignored)? {
+            block(mut blocked, name, UntrackedDirectory)
+        }
+        return Ok(())
+    }
+    if keep_ignored || !is_ignored(mut work.ignores, mut repo, work.root, name, false)? {
+        block(mut blocked, name, UntrackedFile)
+    }
+    Ok(())
+}
+
+fn has_folder(mut work: WorkFiles, name: Bytes) -> Result[bool, String] waits {
+    let found = look(work.root, mut work.dirs.real, name)?
+    Ok(
+        match found {
+            Some(stat) => is_directory(stat.kind),
+            None => false,
+        },
+    )
+}
+
+// Whether the path becomes a submodule and has a folder, which Git takes over as it is.
+fn holds_module(
+    mut work: WorkFiles,
+    after: Option[(tree.Mode, object.Id)],
+    name: Bytes,
+) -> Result[bool, String] waits {
+    match after {
+        Some((Submodule, _)) => has_folder(mut work, name),
+        _ => Ok(false),
+    }
+}
+
+// Checks the folder of a submodule that a file replaces. Git deletes the whole submodule here.
+fn check_module(
+    mut work: WorkFiles,
+    name: Bytes,
+    mode: tree.Mode,
+    mut blocked: List[Block],
+) -> Result[(), String] waits {
+    if mode != Submodule && has_folder(mut work, name)? {
+        let mut scan = walk_below(work.root, name)
+        if let Some(_) = walk_on(mut scan, mut work.dirs.real)? {
+            block(mut blocked, name, UntrackedDirectory)
+        }
+    }
+    Ok(())
+}
+
+fn pass_respelled(
+    mut work: WorkFiles,
+    repo: Repository,
+    mut plan: WorkPlan,
+) -> Result[(), String] waits {
+    if !repo.ignore_case || list.is_empty(plan.edits) {
+        return Ok(())
+    }
+    let mut leaving: Map[Bytes, u64] = map.new()
+    for i in 0u64 .. list.len(plan.edits) {
+        let edit = view plan.edits[i]
+        if edit.target == None {
+            map.insert(mut leaving, lowered(edit.path), i)
+        }
+    }
+    if map.is_empty(leaving) {
+        return Ok(())
+    }
+    let mut aliases: Map[Bytes, ()] = map.new()
+    for i in 0u64 .. list.len(plan.edits) {
+        let edit = view plan.edits[i]
+        if edit.target == None {
+            continue
+        }
+        let Some(old) = map.get(leaving, lowered(edit.path)) else {
+            continue
+        }
+        plan.respelled = true
+        let Recorded(seen) = plan.edits[old].guard else {
+            continue
+        }
+        if edit.guard == Vacant && unchanged_since(mut work, edit.path, seen)? {
+            map.insert(mut aliases, clone(edit.path), ())
+            plan.edits[i].guard = Alias(clone(seen))
+        }
+    }
+    if !map.is_empty(aliases) {
+        let mut kept: List[Block] = []
+        for problem in plan.blocked {
+            if problem.loss != UntrackedFile || !map.contains(aliases, problem.path) {
+                list.push(mut kept, clone(problem))
+            }
+        }
+        plan.blocked = take kept
+    }
+    Ok(())
+}
+
+// Checks that no folder with untracked files has replaced a tracked file.
+fn check_folder(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    name: Bytes,
+    mut blocked: List[Block],
+) -> Result[(), String] waits {
+    if displaced(mut work, mut repo, rows, name, true)? == Some(UntrackedDirectory) {
+        block(mut blocked, name, UntrackedDirectory)
+    }
+    Ok(())
+}
+
+// Refuses rows that would make one path both a file and a directory. An unmerged path may be both.
+fn check_shape(rows: List[index.Entry]) -> Result[(), String] {
+    for i in 1u64 .. list.len(rows) {
+        if rows[i].stage != 0 {
+            continue
+        }
+        let path = object.path_bytes(rows[i].path)
+        let before = object.path_bytes(rows[i - 1].path)
+        let mut same = 0u64
+        while same < list.len(path) && same < list.len(before) && path[same] == before[same] {
+            same += 1
+        }
+        for at in same .. list.len(path) {
+            if path[at] != b'/' {
+                continue
+            }
+            if let Some(found) = find_row(rows, list.slice(path, 0, at)) && rows[found].stage == 0 {
+                return Error("Git index file and directory conflict")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn blob_for(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    row: index.Entry,
+) -> Result[Content, String] waits {
+    let name = object.path_bytes(row.path)
+    if row.intent_to_add {
+        return Ok(Held(Object(kind: Blob, body: [])))
+    }
+    let content = open_content(mut repo, row.id)?
+    if let Held(obj) = view content && obj.kind != Blob {
+        return Error("invalid blob for '\(string.lossy_utf8(name))'")
+    }
+    if row.mode == Link {
+        match view content {
+            Held(obj) => check_link_target(name, obj.body)?,
+            Long(_) => return Error("invalid link target for '\(string.lossy_utf8(name))'"),
+        }
+        return Ok(take content)
+    }
+    let id = Some(clone(row.id))
+    content_for_worktree(mut repo, mut work.dirs.real, name, take content, id, true)
+}
+
+// Clears what the plan expects at the path, rechecking it just before it goes.
+fn clear_path(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    edit: WorkEdit,
+) -> Result[(), String] waits {
+    let name = view edit.path
+    match edit.guard {
+        Anything => if edit.target == None {
+            if let Some(stat) = look(work.root, mut work.dirs.real, name)? {
+                if is_directory(stat.kind) {
+                    say(repo, "warning: unable to unlink '", name, "': Is a directory")
+                } else {
+                    remove_path(work.root, mut work.dirs.real, name)
+                        ?=> |_| "cannot remove '\(string.lossy_utf8(name))'"
+                }
+            }
+            Ok(())
+        } else {
+            take_away(mut work, name, true)
+        },
+        Module => {
+            let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+                return Ok(())
+            }
+            let folder = is_directory(stat.kind)
+            if folder && remove_empty(work.root, mut work.dirs.real, name) {
+                forget_directory(mut work)
+                return Ok(())
+            }
+            if edit.target != None {
+                return Error("'\(string.lossy_utf8(name))' changed while the command ran")
+            }
+            if folder && map.contains(repo.followed, name) {
+                return Ok(())
+            }
+            say(
+                repo,
+                "warning: unable to rmdir '",
+                name,
+                if folder {
+                    "': Directory not empty"
+                } else {
+                    "': Not a directory"
+                },
+            )
+            Ok(())
+        },
+        Recorded(seen) | Alias(seen) => {
+            if let Alias(_) = edit.guard {
+                if option.is_none(look(work.root, mut work.dirs.real, name)?) {
+                    return Ok(())
+                }
+            }
+            if !unchanged_since(mut work, name, seen)? {
+                return Error("file '\(string.lossy_utf8(name))' changed while the command ran")
+            }
+            take_away(mut work, name, false)
+        },
+        Vacant => {
+            if edit.target == None {
+                return Ok(())
+            }
+            let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+                return Ok(())
+            }
+            if is_directory(stat.kind) {
+                if holds_untracked(mut work, mut repo, [], name, false)? {
+                    return Error(
+                        "directory '\(string.lossy_utf8(name))' changed while the command ran",
+                    )
+                }
+                return take_away(mut work, name, true)
+            }
+            if !is_ignored(mut work.ignores, mut repo, work.root, name, false)? {
+                return Error("file '\(string.lossy_utf8(name))' appeared while the command ran")
+            }
+            take_away(mut work, name, false)
+        },
+    }
+}
+
+fn check_new_hooks(repo: Repository, plan: WorkPlan, names: String) -> Result[(), String] {
+    for edit in plan.edits {
+        if let Some(at) = edit.target {
+            check_new_hook(repo, edit.path, plan.rows[at].mode, names)?
+        }
+    }
+    Ok(())
+}
+
+// Brings the worktree to the plan for a command that goes on to commit.
+fn apply_commit_work(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut plan: WorkPlan,
+) -> Result[(), String] waits {
+    check_new_hooks(repo, plan, COMMIT_HOOKS)?
+    apply_work(mut work, mut repo, mut plan, None)
+}
+
+// Publishes the next index before writing any new file, then brings the worktree to the plan.
+// An interruption while writing files never leaves a newly written path untracked in the index.
+fn publish_commit_work(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut plan: WorkPlan,
+    mut index_file: Option[lockfile.Lock],
+    input: Option[(Bytes, i64)],
+    conflicts: List[index.Entry],
+    mut published: bool,
+) -> Result[(), String] waits {
+    check_new_hooks(repo, plan, COMMIT_HOOKS)?
+    check_index_hook(repo)?
+    check_new_hooks(repo, plan, CHECKOUT_HOOKS)?
+    let mut has_new = false
+    for edit in plan.edits {
+        if let Some(at) = edit.target {
+            if edit.guard == Vacant {
+                has_new = true
+            }
+            if plan.rows[at].mode != Submodule {
+                check_checkout_mode(work.root, mut work.rights, plan.rows[at].mode)?
+            }
+        }
+    }
+    if !has_new {
+        apply_work(mut work, mut repo, mut plan, None)?
+        published = true
+        let raw = index.write_contested(repo.format, input, plan.rows, conflicts)?
+        return finish_index(
+            mut repo,
+            option.unwrap(replace(mut index_file, None)),
+            Ok(Some(take raw)),
+        )
+    }
+    check_plan_room(work, repo, plan)?
+    fetch_planned(mut repo, plan)?
+    let mut made: List[Option[Seen]] = []
+    let mut wrote = false
+    let mut held_lock: Option[lockfile.Held] = None
+    let done = scoped_publish_work(
+        mut work,
+        mut repo,
+        mut plan,
+        mut index_file,
+        input,
+        conflicts,
+        mut held_lock,
+        mut made,
+        mut wrote,
+    )
+    if let Error(take why) = done {
+        let mut msg = take why
+        if let Some(mut held) = take held_lock {
+            if result.is_err(lockfile.release(mut held)) {
+                msg = "\(msg)\ncannot remove Git index lock"
+            }
+        } else if wrote {
+            if let Some((old_raw, _)) = input {
+                if let Ok(take restore) = take_index_lock(repo) {
+                    let _ = finish_index(mut repo, take restore, Ok(Some(clone(old_raw))))
+                }
+            }
+        }
+        let _ = undo_work(mut work, mut repo, plan, made)
+        return Error(take msg)
+    }
+    published = true
+    if let Ok(take refresh) = take_index_lock(repo) {
+        if let Ok(take fresh) = index.write_contested(repo.format, input, plan.rows, conflicts) {
+            let _ = finish_index(mut repo, take refresh, Ok(Some(take fresh)))
+        } else {
+            let _ = finish_index(mut repo, take refresh, Ok(None))
+        }
+    }
+    Ok(())
+}
+
+fn scoped_publish_work(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut plan: WorkPlan,
+    mut index_file: Option[lockfile.Lock],
+    input: Option[(Bytes, i64)],
+    conflicts: List[index.Entry],
+    mut held_lock: Option[lockfile.Held],
+    mut made: List[Option[Seen]],
+    mut wrote: bool,
+) -> Result[(), String] waits {
+    attributes_with(mut repo, plan.rows, true)
+    let done = carry_with_publish(
+        mut work,
+        mut repo,
+        mut plan,
+        mut index_file,
+        input,
+        conflicts,
+        mut held_lock,
+        mut made,
+        mut wrote,
+    )
+    forget_attributes(mut repo)
+    take done
+}
+
+fn carry_with_publish(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut plan: WorkPlan,
+    mut index_file: Option[lockfile.Lock],
+    input: Option[(Bytes, i64)],
+    conflicts: List[index.Entry],
+    mut held_lock: Option[lockfile.Held],
+    mut made: List[Option[Seen]],
+    mut wrote: bool,
+) -> Result[(), String] waits {
+    let mut ready = prepare_smudges(mut work, mut repo, plan)?
+    let raw = index.write_contested(repo.format, input, plan.rows, conflicts)?
+    let mut held = written_index(mut repo, option.unwrap(replace(mut index_file, None)), take raw)?
+    let mut removed: List[Bytes] = []
+    for edit in plan.edits {
+        if edit.target == None {
+            if let Error(take why) = clear_path(mut work, mut repo, plan.rows, edit) {
+                held_lock = Some(take held)
+                return Error(take why)
+            }
+            list.push(mut made, None)
+            list.push(mut removed, clone(edit.path))
+        }
+    }
+    prune_parents(mut work, removed)
+    if let Error(take why) = prune_folders(mut work, plan.vacated) {
+        held_lock = Some(take held)
+        return Error(take why)
+    }
+    if plan.respelled {
+        forget_directory(mut work)
+    }
+    if result.is_err(publish_index(mut repo, mut held)) {
+        held_lock = Some(take held)
+        return Error("cannot rename Git index")
+    }
+    wrote = true
+    write_plan_files(mut work, mut repo, mut plan, mut made, mut ready)?
+    index_changed(mut repo, true, false)
+}
+
+// Brings the worktree to the plan: every removal, then every write. The caller publishes the
+// rows afterwards, so an interruption leaves the old index and only the difference to redo.
+// After a failure the worktree is as it was.
+// `index_rows` is the whole next index when the plan holds only part of it.
+fn apply_work(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut plan: WorkPlan,
+    index_rows: Option[List[index.Entry]],
+) -> Result[(), String] waits {
+    check_index_hook(repo)?
+    check_new_hooks(repo, plan, CHECKOUT_HOOKS)?
+    let mut made: List[Option[Seen]] = []
+    let done = change_work(mut work, mut repo, mut plan, index_rows, mut made)
+    if result.is_err(done) {
+        let _ = undo_work(mut work, mut repo, plan, made)
+    }
+    take done
+}
+
+// As `apply_work`, for a plan that throws away files the index does not hold.
+fn change_work(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut plan: WorkPlan,
+    index_rows: Option[List[index.Entry]],
+    mut made: List[Option[Seen]],
+) -> Result[(), String] waits {
+    if let Some(rows) = index_rows {
+        attributes_with(mut repo, rows, true)
+    } else {
+        attributes_with(mut repo, plan.rows, true)
+    }
+    let done = apply_edits(mut work, mut repo, mut plan, mut made)
+    forget_attributes(mut repo)
+    take done
+}
+
+// Puts back what the first edits of a plan changed. `made` has what each of them left at its
+// path. Edits that overwrite anything stay, since what they overwrote is recorded nowhere.
+fn undo_work(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    plan: WorkPlan,
+    made: List[Option[Seen]],
+) -> Result[(), String] waits {
+    if list.is_empty(made)
+        || list.any(
+            plan.edits,
+            fn(edit: WorkEdit) -> bool {
+                edit.guard == Anything
+            },
+        ) {
+        return Ok(())
+    }
+    let mut back = empty_plan()
+    let input = index_data(mut repo)?
+    back.rows = rows_to_edit(repo, input)?
+    let mut at = 0u64
+    for writes in [false, true] {
+        for edit in plan.edits {
+            if (edit.target != None) != writes {
+                continue
+            }
+            if at > list.len(made) {
+                break
+            }
+            // The edit that failed may have cleared its path before.
+            let left = if at < list.len(made) {
+                clone(made[at])
+            } else {
+                None
+            }
+            let failed = at == list.len(made)
+            at += 1
+            if failed && option.is_some(look(work.root, mut work.dirs.real, edit.path)?) {
+                continue
+            }
+            let guard = if let Some(seen) = left {
+                Recorded(clone(seen))
+            } else {
+                Vacant
+            }
+            let mut before: Option[u64] = None
+            if edit.guard != Vacant {
+                before = find_row(back.rows, edit.path)
+                if let Some(row) = before {
+                    if back.rows[row].stage != 0 || back.rows[row].intent_to_add {
+                        continue
+                    }
+                } else {
+                    continue
+                }
+            }
+            list.push(mut back.edits, WorkEdit(path: clone(edit.path), guard, target: before))
+        }
+    }
+    attributes_with(mut repo, back.rows, true)
+    let mut ignored: List[Option[Seen]] = []
+    let done = carry_edits(mut work, mut repo, mut back, mut ignored)
+    forget_attributes(mut repo)
+    take done
+}
+
+fn check_plan_room(work: WorkFiles, repo: Repository, plan: WorkPlan) -> Result[(), String] waits {
+    let mut names: List[Bytes] = []
+    for edit in plan.edits {
+        add_raw_path(mut names, edit.path)
+    }
+    check_folder_room(repo, work.dirs.real, names)
+}
+
+fn apply_edits(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut plan: WorkPlan,
+    mut made: List[Option[Seen]],
+) -> Result[(), String] waits {
+    let _room = hold_room(repo, plan)?
+    carry_edits(mut work, mut repo, mut plan, mut made)
+}
+
+// Carries out every removal, then every write. `made` gets what each leaves at its path.
+fn carry_edits(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut plan: WorkPlan,
+    mut made: List[Option[Seen]],
+) -> Result[(), String] waits {
+    for edit in plan.edits {
+        if let Some(at) = edit.target && plan.rows[at].mode != Submodule {
+            check_checkout_mode(work.root, mut work.rights, plan.rows[at].mode)?
+        }
+    }
+    check_plan_room(work, repo, plan)?
+    fetch_planned(mut repo, plan)?
+    let mut ready = prepare_smudges(mut work, mut repo, plan)?
+    let mut removed: List[Bytes] = []
+    for edit in plan.edits {
+        if edit.target == None {
+            clear_path(mut work, mut repo, plan.rows, edit)?
+            list.push(mut made, None)
+            list.push(mut removed, clone(edit.path))
+        }
+    }
+    prune_parents(mut work, removed)
+    prune_folders(mut work, plan.vacated)?
+    if plan.respelled {
+        // A folder that went may be known under another spelling too.
+        forget_directory(mut work)
+    }
+    write_plan_files(mut work, mut repo, mut plan, mut made, mut ready)
+}
+
+fn write_plan_files(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut plan: WorkPlan,
+    mut made: List[Option[Seen]],
+    mut ready: Smudged,
+) -> Result[(), String] waits {
+    let mut total = 0u64
+    for edit in plan.edits {
+        if edit.target != None {
+            total += 1
+        }
+    }
+    let mut meter = wire.meter(repo.measure, Updating, total)
+    let mut done = 0u64
+    for i in 0u64 .. list.len(plan.edits) {
+        let edit = clone(plan.edits[i])
+        let Some(at) = edit.target else {
+            continue
+        }
+        wire.step_meter(mut meter, done, 0)
+        done += 1
+        let force = edit.guard == Anything
+        if plan.rows[at].mode == Submodule {
+            if has_folder(mut work, edit.path)? {
+                continue
+            }
+            clear_path(mut work, mut repo, plan.rows, edit)?
+            let replace_parent = force || parent_ignored(mut work, mut repo, edit.path)?
+            ensure_parents(mut work, edit.path, replace_parent)?
+            match make_path_folder(work.root, mut work.dirs.real, edit.path) {
+                Ok(()) | Error(Exists) => (),
+                Error(
+                    _,
+                ) => return Error("cannot create directory '\(string.lossy_utf8(edit.path))'"),
+            }
+            list.push(mut made, None)
+            continue
+        }
+        let content = prepared_blob(mut work, mut repo, mut ready, at, plan.rows[at])?
+        let body = match take content {
+            Held(Object(body: take held, ..)) => Some(take held),
+            Long(take blob) => {
+                stage_long(work.root, mut work.dirs.real, edit.path, plan.rows[at].mode, take blob)?
+                None
+            },
+        }
+        if force && plan.rows[at].mode == File {
+            if let Some(held) = view body {
+                ensure_parents(mut work, edit.path, true)?
+                if let Some(
+                    seen,
+                ) = create_file(work.root, mut work.dirs.real, edit.path, File, held)? {
+                    list.push(mut made, Some(clone(seen)))
+                    if !plan.rows[at].intent_to_add {
+                        record(mut plan.rows[at], seen)
+                    }
+                    continue
+                }
+            }
+        }
+        clear_path(mut work, mut repo, plan.rows, edit)?
+        let replace_parent = force || parent_ignored(mut work, mut repo, edit.path)?
+        ensure_parents(mut work, edit.path, replace_parent)?
+        let seen = put_file(mut work, edit.path, plan.rows[at].mode, body)?
+        list.push(mut made, Some(clone(seen)))
+        if !plan.rows[at].intent_to_add {
+            record(mut plan.rows[at], seen)
+        }
+    }
+    wire.finish_meter(meter, 0)
+    Ok(())
+}
+
+// Whether an ignored file stands where the path needs a directory.
+fn parent_ignored(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    name: Bytes,
+) -> Result[bool, String] waits {
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        let dir = list.slice(name, 0, end)
+        start = end + 1
+        if map.contains(work.dirs.real.known, dir) {
+            continue
+        }
+        let Some(stat) = look(work.root, mut work.dirs.real, dir)? else {
+            return Ok(false)
+        }
+        if !is_directory(stat.kind) {
+            return is_ignored(mut work.ignores, mut repo, work.root, dir, false)
+        }
+    }
+    Ok(false)
+}
+
+// Holds the index lock while `operation` decides on new rows. None keeps the index.
+fn with_index[T](
+    base: Repository,
+    worktree: Dir,
+    operation: scoped fn(
+        mut repo: Repository,
+        input: Option[(Bytes, i64)],
+        rows: List[index.Entry],
+        mut next: Option[Bytes],
+    ) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    with_index_data(
+        base,
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            input: Option[(Bytes, i64)],
+            mut next: Option[Bytes],
+        ) -> Result[T, String] waits {
+            let rows = rows_to_edit(repo, input)?
+            check_rows(rows)?
+            attributes_with(mut repo, rows, false)
+            operation(mut repo, input, rows, mut next)
+        },
+    )
+}
+
+// As `with_index`, for an operation that does not hold every row.
+fn with_index_data[T](
+    base: Repository,
+    worktree: Dir,
+    operation: scoped fn(
+        mut repo: Repository,
+        input: Option[(Bytes, i64)],
+        mut next: Option[Bytes],
+    ) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    let mut repo = reopen(base, worktree)?
+    if !repo.worktree_ref_writes {
+        return Error("expected a worktree with basic configuration")
+    }
+    use_worktree(mut repo, worktree)?
+    let lock = index_lock(repo)?
+    let mut next: Option[Bytes] = None
+    let outcome = change_index(mut repo, mut next, operation)
+    let failed = result.is_err(outcome)
+    let published: Result[Option[Bytes], String] = if failed {
+        Ok(None)
+    } else {
+        Ok(take next)
+    }
+    finish_index(mut repo, take lock, take published)?
+    take outcome
+}
+
+fn change_index[T](
+    mut repo: Repository,
+    mut next: Option[Bytes],
+    operation: scoped fn(
+        mut repo: Repository,
+        input: Option[(Bytes, i64)],
+        mut next: Option[Bytes],
+    ) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    let input = index_data(mut repo)?
+    operation(mut repo, input, mut next)
+}

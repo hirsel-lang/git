@@ -1,0 +1,316 @@
+@test
+fn a_tree_is_what_its_name_says_whatever_was_read_before_it(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let mut repo = result.unwrap(initialize(d, true, Sha1, "main"))
+    let mut seed = 11u64
+    let mut rows: List[(Bytes, tree.Mode, object.Id)] = []
+    for i in 0u64 .. 600 {
+        let text = "file-\(10000 + i)"
+        list.push(
+            mut rows,
+            (
+                clone(string.as_bytes(text)),
+                File,
+                result.unwrap(write(repo, Blob, string.as_bytes(text))),
+            ),
+        )
+    }
+    // Together they need more room than the ring of recent trees starts with.
+    let mut trees: List[object.Id] = []
+    let mut parents = string.new()
+    for i in 0u64 .. 60 {
+        for _ in 0u64 .. 3 {
+            let row = draw(mut seed, 600)
+            rows[row].2 = result.unwrap(write(repo, Blob, string.as_bytes("\(i) \(row)")))
+        }
+        let top = tree_with(mut repo, rows)
+        let who = "A <a@example.org> \(1000 + i) +0000"
+        let body = "tree \(object.hex(top))\n\(parents)author \(who)\ncommitter \(who)\n\n\(i)\n"
+        let id = result.unwrap(write(repo, Commit, string.as_bytes(body)))
+        parents = "parent \(object.hex(id))\n"
+        put_ref(d, "refs/heads/main", id)
+        list.push(mut trees, take top)
+    }
+    let mut plan = repacking(Combine)
+    plan.local = false
+    plan.reuse = Nothing
+    let _ = result.unwrap(repack(mut repo, plan))
+    // With a replacement in use, work on the originals has a ring of its own.
+    put_ref(d, "refs/replace/\(object.hex(rows[0].2))", rows[1].2)
+    // The packed trees are deltas, so that most of these reads start from an earlier one.
+    let mut reading = result.unwrap(open(d, d, Structural))
+    for turn in 0u64 .. 1200 {
+        if turn >= 600 && turn % 60 == 0 {
+            reading = result.unwrap(open(d, d, Structural))
+            use_replacements(mut reading, "refs/replace/")
+        }
+        let id = view trees[draw(mut seed, 60)]
+        let near = view trees[draw(mut seed, 60)]
+        let (one, two) = if draw(mut seed, 8) == 0 {
+            result
+                .unwrap(on_originals(
+                mut reading,
+                scoped fn(mut repo: Repository) -> Result[(Bytes, Bytes), String] waits {
+                    Ok((folder_body(mut repo, id)?, folder_body(mut repo, near)?))
+                },
+            ))
+        } else {
+            (
+                result.unwrap(folder_body(mut reading, id)),
+                result.unwrap(folder_body(mut reading, near)),
+            )
+        }
+        assert(object.identify(Sha1, Tree, one) == id)
+        assert(object.identify(Sha1, Tree, two) == near)
+    }
+}
+
+type RecentStore: send {
+    // What a reference or an object that the command names reaches.
+    kept: List[object.Id],
+    fresh: List[object.Id],
+    old: object.Id,
+    said: String,
+}
+
+fn commit_with(mut repo: Repository, text: String) -> List[object.Id] waits {
+    let blob = result.unwrap(write(repo, Blob, string.as_bytes(text)))
+    let top = tree_with(mut repo, [(string.into_bytes("f"), File, clone(blob))])
+    let who = "A <a@example.org> 1000 +0000"
+    let body = "tree \(object.hex(top))\nauthor \(who)\ncommitter \(who)\n\n\(text)\n"
+    let id = result.unwrap(write(repo, Commit, string.as_bytes(body)))
+    [take id, take top, take blob]
+}
+
+// The odd stores have what is old in packs.
+fn store_with_old(
+    d: Dir,
+    mut hand: ClockHand,
+    format: object.Format,
+    packed: bool,
+) -> RecentStore waits {
+    let mut repo = result.unwrap(initialize(d, true, format, "main"))
+    let mut kept = commit_with(mut repo, "reachable")
+    put_ref(d, "refs/heads/main", kept[0])
+    let named = commit_with(mut repo, "named")
+    let old = result.unwrap(write(repo, Blob, b"old\n"))
+    let mut config = string.new()
+    result.unwrap(std.file.read_string(d, mut config, "config"))
+    result.unwrap(std.dir.create_dir_all(d, "away"))
+    string.push(mut config, "[gc]\n\trecentObjectsHook = one\n\trecentObjectsHook = two\n")
+    result.unwrap(std.file.write(d, "config", string.as_bytes(config)))
+    if packed {
+        let _ = result.unwrap(repack(mut repo, repacking(Retain)))
+    }
+    clock.advance_to(mut hand, 100000000000)
+    let fresh = commit_with(mut repo, "new")
+    let said = object.hex(named[0])
+    list.append(mut kept, take named)
+    reach_disk(d)
+    RecentStore(kept: take kept, fresh: take fresh, old: take old, said: take said)
+}
+
+// Stands in for the program that runs commands, and counts them.
+fn answer_named(take work: (Receiver[DriverRequest], String, Option[String])) -> u64 waits {
+    let mut asked = 0u64
+    while let Ok(take job) = channel.receive(work.0) {
+        asked += 1
+        let reply: Result[DriverReply, String] = if job.command == "one" {
+            Ok(Filtered(string.into_bytes(clone(work.1))))
+        } else if let Some(text) = view work.2 {
+            Ok(Filtered(string.into_bytes(clone(text))))
+        } else {
+            Error("")
+        }
+        let _ = channel.send(job.answer, take reply)
+    }
+    asked
+}
+
+// Ways to drop what is old that leave files out of the main pack, the last one into a pack
+// outside the store.
+const SIFTED: u64 = 6
+
+const PUT_ASIDE: u64 = 7
+
+fn drop_old(
+    d: Dir,
+    way: u64,
+    size: Option[u64],
+    ask: Sender[DriverRequest],
+) -> Result[(), String] waits {
+    let mut repo = open(d, d, Verified)?
+    use_drivers(mut repo, "/", ask)
+    let modes: List[
+        RepackMode,
+    ] = [Cruft, Loosen, Combine, Combine, Combine, Cruft, Combine, Combine]
+    let mut plan = repacking(modes[way])
+    plan.expire = Some([50, 50, 50, 50, NOW, NOW, 50, 50][way])
+    if way >= SIFTED {
+        let aside = if way == PUT_ASIDE {
+            Some((result.unwrap(host.open_dir(d, "away")), "p-"))
+        } else {
+            None
+        }
+        plan.maps = Some(false)
+        plan.sift = Some(Sifting(filter: NoBlobs, aside: take aside))
+    }
+    plan.effort.size = size
+    let mut failures: List[ListFailure] = []
+    match way {
+        0 | 1 | 5 | 6 | 7 => {
+            let _ = repack(mut repo, plan)?
+        },
+        2 => {
+            let _ = prune(mut repo, 50, false, false, [])?
+        },
+        _ => {
+            let _ = collect_garbage(mut repo, Whole, Cruft, take plan, mut failures)
+                ?=> |why| match why {
+                    Repack(text) | Other(text) => clone(text),
+                }
+        },
+    }
+    Ok(())
+}
+
+// Stops a run after so many writes, and says whether it finished first. The simulated disk keeps
+// memory until its task ends.
+fn cut_after(
+    take job: (Tasks, Clock, std.sim.fs.Fs, RecentStore, bool, u64, u64, Option[String], u64),
+) -> bool waits {
+    let (tasks, c, take image, take store, packed, way, which, take second, stop) = take job
+    // In half of the cases, too little for all that is reachable.
+    let split = packed != (way % 2 == 1)
+    let size: Option[u64] = if split {
+        Some(100)
+    } else {
+        None
+    }
+    let (d, port) = provide.dir(bytes 65536)
+    let (
+        arm,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let (fired, stopped): (Sender[bool], Receiver[bool]) = channel.new(1)
+    result.unwrap(channel.send(arm, ArmStop(after: stop, scope: WriteOrBarrier, fired: take fired)))
+    let disk = task.spawn(tasks, bytes 4194304, (clone(image), c, take port, take gates), cut_disk)
+    let (ask, asked): (Sender[DriverRequest], Receiver[DriverRequest]) = channel.new(1)
+    let program = task.spawn(
+        tasks,
+        bytes 131072,
+        (take asked, clone(store.said), clone(second)),
+        answer_named,
+    )
+    let done = drop_old(d, way, size, ask)
+    drop(take ask)
+    let runs = result.unwrap(task.join(take program))
+    drop(d)
+    drop(take arm)
+    let finished = result.is_err(channel.try_receive(stopped))
+    let mut after = result.unwrap(task.join(take disk))
+    if way >= SIFTED && which == 1 {
+        // The power goes too, and with it what was not synced.
+        let mut chances = std.sim.world.plan(stop * 31 + 5)
+        std.sim.fs.crash(mut after, mut chances)
+    }
+    let (e, reopened) = std.sim.fs.mount(tasks, c, take after, 65536, bytes 4194304)
+    if way == PUT_ASIDE {
+        // What is missing from the store has to be in the folder beside it.
+        let mut rows: List[std.dir.Entry] = []
+        result.unwrap(std.dir.list(e, mut rows, Some("away")))
+        for row in rows {
+            if string.starts_with(row.name, "p-") {
+                let mut raw: Bytes = []
+                result.unwrap(std.file.read(e, mut raw, "away/\(row.name)"))
+                result.unwrap(std.file.write(e, "objects/pack/pack-\(row.name)", raw))
+            }
+        }
+        assert(!finished || list.len(rows) >= 2)
+    }
+    let mut repo = result.unwrap(open(e, e, Verified))
+    for id in store.kept {
+        assert(result.is_ok(read(mut repo, id)))
+    }
+    // A cutoff of now spares nothing for being new.
+    for id in store.fresh {
+        assert((way == 4 || way == 5) && which == 0 || result.is_ok(read(mut repo, id)))
+    }
+    let left = result.unwrap(has_now(mut repo, store.old))
+    // Each command runs once, and one that fails leaves everything.
+    assert(runs <= 2)
+    assert(left || which == 0 && runs == 2)
+    if finished {
+        assert(result.is_ok(done) == (which == 0 || runs == 0))
+        // Repacking leaves loose files alone, and pruning leaves packs alone.
+        let drops = way == 3 || way == 4 || (way == 2) != packed
+        assert(left == !(drops && which == 0) || way >= SIFTED)
+        assert(!split || way == 2 || which > 0 || list.len(result.unwrap(pack_stems(repo))) > 1)
+    }
+    drop(take repo)
+    drop(e)
+    let _ = result.unwrap(task.join(take reopened))
+    finished
+}
+
+@test
+fn a_cut_never_costs_an_object_that_is_reachable_recent_or_named(tasks: Tasks) waits {
+    for turn in 0u64 .. 4 {
+        let packed = turn % 2 == 1
+        let format = if turn < 2 {
+            object.Sha1
+        } else {
+            object.Sha256
+        }
+        let (c, mut hand) = provide.clock(1, 0)
+        let (first, server) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 4194304)
+        let store = store_with_old(first, mut hand, format, packed)
+        drop(first)
+        let image = result.unwrap(task.join(take server))
+        let unknown = std.hex.encode(list.filled(object.width(format), 85u8))
+        // The second command names something unknown, says something else, or fails.
+        let seconds: List[Option[String]] = [Some(unknown), Some("\(store.said)\nno\n"), None]
+        for way in 0u64 .. PUT_ASIDE + 1 {
+            // With a filter no command runs, and the second time the power goes at the end.
+            for which in 0u64
+                .. if way < SIFTED {
+                    3
+                } else {
+                    2
+                } {
+                // Every place where a run can stop.
+                let mut stop = 0u64
+                let mut finished = false
+                while !finished {
+                    let run = task.spawn(
+                        tasks,
+                        bytes 50331648,
+                        (
+                            tasks,
+                            c,
+                            clone(image),
+                            clone(store),
+                            packed,
+                            way,
+                            which,
+                            clone(seconds[which]),
+                            stop,
+                        ),
+                        cut_after,
+                    )
+                    finished = result.unwrap(task.join(take run))
+                    stop += 1
+                }
+            }
+        }
+    }
+}
+
+@test
+fn an_object_is_written_where_pruning_just_removed_the_folder(d: Dir) waits {
+    let body = b"late\n"
+    let id = object.identify(Sha1, Blob, body)
+    result.unwrap(install_loose(d, "", id, Blob, body, false))
+    assert(result.is_ok(host.stat(d, loose_path(id))))
+}

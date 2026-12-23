@@ -1,0 +1,1767 @@
+fn append_heading(
+    mut repo: git.repository.Repository,
+    mut out: Bytes,
+    shape: cmd_log.Display,
+    mark: u8,
+    row: git.repository.WalkCommit,
+    listed: List[git.object.Id],
+) -> Result[(), String] waits {
+    if mark != 0 && !shape.nul {
+        list.push(mut out, mark)
+    }
+    support_pretty.append_name(mut repo, mut out, shape.look, row.id)?
+    if row.boundary && shape.nul {
+        list.push(mut out, 0)
+        list.append(mut out, b"boundary=yes")
+    }
+    for id in listed {
+        list.push(mut out, b' ')
+        git.object.append_hex(mut out, id)
+    }
+    Ok(())
+}
+
+// A tree whose entries are being listed, and how much of the path leads to them.
+type OpenTree {
+    body: Bytes,
+    steps: List[git.repository.TreeStep],
+    next: u64,
+    stem: u64,
+}
+
+// The last tree at each path, and the trees being listed: the first `depth` of `open`. The others
+// lend their lists to the next trees.
+type Listing {
+    past: git.repository.PathTrees,
+    open: List[OpenTree],
+    depth: u64,
+    path: Bytes,
+}
+
+// A commit whose objects are listed, or its tree once that is known.
+type Listed = Commit(git.object.Id) | Tree(git.object.Id)
+
+// What happens when an object that is to be listed isn't stored here.
+type Missing: key = Refused | Skipped | Told | Explained | Promised
+
+// An object that isn't stored here, and where the rows listed before it end.
+type Lost {
+    id: git.object.Id,
+    kind: Option[git.object.Kind],
+    path: Bytes,
+    at: u64,
+}
+
+// An object whose row, from `start` to `end`, stays only if a filter keeps it.
+type Piece {
+    id: git.object.Id,
+    start: u64,
+    end: u64,
+}
+
+// How objects are listed, and what is gathered about them.
+type Rows {
+    print: bool,
+    unnamed: bool,
+    // Parts of a row end in NUL.
+    nul: bool,
+    // Objects that a pack holds are left out.
+    loose: bool,
+    // The names of all that is listed are kept in `ids`, to add up what they take on disk.
+    sized: bool,
+    ids: Bytes,
+    // How many objects were listed.
+    added: u64,
+    // Objects are only marked as seen, and any may be missing.
+    hidden: bool,
+    missing: Missing,
+    lost: List[Lost],
+    // A remote can be asked for missing files. All of them are fetched together at the end.
+    asks: bool,
+    wanted: List[git.object.Id],
+    // What a filter has to decide on once everything is listed, if it does.
+    pieces: Option[List[Piece]],
+    // What a filter leaves out wherever a tree names it: files, trees, or all that trees hold.
+    no_files: bool,
+    no_trees: bool,
+    shut: bool,
+}
+
+fn new_rows() -> Rows {
+    Rows(
+        print: false,
+        unnamed: true,
+        nul: false,
+        loose: false,
+        sized: false,
+        ids: [],
+        added: 0,
+        hidden: false,
+        missing: Refused,
+        lost: [],
+        asks: false,
+        wanted: [],
+        pieces: None,
+        no_files: false,
+        no_trees: false,
+        shut: false,
+    )
+}
+
+fn append_id(mut out: Bytes, id: git.object.Id) {
+    list.append(
+        mut out,
+        list.slice(inline.as_list(git.object.raw_bytes(id)), 0, git.object.size(id)),
+    )
+}
+
+fn has_id(names: git.repository.NameSet, id: git.object.Id) -> bool {
+    git.repository.has_name(
+        names,
+        list.slice(inline.as_list(git.object.raw_bytes(id)), 0, git.object.size(id)),
+    )
+}
+
+// Returns whether the name is new.
+fn add_id(mut names: git.repository.NameSet, id: git.object.Id) -> bool {
+    git.repository.add_name(
+        mut names,
+        list.slice(inline.as_list(git.object.raw_bytes(id)), 0, git.object.size(id)),
+    )
+        .1
+}
+
+fn print_row(mut out: Bytes, rows: Rows, raw: Bytes, path: Bytes) {
+    git.object.append_digits(mut out, raw)
+    if rows.nul {
+        list.push(mut out, 0)
+        if !rows.unnamed && !list.is_empty(path) {
+            list.append(mut out, b"path=")
+            list.append(mut out, path)
+            list.push(mut out, 0)
+        }
+        return
+    }
+    if !rows.unnamed {
+        list.push(mut out, b' ')
+        list.append(mut out, path)
+    }
+    list.push(mut out, b'\n')
+}
+
+fn note_lost(
+    mut rows: Rows,
+    id: git.object.Id,
+    kind: git.object.Kind,
+    path: Bytes,
+    at: u64,
+) -> Result[(), String] {
+    if rows.hidden {
+        return Ok(())
+    }
+    if rows.missing == Refused && kind == Tree {
+        return Error("bad tree object \(git.object.hex(id))")
+    }
+    if rows.missing == Refused && option.is_none(rows.pieces) {
+        return Error("missing blob object '\(git.object.hex(id))'")
+    }
+    if kind != Tree || !rows.no_trees {
+        list.push(
+            mut rows.lost,
+            Lost(id: clone(id), kind: Some(clone(kind)), path: clone(path), at),
+        )
+    }
+    Ok(())
+}
+
+// Lists an object that was just met. A file may turn out to be missing, but not what was read.
+fn add_row(
+    mut repo: git.repository.Repository,
+    mut out: Bytes,
+    mut rows: Rows,
+    raw: Bytes,
+    kind: git.object.Kind,
+    path: Bytes,
+) -> Result[(), String] waits {
+    if rows.hidden || kind == Tree && rows.no_trees {
+        return Ok(())
+    }
+    let id = option.unwrap(git.object.from_bytes(git.repository.format(repo), raw))
+    if rows.loose && git.repository.is_packed(mut repo, id)? {
+        return Ok(())
+    }
+    if kind == Blob && !git.repository.has_now(mut repo, id)? {
+        if !rows.asks {
+            return note_lost(mut rows, id, kind, path, list.len(out))
+        }
+        list.push(mut rows.wanted, clone(id))
+        if rows.loose {
+            return Ok(())
+        }
+    }
+    let start = list.len(out)
+    if rows.print {
+        print_row(mut out, rows, raw, path)
+    }
+    if let Some(mut pieces) = rows.pieces {
+        list.push(mut pieces, Piece(id: take id, start, end: list.len(out)))
+        return Ok(())
+    }
+    rows.added += 1
+    if rows.sized {
+        list.append(mut rows.ids, raw)
+    }
+    Ok(())
+}
+
+// What the objects take on disk. Replacements don't count.
+fn disk_usage(mut repo: git.repository.Repository, ids: Bytes) -> Result[u64, String] waits {
+    git.repository.ignore_replacements(mut repo)
+    let format = git.repository.format(repo)
+    let width = git.object.width(format)
+    let mut layout = git.repository.new_layout()
+    let mut sum = 0u64
+    let mut at = 0u64
+    while at < list.len(ids) {
+        let id = option.unwrap(git.object.from_bytes(format, list.slice(ids, at, at + width)))
+        let Some(size) = git.repository.stored_size(mut repo, mut layout, id)? else {
+            return Error("unable to get disk usage of \(git.object.hex(id))")
+        }
+        sum += size
+        at += width
+    }
+    Ok(sum)
+}
+
+fn size_text(size: u64, human: bool) -> String {
+    if !human {
+        return "\(size)\n"
+    }
+    if size < 1024 {
+        return "\(size) bytes\n"
+    }
+    "\(cmd_repo.human_size(size))\n"
+}
+
+fn open_slot(
+    mut repo: git.repository.Repository,
+    mut past: git.repository.PathTrees,
+    mut slot: OpenTree,
+    id: git.object.Id,
+    mut path: Bytes,
+    keep: bool,
+) -> Result[bool, String] waits {
+    let _ = git.repository.read_walked_into(mut repo, id, mut slot.body)?
+    let width = git.object.width(git.repository.format(repo))
+    let met = git.repository.new_entries(mut past, mut slot.steps, path, slot.body, width, keep)?
+    if !list.is_empty(path) {
+        list.push(mut path, b'/')
+    }
+    slot.next = 0
+    slot.stem = list.len(path)
+    Ok(met)
+}
+
+// Opens the tree at a path, which then ends where the names of its entries go. Says whether the
+// path had a tree before.
+fn open_tree(
+    mut repo: git.repository.Repository,
+    mut trees: Listing,
+    id: git.object.Id,
+    mut path: Bytes,
+    keep: bool,
+) -> Result[bool, String] waits {
+    let at = trees.depth
+    if at == list.len(trees.open) {
+        list.push(mut trees.open, OpenTree(body: [], steps: [], next: 0, stem: 0))
+    }
+    let met = open_slot(mut repo, mut trees.past, mut trees.open[at], id, mut path, keep)?
+    trees.depth += 1
+    Ok(met)
+}
+
+// Whether a tree isn't stored here. The empty one never has to be.
+fn is_lost(mut repo: git.repository.Repository, id: git.object.Id) -> Result[bool, String] waits {
+    Ok(
+        !git.repository.has_now(mut repo, id)?
+            && id != git.object.identify(git.repository.format(repo), Tree, b""),
+    )
+}
+
+// Marks everything below a tree as seen, listing each new object unless it is excluded. What the
+// last tree at the same path held was seen then.
+fn list_tree(
+    mut repo: git.repository.Repository,
+    mut out: Bytes,
+    mut seen: git.repository.NameSet,
+    mut trees: Listing,
+    root: git.object.Id,
+    name: String,
+    roots: git.repository.Pathspec,
+    mut rows: Rows,
+) -> Result[(), String] waits {
+    let format = git.repository.format(repo)
+    let width = git.object.width(format)
+    if !add_id(mut seen, root) {
+        return Ok(())
+    }
+    if rows.shut {
+        if is_lost(mut repo, root)? {
+            return note_lost(mut rows, root, Tree, git.repository.raw_bytes(name), list.len(out))
+        }
+        return Ok(())
+    }
+    let mut path = replace(mut trees.path, [])
+    list.clear(mut path)
+    list.append(mut path, git.repository.raw_bytes(name))
+    // The first listing at a path rarely has anything to compare, so only its root is held.
+    let keep = match open_tree(mut repo, mut trees, root, mut path, true) {
+        Ok(met) => met,
+        Error(why) => {
+            if is_lost(mut repo, root)? {
+                return note_lost(mut rows, root, Tree, path, list.len(out))
+            }
+            return Error(clone(why))
+        },
+    }
+    add_row(
+        mut repo,
+        mut out,
+        mut rows,
+        list.slice(inline.as_list(git.object.raw_bytes(root)), 0, git.object.size(root)),
+        Tree,
+        git.repository.raw_bytes(name),
+    )?
+    let all = git.repository.selects_everything(roots)
+    while trees.depth > 0 {
+        let depth = trees.depth - 1
+        let at = trees.open[depth].next
+        if at == list.len(trees.open[depth].steps) {
+            trees.depth = depth
+            continue
+        }
+        trees.open[depth].next += 1
+        let step = trees.open[depth].steps[at]
+        if step.kind == 1 || step.kind != 2 && rows.no_files {
+            continue
+        }
+        list.truncate(mut path, trees.open[depth].stem)
+        list.append(mut path, list.slice(trees.open[depth].body, step.start, step.end))
+        let from = step.end + 1
+        if !all {
+            if git.repository.has_name(
+                seen,
+                list.slice(trees.open[depth].body, from, from + width),
+            ) {
+                continue
+            }
+            let chosen = if step.kind == 2 {
+                git.repository.folder_selected(roots, path)
+            } else {
+                git.repository.path_matches(mut repo, roots, path, false)?
+            }
+            if !chosen {
+                continue
+            }
+        }
+        if !git.repository.add_name(
+            mut seen,
+            list.slice(trees.open[depth].body, from, from + width),
+        )
+            .1 {
+            continue
+        }
+        if step.kind != 2 {
+            let raw = list.slice(trees.open[depth].body, from, from + width)
+            add_row(mut repo, mut out, mut rows, raw, Blob, path)?
+            continue
+        }
+        let id = option
+            .unwrap(git.object.from_bytes(
+            format,
+            list.slice(trees.open[depth].body, from, from + width),
+        ))
+        let end = list.len(path)
+        if let Error(why) = open_tree(mut repo, mut trees, id, mut path, keep) {
+            if !is_lost(mut repo, id)? {
+                return Error(clone(why))
+            }
+            note_lost(mut rows, id, Tree, path, list.len(out))?
+            continue
+        }
+        let raw = list.slice(trees.open[depth].body, from, from + width)
+        add_row(mut repo, mut out, mut rows, raw, Tree, list.slice(path, 0, end))?
+    }
+    trees.path = take path
+    Ok(())
+}
+
+// Marks the tags, trees and blobs that were left out by name, and everything below them, as seen.
+fn hide_named(
+    mut repo: git.repository.Repository,
+    mut seen: git.repository.NameSet,
+    mut trees: Listing,
+    q: support_select.Query,
+    mut hidden: Rows,
+) -> Result[(), String] waits {
+    let mut unused: Bytes = []
+    let whole = git.repository.whole_tree()
+    for given in q.others {
+        let mut id = clone(given.id)
+        let mut kind = clone(given.kind)
+        while given.exclude {
+            if kind == Commit {
+                break
+            }
+            if kind == Tree {
+                list_tree(mut repo, mut unused, mut seen, mut trees, id, "", whole, mut hidden)?
+                break
+            }
+            let _ = add_id(mut seen, id)
+            if kind != Tag {
+                break
+            }
+            id = support_select.tag_target(mut repo, id)?
+            kind = clone(git.repository.read_walked(mut repo, id)?.kind)
+        }
+    }
+    Ok(())
+}
+
+// Lists the tags, trees and blobs that were named as starting points. `wants` gets those that
+// nothing named before them holds.
+fn list_named(
+    mut repo: git.repository.Repository,
+    mut out: Bytes,
+    mut seen: git.repository.NameSet,
+    mut trees: Listing,
+    q: support_select.Query,
+    mut rows: Rows,
+    mut wants: List[git.object.Id],
+) -> Result[(), String] waits {
+    for given in q.others {
+        if given.exclude {
+            continue
+        }
+        if !given.implied && !has_id(seen, given.id) {
+            list.push(mut wants, clone(given.id))
+        }
+        let mut id = clone(given.id)
+        let mut name = clone(given.path)
+        let mut kind = clone(given.kind)
+        loop {
+            if kind == Commit {
+                break
+            }
+            if kind == Tree {
+                list_tree(mut repo, mut out, mut seen, mut trees, id, name, q.roots, mut rows)?
+                break
+            }
+            if kind == Tag {
+                name = support_select.tag_name(git.repository.read_walked(mut repo, id)?.body)
+            }
+            if add_id(mut seen, id) {
+                let path = git.repository.raw_bytes(name)
+                add_row(
+                    mut repo,
+                    mut out,
+                    mut rows,
+                    list.slice(inline.as_list(git.object.raw_bytes(id)), 0, git.object.size(id)),
+                    kind,
+                    path,
+                )?
+            }
+            if kind != Tag {
+                break
+            }
+            id = support_select.tag_target(mut repo, id)?
+            kind = clone(git.repository.read_walked(mut repo, id)?.kind)
+            name = ""
+        }
+    }
+    Ok(())
+}
+
+// The last `--missing` counts, and for every word.
+fn missing_mode(words: List[String]) -> Missing {
+    let mut mode: Missing = Refused
+    for word in words {
+        if word == "--" {
+            break
+        }
+        if let Some(form) = string.strip_prefix(word, "--missing=") {
+            mode = match form {
+                "allow-any" => Skipped,
+                "allow-promisor" => Promised,
+                "print" => Told,
+                "print-info" => Explained,
+                _ => Refused,
+            }
+        }
+    }
+    mode
+}
+
+// Whether a filter alone leaves out all that trees hold, so that none has to be opened.
+fn shuts_trees(filter: git.repository.Filter) -> bool {
+    match filter {
+        All(parts) => list.any(parts, shuts_trees),
+        _ => git.repository.drops_kind(filter, Tree) && git.repository.drops_kind(filter, Blob),
+    }
+}
+
+// Whether only the kind of an object matters to a filter.
+fn sorts_by_kind(filter: git.repository.Filter) -> bool {
+    match filter {
+        All(parts) => list.all(parts, sorts_by_kind),
+        NoBlobs | OnlyKind(_) => true,
+        Shallower(depth) => depth == 0,
+        SmallBlobs(_) | Patterns(_) => false,
+    }
+}
+
+// The filter for a tree or a file that was named, if that doesn't protect it, or for all that such
+// a tree holds. It lies as deep as the top tree of a commit.
+fn named_filter(filter: git.repository.Filter, held: bool) -> git.repository.Filter {
+    match filter {
+        All(parts) => {
+            let mut each: List[git.repository.Filter] = []
+            for part in parts {
+                list.push(mut each, named_filter(part, held))
+            }
+            All(take each)
+        },
+        Shallower(depth) => if depth == 0 {
+            Shallower(0)
+        } else if held {
+            Shallower(depth - 1)
+        } else {
+            All([])
+        },
+        _ => clone(filter),
+    }
+}
+
+// What a filter is applied to, besides the rows: the listed commits, what stays because it was
+// named, and whether that has to pass too. The first `named` pieces and `lost` objects come from what was named.
+type Sifting {
+    filter: git.repository.Filter,
+    wants: List[git.object.Id],
+    provided: bool,
+    commits: List[git.object.Id],
+    named: u64,
+    lost: u64,
+}
+
+fn note_kept(
+    mut kept: git.repository.NameSet,
+    sifted: git.repository.Sifted,
+    counts: scoped fn(id: git.object.Id) -> bool,
+) {
+    for id in sifted.kept {
+        if counts(id) {
+            let _ = add_id(mut kept, id)
+        }
+    }
+    for id in sifted.needed {
+        if counts(id) {
+            let _ = add_id(mut kept, id)
+        }
+    }
+}
+
+// Applies a filter to all that was listed.
+fn sift(
+    mut repo: git.repository.Repository,
+    by: Sifting,
+    pieces: List[Piece],
+    lost: List[Lost],
+) -> Result[git.repository.NameSet, String] waits {
+    let mut kept = git.repository.new_names(git.object.width(git.repository.format(repo)))
+    let mut ids = clone(by.commits)
+    let mut own: List[git.object.Id] = []
+    for i in 0 .. list.len(pieces) {
+        if by.provided && i < by.named {
+            list.push(mut own, clone(pieces[i].id))
+        } else {
+            list.push(mut ids, clone(pieces[i].id))
+        }
+    }
+    let mut missing: List[(git.object.Kind, git.object.Id)] = []
+    let mut own_missing: List[(git.object.Kind, git.object.Id)] = []
+    for i in 0 .. list.len(lost) {
+        let row = (option.unwrap(lost[i].kind), clone(lost[i].id))
+        if by.provided && i < by.lost {
+            list.push(mut own_missing, take row)
+        } else {
+            list.push(mut missing, take row)
+        }
+    }
+    let whole = scoped fn(id: git.object.Id) -> bool {
+        true
+    }
+    if !by.provided {
+        let all = git.repository.sifted(mut repo, ids, missing, by.wants, by.filter)?
+        note_kept(mut kept, all, whole)
+        return Ok(take kept)
+    }
+    let below = git.repository.sifted(mut repo, ids, missing, [], by.filter)?
+    note_kept(mut kept, below, whole)
+    let mut named: Map[git.object.Id, ()] = map.new()
+    for id in by.wants {
+        // What a tag stands for was not named by itself, so it has to pass as well.
+        let mut at = clone(id)
+        map.insert(mut named, clone(at), ())
+        while git.repository.object_kind(mut repo, at)? == Some(Tag) {
+            at = support_select.tag_target(mut repo, at)?
+            map.insert(mut named, clone(at), ())
+        }
+    }
+    let inner = named_filter(by.filter, true)
+    let held = git.repository.sifted(mut repo, own, own_missing, by.wants, inner)?
+    note_kept(
+        mut kept,
+        held,
+        scoped fn(id: git.object.Id) -> bool {
+            !map.contains(named, id)
+        },
+    )
+    let outer = named_filter(by.filter, false)
+    let alone = git.repository.sifted(mut repo, own, own_missing, [], outer)?
+    note_kept(
+        mut kept,
+        alone,
+        scoped fn(id: git.object.Id) -> bool {
+            map.contains(named, id)
+        },
+    )
+    Ok(take kept)
+}
+
+// Drops the rows that a filter leaves out, and fails at the first missing object that matters. The
+// rows before it stay.
+fn settle(
+    mut repo: git.repository.Repository,
+    mut out: Bytes,
+    mut rows: Rows,
+    by: Option[Sifting],
+) -> Result[(), String] waits {
+    git.repository.fetch_missing(mut repo, rows.wanted)?
+    let pieces = option.unwrap_or(replace(mut rows.pieces, None), [])
+    let mut kept: Option[git.repository.NameSet] = None
+    if let Some(by) = view by {
+        let mut found = sift(mut repo, by, pieces, rows.lost)
+            ?=> |why| {
+                list.clear(mut out)
+                clone(why)
+            }
+        let mut left: List[Lost] = []
+        for take one in replace(mut rows.lost, []) {
+            if has_id(found, one.id) {
+                list.push(mut left, take one)
+            }
+        }
+        rows.lost = take left
+        kept = Some(take found)
+    }
+    let mut failed: Option[(u64, String)] = None
+    if rows.missing == Refused {
+        if let Some(one) = list.first(rows.lost) {
+            failed = Some((one.at, "missing blob object '\(git.object.hex(one.id))'"))
+        }
+    } else if rows.missing == Promised {
+        failed = unexpected(mut repo, rows.lost)?
+    }
+    let end = if let Some((at, _)) = failed {
+        at
+    } else {
+        list.len(out)
+    }
+    if let Some(kept) = kept {
+        let mut text: Bytes = []
+        let mut from = 0u64
+        for piece in pieces {
+            if piece.start >= end && option.is_some(failed) {
+                break
+            }
+            if has_id(kept, piece.id) {
+                rows.added += 1
+                if rows.sized {
+                    append_id(mut rows.ids, piece.id)
+                }
+            } else {
+                list.append(mut text, list.slice(out, from, piece.start))
+                from = piece.end
+            }
+        }
+        list.append(mut text, list.slice(out, from, end))
+        out = take text
+    }
+    if let Some((at, take why)) = take failed {
+        if option.is_none(by) {
+            list.truncate(mut out, at)
+        }
+        return Error(take why)
+    }
+    Ok(())
+}
+
+// The first of these missing objects that no remote promised, as an error, and where it came.
+fn unexpected(
+    mut repo: git.repository.Repository,
+    lost: List[Lost],
+) -> Result[Option[(u64, String)], String] waits {
+    let mut ids: List[git.object.Id] = []
+    for one in lost {
+        list.push(mut ids, clone(one.id))
+    }
+    let wrong = git.repository.unpromised(mut repo, ids)?
+    let Some(first) = list.first(wrong) else {
+        return Ok(None)
+    }
+    for one in lost {
+        if one.id == first {
+            let kind = git.object.name(option.unwrap_or(clone(one.kind), Commit))
+            return Ok(Some((
+                one.at, "unexpected missing \(kind) object '\(git.object.hex(first))'",
+            )))
+        }
+    }
+    Ok(None)
+}
+
+fn tell_lost(mut out: Bytes, rows: Rows, high: bool) {
+    if rows.missing != Told && rows.missing != Explained {
+        return
+    }
+    for one in rows.lost {
+        let path = rows.missing == Explained && !list.is_empty(one.path)
+        let kind = if rows.missing == Explained {
+            clone(one.kind)
+        } else {
+            None
+        }
+        if rows.nul {
+            git.object.append_hex(mut out, one.id)
+            list.append(mut out, b"\x00missing=yes\x00")
+            if path {
+                list.append(mut out, b"path=")
+                list.append(mut out, one.path)
+                list.push(mut out, 0)
+            }
+            if let Some(kind) = kind {
+                list.append(mut out, string.as_bytes("type=\(git.object.name(kind))"))
+                list.push(mut out, 0)
+            }
+            continue
+        }
+        list.push(mut out, b'?')
+        git.object.append_hex(mut out, one.id)
+        if path {
+            list.append(mut out, b" path=")
+            git.tree.quote_name(mut out, one.path, true, high)
+        }
+        if let Some(kind) = kind {
+            list.append(mut out, string.as_bytes(" type=\(git.object.name(kind))"))
+        }
+        list.push(mut out, b'\n')
+    }
+}
+
+// The parents that a commit names itself.
+fn own_parents(
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+) -> Result[List[git.object.Id], String] waits {
+    let body = clone(git.repository.read_walked(mut repo, id)?.body)
+    support_select.listed_parents(repo, body)
+}
+
+const USAGE: String =
+    "usage: git rev-list [<options>] <commit>... [--] [<path>...]\n\n  limiting output:\n    --max-count=<n>\n    --max-age=<epoch>\n    --min-age=<epoch>\n    --sparse\n    --no-merges\n    --min-parents=<n>\n    --no-min-parents\n    --max-parents=<n>\n    --no-max-parents\n    --remove-empty\n    --all\n    --branches\n    --tags\n    --remotes\n    --stdin\n    --exclude-hidden=[fetch|receive|uploadpack]\n    --quiet\n  ordering output:\n    --topo-order\n    --date-order\n    --reverse\n  formatting output:\n    --parents\n    --children\n    --objects | --objects-edge\n    --disk-usage[=human]\n    --unpacked\n    --header | --pretty\n    --[no-]object-names\n    --abbrev=<n> | --no-abbrev\n    --abbrev-commit\n    --left-right\n    --count\n    -z\n  special purpose:\n    --bisect\n    --bisect-vars\n    --bisect-all\n"
+
+const SPLIT: String = "-z option used with unsupported option"
+
+fn check_lacking(w: String, mut diagnostics: support_errors.Diagnostics) -> Result[(), String] {
+    // Options that Git has and this command lacks.
+    let lacking = ["--bisect", "--bisect-all", "--bisect-vars", "--show-signature"]
+    for name in lacking {
+        if w == name || string.starts_with(w, "\(name)=") {
+            return support_flags.usage_error(mut diagnostics, "unrecognized argument: \(w)")
+        }
+    }
+    Ok(())
+}
+
+type BisectOutput {
+    refs: bool,
+    all: bool,
+    vars: bool,
+}
+
+fn bisect_output(
+    mut repo: git.repository.Repository,
+    mut q: support_select.Query,
+    mut look: support_pretty.Look,
+    mode: BisectOutput,
+    total: bool,
+    quiet: bool,
+    nul: bool,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if mode.refs {
+        let (bad, good) = option.unwrap_or(git.repository.bisect_terms(repo)?, ("bad", "good"))
+        let known = git.repository.bisection(mut repo, bad, good)?
+        if let Some(id) = known.bad {
+            support_select.add_tip(mut q, clone(id), clone(bad), false, false)
+        }
+        for id in known.goods {
+            support_select.add_tip(mut q, clone(id), clone(good), true, false)
+        }
+    }
+    let found = git.repository.bisect_candidates(mut repo, q.tips, q.first, q.roots, mode.all)?
+    let mut out: Bytes = []
+    let mut printed = 0u64
+    if let Some(result) = view found {
+        let n = if mode.all {
+            list.len(result.ranked)
+        } else if mode.vars || result.count == 0 {
+            0
+        } else {
+            1
+        }
+        let start = std.order.min(q.skip, n)
+        let size = std.order.min(option.unwrap_or(q.limit, n), n - start)
+        if !quiet {
+            printed = size
+        }
+        if !total && printed > 0 {
+            if mode.all {
+                cmd_log.load_labels(mut repo, mut look, [], [], true)?
+            }
+            let mut wrap = support_pretty.usual_wrapping()
+            wrap.suffix = ", "
+            for offset in 0 .. printed {
+                let i = if q.reverse {
+                    start + printed - offset - 1
+                } else {
+                    start + offset
+                }
+                if mode.all {
+                    let (id, distance) = result.ranked[i]
+                    support_pretty.append_name(mut repo, mut out, look, id)?
+                    if map.contains(look.labels, id) {
+                        support_pretty.append_labels(mut out, look, id, wrap, false)
+                    } else {
+                        list.append(mut out, b" (")
+                    }
+                    list.append(mut out, string.as_bytes("dist=\(distance))"))
+                } else {
+                    support_pretty.append_name(mut repo, mut out, look, result.id)?
+                }
+                list.push(
+                    mut out,
+                    if nul {
+                        0
+                    } else {
+                        b'\n'
+                    },
+                )
+            }
+        }
+    }
+    if mode.vars {
+        let Some(result) = found else {
+            return support_errors.stop(mut diagnostics, 1, "")
+        }
+        if mode.all {
+            list.append(mut out, b"------\n")
+        }
+        let good = int.narrow::[u64, i64](result.count - result.weight) - 1
+        let bad = int.narrow::[u64, i64](result.weight) - 1
+        let nr = std.order.max(good, bad)
+        let steps = git.repository.bisect_steps(result.count)
+        let rev = git.object.hex(result.id)
+        list.append(
+            mut out,
+            string.as_bytes(
+                "bisect_rev='\(rev)'\nbisect_nr=\(nr)\nbisect_good=\(good)\nbisect_bad=\(bad)\nbisect_all=\(result.count)\nbisect_steps=\(steps)\n",
+            ),
+        )
+    } else if total {
+        list.append(mut out, string.as_bytes("\(printed)\n"))
+    }
+    Ok(take out)
+}
+
+// The commits whose objects are listed, in order. If the objects of each follow it, `text` has the
+// rows of the commits, `ends` where each ends, and `first_end` where the named objects go.
+type Commits {
+    border: List[(git.object.Id, bool)],
+    chosen: List[Listed],
+    text: Bytes,
+    ends: List[u64],
+    first_end: Option[u64],
+}
+
+fn list_objects(
+    mut repo: git.repository.Repository,
+    mut run: support_select.Selection,
+    mut out: Bytes,
+    mut rows: Rows,
+    mut by: Option[Sifting],
+    q: support_select.Query,
+    filter: git.repository.Filter,
+    from: Commits,
+    send: scoped fn(mut out: Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut seen: git.repository.NameSet = git
+        .repository
+        .new_names(git.object.width(git.repository.format(repo)))
+    let mut trees = Listing(past: git.repository.no_path_trees(), open: [], depth: 0, path: [])
+    // They are told of as starting points.
+    if let Some(lost) = view q.lost {
+        for id in lost {
+            let _ = add_id(mut seen, id)
+        }
+    }
+    let mut hidden = new_rows()
+    hidden.hidden = true
+    let shut = shuts_trees(filter)
+    // What was left out only matters where something could name it.
+    if !shut || !list.is_empty(q.others) {
+        let missing = support_select.absent_commits(run)
+        for (id, _) in from.border {
+            if list.contains(missing, id) {
+                continue
+            }
+            let tree = support_select.tree_of(mut repo, mut run, id)?
+            let whole = git.repository.whole_tree()
+            list_tree(mut repo, mut out, mut seen, mut trees, tree, "", whole, mut hidden)?
+        }
+        hide_named(mut repo, mut seen, mut trees, q, mut hidden)?
+    }
+    let mut written = option.unwrap_or(from.first_end, list.len(from.text))
+    list.append(mut out, list.slice(from.text, 0, written))
+    let mut wants: List[git.object.Id] = []
+    list_named(mut repo, mut out, mut seen, mut trees, q, mut rows, mut wants)?
+    if let Some(mut by) = by {
+        by.wants = take wants
+        by.named = if let Some(pieces) = view rows.pieces {
+            list.len(pieces)
+        } else {
+            0
+        }
+        by.lost = list.len(rows.lost)
+    }
+    rows.no_files = git.repository.drops_kind(filter, Blob)
+    rows.no_trees = git.repository.drops_kind(filter, Tree)
+    rows.shut = shut
+    for i in 0 .. list.len(from.chosen) {
+        if i < list.len(from.ends) {
+            list.append(mut out, list.slice(from.text, written, from.ends[i]))
+            written = from.ends[i]
+        }
+        let tree = match from.chosen[i] {
+            Tree(tree) => clone(tree),
+            Commit(id) => support_select.tree_of(mut repo, mut run, id)?,
+        }
+        list_tree(mut repo, mut out, mut seen, mut trees, tree, "", q.roots, mut rows)?
+        send(mut out)?
+    }
+    list.append(mut out, list.slice(from.text, written, list.len(from.text)))
+    Ok(())
+}
+
+pkg fn rev_list(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    prefix: String,
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    outside: Option[(Dir, String)],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    git.repository.keep_steps(mut repo, false)
+    let mut q = support_select.query(prefix, get)?
+    support_select.grep_settings(repo, mut q)?
+    let mut shape = cmd_log.display(
+        q.now,
+        support_output.quotes_high(repo)?,
+        support_color.terminal(streams),
+    )
+    cmd_log.pretty_setting(repo, mut shape, false)?
+    shape.look.map_names = false
+    shape.look.label = ""
+    shape.notes = Some(false)
+    shape.mute = true
+    shape.look.painted_names = false
+    support_select.hear_names(mut repo)?
+    q.brief = true
+    let mut bisect = BisectOutput(refs: false, all: false, vars: false)
+    let absent = missing_mode(words)
+    if absent != Refused {
+        q.lost = Some([])
+        q.tells_lost = absent == Told || absent == Explained
+        q.needs_promise = absent == Promised
+        let _ = git.repository.pause_promises(mut repo)
+    }
+    let mut filters: List[git.repository.Filter] = []
+    let mut provided = false
+    let mut total = false
+    let mut header = false
+    let mut stamps = false
+    let mut objects = false
+    let mut edged = false
+    let mut mixed = false
+    let mut quiet = false
+    let mut bare = false
+    let mut unnamed = false
+    let mut noted = false
+    let mut sized = false
+    let mut human = false
+    let mut mapped = false
+    let mut tested = false
+    let mut odd = false
+    let entries = cmd_reflog.asked(words)
+    let mut starts = cmd_reflog.starts(false)
+    let mut notes: List[String] = []
+    let mut at = 1u64
+    while at < list.len(words) {
+        let w = clone(words[at])
+        match w {
+            "--bisect" => {
+                bisect.refs = true
+            },
+            "--bisect-vars" => {
+                bisect.vars = true
+            },
+            "--bisect-all" => {
+                bisect.all = true
+            },
+            "--count" => {
+                total = true
+            },
+            "--header" => {
+                header = true
+            },
+            "--timestamp" => {
+                stamps = true
+            },
+            "--objects" => {
+                objects = true
+            },
+            "--objects-edge" => {
+                objects = true
+                edged = true
+            },
+            "--in-commit-order" => {
+                mixed = true
+            },
+            "--quiet" => {
+                quiet = true
+            },
+            "--use-bitmap-index" => {
+                mapped = true
+                git.repository.keep_commits(mut repo)
+            },
+            "--test-bitmap" => {
+                tested = true
+            },
+            "--no-object-names" => {
+                unnamed = true
+            },
+            "--object-names" => {
+                unnamed = false
+            },
+            "--stdin" => {
+                if entries {
+                    cmd_reflog.entry_lines(mut repo, d, mut q, mut starts, input)?
+                } else {
+                    support_select.read_tips(mut repo, d, mut q, input)?
+                }
+                q.given = true
+            },
+            "--no-commit-header" => {
+                bare = true
+            },
+            "--commit-header" => {
+                bare = false
+            },
+            "--disk-usage" => {
+                sized = true
+            },
+            "--no-filter" => {
+                filters = []
+            },
+            "--filter-provided-objects" => {
+                provided = true
+            },
+            _ => {
+                if let Some(form) = string.strip_prefix(w, "--disk-usage=") {
+                    if form != "human" && !odd {
+                        return Error(
+                            "invalid value for '--disk-usage=<format>': '\(form)', the only allowed format is 'human'",
+                        )
+                    }
+                    sized = true
+                    human = true
+                    at += 1
+                    continue
+                }
+                if let Some(spec) = string.strip_prefix(w, "--filter=") {
+                    list.push(mut filters, git.repository.parse_filter(spec)?)
+                    at += 1
+                    continue
+                }
+                // Progress is for a terminal, and nothing here takes long enough to need it. All of
+                // `--missing` was read before.
+                if string.starts_with(w, "--progress=") || string.starts_with(w, "--missing=") {
+                    at += 1
+                    continue
+                }
+                if let Some(take text) = support_select.value(words, mut at, "--grep-reflog")? {
+                    if !entries {
+                        return Error("the option '--grep-reflog' requires '--walk-reflogs'")
+                    }
+                    list.push(mut notes, take text)
+                    continue
+                }
+                if w != "--remerge-diff"
+                    && cmd_log.display_word(mut shape, words, mut at, mut diagnostics)? {
+                    // No source is known here, though a format may ask for it.
+                    shape.look.source = w == "--source"
+                    odd = odd || w == "--no-source"
+                    noted = w == "--notes"
+                        || w == "--show-notes"
+                        || string.starts_with(w, "--notes=")
+                        || string.starts_with(w, "--show-notes=")
+                        || noted && w != "--no-notes"
+                    if shape.shows || shape.signatures || shape.look.source {
+                        check_lacking(w, mut diagnostics)?
+                        odd = true
+                    }
+                    continue
+                }
+                if w == "--follow" {
+                    q.follow = true
+                    odd = true
+                    at += 1
+                    continue
+                }
+                if entries {
+                    if !cmd_reflog.entry_word(mut repo, d, mut q, mut starts, words, mut at)? {
+                        check_lacking(w, mut diagnostics)?
+                        odd = true
+                        at += 1
+                    }
+                    continue
+                }
+                if support_select.option_word(mut repo, mut q, words, mut at)? {
+                    continue
+                }
+                if string.starts_with(w, "-") && w != "--" {
+                    check_lacking(w, mut diagnostics)?
+                    odd = true
+                    at += 1
+                    continue
+                }
+                support_select.plain_word(mut repo, d, mut q, words, mut at)?
+                continue
+            },
+        }
+        at += 1
+    }
+    let missing = !bisect.refs
+        && !q.given
+        && !q.merge
+        && q.fallback == "HEAD"
+        && !list.contains(words, "--default")
+    support_select.tell_clashes(mut q, mut diagnostics)
+    if odd {
+        if !missing {
+            support_select.tell_names(mut repo, mut q, mut diagnostics)?
+        }
+        if q.follow && list.len(q.typed) != 1 {
+            return Error("--follow requires exactly one pathspec")
+        }
+        return support_errors.stop(mut diagnostics, 129, USAGE)
+    }
+    if !objects && !list.is_empty(filters) {
+        if !missing {
+            support_select.tell_names(mut repo, mut q, mut diagnostics)?
+        }
+        return Error("object filtering requires --objects")
+    }
+    let split = shape.nul
+        && (
+            stamps
+                || header
+                || sized
+                || edged
+                || shape.chosen
+                || q.marks
+                || q.graph
+                || q.twins == Marked
+                || mapped && !tested
+        )
+    if missing && split && !noted {
+        return Error(SPLIT)
+    }
+    if missing && tested {
+        return test_map(mut repo, q, mut diagnostics)
+    }
+    if missing && objects && absent == Refused {
+        let mut out: Bytes = []
+        if total {
+            list.append(mut out, b"0\n")
+        }
+        if sized {
+            list.append(mut out, string.as_bytes(size_text(0, human)))
+        }
+        return Ok(take out)
+    }
+    if missing {
+        return support_errors.stop(mut diagnostics, 129, USAGE)
+    }
+    support_select.tell_names(mut repo, mut q, mut diagnostics)?
+    if noted {
+        return support_errors.stop(
+            mut diagnostics,
+            128,
+            "fatal: rev-list does not support display of notes\n",
+        )
+    }
+    if split {
+        return Error(SPLIT)
+    }
+    if tested {
+        return test_map(mut repo, q, mut diagnostics)
+    }
+    if total && objects && (q.marks || q.twins == Marked) {
+        return Error("marked counting and '--objects' cannot be used together")
+    }
+    let filter = git.repository.All(take filters)
+    if mapped && !entries {
+        let question = MapQuestion(
+            total,
+            sized,
+            human,
+            objects,
+            provided,
+            lenient: absent != Refused,
+        )
+        if let Some(take out) = map_answer(mut repo, q, filter, question, mut diagnostics)? {
+            return Ok(take out)
+        }
+    }
+    let formats = shape.chosen
+    shape.asked = false
+    shape.look.tabs = Some(0)
+    shape.look.encode = false
+    if formats {
+        cmd_log.prepare(mut repo, d, mut shape, q, streams, get, outside, mut diagnostics)?
+    } else {
+        cmd_log.settle_colors(mut shape, q, streams, get)?
+    }
+    if bisect.refs || bisect.vars || bisect.all {
+        if q.simplify.until_gone || q.simplify.exclude_first_parent {
+            return Error(
+                "unsupported: --remove-empty or --exclude-first-parent-only with a bisection",
+            )
+        }
+        return bisect_output(
+            mut repo,
+            mut q,
+            mut shape.look,
+            bisect,
+            total,
+            quiet,
+            shape.nul,
+            mut diagnostics,
+        )
+    }
+    if total
+        && !quiet
+        && !formats
+        && !objects
+        && !entries
+        && !sized
+        && absent == Refused
+        && plain_count(q) {
+        if let Some(counts) = q.counts {
+            if q.marks {
+                return Ok(string.into_bytes("\(counts.left)\t\(counts.right)\n"))
+            }
+            return Ok(string.into_bytes("\(counts.left+counts.right)\n"))
+        }
+        if !q.marks && list.len(q.tips) == 1 && !q.tips[0].exclude {
+            // The walk tells what is wrong.
+            if let Ok(n) = git.repository.commit_count(mut repo, git.object.hex(q.tips[0].id)) {
+                return Ok(string.into_bytes("\(n)\n"))
+            }
+        }
+    }
+    let mut query = clone(q)
+    query.simplify.full = query.simplify.full || shape.apart
+    let (texts, trees) = if formats {
+        cmd_log.text_needs(shape)
+    } else {
+        (header, false)
+    }
+    query.simplify.trees = objects || trees
+    if option.is_none(shape.output_encoding) {
+        shape.output_encoding = cmd_log.output_encoding(repo)
+    }
+    query.output = support_pretty.resolve_output(shape.output_encoding)
+    let mut run = support_select.open(mut repo, mut query, texts || header, formats)?
+    if entries {
+        cmd_reflog.check_walk(q)?
+        let rows = entry_rows(mut repo, q, take starts, notes, mut diagnostics)?
+        support_select.finish(mut run, support_select.stacked(repo, rows))
+    }
+    let mut lines = cmd_log.graph_of(repo, shape, q, mut diagnostics)?
+    let mut out: Bytes = []
+    let mut rows = new_rows()
+    rows.print = !quiet && !total && !sized
+    rows.unnamed = unnamed
+    rows.nul = shape.nul
+    rows.loose = q.loose
+    rows.sized = sized
+    rows.missing = absent
+    rows.asks = git.repository.can_ask(repo)
+    let mut absentees: List[Lost] = []
+    for id in option.unwrap_or(clone(q.lost), []) {
+        list.push(mut absentees, Lost(id: clone(id), kind: None, path: [], at: 0))
+    }
+    // Only a filter that looks at more than kinds, or that spares what was named, has to wait until
+    // everything is listed.
+    let waits_for_all = !sorts_by_kind(filter)
+        || git.repository.drops_kind(filter, Blob) && !list.is_empty(q.others)
+        || git.repository.drops_kind(filter, Tree) && !list.is_empty(q.others)
+    let fewer_commits = git.repository.drops_kind(filter, Commit)
+    let mut spared: Map[git.object.Id, ()] = map.new()
+    if fewer_commits && !provided {
+        for tip in q.tips {
+            if !tip.exclude {
+                map.insert(mut spared, clone(tip.id), ())
+            }
+        }
+    }
+    let mut by: Option[Sifting] = None
+    if waits_for_all {
+        by = Some(Sifting(
+            filter: clone(filter),
+            wants: [],
+            provided,
+            commits: [],
+            named: 0,
+            lost: 0,
+        ))
+        rows.pieces = Some([])
+    }
+    // How many commits were given out, and the one that the limit made the last to be looked at.
+    let mut given = 0u64
+    let mut furthest: Option[git.object.Id] = None
+    let line_end: u8 = if shape.nul {
+        0
+    } else {
+        b'\n'
+    }
+    let mut limit = 1u64
+    let mut same = 0u64
+    let mut left = 0u64
+    let mut right = 0u64
+    let mut chosen: List[Listed] = []
+    // Where the text of each chosen commit ends, when its objects follow it.
+    let mut ends: List[u64] = []
+    // Where the text of the first commit ends. The objects that were named follow it.
+    let mut first_end: Option[u64] = None
+    let border = if objects {
+        support_select.excluded_parents(mut run)?
+    } else {
+        []
+    }
+    let mut listed_edges: Map[git.object.Id, ()] = map.new()
+    if edged {
+        for (id, edge) in border {
+            if edge {
+                list.push(mut out, b'-')
+                git.object.append_hex(mut out, id)
+                list.push(mut out, b'\n')
+                map.insert(mut listed_edges, clone(id), ())
+            }
+        }
+    }
+    let held = objects && mixed
+    let plain = !(
+        total
+            || quiet
+            || objects
+            || header
+            || formats
+            || stamps
+            || q.marks
+            || q.graph
+            || q.boundary
+            || q.twins != Kept
+            || entries
+            || sized
+            || absent != Refused
+            || shape.look.short
+    )
+    if plain && support_select.unfiltered(q, run) {
+        if q.parents {
+            loop {
+                match support_select.next_name_parents(mut repo, mut run, mut out) {
+                    Ok(true) => (),
+                    Ok(false) => break,
+                    Error(why) => {
+                        diagnostics.output = take out
+                        return Error(clone(why))
+                    },
+                }
+                list.push(mut out, line_end)
+                cmd_log.send_chunk(mut out, diagnostics.page, streams, mut limit)?
+            }
+        } else {
+            loop {
+                match support_select.next_name(mut repo, mut run, mut out) {
+                    Ok(true) => (),
+                    Ok(false) => break,
+                    Error(why) => {
+                        diagnostics.output = take out
+                        return Error(clone(why))
+                    },
+                }
+                list.push(mut out, line_end)
+                cmd_log.send_chunk(mut out, diagnostics.page, streams, mut limit)?
+            }
+        }
+        return Ok(take out)
+    }
+    let mut text: Bytes = []
+    let mut shown = support_pretty.shown(support_select.no_commit(repo))
+    shown.bare = q.graph
+    shown.whole = true
+    let mut edges: List[git.object.Id] = []
+    loop {
+        match support_select.next_into(mut repo, mut run, mut shown.commit) {
+            Ok(true) => (),
+            Ok(false) => break,
+            Error(why) => {
+                if !total {
+                    diagnostics.output = take out
+                }
+                return Error(clone(why))
+            },
+        }
+        if absent != Refused && !shown.commit.boundary {
+            given += 1
+            if given == 1 || !q.reverse {
+                furthest = Some(clone(shown.commit.id))
+            }
+        }
+        if shown.commit.boundary && map.contains(listed_edges, shown.commit.id) {
+            continue
+        }
+        if !list.is_empty(shown.commit.body) {
+            support_pretty.recode_shown(mut shown, shape.output_encoding, shape.look.style)
+        }
+        let mark = support_select.mark(q, run, shown.commit)
+        let named_mark = if q.graph {
+            0u8
+        } else {
+            mark
+        }
+        if q.graph && !quiet {
+            support_select.drawn_into(mut repo, mut run, shown.commit, mut edges)?
+        }
+        let dropped = fewer_commits
+            && !shown.commit.boundary
+            && !map.contains(spared, shown.commit.id)
+        if quiet || sized || dropped {
+            // Git counts only what it would print.
+        } else if mark == b'=' {
+            same += 1
+        } else if shown.commit.left {
+            left += 1
+        } else {
+            right += 1
+        }
+        let stored = option.is_none(q.lost)
+            || shown.commit.date != 0
+            || !list.contains(support_select.absent_commits(run), shown.commit.id)
+        let opened = objects
+            && stored
+            && (!shown.commit.boundary || support_select.is_open(mut run, shown.commit.id)?)
+        if opened {
+            if let Some(mut by) = by {
+                list.push(mut by.commits, clone(shown.commit.id))
+            }
+            if let Some(take tree) = replace(mut shown.commit.tree, None) {
+                list.push(mut chosen, Tree(take tree))
+            } else {
+                list.push(mut chosen, Commit(clone(shown.commit.id)))
+            }
+        }
+        if sized && !dropped {
+            append_id(mut rows.ids, shown.commit.id)
+        }
+        if quiet || sized {
+            continue
+        }
+        let start = list.len(out)
+        if total {
+            if q.graph {
+                let glyph = support_select.glyph(mark)
+                support_graph.draw_alone(mut lines, mut out, shown.commit.id, edges, glyph)
+            }
+            continue
+        }
+        if q.parents
+            && (!shown.commit.boundary || support_select.is_met(mut run, shown.commit.id)?) {
+            shown.listed = clone(shown.commit.parents)
+        } else if q.children {
+            shown.listed = support_select.children(run, shown.commit.id)
+        } else if q.parents {
+            list.clear(mut shown.listed)
+        }
+        let oneline = match shape.look.style {
+            Oneline => formats,
+            _ => false,
+        }
+        if !oneline && !(bare && formats) {
+            if formats {
+                list.append(mut out, b"commit ")
+            }
+            if stamps {
+                list.append(mut out, string.as_bytes("\(shown.commit.date) "))
+            }
+            append_heading(mut repo, mut out, shape, named_mark, shown.commit, shown.listed)?
+            list.push(mut out, line_end)
+        }
+        if header {
+            list.append(mut out, list.slice(shown.commit.body, 0, shown.parsed.message))
+            let mut from = shown.parsed.message
+            while from < list.len(shown.commit.body) {
+                let end = support_pretty.line_end(shown.commit.body, from)
+                list.append(mut out, b"    ")
+                list.append(mut out, list.slice(shown.commit.body, from, end))
+                list.push(mut out, b'\n')
+                from = end + 1
+            }
+            list.push(mut out, 0)
+        } else if formats {
+            if let Raw = shape.look.style {
+                shown.real = support_select.listed_parents(repo, shown.commit.body)?
+            }
+            shown.mark = mark
+            list.clear(mut text)
+            support_pretty.render_parsed(mut repo, mut text, shape.look, shown, shown.parsed)?
+            match shape.look.style {
+                User(_) | Oneline | Reference => {
+                    list.append(mut out, text)
+                    if !list.is_empty(text) {
+                        list.push(mut out, b'\n')
+                    }
+                },
+                _ => {
+                    list.append(
+                        mut out,
+                        list.slice(text, support_pretty.line_end(text, 0) + 1, list.len(text)),
+                    )
+                    list.push(mut out, b'\n')
+                },
+            }
+        }
+        if q.graph {
+            let entry = clone(list.slice(out, start, list.len(out)))
+            list.truncate(mut out, start)
+            let _ = support_graph.draw(
+                mut lines,
+                mut out,
+                shown.commit.id,
+                edges,
+                support_select.glyph(mark),
+                None,
+                list.slice(entry, 0, list.len(entry) - 1),
+                Some(entry[list.len(entry) - 1]),
+                [],
+                [],
+                Nothing,
+            )
+        }
+        if dropped {
+            list.truncate(mut out, start)
+        }
+        if held && opened {
+            list.push(mut ends, list.len(out))
+        }
+        if held && first_end == None {
+            first_end = Some(list.len(out))
+        }
+        if !held {
+            cmd_log.send_chunk(mut out, diagnostics.page, streams, mut limit)?
+        }
+    }
+    let mut broken: Option[String] = None
+    if absent != Refused && !fewer_commits && !support_select.is_strict(run) {
+        let mut unread: List[git.object.Id] = []
+        if let Some(last) = furthest && q.limit == Some(given) && absent == Promised {
+            unread = own_parents(mut repo, last)?
+        }
+        let mut found: List[Lost] = []
+        let missing = if absent == Promised {
+            support_select.absent_commits(run)
+        } else {
+            support_select.told_absent(run)
+        }
+        let named = if absent == Promised {
+            []
+        } else {
+            option.unwrap_or(clone(q.lost), [])
+        }
+        let kind: Option[git.object.Kind] = if absent == Explained && support_select.gathers(q) {
+            None
+        } else {
+            Some(Commit)
+        }
+        for id in missing {
+            if !list.contains(unread, id) && !list.contains(named, id) {
+                let at = list.len(out)
+                list.push(mut found, Lost(id: clone(id), kind: clone(kind), path: [], at))
+            }
+        }
+        if absent == Promised {
+            if let Some((_, take why)) = unexpected(mut repo, found)? {
+                broken = Some(take why)
+            }
+        }
+        for take one in found {
+            list.push(mut absentees, take one)
+        }
+    }
+    if objects && (held || broken == None) {
+        let commits = if held {
+            replace(mut out, [])
+        } else {
+            []
+        }
+        let from = Commits(border, chosen, text: take commits, ends, first_end)
+        let streams_now = !waits_for_all && absent != Promised
+        let listed = list_objects(
+            mut repo,
+            mut run,
+            mut out,
+            mut rows,
+            mut by,
+            q,
+            filter,
+            from,
+            scoped fn(mut out: Bytes) -> Result[(), String] waits {
+                if streams_now {
+                    cmd_log.send_chunk(mut out, diagnostics.page, streams, mut limit)?
+                }
+                Ok(())
+            },
+        )
+        let settled = settle(mut repo, mut out, mut rows, by)
+        for ending in [settled, listed] {
+            if let Error(why) = ending {
+                diagnostics.output = take out
+                return Error(clone(why))
+            }
+        }
+        if !quiet && !sized {
+            right += rows.added
+        }
+    }
+    if let Some(take why) = take broken {
+        diagnostics.output = take out
+        return Error(take why)
+    }
+    for take one in replace(mut rows.lost, []) {
+        list.push(mut absentees, take one)
+    }
+    rows.lost = take absentees
+    tell_lost(mut out, rows, support_output.quotes_high(repo)?)
+    if total {
+        let count = if q.twins == Marked && q.marks {
+            "\(left)\t\(right)\t\(same)\n"
+        } else if q.twins == Marked {
+            "\(left+right)\t\(same)\n"
+        } else if q.marks {
+            "\(left)\t\(right)\n"
+        } else {
+            "\(left+right)\n"
+        }
+        list.append(mut out, string.as_bytes(count))
+    }
+    if sized {
+        let size = disk_usage(mut repo, rows.ids)?
+        list.append(mut out, string.as_bytes(size_text(size, human)))
+    }
+    Ok(take out)
+}
+
+// The commits that entries of a log name, the first one last.
+fn entry_rows(
+    mut repo: git.repository.Repository,
+    q: support_select.Query,
+    take starts: cmd_reflog.Starts,
+    notes: List[String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[List[git.repository.WalkCommit], String] waits {
+    let mut entries = cmd_reflog.open_entries(
+        mut repo,
+        q,
+        take starts,
+        notes,
+        None,
+        mut diagnostics,
+    )?
+    let mut rows: List[git.repository.WalkCommit] = []
+    while q.limit != Some(list.len(rows)) {
+        let Some(take entry) = cmd_reflog.next_entry(mut repo, mut entries)? else {
+            break
+        }
+        support_select.note(mut entries.filter, entry.row)
+        list.push(mut rows, clone(entry.row))
+    }
+    if q.boundary {
+        let mut edges = support_select.edge_rows(mut repo, mut entries.filter)?
+        while let Some(take row) = list.pop(mut edges) {
+            list.push(mut rows, take row)
+        }
+    }
+    list.reverse(mut rows)
+    Ok(take rows)
+}
+
+fn plain_count(q: support_select.Query) -> bool {
+    !q.first
+        && !q.no_walk
+        && !q.merge
+        && !q.simplify.tidy
+        && option.is_none(q.simplify.marked)
+        && !q.graph
+        && !q.boundary
+        && !q.labelled
+        && q.twins == Kept
+        && q.side == Both
+        && q.limit == None
+        && q.skip == 0
+        && q.least == 0
+        && q.most == None
+        && q.since == None
+        && q.until == None
+        && !q.loose
+        && list.is_empty(q.greps)
+        && list.is_empty(q.authors)
+        && list.is_empty(q.committers)
+        && git.repository.selects_everything(q.roots)
+        && option.is_none(q.simplify.along)
+}

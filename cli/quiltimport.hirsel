@@ -1,0 +1,654 @@
+pkg const USAGE: String =
+    "usage: git quiltimport [options]\n\n    -n, --[no-]dry-run    check the patches, but commit nothing\n    --[no-]author ...     the author where a patch names none\n    --[no-]patches ...    the folder with the patches\n    --[no-]series ...     the file that lists them\n    --[no-]keep-non-patch strip only brackets that contain PATCH\n\n"
+
+const OPTIONS: String = "n,dry-run author= patches= series= keep-non-patch"
+
+type SeriesEntry = PatchEntry(name: String, level: Option[String]) | GarbageEntry(String, String)
+
+fn is_blank_bytes(raw: Bytes) -> bool {
+    for b in raw {
+        if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_author_spec(raw: String) -> Option[(String, String)] {
+    let Some((left, rest)) = string.split_once(raw, "<") else {
+        return None
+    }
+    let Some((email_raw, _)) = string.split_once(rest, ">") else {
+        return None
+    }
+    let name = string.trim_ascii(left)
+    let email = string.trim_ascii(email_raw)
+    if string.is_empty(name) || string.is_empty(email) {
+        return None
+    }
+    Some((clone(name), clone(email)))
+}
+
+fn is_hostile_patch_path(name: String) -> bool {
+    if string.is_empty(name) || string.starts_with(name, "/") || string.contains(name, "\0") {
+        return true
+    }
+    let mut from = 0u64
+    while let Some((part, next)) = string.next_split(name, from, "/") {
+        if part == ".." {
+            return true
+        }
+        from = next
+    }
+    false
+}
+
+fn strip_patch_suffix(name: String) -> String {
+    if string.ends_with(name, ".patch") {
+        let end = string.byte_len(name) - 6
+        return clone(string.slice(name, 0, end))
+    }
+    clone(name)
+}
+
+fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r'
+}
+
+fn parse_series(raw: Bytes) -> List[SeriesEntry] {
+    let text = string.lossy_utf8(raw)
+    let mut entries: List[SeriesEntry] = []
+    let mut at = 0u64
+    while let Some((raw_line, next)) = string.next_line(text, at) {
+        at = next
+        let without_comment = match string.split_once(raw_line, "#") {
+            Some((before, _)) => before,
+            None => raw_line,
+        }
+        let line = string.trim_ascii(without_comment)
+        if string.is_empty(line) {
+            continue
+        }
+        let bs = string.as_bytes(line)
+        let n = list.len(bs)
+        let mut i = 0u64
+        while i < n && !is_ws(bs[i]) {
+            i += 1
+        }
+        let name = clone(string.slice(line, 0, i))
+        while i < n && is_ws(bs[i]) {
+            i += 1
+        }
+        if i >= n {
+            list.push(mut entries, PatchEntry(name: take name, level: None))
+            continue
+        }
+        let tok_start = i
+        while i < n && !is_ws(bs[i]) {
+            i += 1
+        }
+        let level_tok = clone(string.slice(line, tok_start, i))
+        while i < n && is_ws(bs[i]) {
+            i += 1
+        }
+        if i < n {
+            let garbage = clone(string.slice(line, i, n))
+            list.push(mut entries, GarbageEntry(take level_tok, take garbage))
+            continue
+        }
+        list.push(mut entries, PatchEntry(name: take name, level: Some(take level_tok)))
+    }
+    take entries
+}
+
+fn format_mailinfo_header(info: git.repository.MailInfo) -> Bytes {
+    let mut out: Bytes = []
+    if let Some(author) = info.author {
+        list.append(mut out, b"Author: ")
+        list.append(mut out, author)
+        list.push(mut out, b'\n')
+    }
+    if let Some(email) = info.email {
+        list.append(mut out, b"Email: ")
+        list.append(mut out, email)
+        list.push(mut out, b'\n')
+    }
+    if let Some(subject) = info.subject {
+        list.append(mut out, b"Subject: ")
+        list.append(mut out, subject)
+        list.push(mut out, b'\n')
+    }
+    if let Some(date) = info.date {
+        list.append(mut out, b"Date: ")
+        list.append(mut out, date)
+        list.push(mut out, b'\n')
+    }
+    list.push(mut out, b'\n')
+    take out
+}
+
+fn read_next_line(buf: Bytes, mut pos: u64) -> Option[String] {
+    let n = list.len(buf)
+    if pos >= n {
+        return None
+    }
+    let start = pos
+    let end = match std.list.find_byte(buf, pos, n, b'\n') {
+        Some(nl) => {
+            pos = nl + 1
+            if nl > start && buf[nl - 1] == b'\r' {
+                nl - 1
+            } else {
+                nl
+            }
+        },
+        None => {
+            pos = n
+            n
+        },
+    }
+    Some(string.lossy_utf8(list.slice(buf, start, end)))
+}
+
+fn non_empty_env(
+    get: scoped fn(name: String) -> Result[String, String],
+    key: String,
+) -> Option[String] {
+    match get(key) {
+        Ok(take val) if !string.is_empty(val) => Some(take val),
+        _ => None,
+    }
+}
+
+type SeriesOptions {
+    directory: String,
+    series: String,
+    preview: bool,
+    author: Option[(String, String)],
+    keep: bool,
+}
+
+fn series_options(
+    words: List[String],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[SeriesOptions, String] {
+    let mut keys: List[String] = []
+    let mut start = 0u64
+    while let Some((key, next)) = string.next_split(OPTIONS, start, " ") {
+        list.push(mut keys, clone(key))
+        start = next
+    }
+    let parsed = support_flags.parse_or_help(words, keys, USAGE, mut diagnostics)?
+    let mut directory = non_empty_env(get, "QUILT_PATCHES")
+    let mut series = non_empty_env(get, "QUILT_SERIES")
+    let mut author: Option[(String, String)] = None
+    for (flag, value) in parsed.flags {
+        match flag {
+            "patches" => {
+                directory = Some(clone(value))
+            },
+            "series" => {
+                series = Some(clone(value))
+            },
+            "author" => {
+                author = parse_author_spec(value)
+                if author == None {
+                    return support_errors.stop(mut diagnostics, 1, "malformed --author parameter\n")
+                }
+            },
+            "no-author" => {
+                author = None
+            },
+            "no-series" => {
+                series = None
+            },
+            "no-patches" => {
+                directory = None
+            },
+            _ => (),
+        }
+    }
+    let folder = option.unwrap_or(directory, "patches")
+    Ok(SeriesOptions(
+        series: option.unwrap_or(series, "\(folder)/series"),
+        directory: take folder,
+        preview: support_flags.enabled(parsed, "dry-run", "no-dry-run")
+            || support_flags.enabled(parsed, "n", "no-dry-run"),
+        author: take author,
+        keep: support_flags.enabled(parsed, "keep-non-patch", "no-keep-non-patch"),
+    ))
+}
+
+type Strip = Components(u64) | MissingLevel | NegativeLevel
+
+fn strip_level(level: Option[String], mut out: Bytes) -> Strip {
+    let Some(token) = level else {
+        return Components(1)
+    }
+    let Some(value) = string.strip_prefix(token, "-p") else {
+        list.append(mut out, b"unable to parse patch level, ignoring it.\n")
+        return Components(1)
+    }
+    if string.is_empty(value) {
+        return MissingLevel
+    }
+    let octets = string.as_bytes(value)
+    let negative = octets[0] == b'-'
+    let start = if negative || octets[0] == b'+' {
+        1u64
+    } else {
+        0
+    }
+    let mut end = start
+    while end < list.len(octets) && octets[end] >= b'0' && octets[end] <= b'9' {
+        end += 1
+    }
+    if end == start {
+        return Components(0)
+    }
+    match std.int.parse_uint(string.slice(value, start, end), 10) {
+        Ok(n) if negative && n != 0 => NegativeLevel,
+        Ok(n) => Components(n),
+        Error(_) => MissingLevel,
+    }
+}
+
+fn strip_problem(
+    mut repo: git.repository.Repository,
+    patch: Bytes,
+    depth: u64,
+    reason: String,
+) -> Result[String, String] waits {
+    if depth == 1
+        || !(
+            string.starts_with(reason, "cannot strip ")
+                || string.starts_with(reason, "invalid or unsupported patch path ")
+                || reason == "unsupported patch path change"
+        ) {
+        return Ok(clone(reason))
+    }
+    let raw = git.repository.raw_text(patch)
+    let git_header = string.starts_with(raw, "diff --git ")
+    let mut old = string.new()
+    let mut new = string.new()
+    let mut line = 1u64
+    let mut at = 0u64
+    while let Some((text, next)) = string.next_line(raw, at) {
+        if let Some(path) = string.strip_prefix(text, "--- ") {
+            old = clone(path)
+        }
+        if let Some(path) = string.strip_prefix(text, "+++ ") {
+            new = clone(path)
+            break
+        }
+        line += 1
+        at = next
+    }
+    if string.is_empty(old) || string.is_empty(new) || old == "/dev/null" || new == "/dev/null" {
+        return Ok(clone(reason))
+    }
+    let path = if git_header {
+        view old
+    } else {
+        view new
+    }
+    if string.contains(path, "\t") || string.starts_with(path, "\"") {
+        return Ok(clone(reason))
+    }
+    if depth == 0 && old != new {
+        let octets = git.repository.raw_bytes(path)
+        if let Some(take rows) = git.repository.index_reader(mut repo)? {
+            let mut reader = take rows
+            while git.index.next_row(mut reader)? {
+                if git.index.row_path(reader) == octets {
+                    return Ok(clone(reason))
+                }
+            }
+        }
+        return Ok("\(path): does not exist in index")
+    }
+    let mut separators = 0u64
+    for byte in string.as_bytes(path) {
+        if byte == b'/' {
+            separators += 1
+        }
+    }
+    if depth <= separators {
+        return Ok(clone(reason))
+    }
+    if git_header {
+        return Ok(
+            "git diff header lacks filename information when removing \(depth) leading pathname components (line \(line + 1))",
+        )
+    }
+    Ok("unable to find filename in patch at line \(line - 1)")
+}
+
+fn apply_series_patch(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    patch: Bytes,
+    level: Strip,
+    label: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let depth = match level {
+        MissingLevel => return support_errors.stop(
+            mut diagnostics,
+            4,
+            "error: No valid patches in input (allow with \"--allow-empty\")\n",
+        ),
+        NegativeLevel => {
+            if !string.starts_with(git.repository.raw_text(patch), "diff --git ") {
+                return support_errors.stop(
+                    mut diagnostics,
+                    4,
+                    "error: unable to find filename in patch at line 1\n",
+                )
+            }
+            1u64
+        },
+        Components(n) => n,
+    }
+    let mut choice = git.repository.fit_choice()
+    choice.context = Some(1)
+    let mut options = git.repository.apply_options(git.repository.chosen_fit(repo, choice, Warn)?)
+    options.indexed = true
+    options.strip = Some(depth)
+    let mut notes = git.repository.patch_notes()
+    let applied = git.repository.apply_patch(mut repo, d, patch, options, mut notes)
+    string.push(mut diagnostics.stderr, cmd_apply.note_lines(notes, label))
+    match applied {
+        Ok(Fitted) => {
+            string.push(mut diagnostics.stderr, cmd_apply.whitespace_total(notes, false, false))
+            Ok(())
+        },
+        Ok(
+            Rejected(lines),
+        ) => support_errors.stop(mut diagnostics, 4, cmd_apply.problem_lines(lines)),
+        Ok(
+            Untidy,
+        ) => support_errors.stop(
+            mut diagnostics,
+            4,
+            cmd_apply.whitespace_total(notes, true, false),
+        ),
+        Ok(Conflicted) => support_errors.stop(mut diagnostics, 4, ""),
+        Ok(Stopped(why)) => support_errors.stop(mut diagnostics, 4, "error: \(why)\n"),
+        Ok(Unreadable(reason)) | Error(reason) => {
+            let why = strip_problem(mut repo, patch, depth, reason)?
+            support_errors.stop(mut diagnostics, 4, "error: \(why)\n")
+        },
+    }
+}
+
+fn series_commit(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    name: String,
+    info: git.repository.MailInfo,
+    person: (String, String),
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    let committer = support_identity.commit_signature(get, "COMMITTER")?
+    let mut author = support_identity.commit_signature(get, "AUTHOR")?
+    let (who, email) = person
+    author.name = clone(who)
+    author.email = clone(email)
+    author.incomplete = None
+    if let Some(raw) = info.date {
+        let (seconds, zone) = git.dates.forced(string.lossy_utf8(raw), support_identity.here(get)?)?
+        author.seconds = seconds
+        author.zone = take zone
+        author.undated = None
+    }
+    let title = match info.subject {
+        Some(text) if !is_blank_bytes(text) => git.repository.raw_text(text),
+        _ => strip_patch_suffix(name),
+    }
+    let text = "\(title)\n\n\(git.repository.raw_text(info.message))"
+    let request = git.repository.CommitRequest(
+        author: git.repository.commit_line(author)?,
+        committer: take committer,
+        message: clone(text),
+        draft: clone(text),
+        source: Given,
+        edited: false,
+        contents: Staged,
+        allow_empty: true,
+        allow_empty_message: true,
+        pending: NoOperation,
+        amend: None,
+        verify: false,
+    )
+    let result = git.repository.commit_index(
+        repo,
+        d,
+        request,
+        scoped fn(current: git.repository.Repository) -> Result[String, String] waits {
+            Ok(clone(text))
+        },
+        scoped fn(site: git.repository.HookSite, index: String) -> Result[(), String] waits {
+            Ok(())
+        },
+        scoped fn(raw: Bytes) -> Result[String, String] {
+            Ok(git.repository.raw_text(raw))
+        },
+        scoped fn(body: Bytes) -> Result[Option[String], String] waits {
+            Ok(None)
+        },
+        scoped fn(folder: String) -> Result[Option[git.object.Id], String] waits {
+            Ok(None)
+        },
+    )?
+    match result {
+        Committed(_) => {
+            git.repository.fit_index(mut repo)
+            Ok(())
+        },
+        _ => Error("could not commit \(name)"),
+    }
+}
+
+fn patch_author(
+    info: git.repository.MailInfo,
+    options: SeriesOptions,
+    name: String,
+    grant: Dir,
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut answers: Option[Bytes],
+    mut cursor: u64,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[(String, String)], String] waits {
+    if let Some(author) = info.author {
+        if let Some(email) = info.email {
+            if !list.is_empty(author) || !list.is_empty(email) {
+                return Ok(Some((git.repository.raw_text(author), git.repository.raw_text(email))))
+            }
+        }
+    }
+    if options.author != None {
+        return Ok(clone(options.author))
+    }
+    loop {
+        string.push(mut diagnostics.stderr, "No author found in \(name)\n")
+        if options.preview {
+            return Ok(None)
+        }
+        list.append(mut diagnostics.output, b"---\n")
+        list.append(mut diagnostics.output, info.message)
+        list.append(mut diagnostics.output, b"Author: ")
+        if answers == None {
+            answers = Some(cmd_apply.read_input(grant, "-", input, streams)?)
+        }
+        let Some(buf) = answers else {
+            return Error("missing author")
+        }
+        let Some(line) = read_next_line(buf, mut cursor) else {
+            return support_errors.stop(mut diagnostics, 1, "no author supplied\n")
+        }
+        list.append(mut diagnostics.output, string.as_bytes(line))
+        list.push(mut diagnostics.output, b'\n')
+        if let Some(person) = parse_author_spec(line) {
+            return Ok(Some(clone(person)))
+        }
+    }
+}
+
+pkg fn quiltimport(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    root: String,
+    prefix: String,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let options = series_options(words, get, mut diagnostics)?
+    let folder = support_location.file_path(root, prefix, options.directory)?
+    match host.stat(grant, folder) {
+        Ok(Stat(kind: Directory, ..)) => (),
+        _ => {
+            diagnostics
+                .output = string.into_bytes(
+                "The \"\(options.directory)\" directory does not exist.\n",
+            )
+            return support_errors.stop(mut diagnostics, 1, "")
+        },
+    }
+    let series = support_location.file_path(root, prefix, options.series)?
+    let mut raw: Bytes = []
+    if let Error(why) = git.repository.read_whole(grant, mut raw, series) {
+        diagnostics.output = string.into_bytes("The \"\(options.series)\" file does not exist.\n")
+        return support_errors.stop(mut diagnostics, 1, "")
+    }
+    let entries = parse_series(raw)
+    for entry in entries {
+        if let PatchEntry(name: name, ..) = entry && is_hostile_patch_path(name) {
+            return support_errors.stop(
+                mut diagnostics,
+                1, "refusing path outside patches directory: '\(name)'\n",
+            )
+        }
+    }
+    let mail = git.repository.MailInfoOptions(
+        keep: if options.keep {
+            KeepNonPatch
+        } else {
+            CleanSubject
+        },
+        message_id: false,
+        scissors: false,
+        quoted_cr: NoWarn,
+        encoding: Some(option.unwrap_or(git.repository.commit_encoding(repo), "UTF-8")),
+    )
+    let (meta, _) = git.repository.directories(repo)
+    let mut answers: Option[Bytes] = None
+    let mut cursor = 0u64
+    if git.repository.head(mut repo)? == None {
+        let why = support_select.unknown("HEAD", false)
+        string.push(mut diagnostics.stderr, "fatal: \(why)\n")
+    }
+    let site = cmd_notes.git_place(d, root, get)
+    let mut absolute = string.new()
+    std.host_path.join(mut absolute, support_location.top(root), site)
+    let state = "\(absolute)/rebase-apply"
+    let label = "\(state)/patch"
+    if let Error(why) = std.dir.create_dir(meta, "rebase-apply") {
+        if result.is_ok(host.stat(meta, "rebase-apply")) {
+            return support_errors.stop(mut diagnostics, 2, "mkdir: \(state): File exists\n")
+        }
+        return support_errors.stop(mut diagnostics, 2, "cannot create \(state)\n")
+    }
+    for entry in entries {
+        let (name, depth) = match entry {
+            GarbageEntry(token, rest) => {
+                let _ = strip_level(Some(clone(token)), mut diagnostics.output)
+                list.append(
+                    mut diagnostics.output,
+                    string.as_bytes("trailing garbage found in series file: \(rest)\n"),
+                )
+                return support_errors.stop(mut diagnostics, 1, "")
+            },
+            PatchEntry(
+                name: path,
+                level: level,
+            ) => (clone(path), strip_level(level, mut diagnostics.output)),
+        }
+        let mut data: Bytes = []
+        let file = "\(folder)/\(name)"
+        if let Error(why) = git.repository.read_whole(grant, mut data, file) {
+            if let Error(NotFound) = host.stat(grant, file) {
+                list.append(
+                    mut diagnostics.output,
+                    string.as_bytes("\(name) doesn't exist. Skipping.\n"),
+                )
+                continue
+            }
+            return Error(git.repository.read_error(why, file))
+        }
+        list.append(mut diagnostics.output, string.as_bytes(name))
+        list.push(mut diagnostics.output, b'\n')
+        let announced = replace(mut diagnostics.output, [])
+        support_errors.settle(mut diagnostics, announced)
+        if is_blank_bytes(data) {
+            for part in ["info", "msg", "patch"] {
+                std.file.write(meta, "rebase-apply/\(part)", b"")
+                    ?=> |_| "cannot write patch metadata"
+            }
+            return support_errors.stop(mut diagnostics, 3, "error: empty patch: '\(label)'\n")
+        }
+        let info = git.repository.parse_mailinfo(data, mail)
+        for warning in info.warnings {
+            string.push(mut diagnostics.stderr, "\(warning)\n")
+        }
+        std.file.write(meta, "rebase-apply/info", format_mailinfo_header(info))
+            ?=> |_| "cannot write patch metadata"
+        std.file.write(meta, "rebase-apply/msg", info.message) ?=> |_| "cannot write patch message"
+        std.file.write(meta, "rebase-apply/patch", info.patch) ?=> |_| "cannot write patch"
+        if info.refused {
+            return support_errors.stop(mut diagnostics, 3, "")
+        }
+        if is_blank_bytes(info.patch) {
+            list.append(mut diagnostics.output, b"Patch is empty.  Was it split wrong?\n")
+            return support_errors.stop(mut diagnostics, 1, "")
+        }
+        let person = patch_author(
+            info,
+            options,
+            name,
+            grant,
+            input,
+            streams,
+            mut answers,
+            mut cursor,
+            mut diagnostics,
+        )?
+        if options.preview {
+            continue
+        }
+        let Some(author) = person else {
+            return Error("missing patch author")
+        }
+        apply_series_patch(mut repo, d, info.patch, depth, label, mut diagnostics)?
+        let (who, email) = author
+        let cleaned = git.repository.clean_identity(who)
+        if string.is_empty(cleaned) {
+            let refusal = "fatal: name consists only of disallowed characters: \(who)\n"
+            return support_errors.stop(mut diagnostics, 4, refusal)
+        }
+        let author = (take cleaned, git.repository.clean_identity(email))
+        let announced = replace(mut diagnostics.output, [])
+        support_errors.settle(mut diagnostics, announced)
+        series_commit(mut repo, d, name, info, author, get)?
+    }
+    std.dir.remove_all(meta, "rebase-apply") ?=> |_| "cannot remove rebase-apply"
+    let output = clone(diagnostics.output)
+    diagnostics.output = []
+    Ok(take output)
+}

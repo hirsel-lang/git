@@ -1,0 +1,210 @@
+pkg const USAGE: String =
+    "usage: git backfill [--min-batch-size=<n>] [--[no-]sparse]\n\n    --min-batch-size <n>  request at least this many missing objects per batch\n    --[no-]sparse         limit downloads to paths in the sparse checkout\n\n"
+
+fn minimum(text: String, mut diagnostics: support_errors.Diagnostics) -> Result[u64, String] {
+    if string.is_empty(text) {
+        return support_flags.usage_error(
+            mut diagnostics,
+            "option `min-batch-size' expects a numerical value",
+        )
+    }
+    if !string.starts_with(string.trim_ascii(text), "-") {
+        match git.settings.number(text) {
+            Ok(n) if n >= 0 => return Ok(int.narrow(n)),
+            Error(Range) => {
+                if let Ok(n) = int.parse::[u64](text) {
+                    return Ok(n)
+                }
+                return support_flags.usage_error(
+                    mut diagnostics, "value \(text) for option `min-batch-size' not in range [0,-1]",
+                )
+            },
+            _ => {},
+        }
+    }
+    support_flags.usage_error(
+        mut diagnostics,
+        "option `min-batch-size' expects a non-negative integer value with an optional k/m/g suffix",
+    )
+}
+
+// Walk just HEAD's history. A shallow boundary, a merge or a repeated snapshot
+// needs the same treatment here as in the other commit walks.
+fn snapshots(
+    mut repo: git.repository.Repository,
+    head: git.object.Id,
+) -> Result[List[git.object.Id], String] waits {
+    let mut walk = git.repository.walk_commits(
+        mut repo,
+        [git.repository.WalkTip(id: clone(head), exclude: false, left: false, source: 0)],
+        git.repository.WalkOptions(
+            order: Newest,
+            first: false,
+            roots: git.repository.whole_tree(),
+            rewrite: false,
+            bodies: false,
+            parents: false,
+            oldest: None,
+            whole: false,
+            simplify: git.repository.plain_history(),
+        ),
+    )?
+    let mut roots: List[git.object.Id] = []
+    let mut seen: Map[git.object.Id, ()] = map.new()
+    while let Some(row) = git.repository.next_commit(mut repo, mut walk)? {
+        let root = match git.repository.walked_tree(mut walk, row.id)? {
+            Some(take tree) => take tree,
+            None => git.repository.tree_of(mut repo, row.id)?,
+        }
+        if !map.contains(seen, root) {
+            map.insert(mut seen, clone(root), ())
+            list.push(mut roots, take root)
+        }
+    }
+    Ok(take roots)
+}
+
+type Versions {
+    paths: Map[Bytes, List[git.object.Id]],
+}
+
+fn remember(mut versions: Versions, path: Bytes, id: git.object.Id) {
+    let mut ids = option.unwrap_or(map.remove(mut versions.paths, path), [])
+    list.push(mut ids, clone(id))
+    map.insert(mut versions.paths, clone(path), take ids)
+}
+
+fn names(versions: Versions) -> List[Bytes] {
+    let mut paths: List[Bytes] = list.with_capacity(map.len(versions.paths))
+    for (path, _) in versions.paths {
+        list.push(mut paths, clone(path))
+    }
+    list.sort_stable(mut paths, list.compare_bytes)
+    take paths
+}
+
+type Selection =
+    Everything
+    | Cone(git.repository.SparseRules)
+    | Patterns(List[git.rules.Rule], bool)
+
+// In non-cone mode the pattern must match the file itself. A match for a
+// parent folder alone does not select a blob for backfill.
+fn matches(rules: List[git.rules.Rule], path: Bytes, fold: bool) -> bool {
+    let leaf = git.rules.name_start(path)
+    let mut i = list.len(rules)
+    while i > 0 {
+        i -= 1
+        if git.rules.matches(rules[i].pattern, path, 0, leaf, false, fold) {
+            return !rules[i].negated
+        }
+    }
+    false
+}
+
+// Visit all versions of a folder together, files before subfolders. The batch
+// spans folders but never splits the history of a file at the threshold.
+fn download(
+    mut repo: git.repository.Repository,
+    take roots: List[git.object.Id],
+    sparse: Selection,
+    limit: u64,
+) -> Result[(), String] waits {
+    let mut todo: List[(Bytes, List[git.object.Id])] = [([], take roots)]
+    let mut seen: Map[git.object.Id, ()] = map.new()
+    let mut batch: List[git.object.Id] = []
+    let mut body: Bytes = []
+    while let Some((take prefix, take trees)) = list.pop(mut todo) {
+        let mut files = Versions(paths: map.new())
+        let mut folders = Versions(paths: map.new())
+        for tree in trees {
+            if git.repository.read_walked_into(mut repo, tree, mut body)? != Tree {
+                return Error("bad tree object \(git.object.hex(tree))")
+            }
+            for entry in git.tree.decode(git.repository.format(repo), body)
+                ?=> |_| "invalid Git tree" {
+                if entry.mode == Submodule || map.contains(seen, entry.id) {
+                    continue
+                }
+                let mut path = clone(prefix)
+                list.append(mut path, entry.name)
+                if entry.mode == Directory {
+                    list.push(mut path, b'/')
+                    remember(mut folders, path, entry.id)
+                } else {
+                    if let Cone(from) = sparse && !git.repository.sparse_keeps(from, path) {
+                        continue
+                    }
+                    // A shared blob is considered at its first path even if
+                    // a non-cone pattern excludes that path.
+                    if let Patterns(rules, fold) = sparse && !matches(rules, path, fold) {
+                        map.insert(mut seen, clone(entry.id), ())
+                        continue
+                    }
+                    if !git.repository.has_now(mut repo, entry.id)? {
+                        remember(mut files, path, entry.id)
+                    }
+                }
+                map.insert(mut seen, clone(entry.id), ())
+            }
+        }
+        for path in names(files) {
+            for take id in option.unwrap(map.remove(mut files.paths, path)) {
+                list.push(mut batch, take id)
+            }
+            if list.len(batch) >= limit {
+                git.repository.fetch_missing(mut repo, batch)?
+                list.clear(mut batch)
+            }
+        }
+        let mut children = names(folders)
+        while let Some(take path) = list.pop(mut children) {
+            let ids = option.unwrap(map.remove(mut folders.paths, path))
+            list.push(mut todo, (take path, take ids))
+        }
+    }
+    git.repository.fetch_missing(mut repo, batch)
+}
+
+pkg fn backfill(
+    mut repo: git.repository.Repository,
+    words: List[String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let parsed = support_flags.parse_or_help(
+        words,
+        ["min-batch-size=", "sparse", "no-sparse"],
+        USAGE,
+        mut diagnostics,
+    )?
+    let mut limit = 50000u64
+    for (name, value) in parsed.flags {
+        if name == "min-batch-size" {
+            limit = minimum(value, mut diagnostics)?
+        }
+    }
+    // Git 2.53 applies the patterns only when explicitly asked, even in a sparse worktree.
+    let mut sparse: Selection = Everything
+    if support_flags.enabled(parsed, "sparse", "no-sparse") {
+        let Some(take data) = git.repository.sparse_file_checked(repo)? else {
+            return support_errors.stop(
+                mut diagnostics,
+                255,
+                "error: problem loading sparse-checkout\n",
+            )
+        }
+        let (_, cone) = git.repository.sparse_mode(repo)?
+        sparse = if cone {
+            Cone(git.repository.repository_sparse_rules(repo, take data, true))
+        } else {
+            Patterns(git.rules.parse(data), git.repository.folds_case(repo))
+        }
+    }
+    if git.repository.can_ask(repo) {
+        if let Some(head) = git.repository.head(mut repo)? {
+            let roots = snapshots(mut repo, head.id)?
+            download(mut repo, take roots, sparse, limit)?
+        }
+    }
+    Ok([])
+}

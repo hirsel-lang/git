@@ -1,0 +1,797 @@
+// How a pack is made. Deltas and objects say which stored records may be copied.
+type PackRules {
+    deltas: bool,
+    objects: bool,
+    window: u64,
+    depth: u16,
+    // How much of the window is held in memory.
+    memory: u64,
+    level: std.flate.Level,
+    // A record may point back at its base in the pack.
+    offsets: bool,
+    // What was asked for, if anything.
+    threads: Option[i64],
+    // The most bytes in one pack file, or zero for no limit.
+    size: u64,
+    index: wire.IndexForm,
+    alike: Likeness,
+    islands: bool,
+}
+
+const DELTA_LEAST: u64 = 50
+
+const DELTA_MOST: u64 = 33554432
+
+// Prepared records held between the search and the writing. Later ones are made again.
+const KEPT_BYTES: u64 = 268435456
+
+// Whole objects cost less to make again than deltas, so they leave room for those.
+const KEPT_WHOLE: u64 = 33554432
+
+// They are held in lists of about this size, as one long list is copied when it grows.
+const KEPT_PART: u64 = 4194304
+
+// Objects and block tables held in the window.
+const WINDOW_BYTES: u64 = 134217728
+
+/// Continues the hint of a path, which starts at zero. Objects with like hints may be alike.
+pub fn path_hint(start: u32, name: Bytes) -> u32 noalloc {
+    let mut h = start
+    for b in name {
+        if b != b' ' && (b < 9 || b > 13) {
+            h = int.wrapping_add(h >> 2, int.widen::[u8, u32](b) << 24)
+        }
+    }
+    h
+}
+
+pub type TreeStep {
+    // The type code of what it names: a submodule counts as a commit.
+    kind: u8,
+    // Where its name starts and ends. Its ID follows a zero byte.
+    start: u64,
+    end: u64,
+}
+
+/// The next entry of a raw tree.
+pub fn tree_step(raw: Bytes, mut at: u64, width: u64) -> Result[Option[TreeStep], String] noalloc {
+    let end = list.len(raw)
+    if at == end {
+        return Ok(None)
+    }
+    let Some((kind, start)) = tree.mode_at(raw, at) else {
+        return Error("invalid Git tree")
+    }
+    let Some(nul) = std.list.find_byte(raw, start, end, 0) else {
+        return Error("invalid Git tree")
+    }
+    if end - nul - 1 < width {
+        return Error("invalid Git tree")
+    }
+    at = nul + 1 + width
+    Ok(Some(TreeStep(kind, start, end: nul)))
+}
+
+// Whether an object is new to the pack that supplies the most, or may have lost its delta there.
+fn is_fresh(set: PackSet, row: u64, main: u32, rules: PackRules) -> bool noalloc {
+    !rules.deltas
+        || !list.is_empty(set.islands.rows)
+        || pack_of(set, row) != main
+        || pack_of(set, row) == NO_ROW
+}
+
+type NameStep {
+    tree: u64,
+    old: Option[object.Id],
+    hint: u32,
+    way: u32,
+}
+
+// A commit to look through, the newest first.
+type NameRoot: ordered {
+    before: u64,
+    row: u64,
+}
+
+// Drops the ages: a pack's writer takes an entry with a place for one it has written.
+fn clear_places(mut set: PackSet) noalloc {
+    for row in 0u64 .. list.len(set.entries) {
+        set.entries[row].out = 0
+    }
+}
+
+// Counts an entry as the next older one, unless it has its place.
+fn place_age(mut set: PackSet, mut placed: u64, row: u64) noalloc {
+    if set.entries[row].out == 0 {
+        placed += 1
+        set.entries[row].out = placed
+    }
+}
+
+// Gives entries the hint of the first path that reaches them, and counts them from the newest in
+// their places in the new pack, which are not known yet. Old trees are read only beside new ones,
+// to name what the new objects replaced. If `ways` has a place for each entry, it gets the hash of
+// that path.
+fn name_objects(
+    mut repo: Repository,
+    mut set: PackSet,
+    main: u32,
+    rules: PackRules,
+    mut ways: List[u32],
+) -> Result[(), String] waits {
+    let width = set.width
+    let folders = rules.alike == ByFolder
+    let mut steps: List[NameStep] = []
+    let mut near = no_trees()
+    let mut fresh: List[u64] = []
+    let mut found: List[TreeStep] = []
+    let mut placed = 0u64
+    let mut roots: List[NameRoot] = []
+    for row in 0u64 .. list.len(set.entries) {
+        if kind_of(set, row) != 1 || !is_fresh(set, row, main, rules) {
+            continue
+        }
+        let date = commit_date(load_entry(mut repo, set, row)?)
+        list.push(mut roots, NameRoot(before: NO_PLACE - date, row))
+    }
+    list.sort_ordered(mut roots)
+    for NameRoot(row, ..) in roots {
+        place_age(mut set, mut placed, row)
+        let commit = load_entry(mut repo, set, row)?
+        let Some(take root) = object.parse(repo.format, field(commit.body, "tree ", 1)?) else {
+            return Error("invalid Git commit tree")
+        }
+        let Some(
+            tree,
+        ) = find_entry(
+            set,
+            list.slice(inline.as_list(object.raw_bytes(root)), 0, object.size(root)),
+        ) else {
+            continue
+        }
+        if seen_of(set, tree) || !is_fresh(set, tree, main, rules) {
+            continue
+        }
+        let mut old: Option[object.Id] = None
+        let mut at = 0u64
+        if let Some(value) = next_header(commit.body, "parent ", mut at)? {
+            if let Some(take parent) = object.parse(repo.format, value) {
+                if let Some(
+                    p,
+                ) = find_entry(
+                    set,
+                    list.slice(inline.as_list(object.raw_bytes(parent)), 0, object.size(parent)),
+                ) {
+                    if !is_fresh(set, p, main, rules) {
+                        let before = load_entry(mut repo, set, p)?
+                        old = object.parse(repo.format, field(before.body, "tree ", 1)?)
+                    }
+                }
+            }
+        }
+        place_age(mut set, mut placed, tree)
+        let _ = name_way(mut ways, tree, WAY_START)
+        list.push(mut steps, NameStep(tree, old: take old, hint: 0, way: WAY_START))
+        while let Some(NameStep(tree, old: take old, hint, way)) = list.pop(mut steps) {
+            if seen_of(set, tree) || kind_of(set, tree) != 2 {
+                continue
+            }
+            let mut e = entry(set, tree)
+            e.seen = true
+            put_entry(mut set, tree, e)
+            let held = load_entry(mut repo, set, tree)?
+            let body = view held.body
+            let mut before: Bytes = []
+            if let Some(id) = old {
+                let mut obj = read(mut repo, id)?
+                before = replace(mut obj.body, [])
+            }
+            if list.is_empty(before) {
+                new_steps(mut near, mut fresh, mut found, body, hint, width)?
+            } else {
+                // An entry seen before may have another old one here.
+                list.clear(mut found)
+                let mut at = 0u64
+                while let Some(step) = tree_step(body, mut at, width)? {
+                    list.push(mut found, step)
+                }
+            }
+            let mut prior = 0u64
+            for step in found {
+                if step.kind == 1 {
+                    continue
+                }
+                let name = list.slice(body, step.start, step.end)
+                let id = list.slice(body, step.end + 1, step.end + 1 + width)
+                // Both trees are in order, so the old name is close ahead or missing.
+                let mut was_id: Option[object.Id] = None
+                let mut look = prior
+                while let Some(prev) = tree_step(before, mut look, width)? {
+                    let order = list.compare_bytes(list.slice(before, prev.start, prev.end), name)
+                    if order != Greater {
+                        prior = look
+                    }
+                    if order == Equal {
+                        let was = list.slice(before, prev.end + 1, prev.end + 1 + width)
+                        if was != id {
+                            was_id = object.from_bytes(repo.format, was)
+                        }
+                    }
+                    if order != Less {
+                        break
+                    }
+                }
+                let below = if folders {
+                    folder_hint(way, name)
+                } else {
+                    path_hint(hint, name)
+                }
+                let on = way_on(way, name)
+                if let Some(id) = view was_id {
+                    if let Some(
+                        row,
+                    ) = find_entry(
+                        set,
+                        list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+                    ) {
+                        let first = name_way(mut ways, row, on)
+                        let mut e = entry(set, row)
+                        if e.hint == 0 || folders && first {
+                            e.hint = below
+                            put_entry(mut set, row, e)
+                        }
+                    }
+                }
+                let Some(row) = find_entry(set, id) else {
+                    continue
+                }
+                place_age(mut set, mut placed, row)
+                let first = name_way(mut ways, row, on)
+                let mut e = entry(set, row)
+                if e.hint == 0 || folders && first {
+                    e.hint = below
+                    put_entry(mut set, row, e)
+                }
+                if step.kind == 2 && !seen_of(set, row) && is_fresh(set, row, main, rules) {
+                    list.push(
+                        mut steps,
+                        NameStep(
+                            tree: row,
+                            old: take was_id,
+                            hint: path_hint(below, b"/"),
+                            way: way_on(on, b"/"),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Sorts what is sent behind what the receiver has.
+const AFTER_OUTSIDE: u64 = 1 << 26
+
+// Where a group's path starts, above the size.
+const PATH_BIT: u64 = 27
+
+type Candidate: ordered {
+    group: u64,
+    rank: u64,
+}
+
+fn compress_into(mut out: Bytes, data: Bytes, mut coder: Coder) {
+    let n = list.len(data)
+    list.reserve(mut out, n / 2 + 64)
+    let small = n <= 4096
+    let mut at = 0u64
+    if small {
+        std.flate.reset(mut coder.small, Zlib, coder.level)
+        while at < n {
+            list.reserve(mut out, 64)
+            at += std.flate.encode_step(mut coder.small, mut out, data, at, n).consumed
+        }
+        loop {
+            list.reserve(mut out, 64)
+            if let Done = std.flate.finish_step(mut coder.small, mut out).stop {
+                return
+            }
+        }
+    }
+    std.flate.reset(mut coder.large, Zlib, coder.level)
+    while at < n {
+        list.reserve(mut out, 4096)
+        at += std.flate.encode_step(mut coder.large, mut out, data, at, n).consumed
+    }
+    loop {
+        list.reserve(mut out, 4096)
+        if let Done = std.flate.finish_step(mut coder.large, mut out).stop {
+            return
+        }
+    }
+}
+
+type Coder {
+    small: std.flate.Encoder,
+    large: std.flate.Encoder,
+    level: std.flate.Level,
+}
+
+fn new_coder(level: std.flate.Level) -> Coder {
+    Coder(
+        small: std.flate.compact_encoder(Zlib, level),
+        large: std.flate.encoder(Zlib, level),
+        level,
+    )
+}
+
+fn search_deltas(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+    mut kept: List[Bytes],
+    mut coder: Coder,
+    tick: scoped fn() -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut counts: List[u64] = []
+    let mut main = NO_ROW
+    let mut most = 0u64
+    let mut loose = false
+    let mut broken = false
+    let mut outside = false
+    for row in 0u64 .. list.len(set.entries) {
+        let e = entry(set, row)
+        if e.outside {
+            outside = true
+            continue
+        }
+        if e.pack == NO_ROW {
+            loose = true
+            continue
+        }
+        while list.len(counts) <= int.widen::[u32, u64](e.pack) {
+            list.push(mut counts, 0)
+        }
+        counts[e.pack] += 1
+        if counts[e.pack] > most {
+            most = counts[e.pack]
+            main = e.pack
+        }
+        broken = broken || e.code > 4 && e.base == NO_ROW
+    }
+    // Whole objects of one pack were compared when that pack was made.
+    let reused = rules.deltas && !outside && !loose && !broken && most == list.len(set.entries)
+    if reused && option.is_none(set.progress) || rules.window == 0 {
+        return Ok(())
+    }
+    let mut ways: List[u32] = []
+    if rules.alike != ByName {
+        ways = list.filled(list.len(set.entries), 0u32)
+    }
+    if !reused && (!set.named || rules.alike != ByName) {
+        clear_places(mut set)
+        name_objects(mut repo, mut set, main, rules, mut ways)?
+    }
+    let first = if !reused && rules.alike == ByPath {
+        search_paths(mut repo, mut set, rules, ways, mut kept, mut coder, tick)?
+    } else {
+        []
+    }
+    let mut order: List[Candidate] = []
+    for row in 0u64 .. list.len(set.entries) {
+        let e = entry(set, row)
+        if e.base != NO_ROW || e.size < DELTA_LEAST || e.size > DELTA_MOST {
+            continue
+        }
+        if reused {
+            set.compared += 1
+            continue
+        }
+        let after = if e.outside {
+            0
+        } else {
+            AFTER_OUTSIDE
+        }
+        let age = if e.out == 0 {
+            0xffffffff
+        } else {
+            e.out
+        }
+        list.push(
+            mut order,
+            Candidate(
+                group: (int.widen::[u8, u64](e.kind) << 59)
+                    | (int.widen::[u32, u64](~e.hint) << PATH_BIT)
+                    | after
+                    | (DELTA_MOST - e.size),
+                rank: (age << 32) | row,
+            ),
+        )
+    }
+    if reused {
+        return Ok(())
+    }
+    set.compared = list.len(order)
+    list.sort_ordered(mut order)
+    widest_first(set.islands, mut order)
+    search_all(mut repo, mut set, rules, order, KEPT_WHOLE, mut kept, mut coder, tick)?
+    for row in first {
+        deepen_again(mut set, row)
+    }
+    Ok(())
+}
+
+// Searches in one thread or in several. Whole objects are kept while they fill less than `whole`.
+fn search_all(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+    order: List[Candidate],
+    whole: u64,
+    mut kept: List[Bytes],
+    mut coder: Coder,
+    tick: scoped fn() -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let workers = search_workers(repo, rules, list.len(order))
+    if workers > 1
+        && search_apart(mut repo, mut set, rules, order, workers, whole, mut kept, tick)? {
+        return Ok(())
+    }
+    search_window_reporting(
+        mut repo,
+        mut set,
+        rules,
+        order,
+        SearchBounds(
+            bases: 0,
+            window_bytes: rules.memory,
+            kept_bytes: KEPT_BYTES,
+            kept_whole: whole,
+            kept_part: KEPT_PART,
+        ),
+        mut kept,
+        mut coder,
+        tick,
+    )
+}
+
+// After this many commits the search goes on with them only if one in so many found a base.
+const COMMITS_TRIED: u64 = 1024
+
+const COMMITS_BASED: u64 = 64
+
+type SearchBounds {
+    // How many of the first candidates are only compared with.
+    bases: u64,
+    window_bytes: u64,
+    kept_bytes: u64,
+    // How far whole objects may fill that.
+    kept_whole: u64,
+    // The size of each list of them.
+    kept_part: u64,
+}
+
+fn search_window(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+    order: List[Candidate],
+    bounds: SearchBounds,
+    mut kept: List[Bytes],
+    mut coder: Coder,
+) -> Result[(), String] waits {
+    search_window_reporting(mut repo, mut set, rules, order, bounds, mut kept, mut coder, no_tick)
+}
+
+type Earlier {
+    row: u64,
+    body: Bytes,
+    index: Option[DeltaIndex],
+    charge: u64,
+}
+
+type BaseQueue {
+    rows: List[Earlier],
+    capacity: u64,
+    next: u64,
+    count: u64,
+    bytes: u64,
+}
+
+fn remember_base(mut q: BaseQueue, row: u64, take body: Bytes, budget: u64) {
+    let n = list.len(body)
+    while q.count > 0 && (q.count == q.capacity || q.bytes + n > budget) {
+        let oldest = (q.next + q.capacity - q.count) % q.capacity
+        q.bytes -= q.rows[oldest].charge
+        q.rows[oldest] = Earlier(row: 0, body: [], index: None, charge: 0)
+        q.count -= 1
+    }
+    // A row alone lets a very small window compare one pair without retaining either body.
+    let item = if n > budget {
+        Earlier(row, body: [], index: None, charge: 0)
+    } else {
+        q.bytes += n
+        Earlier(row, body: take body, index: None, charge: n)
+    }
+    if q.next == list.len(q.rows) {
+        list.push(mut q.rows, take item)
+    } else {
+        q.rows[q.next] = take item
+    }
+    q.next = (q.next + 1) % q.capacity
+    q.count += 1
+}
+
+fn pair_allowed(set: PackSet, target: u64, base: u64) -> bool noalloc {
+    if kind_of(set, target) != kind_of(set, base) || !islands_allow(set.islands, target, base) {
+        return false
+    }
+    if entry(set, target).below == 0 {
+        return target != base
+    }
+    let mut at = base
+    while at != target {
+        let parent = base_of(set, at)
+        if parent == NO_ROW {
+            return true
+        }
+        at = int.widen(parent)
+    }
+    false
+}
+
+fn search_body(mut repo: Repository, set: PackSet, row: u64) -> Result[Bytes, String] waits {
+    let mut obj = load_entry(mut repo, set, row)?
+    if kind_number(obj.kind) != kind_of(set, row) {
+        return Error("wrong Git object type")
+    }
+    Ok(replace(mut obj.body, []))
+}
+
+type Trials {
+    hashes: PlaceHashes,
+    scratch: Bytes,
+    best: Bytes,
+    encoded: Bytes,
+}
+
+fn try_earlier(
+    mut repo: Repository,
+    set: PackSet,
+    mut item: Earlier,
+    spare: u64,
+    body: Bytes,
+    mut work: Trials,
+    limit: u64,
+) -> Result[bool, String] waits {
+    if let Some(index) = view item.index {
+        return Ok(encode_delta(mut work.scratch, item.body, index, body, mut work.hashes, limit))
+    }
+    if list.len(item.body) == 0 {
+        let other = search_body(mut repo, set, item.row)?
+        let index = index_blocks(other)
+        return Ok(encode_delta(mut work.scratch, other, index, body, mut work.hashes, limit))
+    }
+    let index = index_blocks(item.body)
+    let fits = encode_delta(mut work.scratch, item.body, index, body, mut work.hashes, limit)
+    let cost = list.len(index.marks) + list.len(index.heads) + list.len(index.next)
+    if cost <= spare {
+        item.index = Some(take index)
+        item.charge += cost
+    }
+    Ok(fits)
+}
+
+fn choose_base(
+    mut repo: Repository,
+    set: PackSet,
+    row: u64,
+    body: Bytes,
+    max_depth: u16,
+    mut q: BaseQueue,
+    budget: u64,
+    mut work: Trials,
+) -> Result[u32, String] waits {
+    let mut winner = q.capacity
+    let mut best_room = int.widen::[u16, u64](max_depth)
+    let ceiling = int.saturating_sub(list.len(body) / 2, set.width)
+    if ceiling == 0 {
+        return Ok(NO_ROW)
+    }
+    let mut best_size = ceiling
+    if kind_of(set, row) != 3 {
+        best_size = list.len(body)
+        best_room += 1
+    }
+    start_hashes(mut work.hashes, body)
+    for distance in 0u64 .. q.count {
+        let i = (q.next + q.capacity - 1 - distance) % q.capacity
+        let base = q.rows[i].row
+        let steps = depth_of(set, base) + 1
+        if steps > max_depth || !pair_allowed(set, row, base) {
+            continue
+        }
+        // Minimize bytes per remaining link, breaking ties in favor of shallower bases.
+        let room = int.widen::[u16, u64](max_depth - steps) + 1
+        let cost = best_size * room
+        let bound = if winner == q.capacity || room > best_room {
+            cost
+        } else {
+            cost - 1
+        }
+        let limit = order.min(ceiling, bound / best_room)
+        let before = q.rows[i].charge
+        let fits = try_earlier(
+            mut repo,
+            set,
+            mut q.rows[i],
+            budget - q.bytes,
+            body,
+            mut work,
+            limit,
+        )?
+        q.bytes += q.rows[i].charge - before
+        if fits {
+            winner = i
+            best_room = room
+            best_size = list.len(work.scratch)
+            let previous = replace(mut work.best, replace(mut work.scratch, []))
+            work.scratch = take previous
+            if steps == 1 && best_size <= set.width {
+                break
+            }
+        }
+    }
+    if winner == q.capacity {
+        return Ok(NO_ROW)
+    }
+    let newest = (q.next + q.capacity - 1) % q.capacity
+    while winner != newest {
+        let next = (winner + 1) % q.capacity
+        list.swap(mut q.rows, winner, next)
+        winner = next
+    }
+    Ok(int.narrow(q.rows[newest].row))
+}
+
+type RecordBudget {
+    used: u64,
+    whole: u64,
+}
+
+fn save_encoding(
+    mut set: PackSet,
+    row: u64,
+    length: u64,
+    encoded: Bytes,
+    mut kept: List[Bytes],
+    mut usage: RecordBudget,
+    bounds: SearchBounds,
+) {
+    let n = list.len(encoded)
+    let mut e = entry(set, row)
+    let whole = e.base == NO_ROW
+    if n > bounds.kept_part
+        || usage.used + n > bounds.kept_bytes
+        || whole && usage.whole + n > bounds.kept_whole {
+        return
+    }
+    if list.len(kept) == 0 || list.len(kept[list.len(kept) - 1]) + n > bounds.kept_part {
+        list.push(mut kept, [])
+    }
+    let part = list.len(kept) - 1
+    let offset = list.len(kept[part])
+    list.append(mut kept[part], encoded)
+    map.insert(mut set.kept_spans, int.narrow(row), ((part << KEPT_BITS) | offset, n))
+    usage.used += n
+    if whole {
+        usage.whole += n
+    }
+    e.ready = true
+    e.length = length
+    put_entry(mut set, row, e)
+}
+
+fn search_window_reporting(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+    sequence: List[Candidate],
+    bounds: SearchBounds,
+    mut kept: List[Bytes],
+    mut coder: Coder,
+    tick: scoped fn() -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if rules.window == 0 || rules.depth == 0 || list.len(sequence) < 2 {
+        return Ok(())
+    }
+    let capacity = order.min(rules.window, list.len(sequence))
+    let largest_blob = big_file_threshold(repo)?
+    let mut large_pair = false
+    let mut q = BaseQueue(rows: [], capacity, next: 0, count: 0, bytes: 0)
+    let mut work = Trials(hashes: no_hashes(), scratch: [], best: [], encoded: [])
+    let mut usage = RecordBudget(used: 0, whole: 0)
+    for part in kept {
+        usage.used += list.len(part)
+    }
+    let mut tried = 0u64
+    let mut based = 0u64
+    for i in 0u64 .. list.len(sequence) {
+        tick()?
+        let row = sequence[i].rank & 0xffffffff
+        let mut e = entry(set, row)
+        if e.depth >= rules.depth || e.kind == 3 && e.size > largest_blob {
+            continue
+        }
+        // Commits have no paths to sort them by, and in most histories hardly any finds a base.
+        if e.kind == 1 && tried >= COMMITS_TRIED && based * COMMITS_BASED < tried {
+            continue
+        }
+        // A single large blob can stay on the streaming writer's path.
+        if e.kind == 3 && e.size > SHORT && !large_pair {
+            for j in i + 1 .. list.len(sequence) {
+                let other = entry(set, sequence[j].rank & 0xffffffff)
+                if other.kind == 3
+                    && other.size > SHORT
+                    && other.size <= largest_blob
+                    && other.depth < rules.depth {
+                    large_pair = true
+                    break
+                }
+            }
+            if !large_pair {
+                continue
+            }
+        }
+        let body = search_body(mut repo, set, row)?
+        let mut refresh = false
+        if i >= bounds.bases && !e.outside && e.base == NO_ROW {
+            if e.below < rules.depth && q.count > 0 {
+                let base = choose_base(
+                    mut repo,
+                    set,
+                    row,
+                    body,
+                    rules.depth - e.below,
+                    mut q,
+                    bounds.window_bytes,
+                    mut work,
+                )?
+                if e.kind == 1 {
+                    tried += 1
+                    based += bit(base != NO_ROW, 0)
+                }
+                if base != NO_ROW {
+                    refresh = true
+                    e.base = base
+                    e.depth = depth_of(set, int.widen(base)) + 1
+                    e.reuse = false
+                    e.ready = false
+                    put_entry(mut set, row, e)
+                }
+            }
+            if !e.ready
+                && !e.reuse
+                && usage.used < bounds.kept_bytes
+                && (e.base != NO_ROW || usage.whole < bounds.kept_whole) {
+                list.clear(mut work.encoded)
+                let size = if e.base == NO_ROW {
+                    compress_into(mut work.encoded, body, mut coder)
+                    list.len(body)
+                } else {
+                    compress_into(mut work.encoded, work.best, mut coder)
+                    list.len(work.best)
+                }
+                save_encoding(mut set, row, size, work.encoded, mut kept, mut usage, bounds)
+            }
+        }
+        if e.depth < rules.depth {
+            remember_base(mut q, row, take body, bounds.window_bytes)
+            if refresh && q.count > 1 {
+                let newest = (q.next + q.capacity - 1) % q.capacity
+                list.swap(mut q.rows, newest, (newest + q.capacity - 1) % q.capacity)
+            }
+        }
+    }
+    Ok(())
+}

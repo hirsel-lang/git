@@ -1,0 +1,495 @@
+type Cone {
+    whole: bool,
+    recursive: Map[Bytes, u64],
+    spellings: Map[Bytes, List[Bytes]],
+    parents: Map[Bytes, ()],
+    fold: bool,
+}
+
+/// The paths a sparse checkout file keeps in the worktree.
+pub opaque type SparseRules {
+    data: Bytes,
+    rules: List[rules.Rule],
+    // None matches the rules one by one, as in an ignore file.
+    cone: Option[Cone],
+    fold: bool,
+    alarms: List[String],
+}
+
+/// Reads a sparse checkout file. In cone mode, a file with other patterns falls back to matching
+/// them one by one.
+pub fn sparse_rules(take data: Bytes, cone: bool) -> SparseRules {
+    folding_sparse_rules(take data, cone, false)
+}
+
+/// Reads a sparse checkout file of a repository, whose patterns follow `core.ignoreCase`.
+pub fn repository_sparse_rules(repo: Repository, take data: Bytes, cone: bool) -> SparseRules {
+    folding_sparse_rules(take data, cone, repo.ignore_case)
+}
+
+fn folding_sparse_rules(take data: Bytes, cone: bool, fold: bool) -> SparseRules {
+    if cone {
+        if let Some(take folders) = plain_cone(data, fold) {
+            return SparseRules(
+                data: take data,
+                rules: [],
+                cone: Some(take folders),
+                fold,
+                alarms: [],
+            )
+        }
+    }
+    let found = rules.parse(data)
+    let mut alarms: List[String] = []
+    let folders = if cone {
+        read_cone(data, found, fold, mut alarms)
+    } else {
+        None
+    }
+    SparseRules(data: take data, rules: take found, cone: take folders, fold, alarms: take alarms)
+}
+
+/// The rules read when the repository was opened. None if sparse checkout was off
+/// or there was no readable sparse checkout file.
+pub fn active_sparse(repo: Repository) -> View[Option[SparseRules]] in repo noalloc {
+    view repo.sparse
+}
+
+fn warn_sparse_fallback(repo: Repository) waits {
+    if let Some(from) = view repo.sparse {
+        for line in from.alarms {
+            say(repo, line, [], "")
+        }
+    }
+}
+
+/// What Git warns about when a file in cone mode has other patterns.
+pub fn sparse_alarms(from: SparseRules) -> List[String] {
+    clone(from.alarms)
+}
+
+type ConeFault = Shape | Unpaired | Reopened
+
+fn empty_cone(fold: bool) -> Cone {
+    Cone(whole: false, recursive: map.new(), spellings: map.new(), parents: map.new(), fold)
+}
+
+// Plain directory lines need no general-purpose glob patterns.
+fn plain_cone(data: Bytes, fold: bool) -> Option[Cone] {
+    let mut cone = empty_cone(fold)
+    let mut at = 0u64
+    while at < list.len(data) {
+        let end = option.unwrap_or(
+            std.list.find_byte(data, at, list.len(data), b'\n'),
+            list.len(data),
+        )
+        let line = list.slice(data, at, end)
+        at = end + 1
+        if line == b"/*" || line == b"!/*/" {
+            cone.whole = line == b"/*"
+            continue
+        }
+        let n = list.len(line)
+        if n < 3 || line[0] != b'/' || line[n - 1] != b'/' {
+            return None
+        }
+        let name = list.slice(line, 1, n - 1)
+        for b in name {
+            if b == 0 || special(b) {
+                return None
+            }
+        }
+        let _ = list_folder(mut cone, clone(name), false)
+    }
+    Some(take cone)
+}
+
+fn read_cone(
+    data: Bytes,
+    found: List[rules.Rule],
+    fold: bool,
+    mut alarms: List[String],
+) -> Option[Cone] {
+    let mut cone = empty_cone(fold)
+    for rule in found {
+        let start = if rule.negated {
+            rule.start + 1
+        } else {
+            rule.start
+        }
+        let end = if rule.pattern.directories {
+            rule.end - 1
+        } else {
+            rule.end
+        }
+        let body = list.slice(data, start, end)
+        if let Some(reason) = cone_entry(mut cone, body, rule.pattern.directories, rule.negated) {
+            let text = string.lossy_utf8(body)
+            let message = match reason {
+                Shape => "warning: unrecognized pattern: '\(text)'",
+                Unpaired => "warning: unrecognized negative pattern: '\(text)'",
+                Reopened => "warning: your sparse-checkout file may have issues: pattern '\(text)' is repeated",
+            }
+            list.push(mut alarms, take message)
+            list.push(mut alarms, "warning: disabling cone pattern matching")
+            return None
+        }
+    }
+    Some(take cone)
+}
+
+fn cone_entry(mut cone: Cone, body: Bytes, directory: bool, negative: bool) -> Option[ConeFault] {
+    if body == b"/*" {
+        if negative && !directory {
+            return Some(Unpaired)
+        }
+        if negative || !directory {
+            cone.whole = !negative
+            return None
+        }
+        return list_folder(mut cone, b"*", false)
+    }
+    let n = list.len(body)
+    if !directory || n < 2 || body[0] != b'/' {
+        return Some(Shape)
+    }
+    let children = negative && list.ends_with(body, b"/*")
+    let stop = if children {
+        n - 2
+    } else {
+        n
+    }
+    let Some(take name) = cone_name(list.slice(body, 1, stop), negative) else {
+        return Some(Shape)
+    }
+    if negative && !children {
+        return Some(Unpaired)
+    }
+    list_folder(mut cone, take name, negative)
+}
+
+fn cone_name(raw: Bytes, negative: bool) -> Option[Bytes] {
+    let mut out: Bytes = list.with_capacity(list.len(raw))
+    let mut i = 0u64
+    while i < list.len(raw) {
+        let escaped = i > 0 && raw[i - 1] == b'\\'
+        if raw[i] == b'\\' {
+            i += 1
+            if !escaped && (i == list.len(raw) || !special(raw[i])) {
+                return None
+            }
+            if i == list.len(raw) {
+                break
+            }
+        } else if !escaped && special(raw[i]) {
+            return None
+        }
+        list.push(mut out, raw[i])
+        i += 1
+    }
+    if !negative && list.ends_with(out, b"/*") {
+        let keep = list.len(out) - 2
+        list.truncate(mut out, keep)
+    }
+    Some(take out)
+}
+
+fn list_folder(mut cone: Cone, take name: Bytes, negative: bool) -> Option[ConeFault] {
+    if !cone.fold {
+        return record_directory(mut cone, take name, negative)
+    }
+    let key = lowered(name)
+    if let Some(reason) = record_directory(mut cone, clone(key), negative) {
+        return Some(reason)
+    }
+    let mut pending: List[Bytes] = option.unwrap_or(map.remove(mut cone.spellings, key), [])
+    if negative {
+        let _ = list.pop(mut pending)
+    } else {
+        list.push(mut pending, take name)
+    }
+    if !list.is_empty(pending) {
+        map.insert(mut cone.spellings, take key, take pending)
+    }
+    None
+}
+
+fn record_directory(mut cone: Cone, take key: Bytes, negative: bool) -> Option[ConeFault] {
+    if negative {
+        let Some(count) = map.remove(mut cone.recursive, key) else {
+            return Some(Unpaired)
+        }
+        if count > 1 {
+            map.insert(mut cone.recursive, clone(key), count - 1)
+        }
+        map.insert(mut cone.parents, take key, ())
+    } else {
+        if map.contains(cone.parents, key) {
+            return Some(Reopened)
+        }
+        let count = option.unwrap_or(map.remove(mut cone.recursive, key), 0u64)
+        map.insert(mut cone.recursive, take key, count + 1)
+    }
+    None
+}
+
+fn cone_key(cone: Cone, name: Bytes) -> Bytes {
+    if cone.fold {
+        lowered(name)
+    } else {
+        clone(name)
+    }
+}
+
+// Whether a cone lists the path itself.
+fn lists_path(cone: Cone, path: Bytes) -> bool {
+    if cone.fold {
+        map.contains(cone.recursive, lowered(path))
+    } else {
+        map.contains(cone.recursive, path)
+    }
+}
+
+fn special(b: u8) -> bool noalloc {
+    b == b'*' || b == b'?' || b == b'[' || b == b'\\'
+}
+
+fn parent_length(path: Bytes) -> u64 noalloc {
+    let at = rules.name_start(path)
+    if at == 0 {
+        0
+    } else {
+        at - 1
+    }
+}
+
+// Whether the files right below a folder stay.
+fn keeps_folder(cone: Cone, folder: Bytes) -> bool {
+    if cone.fold {
+        keeps_key(cone, lowered(folder))
+    } else {
+        keeps_key(cone, folder)
+    }
+}
+
+fn keeps_key(cone: Cone, folder: Bytes) -> bool {
+    let mut end = list.len(folder)
+    if end == 0 || cone.whole || map.contains(cone.parents, folder) {
+        return true
+    }
+    while end > 0 {
+        if map.contains(cone.recursive, list.slice(folder, 0, end)) {
+            return true
+        }
+        end = parent_length(list.slice(folder, 0, end))
+    }
+    false
+}
+
+/// Whether the patterns keep a file in the worktree.
+pub fn sparse_keeps(from: SparseRules, path: Bytes) -> bool {
+    if let Some(cone) = from.cone {
+        return keeps_folder(cone, list.slice(path, 0, parent_length(path)))
+            || lists_path(cone, path)
+    }
+    let mut end = list.len(path)
+    let mut directory = false
+    while end > 0 {
+        let name = list.slice(path, 0, end)
+        let leaf = rules.name_start(name)
+        let mut i = list.len(from.rules)
+        while i > 0 {
+            i -= 1
+            if rules.matches(from.rules[i].pattern, name, 0, leaf, directory, from.fold) {
+                return !from.rules[i].negated
+            }
+        }
+        directory = true
+        end = parent_length(name)
+    }
+    false
+}
+
+/// The folders kept with everything in them, sorted, or None outside cone mode.
+pub fn sparse_folders(from: SparseRules) -> Option[List[Bytes]] {
+    let Some(cone) = from.cone else {
+        return None
+    }
+    let mut out: List[Bytes] = []
+    for (name, _) in cone.recursive {
+        if let Some(pending) = map.get(cone.spellings, name) {
+            let mut seen: Map[Bytes, ()] = map.new()
+            for given in pending {
+                if !map.contains(seen, given) {
+                    map.insert(mut seen, clone(given), ())
+                    list.push(mut out, clone(given))
+                }
+            }
+        } else {
+            list.push(mut out, clone(name))
+        }
+    }
+
+    list.sort_ordered(mut out)
+    Some(take out)
+}
+
+/// The text of each pattern, in order.
+pub fn sparse_lines(from: SparseRules) -> List[Bytes] {
+    if list.is_empty(from.rules) && option.is_some(from.cone) {
+        return pattern_lines(from.data, rules.parse(from.data))
+    }
+    pattern_lines(from.data, from.rules)
+}
+
+fn pattern_lines(data: Bytes, found: List[rules.Rule]) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    for rule in found {
+        list.push(mut out, clone(list.slice(data, rule.start, rule.end)))
+    }
+    take out
+}
+
+/// The sparse checkout file that keeps these folders and the files beside them on the way down.
+/// An empty name is the root.
+pub fn cone_file(folders: List[Bytes]) -> Bytes {
+    folding_cone_file(folders, false)
+}
+
+/// Select literal directories and their ancestors without parsing a pattern file.
+/// The selection has no source lines.
+pub fn sparse_directories(repo: Repository, folders: List[Bytes]) -> SparseRules {
+    let (take roots, take parents) = directory_sets(folders, repo.ignore_case)
+    directory_rules(repo.ignore_case, roots, parents)
+}
+
+fn directory_rules(fold: bool, roots: Map[Bytes, ()], ancestors: Map[Bytes, ()]) -> SparseRules {
+    let mut cone = empty_cone(fold)
+    for (name, _) in roots {
+        let _ = list_folder(mut cone, clone(name), false)
+    }
+    for (name, _) in ancestors {
+        let key = cone_key(cone, name)
+        map.insert(mut cone.parents, take key, ())
+    }
+    SparseRules(data: [], rules: [], cone: Some(take cone), fold, alarms: [])
+}
+
+fn directory_sets(folders: List[Bytes], fold: bool) -> (Map[Bytes, ()], Map[Bytes, ()]) {
+    let mut given: Map[Bytes, ()] = map.new()
+    for name in folders {
+        map.insert(
+            mut given,
+            if fold {
+                lowered(name)
+            } else {
+                clone(name)
+            },
+            (),
+        )
+    }
+    let mut recursive: Map[Bytes, ()] = map.new()
+    let mut parents: Map[Bytes, ()] = map.new()
+    for name in folders {
+        if list.is_empty(name) {
+            continue
+        }
+        let mut covered = false
+        let mut end = parent_length(name)
+        while end > 0 {
+            covered = covered
+                || map.contains(given, list.slice(name, 0, end))
+                || fold && map.contains(given, lowered(list.slice(name, 0, end)))
+            end = parent_length(list.slice(name, 0, end))
+        }
+        if covered {
+            continue
+        }
+        map.insert(mut recursive, clone(name), ())
+        end = parent_length(name)
+        while end > 0 {
+            map.insert(mut parents, clone(list.slice(name, 0, end)), ())
+            end = parent_length(list.slice(name, 0, end))
+        }
+    }
+    (take recursive, take parents)
+}
+
+fn folding_cone_file(folders: List[Bytes], fold: bool) -> Bytes {
+    let (take recursive, take parents) = directory_sets(folders, fold)
+    write_cone(recursive, parents)
+}
+
+fn write_cone(recursive: Map[Bytes, ()], parents: Map[Bytes, ()]) -> Bytes {
+    let mut out = clone(b"/*\n!/*/\n")
+    let mut names: List[Bytes] = []
+    for (name, _) in parents {
+        list.push(mut names, clone(name))
+    }
+    list.sort_ordered(mut names)
+    for name in names {
+        list.push(mut out, b'/')
+        push_folder(mut out, name)
+        list.append(mut out, b"/\n!/")
+        push_folder(mut out, name)
+        list.append(mut out, b"/*/\n")
+    }
+    names = []
+    for (name, _) in recursive {
+        list.push(mut names, clone(name))
+    }
+    list.sort_ordered(mut names)
+    for name in names {
+        list.push(mut out, b'/')
+        push_folder(mut out, name)
+        list.append(mut out, b"/\n")
+    }
+    take out
+}
+
+fn push_folder(mut out: Bytes, name: Bytes) {
+    for b in name {
+        if special(b) {
+            list.push(mut out, b'\\')
+        }
+        list.push(mut out, b)
+    }
+}
+
+// Reapply walks the index through directory entries. A direct path query
+// can see a rule below a directory which that walk never enters.
+fn reachable_parent(cone: Cone, path: Bytes) -> bool {
+    let mut end = parent_length(path)
+    while end != 0 {
+        let prefix = list.slice(path, 0, end)
+        if !map.contains(cone.parents, prefix) {
+            return false
+        }
+        end = parent_length(prefix)
+    }
+    true
+}
+
+fn restrict_walk(mut cone: Cone, mut bridges: Map[Bytes, ()]) {
+    let mut missing: List[Bytes] = []
+    for (name, _) in cone.parents {
+        if !reachable_parent(cone, name) {
+            list.push(mut missing, clone(name))
+        }
+    }
+    for name in missing {
+        let _ = map.remove(mut cone.parents, name)
+    }
+    list.clear(mut missing)
+    for (name, _) in cone.recursive {
+        let parent = list.slice(name, 0, parent_length(name))
+        if !reachable_parent(cone, parent) {
+            list.push(mut missing, clone(name))
+        } else if !list.is_empty(parent) && !map.contains(cone.parents, parent) {
+            map.insert(mut bridges, clone(parent), ())
+        }
+    }
+    for name in missing {
+        let _ = map.remove(mut cone.recursive, name)
+    }
+}

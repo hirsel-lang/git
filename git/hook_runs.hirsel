@@ -1,0 +1,807 @@
+/// How the hooks of a repository are started. Git names files by where the hooks run, but the lock
+/// of an index by its whole path.
+pub type HookSite {
+    // The top of the worktree.
+    cwd: String,
+    git_dir: String,
+    whole_git_dir: String,
+    receiving: bool,
+    index: String,
+    whole_index: String,
+    // What the environment says of the repository and of the command's own settings.
+    set: List[(String, String)],
+}
+
+/// The commands are in HookCall.input. Return the payloads in wire order.
+pub type ProcReceiveCall: send {
+    atomic: bool,
+    sideband: bool,
+    push_options: List[String],
+    reply: Sender[Result[List[Bytes], String]],
+}
+
+pub type HookJob: send = Ask | Run | ProcReceive(ProcReceiveCall)
+
+/// A hook to start, and where to say whether it passed.
+pub type HookRun: send {
+    // The file, and how Git names it.
+    dir: Dir,
+    file: String,
+    shown: String,
+    cwd: String,
+    call: HookCall,
+    job: HookJob,
+    passed: Sender[bool],
+}
+
+type HookRunner: send {
+    refresh: bool,
+    ask: Sender[HookRun],
+    wait: fn(Sender[HookRun], take HookRun, Receiver[bool]) -> bool waits,
+}
+
+/// Says how the hooks of `repo` are started. Without this and `use_runner`, what would run a hook
+/// refuses.
+pub fn set_hook_site(mut repo: Repository, take site: HookSite) {
+    repo.hook_site = Some(take site)
+}
+
+/// Whether the command can start hooks.
+pub fn wants_runner(repo: Repository) -> bool {
+    option.is_some(repo.hook_site)
+}
+
+/// Lets `to` start hooks using the same runner as `from`.
+pub fn share_runner(from: Repository, mut to: Repository) {
+    if option.is_none(to.runner) {
+        to.runner = runner_of(from)
+    }
+}
+
+fn receiving_hooks(repo: Repository) -> bool {
+    if let Some(site) = view repo.hook_site {
+        return site.receiving
+    }
+    false
+}
+
+/// Fetch prepares and closes an empty transaction even when no references change.
+pub fn empty_ref_transaction(mut repo: Repository) -> Result[(), String] waits {
+    let place = hook_place(repo)
+    if !run_hook(mut repo, "update Git references", ReferenceChange(Prepared, []), place)? {
+        let _ = run_hook(mut repo, "update Git references", ReferenceChange(Aborted, []), place)?
+        return Error("ref updates aborted by hook")
+    }
+    let _ = run_hook(mut repo, "update Git references", ReferenceChange(Committed, []), place)?
+    Ok(())
+}
+
+fn transaction_hook(
+    mut repo: Repository,
+    phase: HookPhase,
+    lines: Bytes,
+) -> Result[(), String] waits {
+    if list.is_empty(lines) {
+        return Ok(())
+    }
+    let place = hook_place(repo)
+    let accepted = run_hook(
+        mut repo,
+        "update Git references",
+        ReferenceChange(phase, clone(lines)),
+        place,
+    )?
+    if phase == Prepared && !accepted {
+        let _ = run_hook(
+            mut repo,
+            "update Git references",
+            ReferenceChange(Aborted, clone(lines)),
+            place,
+        )?
+        return Error("ref updates aborted by hook")
+    }
+    Ok(())
+}
+
+fn ref_line(repo: Repository, name: String, value: String) -> Result[Bytes, String] waits {
+    if !starts_hooks(repo, "update Git references", ["reference-transaction"])? {
+        if hints_hooks(repo) {
+            check_hooks(repo, "update Git references", ["reference-transaction"])?
+        }
+        return Ok([])
+    }
+    let next = if let Some(target) = string.strip_prefix(value, "ref: ") {
+        "ref:\(target)"
+    } else {
+        clone(value)
+    }
+    Ok(raw_bytes("\(zero_id(repo)) \(next) \(name)\n"))
+}
+
+fn settled_ref[T](
+    mut repo: Repository,
+    lines: Bytes,
+    take result_of: Result[T, String],
+) -> Result[T, String] waits {
+    let phase: HookPhase = if result.is_ok(result_of) {
+        Committed
+    } else {
+        Aborted
+    }
+    transaction_hook(mut repo, phase, lines)?
+    take result_of
+}
+
+fn write_hooked_ref(mut repo: Repository, name: String, line: String) -> Result[(), String] waits {
+    let lines = ref_line(repo, name, line)?
+    transaction_hook(mut repo, Prepared, lines)?
+    let result_of = write_pseudoref(repo, name, line)
+    settled_ref(mut repo, lines, take result_of)
+}
+
+fn remove_merge_ref(mut repo: Repository, names: List[String]) -> Result[(), String] waits {
+    clear_refs(mut repo, ["AUTO_MERGE"], names)
+}
+
+fn clear_refs(
+    mut repo: Repository,
+    refs: List[String],
+    names: List[String],
+) -> Result[(), String] waits {
+    let mut moves: List[HookMove] = []
+    for name in refs {
+        list.push(mut moves, HookMove(name: clone(name), old: None, new: None))
+    }
+    let lines = transaction_lines(repo, moves)?
+    transaction_hook(mut repo, Aborted, lines)?
+    transaction_hook(mut repo, Prepared, lines)?
+    let result_of = remove_state(repo, names)
+    let mut real = ref_places(repo)
+    for name in refs {
+        let _ = ref_remove(repo.head, mut real, "logs/\(name)")
+    }
+    settled_ref(mut repo, lines, take result_of)
+}
+
+fn index_changed(mut repo: Repository, work: bool, sparse: bool) -> Result[(), String] waits {
+    if starts_hooks(repo, "write the index", ["post-index-change"])? {
+        let place = hook_place(repo)
+        let _ = run_hook(mut repo, "write the index", IndexChange(work, sparse), place)?
+    }
+    Ok(())
+}
+
+fn transaction_lines(repo: Repository, moves: List[HookMove]) -> Result[Bytes, String] waits {
+    if !starts_hooks(repo, "update Git references", ["reference-transaction"])? {
+        return Ok([])
+    }
+    Ok(move_lines(repo.format, moves))
+}
+
+/// Default hook environment for a repository command outside a commit.
+pub fn hook_place(repo: Repository) -> HookPlace {
+    let prefix = if repo.prefix == "." {
+        ""
+    } else if string.ends_with(repo.prefix, "/") {
+        clone(repo.prefix)
+    } else {
+        "\(repo.prefix)/"
+    }
+    let index = match view repo.hook_site {
+        Some(site) => clone(site.index),
+        None => ".git/index",
+    }
+    HookPlace(
+        format: repo.format,
+        prefix: take prefix,
+        index: take index,
+        action: clone(repo.log_action),
+        edits: false,
+        receiving: receiving_hooks(repo),
+        extra: clone(repo.hook_extra),
+    )
+}
+
+/// Hook environment for a commit step with an explicit reflog action, edit flag, and extra env.
+pub fn commit_hook_place(
+    repo: Repository,
+    action: Option[String],
+    edits: bool,
+    extra: List[(String, String)],
+) -> HookPlace {
+    let mut place = hook_place(repo)
+    if option.is_some(action) {
+        place.action = clone(action)
+    }
+    place.edits = edits
+    place.extra = clone(extra)
+    take place
+}
+
+/// Parses a Git author line (`Name <email> <unix> <tz>`) into `GIT_AUTHOR_*` hook environment.
+pub fn author_hook_env(author_line: String) -> List[(String, String)] {
+    let Some((name_part, rest)) = string.split_once(author_line, " <") else {
+        return []
+    }
+    let Some((email_part, date_part)) = string.split_once(rest, "> ") else {
+        return []
+    }
+    let date = string.trim_ascii(date_part)
+    let formatted_date = if string.starts_with(date, "@") {
+        clone(date)
+    } else {
+        "@\(date)"
+    }
+    [
+        ("GIT_AUTHOR_NAME", clone(name_part)),
+        ("GIT_AUTHOR_EMAIL", clone(email_part)),
+        ("GIT_AUTHOR_DATE", take formatted_date),
+    ]
+}
+
+/// Formats a `Signature` into `GIT_AUTHOR_*` hook environment.
+pub fn signature_hook_env(author: Signature) -> Result[List[(String, String)], String] {
+    Ok(author_hook_env(signature_line(author)?))
+}
+
+/// The git directory path as hooks see it (e.g. `.git`).
+pub fn hook_git_dir(repo: Repository) -> String {
+    match view repo.hook_site {
+        Some(site) => clone(site.git_dir),
+        None => ".git",
+    }
+}
+
+/// Refuses like `check_hooks` when hooks cannot be started, and validates hook trust/hints
+/// when they can.
+pub fn check_or_start(
+    repo: Repository,
+    doing: String,
+    names: List[String],
+) -> Result[(), String] waits {
+    let folder = hook_folder(repo, names) ?=> |why| "cannot \(doing): \(why)"
+    if option.is_some(repo.runner)
+        && option.is_some(repo.hook_site)
+        && ready_hooks(folder, doing, names)? {
+        for name in names {
+            if state_of(folder, name) == Some(Idle) {
+                show_hook_hints(repo, folder, doing, [clone(name)])?
+            }
+        }
+        return Ok(())
+    }
+    show_hook_hints(repo, folder, doing, names)
+}
+
+/// Runs the hook of `event`, if there is one, and says whether the command may go on.
+pub fn run_event(
+    mut repo: Repository,
+    doing: String,
+    event: HookEvent,
+    place: HookPlace,
+) -> Result[bool, String] waits {
+    run_hook(mut repo, doing, event, place)
+}
+
+/// Lets `repo` start hooks. The other end starts each one, tells the user what kept it from running
+/// and answers when it ended. Pass `ask_to_run` as `wait`.
+pub fn use_runner(
+    mut repo: Repository,
+    ask: Sender[HookRun],
+    wait: fn(Sender[HookRun], take HookRun, Receiver[bool]) -> bool waits,
+) {
+    repo.runner = Some(HookRunner(refresh: false, ask: channel.sender(ask), wait: wait))
+}
+
+/// Asks for a hook to be started and waits until it ended. Only callers name this, as with
+/// `ask_and_wait`.
+pub fn ask_to_run(ask: Sender[HookRun], take run: HookRun, answer: Receiver[bool]) -> bool waits {
+    if result.is_err(channel.send(ask, take run)) {
+        return false
+    }
+    result.unwrap_or(channel.receive(answer), false)
+}
+
+fn runner_of(repo: Repository) -> Option[HookRunner] {
+    let Some(runner) = view repo.runner else {
+        return None
+    }
+    Some(HookRunner(refresh: runner.refresh, ask: channel.sender(runner.ask), wait: runner.wait))
+}
+
+fn state_of(folder: HookFolder, name: String) -> Option[HookState] {
+    for file in folder.files {
+        if file.name == name {
+            return Some(file.state)
+        }
+    }
+    None
+}
+
+// Whether one of the hooks `names` is to be started. Refuses if one can't be.
+fn starts_hooks(
+    repo: Repository,
+    doing: String,
+    names: List[String],
+) -> Result[bool, String] waits {
+    if option.is_none(repo.runner) || option.is_none(repo.hook_site) {
+        return Ok(false)
+    }
+    let folder = hook_folder(repo, names) ?=> |why| "cannot \(doing): \(why)"
+    ready_hooks(folder, doing, names)
+}
+
+fn ready_hooks(folder: HookFolder, doing: String, names: List[String]) -> Result[bool, String] {
+    let mut any = false
+    for name in names {
+        match state_of(folder, name) {
+            Some(Runs) | Some(Unread) if option.is_some(folder.place) => {
+                any = true
+            },
+            None | Some(Idle) => (),
+            _ => {
+                let _ = meet_hooks(folder, doing, [clone(name)])?
+            },
+        }
+    }
+    Ok(any)
+}
+
+// Runs the hook of `event`, if there is one, and says whether the command may go on. A hook can
+// change the others, so they are looked up again after each.
+fn run_hook(
+    mut repo: Repository,
+    doing: String,
+    event: HookEvent,
+    place: HookPlace,
+) -> Result[bool, String] waits {
+    start_hook(mut repo, doing, hook_call(event, place), Run)
+}
+
+fn start_hook(
+    mut repo: Repository,
+    doing: String,
+    call: HookCall,
+    take job: HookJob,
+) -> Result[bool, String] waits {
+    let names: List[String] = [clone(call.name)]
+    let mut folder = hook_folder(repo, names) ?=> |why| "cannot \(doing): \(why)"
+    let Some(site) = view repo.hook_site else {
+        show_hook_hints(repo, folder, doing, names)?
+        return Ok(true)
+    }
+    let Some(take runner) = runner_of(repo) else {
+        show_hook_hints(repo, folder, doing, names)?
+        return Ok(true)
+    }
+    if !ready_hooks(folder, doing, names)? {
+        if state_of(folder, call.name) == Some(Idle) {
+            show_hook_hints(repo, folder, doing, names)?
+        }
+        return Ok(true)
+    }
+    let (dir, path) = option.unwrap(clone(folder.place))
+    let mut args = clone(call)
+    if !list.is_empty(site.set)
+        && (
+            !args.in_git_dir
+                || site.receiving && (call.name == "pre-receive" || call.name == "post-receive")
+        ) {
+        let mut combined: List[(String, String)] = []
+        for (key, value) in site.set {
+            list.push(mut combined, (clone(key), clone(value)))
+        }
+        for (key, value) in args.set {
+            list.push(mut combined, (clone(key), clone(value)))
+        }
+        args.set = take combined
+    }
+    let cwd = if args.in_git_dir {
+        clone(site.whole_git_dir)
+    } else {
+        clone(site.cwd)
+    }
+    let file = hook_path(path, call.name)
+    let shown = "\(folder.shown)/\(call.name)"
+    if state_of(folder, call.name) == Some(Unread) {
+        let (passed, answer) = channel.new::[bool](1)
+        let run = HookRun(
+            dir,
+            file: clone(file),
+            shown: clone(shown),
+            cwd: clone(cwd),
+            call: clone(args),
+            job: Ask,
+            passed: take passed,
+        )
+        if !runner.wait(runner.ask, take run, answer) {
+            for i in 0u64 .. list.len(folder.files) {
+                if folder.files[i].name == call.name {
+                    folder.files[i].state = Idle
+                }
+            }
+            show_hook_hints(repo, folder, doing, names)?
+            return Ok(true)
+        }
+    }
+    let (passed, answer) = channel.new::[bool](1)
+    let run = HookRun(
+        dir,
+        file: take file,
+        shown: take shown,
+        cwd: take cwd,
+        call: take args,
+        job: take job,
+        passed: take passed,
+    )
+    let went = runner.wait(runner.ask, take run, answer)
+    if option.is_some(folder.inside) || option.is_none(repo.hooks) {
+        repo.hooks = Some(read_again(folder)?)
+    } else {
+        let mut next = take runner
+        next.refresh = true
+        repo.runner = Some(take next)
+    }
+    Ok(went)
+}
+
+// The hooks that are in the folder now. What a link led to is taken to hold.
+fn read_again(old: HookFolder) -> Result[HookFolder, String] waits {
+    let Some((dir, path)) = old.place else {
+        return Ok(clone(old))
+    }
+    let mut next = read_hooks(dir, path, old.shown)?
+    next.inside = clone(old.inside)
+    for i in 0u64 .. list.len(next.files) {
+        if next.files[i].state == Linked {
+            if let Some(known) = state_of(old, next.files[i].name) {
+                next.files[i].state = known
+            }
+        }
+    }
+    Ok(take next)
+}
+
+// The rows of an index that has the last commit and nothing else.
+fn tip_rows(mut repo: Repository, at: Position) -> Result[List[index.Entry], String] waits {
+    let nothing = Pathspec(items: [], positive: true)
+    let rows = rows_beside(mut repo, whole_tree())?
+    let mut next = partial_rows(
+        mut repo,
+        at,
+        WordReach(index: clone(nothing), tip: clone(nothing)),
+        rows,
+    )?
+    recall(repo, mut next, rows)
+    Ok(take next)
+}
+
+// A free name for the file with the index of a commit that takes only some of the paths.
+fn take_next_index(repo: Repository) -> Result[(lockfile.Lock, String), String] waits {
+    for n in 1u64 .. 1000 {
+        let name = "next-index-\(n).lock"
+        match lockfile.open(repo.head, name) {
+            Ok(take lock) => return Ok((take lock, take name)),
+            Error(Exists) => (),
+            Error(_) => break,
+        }
+    }
+    Error("cannot write Git index")
+}
+
+fn hooks_place(repo: Repository, request: CommitRequest, index: String) -> HookPlace {
+    HookPlace(
+        format: repo.format,
+        prefix: if repo.prefix == "." || repo.prefix == "" {
+            ""
+        } else {
+            "\(repo.prefix)/"
+        },
+        index: clone(index),
+        action: None,
+        edits: request.edited,
+        receiving: false,
+        extra: author_hook_env(request.author),
+    )
+}
+
+// What a hook may have changed is read afresh.
+fn after_hook(mut repo: Repository, worktree: Dir) -> Result[Repository, String] waits {
+    let shared = replace(mut repo.new_shared, None)
+    let mut next = reopen(repo, worktree)?
+    use_worktree(mut next, worktree)?
+    next.new_shared = take shared
+    Ok(take next)
+}
+
+fn hook_message(
+    mut repo: Repository,
+    doing: String,
+    message: String,
+    source: MessageSource,
+    verify: bool,
+) -> Result[String, String] waits {
+    if !starts_hooks(repo, doing, commit_hooks(verify, false))? {
+        return Ok(clone(message))
+    }
+    let site = option.unwrap(clone(repo.hook_site))
+    let place = hook_place(repo)
+    if verify && !run_hook(mut repo, doing, PreCommit, place)? {
+        return Error("pre-commit hook declined")
+    }
+    swap_file(repo.head, "COMMIT_EDITMSG", raw_bytes(message))
+        ?=> |_| "cannot write Git commit message"
+    let path = "\(site.git_dir)/COMMIT_EDITMSG"
+    if !run_hook(mut repo, doing, PrepareMessage(clone(path), clone(source)), place)? {
+        return Error("prepare-commit-msg hook declined")
+    }
+    if verify && !run_hook(mut repo, doing, CheckMessage(clone(path)), place)? {
+        return Error("commit-msg hook declined")
+    }
+    let mut raw: Bytes = []
+    read_whole(repo.head, mut raw, "COMMIT_EDITMSG") ?=> |_| "cannot read Git commit message"
+    Ok(raw_text(raw))
+}
+
+// The message as the hooks left it.
+fn settled_message(
+    repo: Repository,
+    reread: scoped fn(Bytes) -> Result[String, String],
+) -> Result[String, String] waits {
+    let mut raw: Bytes = []
+    if result.is_ok(read_whole(repo.head, mut raw, "COMMIT_EDITMSG")) {
+        return reread(raw)
+    }
+    match host.stat(repo.head, "COMMIT_EDITMSG") {
+        Error(NotFound) => Error("could not read commit message: No such file or directory"),
+        _ => Error("could not read commit message"),
+    }
+}
+
+// A hook can replace the index or remove a tree that stood for a whole directory.
+// Even when the rows still apply, write_rows checks the objects again.
+fn tree_after_hook(
+    mut repo: Repository,
+    take staged: Option[(Bytes, List[index.Entry])],
+) -> Result[object.Id, String] waits {
+    let Some((take raw, _)) = index_file_data(mut repo)? else {
+        return write_rows(mut repo, [], None, false, map.new())
+    }
+    if let Some((take before, take rows)) = take staged {
+        if before == raw && !replaces_objects(mut repo) {
+            for row in rows {
+                if row.mode == Directory && !has_now(mut repo, row.id)? {
+                    return write_index_tree(mut repo, raw, None, false)
+                }
+            }
+            return write_rows(mut repo, take rows, None, false, map.new())
+        }
+    }
+    write_index_tree(mut repo, raw, None, false)
+}
+
+// Commits with hooks around it. As in Git, no reference is locked while one runs, and the index
+// only if the commit is to change it. The hooks then see the next index under its lock's name.
+fn commit_hooked(
+    base: Repository,
+    worktree: Dir,
+    request: CommitRequest,
+    who: String,
+    prepare: scoped fn(Repository) -> Result[String, String] waits,
+    edit: scoped fn(HookSite, String) -> Result[(), String] waits,
+    reread: scoped fn(Bytes) -> Result[String, String],
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+    head: scoped fn(String) -> Result[Option[object.Id], String] waits,
+) -> Result[CommitOutcome, String] waits {
+    let mut repo = reopen(base, worktree)?
+    check_index_hook(repo)?
+    use_worktree(mut repo, worktree)?
+    if !repo.worktree_ref_writes {
+        return Error("expected a worktree with basic configuration")
+    }
+    let Some(site) = clone(repo.hook_site) else {
+        return Error("missing commit message location")
+    }
+    let mut lock = Some(take_index_lock(repo)?)
+    if pending(repo)? != request.pending {
+        return Error("Git state changed while preparing the commit")
+    }
+    let mut reach: Option[WordReach] = None
+    let update = contents_update(mut repo, worktree, request.contents, false, mut reach, head)?
+    let at = head_position(mut repo)?
+    let plan = commit_plan(mut repo, at, request)?
+    let mut staged: Option[(Bytes, List[index.Entry])] = None
+    let root = match request.contents {
+        Staged => {
+            if let Some((take raw, _)) = index_file_data(mut repo)? {
+                if replaces_objects(mut repo) {
+                    write_index_tree(mut repo, raw, None, false)?
+                } else {
+                    let rows = folded_tree_rows(mut repo, raw)?
+                    let tree = write_rows(mut repo, clone(rows), None, false, map.new())?
+                    staged = Some((take raw, take rows))
+                    take tree
+                }
+            } else {
+                write_rows(mut repo, [], None, false, map.new())?
+            }
+        },
+        _ => commit_root(mut repo, at, request.contents, update, reach)?,
+    }
+    let mut unchanged: Option[List[index.Entry]] = None
+    if plan_is_idle(mut repo, plan, request, root)? {
+        unchanged = proposed_rows(mut repo, at, request.contents, update, reach)?
+        if unchanged == None {
+            unchanged = Some(rows_beside(mut repo, whole_tree())?)
+        }
+    }
+
+    // The index as the hooks see it, and the one that is to be the repository's.
+    let mut next: Option[lockfile.Held] = None
+    let mut partial: Option[lockfile.Held] = None
+    let mut seen = index_file_of(repo)
+    let mut shown = clone(site.index)
+    match request.contents {
+        Staged => {
+            if let Some(take file) = replace(mut lock, None) {
+                finish_index(mut repo, take file, Ok(None))?
+            }
+        },
+        contents => {
+            let raw = match view update {
+                Some(raw) => clone(raw),
+                None => match index_file_data(mut repo)? {
+                    Some((take raw, _)) => take raw,
+                    None => index.write_rows(repo.format, None, [], false)?,
+                },
+            }
+            let rows: Option[List[index.Entry]] = match contents {
+                Paths(_) => proposed_rows(mut repo, at, contents, update, reach)?,
+                Retained => Some(tip_rows(mut repo, at)?),
+                _ => None,
+            }
+            if let Some(rows) = rows {
+                let (take extra, take name) = take_next_index(repo)?
+                let draft = index.write_rows(repo.format, None, rows, false)?
+                partial = Some(written_index(mut repo, take extra, take draft)?)
+                shown = beside_name(site.whole_index, name)
+                seen = IndexFile(dir: Some(repo.head), name: take name, shown: clone(shown))
+            }
+            let file = option.unwrap(replace(mut lock, None))
+            next = Some(written_index(mut repo, take file, take raw)?)
+            if option.is_none(partial) {
+                shown = "\(site.whole_index).lock"
+                seen.name = "\(seen.name).lock"
+                seen.shown = clone(shown)
+            }
+        },
+    }
+    let place = hooks_place(repo, request, shown)
+
+    index_changed(mut repo, false, false)?
+    if request.verify && !run_hook(mut repo, "commit", PreCommit, place)? {
+        return Ok(HookRefused)
+    }
+    repo = after_hook(mut repo, worktree)?
+    let own = replace(mut repo.index_file, Some(take seen))
+    let tree = tree_after_hook(mut repo, take staged)?
+    let draft = if request.edited && option.is_none(unchanged) {
+        prepare(repo)?
+    } else {
+        clone(request.draft)
+    }
+    repo.index_file = take own
+    swap_file(repo.head, "COMMIT_EDITMSG", raw_bytes(draft))
+        ?=> |_| "cannot write Git commit message"
+    if option.is_some(unchanged) {
+        return Ok(Unchanged(take unchanged))
+    }
+    let file = "\(site.git_dir)/COMMIT_EDITMSG"
+    if !run_hook(mut repo, "commit", PrepareMessage(clone(file), clone(request.source)), place)? {
+        return Ok(HookRefused)
+    }
+    if request.edited {
+        edit(site, shown)?
+    }
+    if request.verify && !run_hook(mut repo, "commit", CheckMessage(clone(file)), place)? {
+        return Ok(HookRefused)
+    }
+    repo = after_hook(mut repo, worktree)?
+    let message = settled_message(repo, reread)?
+    if !request.allow_empty_message && string.is_empty(message) {
+        return Ok(EmptyMessage)
+    }
+    check_or_start(repo, "commit", ["reference-transaction"])?
+
+    let saved_extra = replace(mut repo.hook_extra, author_hook_env(request.author))
+    let id = hold_packed_refs(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[object.Id, String] waits {
+            with_head(
+                mut repo,
+                scoped fn(
+                    mut repo: Repository,
+                    now: Position,
+                ) -> Result[(object.Id, Option[object.Id]), String] waits {
+                    if now.tip != at.tip {
+                        return Error(moved_head(repo, now.tip, at.tip))
+                    }
+                    let id = record_commit(
+                        mut repo,
+                        now,
+                        request,
+                        plan,
+                        tree,
+                        message,
+                        who,
+                        "commit",
+                        sign,
+                    )?
+                    Ok((clone(id), Some(clone(id))))
+                },
+            )
+        },
+    )
+    if let Error(take why) = id {
+        repo.hook_extra = take saved_extra
+        return Error(take why)
+    }
+    let id = result.unwrap(take id)
+    let cleared = clear_pending(mut repo, request.pending)
+    repo.hook_extra = take saved_extra
+    cleared?
+    if let Some(take guard) = next {
+        let mut held = take guard
+        publish_index(mut repo, mut held)
+            ?=> |_| "commit published but index update failed: cannot rename Git index"
+    }
+    if let Some(take guard) = partial {
+        let mut held = take guard
+        lockfile.release(mut held) ?=> |_| "commit published but cannot remove a Git index"
+    }
+    // The commit is made, whatever these say.
+    let last = hooks_place(repo, request, site.index)
+    let _ = run_hook(mut repo, "commit", PostCommit, last)?
+    if let Some(old) = request.amend {
+        let _ = run_hook(mut repo, "commit", PostRewrite("amend", [(clone(old), clone(id))]), last)?
+    }
+    Ok(Committed(take id))
+}
+
+fn moved_head(repo: Repository, now: Option[object.Id], then: Option[object.Id]) -> String {
+    let Some(old) = then else {
+        return "cannot lock ref 'HEAD': reference already exists"
+    }
+    match now {
+        Some(
+            id,
+        ) => "cannot lock ref 'HEAD': is at \(object.hex(id)) but expected \(object.hex(old))",
+        None => "cannot lock ref 'HEAD': unable to resolve reference 'HEAD'",
+    }
+}
+
+// The path `name` in the folder of the file at `path`.
+fn beside_name(path: String, name: String) -> String {
+    match string.rsplit_once(path, "/") {
+        Some((folder, _)) => "\(folder)/\(name)",
+        None => clone(name),
+    }
+}
+
+fn index_file_of(repo: Repository) -> IndexFile {
+    if let Some(file) = view repo.index_file {
+        return clone(file)
+    }
+    IndexFile(dir: Some(repo.head), name: "index", shown: "index")
+}
+
+/// Whether a message waits here from a merge or pick that stopped, and whether from a squash.
+pub fn prepared_messages(repo: Repository) -> Result[(bool, bool), String] waits {
+    let mut found = (false, false)
+    if any_text(repo.head, "SQUASH_MSG")? != None {
+        found.1 = true
+    } else if any_text(repo.head, "MERGE_MSG")? != None {
+        found.0 = true
+    }
+    Ok(found)
+}

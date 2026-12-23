@@ -1,0 +1,1198 @@
+const EVERY_PATH: String = "/*\n"
+
+const ROOT_FILES: String = "/*\n!/*/\n"
+
+/// Whether the worktree is sparse, and whether its patterns are in cone mode.
+pub fn sparse_mode(repo: Repository) -> Result[(bool, bool), String] {
+    let on = switch_value(repo.settings, "core.sparsecheckout")?
+    let cone = switch_value(repo.settings, "core.sparsecheckoutcone")?
+    Ok((option.unwrap_or(on, false), option.unwrap_or(cone, true)))
+}
+
+/// The worktree's sparse checkout file, if there is one that Git would use.
+pub fn sparse_file(repo: Repository) -> Result[Option[Bytes], String] waits {
+    let mut data: Bytes = []
+    match read_rule_file(repo.head, mut data, "info/sparse-checkout") {
+        Ok(()) => Ok(
+            if list.len(data) < RULES_LIMIT {
+                Some(take data)
+            } else {
+                None
+            },
+        ),
+        Error(Missing) => Ok(None),
+        Error(why) => Error(read_error(why, "info/sparse-checkout")),
+    }
+}
+
+/// The worktree's sparse checkout file, warning if it exceeds `RULES_LIMIT`.
+pub fn sparse_file_checked(repo: Repository) -> Result[Option[Bytes], String] waits {
+    let found = sparse_file(repo)?
+    if found == None {
+        if let Ok(
+            Stat(size, ..),
+        ) = host.stat(repo.head, "info/sparse-checkout") && size >= RULES_LIMIT {
+            say(repo, OVERSIZED, b".git/info/sparse-checkout", "")
+        }
+    }
+    Ok(take found)
+}
+
+fn warn_sparse_oversized(repo: Repository) waits {
+    if repo.sparse_oversized {
+        say(repo, OVERSIZED, b".git/info/sparse-checkout", "")
+    }
+}
+
+/// Lets the repository look at the worktree it serves, which a sparse checkout needs to tell
+/// which skipped files are there.
+pub fn use_worktree(mut repo: Repository, worktree: Dir) -> Result[(), String] waits {
+    repo.worktree = Some(worktree)
+    let (on, cone) = sparse_mode(repo)?
+    if !on {
+        return Ok(())
+    }
+    let _ = switch_value(repo.settings, "index.sparse")?
+    repo.sparse_root = Some(worktree)
+    repo
+        .sparse_shown = option.unwrap_or(
+        switch_value(repo.settings, "sparse.expectfilesoutsideofpatterns")?,
+        false,
+    )
+    if let Some(take data) = sparse_file(repo)? {
+        repo.sparse = Some(repository_sparse_rules(repo, take data, cone))
+        repo.sparse_oversized = false
+    } else if let Ok(
+        Stat(size, ..),
+    ) = host.stat(repo.head, "info/sparse-checkout") && size >= RULES_LIMIT {
+        repo.sparse_oversized = true
+    } else {
+        repo.sparse_oversized = false
+    }
+    Ok(())
+}
+
+fn outside_sparse(repo: Repository, path: Bytes) -> bool {
+    match view repo.sparse {
+        Some(from) => !sparse_keeps(from, path),
+        None => false,
+    }
+}
+
+// Whether whatever stands at a skipped path stays, since the tracked file isn't written there.
+fn leaves_alone(repo: Repository, row: index.Entry) -> bool {
+    row.skip_worktree && outside_sparse(repo, object.path_bytes(row.path))
+}
+
+type Reveal {
+    real: Folders,
+    missing: Bytes,
+}
+
+fn reveal_one(root: Dir, mut state: Reveal, name: Bytes) -> Result[bool, String] waits {
+    if !list.is_empty(state.missing) && list.starts_with(name, state.missing) {
+        return Ok(false)
+    }
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        start = end + 1
+        let dir = list.slice(name, 0, end)
+        if map.contains(state.real.known, dir) {
+            continue
+        }
+        let Some(stat) = look(root, mut state.real, dir)? else {
+            list.clear(mut state.missing)
+            list.append(mut state.missing, list.slice(name, 0, start))
+            return Ok(false)
+        }
+        if !is_directory(stat.kind) {
+            return Ok(false)
+        }
+        map.insert(mut state.real.known, clone(dir), ())
+    }
+    Ok(option.is_some(look(root, mut state.real, name)?))
+}
+
+// Forgets the skip-worktree mark of files that are there, as Git does in a sparse checkout.
+fn reveal(repo: Repository, mut rows: List[index.Entry]) -> Result[(), String] waits {
+    let Some(root) = repo.sparse_root else {
+        return Ok(())
+    }
+    if repo.sparse_shown {
+        return Ok(())
+    }
+    let mut state = Reveal(real: folders(), missing: [])
+    for i in 0u64 .. list.len(rows) {
+        if !rows[i].skip_worktree || rows[i].mode == Directory {
+            continue
+        }
+        if reveal_one(root, mut state, object.path_bytes(rows[i].path))? {
+            rows[i].skip_worktree = false
+        }
+    }
+    Ok(())
+}
+
+fn rows_to_edit(
+    repo: Repository,
+    input: Option[(Bytes, i64)],
+) -> Result[List[index.Entry], String] waits {
+    let mut rows = index.read_rows(repo.format, input)?
+    reveal(repo, mut rows)?
+    Ok(take rows)
+}
+
+fn kept_rows(from: SparseRules, rows: List[index.Entry]) -> List[bool] {
+    let mut out: List[bool] = list.with_capacity(list.len(rows))
+    let Some(cone) = from.cone else {
+        for row in rows {
+            list.push(mut out, sparse_keeps(from, object.path_bytes(row.path)))
+        }
+        return take out
+    }
+    // The files of one folder share their answer.
+    let mut folder: Bytes = []
+    let mut kept = true
+    for row in rows {
+        let path = object.path_bytes(row.path)
+        let above = list.slice(path, 0, parent_length(path))
+        if above != folder {
+            kept = keeps_folder(cone, above)
+            folder = clone(above)
+        }
+        list.push(mut out, kept || lists_path(cone, path))
+    }
+    take out
+}
+
+// Makes a plan leave out files outside the patterns and bring back those inside. A file with
+// local changes stays, and so does an untracked file where a tracked one belongs. `contested`
+// files are written whatever the patterns, to be resolved there.
+fn fit_sparse(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    old: List[index.Entry],
+    contested: List[index.Entry],
+    mut plan: WorkPlan,
+) -> Result[(), String] waits {
+    warn_sparse_oversized(repo)
+    let mut kept = match view repo.sparse {
+        Some(from) if list.is_empty(plan.blocked) => kept_rows(from, plan.rows),
+        _ => return Ok(()),
+    }
+    let mut edit_at: List[Option[u64]] = []
+    for _ in plan.rows {
+        list.push(mut edit_at, None)
+    }
+    let mut disputed: Map[Bytes, ()] = map.new()
+    for row in contested {
+        map.insert(mut disputed, clone(object.path_bytes(row.path)), ())
+    }
+    let mut dropped: List[bool] = []
+    for i in 0u64 .. list.len(plan.edits) {
+        list.push(mut dropped, false)
+        if let Some(at) = plan.edits[i].target {
+            edit_at[at] = Some(i)
+        }
+    }
+    if !map.is_empty(disputed) {
+        for at in 0u64 .. list.len(plan.rows) {
+            if kept[at] || !map.contains(disputed, object.path_bytes(plan.rows[at].path)) {
+                continue
+            }
+            kept[at] = true
+            let name = clone(object.path_bytes(plan.rows[at].path))
+            if let Some(i) = edit_at[at] && plan.edits[i].guard == Vacant {
+                check_vacant(mut work, mut repo, old, name, true, mut plan.blocked)?
+            }
+        }
+        if !list.is_empty(plan.blocked) {
+            return Ok(())
+        }
+    }
+    let mut more: List[WorkEdit] = []
+    for at in 0u64 .. list.len(plan.rows) {
+        if plan.rows[at].stage != 0
+            || plan.rows[at].intent_to_add
+            || kept[at] != plan.rows[at].skip_worktree && plan.rows[at].mode == Submodule {
+            continue
+        }
+        if kept[at] && !plan.rows[at].skip_worktree {
+            continue
+        }
+        let name = clone(object.path_bytes(plan.rows[at].path))
+        if plan.rows[at].mode == Submodule {
+            // Its own files are never touched, so only an empty folder leaves.
+            match look(work.root, mut work.dirs.real, name)? {
+                Some(stat) => if kept[at] {
+                    plan.rows[at].skip_worktree = false
+                } else if is_directory(stat.kind)
+                    && has_no_names(path_entries(work.root, mut work.dirs.real, name)) {
+                    plan.rows[at].skip_worktree = true
+                    list.push(mut plan.vacated, take name)
+                },
+                None => {
+                    plan.rows[at].skip_worktree = !kept[at]
+                    if let Some(i) = edit_at[at] {
+                        dropped[i] = !kept[at]
+                    } else if kept[at] {
+                        list.push(
+                            mut more,
+                            WorkEdit(path: take name, guard: Vacant, target: Some(at)),
+                        )
+                    }
+                },
+            }
+            continue
+        }
+        if kept[at] {
+            plan.rows[at].skip_worktree = false
+            if edit_at[at] == None {
+                let mut there: List[Block] = []
+                check_vacant(mut work, mut repo, old, name, true, mut there)?
+                if list.is_empty(there) {
+                    list.push(mut more, WorkEdit(path: take name, guard: Vacant, target: Some(at)))
+                }
+            }
+            continue
+        }
+        if let Some(i) = edit_at[at] {
+            let mut tracked = false
+            if let Some(before) = find_row(old, name) {
+                if old[before].stage != 0 {
+                    continue
+                }
+                tracked = true
+            }
+            plan.rows[at].skip_worktree = true
+            if tracked && plan.edits[i].guard != Vacant {
+                plan.edits[i].target = None
+            } else {
+                dropped[i] = true
+            }
+            continue
+        }
+        if plan.rows[at].skip_worktree && !repo.sparse_shown {
+            continue
+        }
+        match row_state(mut work, mut repo, plan.rows, at)? {
+            Same(seen) => {
+                plan.rows[at].skip_worktree = true
+                list.push(mut more, WorkEdit(path: take name, guard: Recorded(seen), target: None))
+            },
+            Gone => {
+                plan.rows[at].skip_worktree = true
+            },
+            Differs(_, _) => if plan.rows[at].skip_worktree {
+                list.push(mut plan.hidden, take name)
+            } else {
+                list.push(mut plan.left, take name)
+            },
+        }
+    }
+    let mut edits: List[WorkEdit] = []
+    for i in 0u64 .. list.len(plan.edits) {
+        if !dropped[i] {
+            list.push(mut edits, clone(plan.edits[i]))
+        }
+    }
+    for take edit in more {
+        list.push(mut edits, take edit)
+    }
+    plan.edits = take edits
+    Ok(())
+}
+
+/// What a sparse checkout command changes.
+pub type SparseUse: key + send =
+// Turns the sparse checkout on, keeping the patterns it has.
+    Start
+    // Replaces the patterns.
+    | Choose
+    // Adds to the patterns.
+    | Extend
+    // Fits the worktree to the patterns again.
+    | Again
+    // Brings every file back and turns the sparse checkout off.
+    | Everything
+
+pub type SparseChange {
+    use: SparseUse,
+    /// Cone mode or not, or None for the mode in use.
+    cone: Option[bool],
+    /// Folders in cone mode, and patterns otherwise.
+    lines: List[Bytes],
+    /// Records whether the index is to be sparse, or None to leave that as it is.
+    sparse_index: Option[bool],
+    here: String,
+}
+
+fn left_alarms(plan: WorkPlan, unmerged: List[Bytes], mut out: List[String]) {
+    if list.is_empty(plan.left) && list.is_empty(unmerged) {
+        return
+    }
+    for (kind, names) in [("not up to date", clone(plan.left)), ("unmerged", clone(unmerged))] {
+        if list.is_empty(names) {
+            continue
+        }
+        let mut text = "warning: The following paths are \(kind) and were left despite sparse patterns:\n"
+        for name in names {
+            string.push(mut text, "\t\(string.lossy_utf8(name))\n")
+        }
+        list.push(mut out, take text)
+    }
+    list.push(
+        mut out,
+        "After fixing the above paths, you may want to run `git sparse-checkout reapply`.",
+    )
+}
+
+/// Makes the worktree of a new repository sparse, with only the files at its top. Call this
+/// before the first checkout.
+pub fn start_sparse(mut repo: Repository, worktree: Dir) -> Result[(), String] waits {
+    write_sparse_settings(mut repo, true, true, None)?
+    let info = std.dir.create_dir_all(repo.head, "info") ?=> |_| "cannot create the info directory"
+    std.file.write(info, "sparse-checkout", string.as_bytes(ROOT_FILES))
+        ?=> |_| "cannot write the sparse-checkout file"
+    use_worktree(mut repo, worktree)
+}
+
+/// Changes the patterns of a sparse checkout, fits the index and worktree to them and returns
+/// any warnings. Refuses before any change when Git would delete a file it does not track.
+pub fn change_sparse(
+    base: Repository,
+    worktree: Dir,
+    change: SparseChange,
+) -> Result[List[String], String] waits {
+    let outcome = with_index_data(
+        base,
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            input: Option[(Bytes, i64)],
+            mut next: Option[Bytes],
+        ) -> Result[List[String], String] waits {
+            if change.use == Again || change.use == Everything {
+                let mut none: Option[lockfile.Lock] = None
+                return fit_worktree(mut repo, worktree, change, input, mut next, mut none)
+            }
+            let info = std.dir.create_dir_all(repo.head, "info")
+                ?=> |_| "cannot create the info directory"
+            let mut lock = Some(
+                match lockfile.open(info, "sparse-checkout.lock") {
+                    Ok(take lock) => take lock,
+                    Error(Exists) => return Error("sparse-checkout file locked"),
+                    Error(_) => return Error("cannot lock the sparse-checkout file"),
+                },
+            )
+            let done = fit_worktree(mut repo, worktree, change, input, mut next, mut lock)
+            if let Some(take rest) = take lock {
+                release_guard(take rest)?
+            }
+            take done
+        },
+    )?
+    if change.use == Everything {
+        // Last, so that until then the files still missing count as outside the patterns.
+        let mut repo = open(base.head, base.common, Verified)?
+        use_stores(mut repo, stores(base))
+        write_sparse_settings(mut repo, false, false, Some(false))?
+        for row in staged(mut repo)? {
+            if row.skip_worktree {
+                return Error("the index changed while the command ran, so run it again")
+            }
+        }
+    }
+    Ok(take outcome)
+}
+
+type SparsePatch = CheckedOut(u64) | Updated(bool, Option[Seen])
+
+fn data_has_row(
+    format: object.Format,
+    data: Bytes,
+    modified_ns: i64,
+    target: Bytes,
+) -> Result[bool, String] {
+    let mut from = index.scan(format, data, modified_ns)?
+    while index.scan_next(mut from, data)? {
+        let cmp = list.compare_bytes(index.scan_path(from), target)
+        if cmp == Equal {
+            return Ok(true)
+        }
+        if cmp == Greater {
+            return Ok(false)
+        }
+    }
+    Ok(false)
+}
+
+fn data_under_tracked(
+    format: object.Format,
+    data: Bytes,
+    modified_ns: i64,
+    name: Bytes,
+) -> Result[bool, String] {
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        let dir = list.slice(name, 0, end)
+        let mut from = index.scan(format, data, modified_ns)?
+        while index.scan_next(mut from, data)? {
+            let cmp = list.compare_bytes(index.scan_path(from), dir)
+            if cmp == Equal {
+                return Ok(index.scan_stage(from) == 0)
+            }
+            if cmp == Greater {
+                break
+            }
+        }
+        start = end + 1
+    }
+    Ok(false)
+}
+
+fn data_rows_under(
+    format: object.Format,
+    data: Bytes,
+    modified_ns: i64,
+    prefix: Bytes,
+) -> Result[List[index.Entry], String] {
+    let mut out: List[index.Entry] = []
+    let mut from = index.scan(format, data, modified_ns)?
+    while index.scan_next(mut from, data)? {
+        let path = index.scan_path(from)
+        if list.starts_with(path, prefix) {
+            list.push(mut out, index.scan_row(from, data)?)
+        } else if !list.is_empty(out) {
+            break
+        }
+    }
+    Ok(take out)
+}
+
+fn displaced_data(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    data: Bytes,
+    modified_ns: i64,
+    name: Bytes,
+    removing: bool,
+) -> Result[Option[Loss], String] waits {
+    match above(work.root, mut work.dirs.real, name)? {
+        Linked | Occupied => return Ok(Some(LocalChange)),
+        Missing => return Ok(None),
+        Real => (),
+    }
+    let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+        return Ok(None)
+    }
+    if !is_directory(stat.kind) {
+        return Ok(None)
+    }
+    if removing {
+        let mut prefix = clone(name)
+        list.push(mut prefix, b'/')
+        let sub = data_rows_under(repo.format, data, modified_ns, prefix)?
+        if holds_untracked(mut work, mut repo, sub, name, false)? {
+            return Ok(Some(UntrackedDirectory))
+        }
+    }
+    Ok(Some(LocalChange))
+}
+
+fn check_vacant_data(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    data: Bytes,
+    modified_ns: i64,
+    name: Bytes,
+    keep_ignored: bool,
+    mut blocked: List[Block],
+) -> Result[(), String] waits {
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        let dir = list.slice(name, 0, end)
+        start = end + 1
+        if map.contains(work.dirs.real.known, dir) {
+            continue
+        }
+        let Some(stat) = look(work.root, mut work.dirs.real, dir)? else {
+            return Ok(())
+        }
+        if is_directory(stat.kind) {
+            map.insert(mut work.dirs.real.known, clone(dir), ())
+            continue
+        }
+        if !data_has_row(repo.format, data, modified_ns, dir)?
+            && (keep_ignored || !is_ignored(mut work.ignores, mut repo, work.root, dir, false)?) {
+            list.push(mut blocked, Block(path: clone(dir), loss: UntrackedFile))
+        }
+        return Ok(())
+    }
+    let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+        return Ok(())
+    }
+    if data_under_tracked(repo.format, data, modified_ns, name)? {
+        return Ok(())
+    }
+    if is_directory(stat.kind) {
+        let mut prefix = clone(name)
+        list.push(mut prefix, b'/')
+        let sub = data_rows_under(repo.format, data, modified_ns, prefix)?
+        if holds_untracked(mut work, mut repo, sub, name, keep_ignored)? {
+            block(mut blocked, name, UntrackedDirectory)
+        }
+        return Ok(())
+    }
+    if keep_ignored || !is_ignored(mut work.ignores, mut repo, work.root, name, false)? {
+        block(mut blocked, name, UntrackedFile)
+    }
+    Ok(())
+}
+
+fn flush_strays(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut stray_top: Bytes,
+    mut stray_rows: List[index.Entry],
+    mut vacated: List[Bytes],
+    mut alarms: List[String],
+) -> Result[(), String] waits {
+    if list.is_empty(stray_rows) {
+        list.clear(mut stray_top)
+        return Ok(())
+    }
+    for name in strays(mut work, mut repo, stray_top, stray_rows, mut vacated)? {
+        list.push(
+            mut alarms, "warning: directory '\(name)' contains untracked files, but is not in the sparse-checkout cone",
+        )
+    }
+    list.clear(mut stray_rows)
+    list.clear(mut stray_top)
+    Ok(())
+}
+
+fn fit_worktree(
+    mut repo: Repository,
+    worktree: Dir,
+    change: SparseChange,
+    input: Option[(Bytes, i64)],
+    mut next: Option[Bytes],
+    mut lock: Option[lockfile.Lock],
+) -> Result[List[String], String] waits {
+    let mut alarms: List[String] = []
+    let (on, was_cone) = sparse_mode(repo)?
+    let cone = option.unwrap_or(change.cone, was_cone || !on)
+    let old = match change.use {
+        Choose | Everything => None,
+        Start | Extend | Again => sparse_file_checked(repo)?,
+    }
+    let mut data: Bytes = []
+    let mut selected: Option[SparseRules] = None
+    match change.use {
+        Start => {
+            data = option.unwrap_or(clone(old), clone(string.as_bytes(ROOT_FILES)))
+        },
+        Choose | Extend => {
+            let lines = if change.use == Extend {
+                extended_lines(on, cone, repo.ignore_case, old, change.lines)?
+            } else {
+                clone(change.lines)
+            }
+            if cone {
+                let (take roots, take parents) = directory_sets(lines, repo.ignore_case)
+                data = write_cone(roots, parents)
+                selected = Some(directory_rules(repo.ignore_case, roots, parents))
+            } else {
+                data = pattern_file(lines)
+            }
+        },
+        Again => {
+            if !on {
+                return Error("must be in a sparse-checkout to reapply sparsity patterns")
+            }
+            if old == None && !cone {
+                return Ok(take alarms)
+            }
+            data = option.unwrap_or(clone(old), clone(string.as_bytes(ROOT_FILES)))
+        },
+        Everything => {
+            data = clone(string.as_bytes(EVERY_PATH))
+            adopt(mut repo, "index.sparse", "false")
+        },
+    }
+    let patterns = if let Some(take chosen) = take selected {
+        take chosen
+    } else {
+        repository_sparse_rules(repo, clone(data), cone || change.use == Everything)
+    }
+    for line in sparse_alarms(patterns) {
+        list.push(mut alarms, clone(line))
+    }
+    if change.use == Again {
+        for line in sparse_alarms(patterns) {
+            list.push(mut alarms, clone(line))
+        }
+    }
+    let mut bridges: Map[Bytes, ()] = map.new()
+    let cone_rules = if let Some(mut c) = clone(patterns.cone) {
+        if change.use == Again && !c.whole {
+            restrict_walk(mut c, mut bridges)
+        }
+        Some(take c)
+    } else {
+        None
+    }
+    let rules_copy = clone(patterns)
+    repo.sparse = Some(take patterns)
+
+    let mut attr_rows: List[index.Entry] = []
+    let mut ignore_rows: List[index.Entry] = []
+    if let Some((raw_index, modified_ns)) = input {
+        let mut pre = index.scan(repo.format, raw_index, modified_ns)?
+        while index.scan_next(mut pre, raw_index)? {
+            let path = index.scan_path(pre)
+            if index.scan_mode(pre) == Submodule {
+                let _ = row_name(index.scan_row(pre, raw_index)?)?
+            }
+            if list.ends_with(path, b".gitattributes") {
+                list.push(mut attr_rows, index.scan_row(pre, raw_index)?)
+            }
+            if list.ends_with(path, b".gitignore") {
+                list.push(mut ignore_rows, index.scan_row(pre, raw_index)?)
+            }
+        }
+        reveal(repo, mut attr_rows)?
+        reveal(repo, mut ignore_rows)?
+    }
+    attributes_with(mut repo, attr_rows, false)
+    let mut work = work_files(repo, worktree, change.here, ignore_rows)
+    let mut plan = empty_plan()
+    let mut patches: List[(u64, SparsePatch)] = []
+    let mut unmerged: List[Bytes] = []
+
+    if let Some((raw_index, modified_ns)) = input {
+        let mut reveal_state = Reveal(real: folders(), missing: [])
+        let mut kept_folder: Bytes = []
+        let mut kept_dir = true
+        let mut last_unmerged: Bytes = []
+        let check_strays = (change.use != Again || old != None)
+            && match view cone_rules {
+                Some(c) => !c.whole,
+                None => false,
+            }
+        let mut stray_missing: Bytes = []
+        let mut stray_top: Bytes = []
+        let mut stray_rows: List[index.Entry] = []
+
+        let mut from = index.scan(repo.format, raw_index, modified_ns)?
+        let mut at = 0u64
+        while index.scan_next(mut from, raw_index)? {
+            let path = index.scan_path(from)
+            if !list.is_empty(stray_top) && !list.starts_with(path, stray_top) {
+                flush_strays(
+                    mut work,
+                    mut repo,
+                    mut stray_top,
+                    mut stray_rows,
+                    mut plan.vacated,
+                    mut alarms,
+                )?
+            }
+            let kept = match view cone_rules {
+                Some(c) => {
+                    let above = list.slice(path, 0, parent_length(path))
+                    if above != kept_folder {
+                        kept_dir = keeps_folder(c, above)
+                        list.clear(mut kept_folder)
+                        list.append(mut kept_folder, above)
+                    }
+                    kept_dir || lists_path(c, path)
+                },
+                None => sparse_keeps(rules_copy, path),
+            }
+            let stage = index.scan_stage(from)
+            let mode = index.scan_mode(from)
+            let orig_skip = index.scan_skip_worktree(from)
+            let intent = index.scan_intent_to_add(from)
+            let mut skip = orig_skip
+            if skip && !repo.sparse_shown && mode != Directory {
+                if let Some(root) = repo.sparse_root {
+                    if reveal_one(root, mut reveal_state, path)? {
+                        skip = false
+                    }
+                }
+            }
+            let mut new_skip = skip
+            let mut patch: Option[SparsePatch] = None
+            if stage == 0 && !intent && mode != Submodule && !kept && skip && !repo.sparse_shown {
+                // Unchanged skipped row outside the patterns.
+            } else if stage != 0 {
+                if path != last_unmerged {
+                    list.push(mut unmerged, clone(path))
+                    list.clear(mut last_unmerged)
+                    list.append(mut last_unmerged, path)
+                }
+                if skip != orig_skip {
+                    patch = Some(Updated(skip, None))
+                }
+            } else if intent {
+                let mut refreshed: Option[Seen] = None
+                if !skip
+                    && (
+                        index.scan_size(from, raw_index) == 0
+                            || index.scan_unproven(from, raw_index)
+                            || index.scan_racy(from, raw_index)
+                    ) {
+                    let mut row = index.scan_row(from, raw_index)?
+                    row.skip_worktree = skip
+                    if let Same(seen) = entry_state(mut work, mut repo, row)? {
+                        refreshed = Some(seen)
+                    }
+                }
+                if skip != orig_skip || refreshed != None {
+                    patch = Some(Updated(skip, refreshed))
+                }
+            } else if mode == Submodule {
+                let mut checked_out = false
+                if kept == skip {
+                    match look(work.root, mut work.dirs.real, path)? {
+                        Some(stat) => if kept {
+                            new_skip = false
+                        } else if is_directory(stat.kind)
+                            && has_no_names(path_entries(work.root, mut work.dirs.real, path)) {
+                            new_skip = true
+                            list.push(mut plan.vacated, clone(path))
+                        },
+                        None => {
+                            new_skip = !kept
+                            if kept {
+                                let mut row = index.scan_row(from, raw_index)?
+                                row.skip_worktree = false
+                                let target = list.len(plan.rows)
+                                list.push(mut plan.rows, take row)
+                                list.push(
+                                    mut plan.edits,
+                                    WorkEdit(
+                                        path: clone(path),
+                                        guard: Vacant,
+                                        target: Some(target),
+                                    ),
+                                )
+                                patch = Some(CheckedOut(target))
+                                checked_out = true
+                            }
+                        },
+                    }
+                }
+                if !checked_out {
+                    let mut refreshed: Option[Seen] = None
+                    if !new_skip
+                        && (
+                            index.scan_size(from, raw_index) == 0
+                                || index.scan_unproven(from, raw_index)
+                                || index.scan_racy(from, raw_index)
+                        ) {
+                        let mut row = index.scan_row(from, raw_index)?
+                        row.skip_worktree = new_skip
+                        if let Same(seen) = entry_state(mut work, mut repo, row)? {
+                            refreshed = Some(seen)
+                        }
+                    }
+                    if new_skip != orig_skip || refreshed != None {
+                        patch = Some(Updated(new_skip, refreshed))
+                    }
+                }
+            } else if kept && !skip {
+                let mut refreshed: Option[Seen] = None
+                if index.scan_size(from, raw_index) == 0
+                    || index.scan_unproven(from, raw_index)
+                    || index.scan_racy(from, raw_index) {
+                    let mut row = index.scan_row(from, raw_index)?
+                    row.skip_worktree = false
+                    if let Same(seen) = entry_state(mut work, mut repo, row)? {
+                        refreshed = Some(seen)
+                    }
+                }
+                if skip != orig_skip || refreshed != None {
+                    patch = Some(Updated(false, refreshed))
+                }
+            } else if kept && skip {
+                new_skip = false
+                let mut row = index.scan_row(from, raw_index)?
+                row.skip_worktree = false
+                let mut there: List[Block] = []
+                check_vacant_data(
+                    mut work,
+                    mut repo,
+                    raw_index,
+                    modified_ns,
+                    clone(path),
+                    true,
+                    mut there,
+                )?
+                if list.is_empty(there) {
+                    let target = list.len(plan.rows)
+                    list.push(mut plan.rows, take row)
+                    list.push(
+                        mut plan.edits,
+                        WorkEdit(path: clone(path), guard: Vacant, target: Some(target)),
+                    )
+                    patch = Some(CheckedOut(target))
+                } else {
+                    let mut refreshed: Option[Seen] = None
+                    if row.stat.size == 0 || index.unproven(row.stat) {
+                        if let Same(seen) = entry_state(mut work, mut repo, row)? {
+                            refreshed = Some(seen)
+                        }
+                    }
+                    patch = Some(Updated(false, refreshed))
+                }
+            } else {
+                let mut row = index.scan_row(from, raw_index)?
+                row.skip_worktree = skip
+                match entry_state(mut work, mut repo, row)? {
+                    Same(seen) => {
+                        new_skip = true
+                        list.push(
+                            mut plan.edits,
+                            WorkEdit(path: clone(path), guard: Recorded(seen), target: None),
+                        )
+                        patch = Some(Updated(true, None))
+                    },
+                    Gone => {
+                        new_skip = true
+                        patch = Some(Updated(true, None))
+                    },
+                    Differs(_, _) => if skip {
+                        list.push(mut plan.hidden, clone(path))
+                    } else {
+                        list.push(mut plan.left, clone(path))
+                        if skip != orig_skip {
+                            patch = Some(Updated(false, None))
+                        }
+                    },
+                }
+            }
+            if let Some(p) = patch {
+                list.push(mut patches, (at, p))
+            }
+            if check_strays && !kept {
+                if let Some(c) = view cone_rules {
+                    let mut start = 0u64
+                    while let Some(end) = next_slash(path, start) {
+                        start = end + 1
+                        let dir = list.slice(path, 0, end)
+                        if map.contains(c.parents, dir) || map.contains(bridges, dir) {
+                            continue
+                        }
+                        let top_slash = list.slice(path, 0, start)
+                        if !list.is_empty(stray_missing) && list.starts_with(path, stray_missing) {
+                            break
+                        }
+                        if stray_top == top_slash {
+                            let mut srow = index.scan_row(from, raw_index)?
+                            srow.skip_worktree = new_skip
+                            list.push(mut stray_rows, take srow)
+                        } else {
+                            match look(work.root, mut work.dirs.real, dir)? {
+                                Some(stat) if is_directory(stat.kind) => {
+                                    list.clear(mut stray_top)
+                                    list.append(mut stray_top, top_slash)
+                                    let mut srow = index.scan_row(from, raw_index)?
+                                    srow.skip_worktree = new_skip
+                                    list.push(mut stray_rows, take srow)
+                                },
+                                _ => {
+                                    list.clear(mut stray_missing)
+                                    list.append(mut stray_missing, top_slash)
+                                },
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            at += 1
+        }
+        flush_strays(
+            mut work,
+            mut repo,
+            mut stray_top,
+            mut stray_rows,
+            mut plan.vacated,
+            mut alarms,
+        )?
+    }
+
+    if !list.is_empty(plan.hidden) {
+        return Error(
+            "'\(string.lossy_utf8(plan.hidden[0]))' has local changes that sparse.expectFilesOutsideOfPatterns hides",
+        )
+    }
+    left_alarms(plan, unmerged, mut alarms)
+    if change.use != Everything && (!on || cone != was_cone || change.sparse_index != None) {
+        write_sparse_settings(mut repo, true, cone, change.sparse_index)?
+    }
+    if old != Some(clone(data)) {
+        if let Some(take given) = replace(mut lock, None) {
+            let lockfile.Lock(held: take guard, file: take taken) = take given
+            let mut held = take guard
+            let mut file = take taken
+            host.write(mut file, data) ?=> |_| "cannot write the sparse-checkout file"
+            host.close(take file) ?=> |_| "cannot write the sparse-checkout file"
+            lockfile.publish(mut held, "sparse-checkout")
+                ?=> |_| "cannot replace the sparse-checkout file"
+        }
+    }
+    apply_work(mut work, mut repo, mut plan, Some(attr_rows))?
+    if let Some((raw_index, modified_ns)) = input {
+        let mut d = index.draft_same(repo.format, raw_index, room_beside(input))?
+        let mut from = index.scan(repo.format, raw_index, modified_ns)?
+        let mut idx = 0u64
+        let mut pi = 0u64
+        while index.scan_next(mut from, raw_index)? {
+            if pi < list.len(patches) && patches[pi].0 == idx {
+                match patches[pi].1 {
+                    CheckedOut(target) => {
+                        index.put_same(mut d, clone(plan.rows[target]))?
+                    },
+                    Updated(skip, seen) => {
+                        let mut row = index.scan_row(from, raw_index)?
+                        row.skip_worktree = skip
+                        if let Some(s) = seen {
+                            record(mut row, s)
+                        }
+                        index.put_same(mut d, row)?
+                    },
+                }
+                pi += 1
+            } else {
+                index.copy_same(mut d, from, raw_index)?
+            }
+            idx += 1
+        }
+        repo.lists_conflicts = true
+        next = Some(index.sealed_same(take d, raw_index, index.scan_tail(from), true)?)
+    }
+    Ok(take alarms)
+}
+
+/// The sparse checkout file that holds these patterns. Without any it keeps the root's files.
+pub fn pattern_file(lines: List[Bytes]) -> Bytes {
+    let mut out: Bytes = []
+    for line in lines {
+        list.append(mut out, line)
+        list.push(mut out, b'\n')
+    }
+    take out
+}
+
+fn extended_lines(
+    on: bool,
+    cone: bool,
+    fold: bool,
+    old: Option[Bytes],
+    lines: List[Bytes],
+) -> Result[List[Bytes], String] {
+    if !on {
+        return Error("no sparse-checkout to add to")
+    }
+    let Some(data) = old else {
+        return Error("unable to load existing sparse-checkout patterns")
+    }
+    let from = folding_sparse_rules(clone(data), cone, fold)
+    let mut out = if cone {
+        let Some(take folders) = sparse_folders(from) else {
+            return Error("existing sparse-checkout patterns do not use cone mode")
+        }
+        take folders
+    } else {
+        sparse_lines(from)
+    }
+    for line in lines {
+        list.push(mut out, clone(line))
+    }
+    Ok(take out)
+}
+
+// Removes folders that hold nothing but folders.
+fn prune_folders(mut work: WorkFiles, dirs: List[Bytes]) -> Result[(), String] waits {
+    let mut inside: List[Bytes] = []
+    for dir in dirs {
+        let Some(Stat(kind: Directory, ..)) = look(work.root, mut work.dirs.real, dir)? else {
+            continue
+        }
+        list.push(mut inside, path_in(dir, b"."))
+        let mut scan = walk_below(work.root, dir)
+        while let Some(kind) = walk_on(mut scan, mut work.dirs.real)? {
+            if is_directory(kind) {
+                list.push(mut inside, path_in(scan.path, b"."))
+            }
+        }
+    }
+    prune_parents(mut work, inside)
+    Ok(())
+}
+
+// The folders outside the cone that hold untracked files. Git deletes one whose files are all
+// tracked or ignored, so ignored files there stop the command.
+fn strays(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    top: Bytes,
+    rows: List[index.Entry],
+    mut vacated: List[Bytes],
+) -> Result[List[String], String] waits {
+    let mut out: List[String] = []
+    let Some(take from) = clone(repo.sparse) else {
+        return Ok(take out)
+    }
+    let Some(cone) = from.cone else {
+        return Ok(take out)
+    }
+    if cone.whole {
+        return Ok(take out)
+    }
+    let mut mixed: Map[Bytes, ()] = map.new()
+    let mut i = 0u64
+    while i < list.len(rows) {
+        let name = clone(object.path_bytes(rows[i].path))
+        i += 1
+        if !rows[i - 1].skip_worktree || sparse_keeps(from, name) {
+            continue
+        }
+        let mut start = list.len(top) - 1
+        while let Some(end) = next_slash(name, start) {
+            start = end + 1
+            let dir = list.slice(name, 0, end)
+            if map.contains(mixed, dir) || map.contains(cone.parents, cone_key(cone, dir)) {
+                continue
+            }
+            let inside = list.slice(name, 0, start)
+            let mut last = first_row(rows, inside)
+            let mut skipped = true
+            while last < list.len(rows)
+                && list.starts_with(object.path_bytes(rows[last].path), inside) {
+                skipped = skipped && rows[last].skip_worktree
+                last += 1
+            }
+            if !skipped {
+                map.insert(mut mixed, clone(dir), ())
+                continue
+            }
+            i = last
+            let Some(stat) = look(work.root, mut work.dirs.real, dir)? else {
+                break
+            }
+            if !is_directory(stat.kind) {
+                break
+            }
+            if holds_untracked(mut work, mut repo, rows, dir, false)? {
+                list.push(mut out, string.lossy_utf8(inside))
+            } else if holds_untracked(mut work, mut repo, rows, dir, true)? {
+                return Error(
+                    "'\(string.lossy_utf8(inside))' holds ignored files that Git would delete, so move or remove them first",
+                )
+            } else {
+                list.push(mut vacated, clone(dir))
+            }
+            break
+        }
+    }
+    Ok(take out)
+}
+
+fn write_sparse_settings(
+    mut repo: Repository,
+    on: bool,
+    cone: bool,
+    sparse_index: Option[bool],
+) -> Result[(), String] waits {
+    if switch_value(repo.settings, "extensions.worktreeconfig")? != Some(true) {
+        let raw = config_set(repo.config, "extensions.worktreeConfig", "true", false)?
+        write_config(mut repo, raw)?
+    }
+    let mut values: List[(String, String)] = [
+        (
+            "core.sparseCheckout",
+            if on {
+                "true"
+            } else {
+                "false"
+            },
+        ),
+        (
+            "core.sparseCheckoutCone",
+            if cone {
+                "true"
+            } else {
+                "false"
+            },
+        ),
+    ]
+    if let Some(folds) = sparse_index {
+        list.push(
+            mut values,
+            (
+                "index.sparse",
+                if folds {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+        )
+    }
+    let done = config_file.rewrite(
+        repo.head,
+        "config.worktree",
+        scoped fn(raw: Option[Bytes]) -> Result[Bytes, config_file.EditError] {
+            let mut text = option.unwrap_or(clone(raw), [])
+            for (key, value) in values {
+                text = config_file.edit(
+                    text,
+                    config_file.Edit(
+                        key: clone(key),
+                        value: Some(clone(value)),
+                        comment: "",
+                        all: true,
+                        append: false,
+                    ),
+                    scoped fn(_: Option[Bytes]) -> bool {
+                        true
+                    },
+                )?
+            }
+            Ok(take text)
+        },
+    )
+    match done {
+        Ok(()) => {
+            for (key, value) in values {
+                adopt(mut repo, key, value)
+            }
+            Ok(())
+        },
+        Error(Locked(_)) => Error("could not lock config file .git/config.worktree: File exists"),
+        Error(_) => Error("cannot write config file .git/config.worktree"),
+    }
+}
+
+// Makes the open repository follow a worktree setting.
+fn adopt(mut repo: Repository, key: String, value: String) {
+    let source = settings.source(mut repo.settings, "file:config.worktree")
+    let mut name = clone(key)
+    string.make_ascii_lower(mut name)
+    list.push(
+        mut repo.settings.rows,
+        settings.Row(
+            key: take name,
+            value: Some(clone(value)),
+            raw: None,
+            scope: Worktree,
+            source,
+            line: 0,
+        ),
+    )
+}

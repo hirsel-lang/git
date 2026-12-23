@@ -1,0 +1,537 @@
+/// What `clone` takes from its source and where it goes.
+pub type CloneAsk {
+    remote: String,
+    bare: bool,
+    mirror: bool,
+    // Take only one branch or tag.
+    single: bool,
+    // The branch or tag to start on, in place of the source's own.
+    branch: Option[String],
+    tags: bool,
+    // Refspecs the user configured for this clone.
+    extra: List[refspec.Spec],
+    // The branch to start on when the source names none.
+    otherwise: String,
+}
+
+/// Where a new clone's HEAD points. A branch without an id has no commits.
+pub type CloneHead: key = OnBranch(String, Option[object.Id]) | Detached(object.Id)
+
+pub type ClonePlan {
+    head: CloneHead,
+    // The tag that HEAD was detached at.
+    tag: Option[(String, object.Id)],
+    // The refs to write, by name.
+    refs: List[(String, object.Id)],
+    // The refspec that later fetches use.
+    spec: Option[String],
+    // The branch that the source's HEAD names.
+    source: Option[String],
+    // Whether to write `packed-refs`. Only a source without any refs leaves it out.
+    packs: bool,
+}
+
+/// Decides what a clone gets, or returns none if the source has no such branch or tag. `unborn`
+/// is the branch without commits that the source's HEAD names.
+pub fn plan_clone(
+    rows: View[List[protocol.Ref]],
+    unborn: Option[String],
+    ask: CloneAsk,
+) -> Option[ClonePlan] {
+    let mut names: Map[String, object.Id] = map.new()
+    for row in rows {
+        map.insert(mut names, clone(row.name), clone(row.id))
+    }
+    let source = head_name(rows, unborn, names, ask.otherwise)
+    let mut tag: Option[(String, object.Id)] = None
+    let mut only: Option[String] = None
+    let head: CloneHead = if let Some(name) = ask.branch {
+        let full = "refs/heads/\(name)"
+        if let Some(id) = map.get(names, full) {
+            only = Some(take full)
+            OnBranch(clone(name), Some(clone(id)))
+        } else if let Some(id) = map.get(names, "refs/tags/\(name)") {
+            only = Some("refs/tags/\(name)")
+            tag = Some(("refs/tags/\(name)", clone(id)))
+            Detached(clone(id))
+        } else {
+            return None
+        }
+    } else if let Some(full) = source {
+        let short = option.unwrap(string.strip_prefix(full, "refs/heads/"))
+        only = Some(clone(full))
+        OnBranch(
+            clone(short),
+            if let Some(id) = map.get(names, full) {
+                Some(clone(id))
+            } else {
+                None
+            },
+        )
+    } else if let Some(id) = map.get(names, "HEAD") {
+        Detached(clone(id))
+    } else {
+        OnBranch(clone(ask.otherwise), None)
+    }
+    let mut specs = clone(ask.extra)
+    let mut spec: Option[String] = None
+    if ask.single {
+        if let Some(full) = only && map.contains(names, full) {
+            let tracked = tracking(ask, full)
+            spec = Some("+\(full):\(tracked)")
+        }
+    } else if ask.mirror {
+        spec = Some("+refs/*:refs/*")
+    } else {
+        spec = Some("+refs/heads/*:\(tracking(ask, "refs/heads/*"))")
+    }
+    if let Some(text) = spec {
+        list.push(mut specs, result.unwrap(refspec.parse_fetch(text)))
+    }
+    // Stock Git takes every tag with a named one, even under `--no-tags`.
+    if (ask.tags || option.is_some(tag)) && !ask.single {
+        list.push(mut specs, result.unwrap(refspec.parse_fetch("refs/tags/*:refs/tags/*")))
+    }
+    let mut taken: Map[String, ()] = map.new()
+    let mut refs: List[(String, object.Id)] = []
+    for one in specs {
+        for row in rows {
+            let Some(take name) = refspec.destination(one, row.name) else {
+                continue
+            }
+            if !valid_ref(name) || map.contains(taken, name) {
+                continue
+            }
+            map.insert(mut taken, clone(name), ())
+            list.push(mut refs, (take name, clone(row.id)))
+        }
+    }
+    list.sort_stable(
+        mut refs,
+        fn(a: (String, object.Id), b: (String, object.Id)) -> Order {
+            compare_raw(a.0, b.0)
+        },
+    )
+    if ask.mirror {
+        spec = Some("+refs/*:refs/*")
+    } else if ask.bare {
+        spec = None
+    }
+    Some(ClonePlan(
+        head: take head,
+        tag: take tag,
+        refs: take refs,
+        spec: take spec,
+        source,
+        packs: list.len(rows) > 0,
+    ))
+}
+
+fn tracking(ask: CloneAsk, full: String) -> String {
+    if !ask.bare {
+        if let Some(short) = string.strip_prefix(full, "refs/heads/") {
+            return "refs/remotes/\(ask.remote)/\(short)"
+        }
+    }
+    clone(full)
+}
+
+// The branch that the source's HEAD names. A server that doesn't say, and a detached HEAD, leave
+// a guess among the branches at the same commit.
+fn head_name(
+    rows: View[List[protocol.Ref]],
+    unborn: Option[String],
+    names: Map[String, object.Id],
+    likely: String,
+) -> Option[String] {
+    let Some(id) = map.get(names, "HEAD") else {
+        if let Some(full) = unborn && string.starts_with(full, "refs/heads/") && valid_ref(full) {
+            return Some(clone(full))
+        }
+        return None
+    }
+    for row in rows {
+        if row.name == "HEAD" {
+            if let Some(full) = row.target {
+                if string.starts_with(full, "refs/heads/") && valid_ref(full) {
+                    return Some(clone(full))
+                }
+            }
+        }
+    }
+    for name in [clone(likely), "master"] {
+        if map.get(names, "refs/heads/\(name)") == Some(id) {
+            return Some("refs/heads/\(name)")
+        }
+    }
+    for row in rows {
+        if row.id == id && string.starts_with(row.name, "refs/heads/") && valid_ref(row.name) {
+            return Some(clone(row.name))
+        }
+    }
+    None
+}
+
+/// Copies every object of another repository, file by file. `objects` is the path of its object
+/// directory, to which it may borrow others relatively.
+pub fn copy_database(
+    peer: Repository,
+    repo: Repository,
+    objects: String,
+) -> Result[(), String] waits {
+    check_writable(repo)?
+    // As in Git, a link could name files the source's owner never meant to share.
+    if is_link(peer.common, "objects") {
+        return Error("'\(objects)' is a symlink, refusing to clone with --local")
+    }
+    let from = host.open_dir(peer.common, "objects") ?=> |_| "cannot open Git object database"
+    let to = host.open_dir(repo.common, "objects") ?=> |_| "cannot open Git object database"
+    let mut buffer: Bytes = list.with_capacity(1048576)
+    carry_dir(from, to, ".", mut buffer)?
+    let mut paths: List[String] = []
+    for path in alternates(from, "")? {
+        list.push(mut paths, lender_path(objects, path))
+    }
+    borrow_from(repo, paths)
+}
+
+fn carry_dir(from: Dir, to: Dir, at: String, mut buffer: Bytes) -> Result[(), String] waits {
+    let mut rows: List[std.dir.Entry] = []
+    std.dir.list(
+        from,
+        mut rows,
+        if at == "." {
+            None
+        } else {
+            Some(clone(at))
+        },
+    )
+        ?=> |_| "cannot list Git objects/\(at)"
+    for row in rows {
+        let path = if at == "." {
+            clone(row.name)
+        } else {
+            "\(at)/\(row.name)"
+        }
+        match row.kind {
+            Directory => {
+                match host.mkdir(to, path) {
+                    Ok(()) | Error(Exists) => (),
+                    Error(_) => return Error("cannot create Git objects/\(path)"),
+                }
+                carry_dir(from, to, path, mut buffer)?
+            },
+            File if path != "info/alternates" => carry_file(from, to, path, mut buffer)?,
+            Symlink => {
+                return Error("symlink '\(path)' exists, refusing to clone with --local")
+            },
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+fn carry_file(from: Dir, to: Dir, path: String, mut buffer: Bytes) -> Result[(), String] waits {
+    let mut source = host.open(from, path, Read) ?=> |_| "cannot open Git objects/\(path)"
+    let mut target = host.open(to, path, CreateNew) ?=> |_| "cannot create Git objects/\(path)"
+    loop {
+        list.clear(mut buffer)
+        let n = host.read(mut source, mut buffer) ?=> |_| "cannot read Git objects/\(path)"
+        if n == 0 {
+            break
+        }
+        host.write(mut target, buffer) ?=> |_| "cannot write Git objects/\(path)"
+    }
+    host.close(take target) ?=> |_| "cannot close Git objects/\(path)"
+    Ok(())
+}
+
+/// Adds object directories, given by absolute paths, to those this repository borrows from.
+pub fn borrow_from(repo: Repository, paths: List[String]) -> Result[(), String] waits {
+    if list.is_empty(paths) {
+        return Ok(())
+    }
+    let mut text = string.new()
+    let _ = std.file.read_string_bounded(repo.common, mut text, "objects/info/alternates", 1048576)
+    for path in paths {
+        if string.contains(path, "\n") {
+            return Error("invalid Git object directory name")
+        }
+        string.push(mut text, "\(path)\n")
+    }
+    let info = host.open_dir(repo.common, "objects/info") ?=> |_| "cannot open Git objects/info"
+    swap_file(info, "alternates", string.as_bytes(text))
+        ?=> |_| "cannot write Git alternate object directories"
+    Ok(())
+}
+
+/// Forgets every object directory that this repository borrows from. Its own objects have to be
+/// complete by now.
+pub fn stop_borrowing(mut repo: Repository) -> Result[(), String] waits {
+    let info = host.open_dir(repo.common, "objects/info") ?=> |_| "cannot open Git objects/info"
+    match host.remove(info, "alternates") {
+        Ok(()) | Error(NotFound) => (),
+        Error(_) => return Error("cannot remove Git alternate object directories"),
+    }
+    forget_objects(mut repo)
+    Ok(())
+}
+
+/// Offers what another repository's refs reach, whose objects can be read here.
+pub fn borrow_tips(mut repo: Repository, mut other: Repository) -> Result[(), String] waits {
+    for id in ref_tips(mut other)? {
+        list.push(mut repo.borrowed, clone(id))
+    }
+    Ok(())
+}
+
+/// Writes the refs of a new clone, and `tags` one by one. `committer` signs the reflogs of a
+/// clone with a worktree. HEAD comes last.
+pub fn settle_clone(
+    mut repo: Repository,
+    plan: ClonePlan,
+    tags: List[(String, object.Id)],
+    remote: String,
+    committer: Option[Signature],
+    note: String,
+) -> Result[(), String] waits {
+    check_writable(repo)?
+    check_or_start(repo, "clone", ["reference-transaction"])?
+    if plan.packs {
+        let mut raw = "# pack-refs with: peeled fully-peeled sorted \n"
+        for (name, id) in plan.refs {
+            string.push(mut raw, "\(object.hex(id)) \(name)\n")
+            if object_kind(mut repo, id)? == Some(Tag) {
+                let obj = read(mut repo, id)?
+                let (
+                    target,
+                    _,
+                ) = peel(mut repo, object.hex(id), take obj, Untagged, name)
+                    ?=> |why| resolution_error(why)
+                string.push(mut raw, "^\(target)\n")
+            }
+        }
+        let mut moves: List[HookMove] = []
+        if starts_hooks(repo, "clone", ["reference-transaction"])? {
+            for (name, id) in plan.refs {
+                list.push(mut moves, HookMove(name: clone(name), old: None, new: Some(clone(id))))
+            }
+        }
+        let lines = move_lines(repo.format, moves)
+        transaction_hook(mut repo, Prepared, lines)?
+        if result.is_err(swap_packed_refs(repo, string.as_bytes(raw))) {
+            transaction_hook(mut repo, Aborted, lines)?
+            return Error("cannot publish packed references")
+        }
+        transaction_hook(mut repo, Committed, lines)?
+        repo.packed = Searched(0)
+    }
+    let mut real = ref_places(repo)
+    for (name, id) in tags {
+        place_ref(mut repo, mut real, name, object.hex(id))?
+    }
+    let who = if let Some(person) = committer {
+        Some(signature_line(person)?)
+    } else {
+        None
+    }
+    if let Some(full) = plan.source && option.is_some(who) {
+        let short = option.unwrap(string.strip_prefix(full, "refs/heads/"))
+        let target = "refs/remotes/\(remote)/\(short)"
+        for (name, id) in plan.refs {
+            if name == target {
+                let link = "refs/remotes/\(remote)/HEAD"
+                place_ref(mut repo, mut real, link, "ref: \(target)")?
+                log_clone(repo, mut real, link, id, who, note)?
+            }
+        }
+    }
+    match plan.head {
+        OnBranch(short, tip) => {
+            let full = "refs/heads/\(short)"
+            if let Some(id) = tip {
+                if object_kind(mut repo, id)? == None {
+                    return Error(
+                        "update_ref failed for ref 'HEAD': cannot update ref '\(full)': trying to write ref '\(full)' with nonexistent object \(object.hex(id))",
+                    )
+                }
+                if option.is_some(who) {
+                    // A bare clone has packed its branches already, without reflogs.
+                    if !plan.packs || !planned(plan, full) {
+                        place_ref(mut repo, mut real, full, object.hex(id))?
+                        log_clone(repo, mut real, full, id, who, note)?
+                    }
+                    log_clone(repo, mut real, "HEAD", id, who, note)?
+                }
+            }
+            place_ref(mut repo, mut real, "HEAD", "ref: \(full)")
+        },
+        Detached(id) => {
+            let tip = peeled_commit(mut repo, id)
+                ?=> |_| "update_ref failed for ref 'HEAD': cannot update ref 'HEAD': trying to write non-commit object \(object.hex(id)) to branch 'HEAD'"
+            log_clone(repo, mut real, "HEAD", tip, who, note)?
+            place_ref(mut repo, mut real, "HEAD", object.hex(tip))
+        },
+    }
+}
+
+fn planned(plan: ClonePlan, full: String) -> bool {
+    for (name, _) in plan.refs {
+        if name == full {
+            return true
+        }
+    }
+    false
+}
+
+fn peeled_commit(mut repo: Repository, id: object.Id) -> Result[object.Id, String] waits {
+    let (hex, _) = commit(mut repo, object.hex(id))?
+    Ok(option.unwrap(object.parse(repo.format, hex)))
+}
+
+fn place_ref(
+    mut repo: Repository,
+    mut real: Folders,
+    name: String,
+    value: String,
+) -> Result[(), String] waits {
+    ref_folders(repo.common, mut real, name)?
+    let lockfile.Lock(
+        held: take guard,
+        file: take taken,
+    ) = ref_lock(repo.common, mut real, name) ?=> |_| "cannot lock ref '\(name)'"
+    let mut held = take guard
+    let mut file = take taken
+    let written = write_ref_line(repo, mut file, value)
+    let closed = host.close(take file)
+    written?
+    closed ?=> |_| "cannot close Git reference lock"
+    let lines = ref_line(repo, name, value)?
+    transaction_hook(mut repo, Prepared, lines)?
+    if result.is_err(ref_publish(mut held, repo.common, mut real, name)) {
+        transaction_hook(mut repo, Aborted, lines)?
+        return Error("cannot rename Git reference")
+    }
+    transaction_hook(mut repo, Committed, lines)
+}
+
+fn log_clone(
+    repo: Repository,
+    mut real: Folders,
+    name: String,
+    id: object.Id,
+    who: Option[String],
+    note: String,
+) -> Result[(), String] waits {
+    let Some(person) = who else {
+        return Ok(())
+    }
+    if !keeps_log(repo, mut real, log_rule(repo), name) {
+        return Ok(())
+    }
+    let line = log_line(zero_id(repo), object.hex(id), person, note)
+    append_line(log_dir(repo, name), mut real, "logs/\(name)", line)
+}
+
+/// Fills an empty worktree and the index from HEAD. Without some of the files' contents it writes
+/// the other files, but no index, and fails with one line for each.
+pub fn fill_worktree(mut repo: Repository, worktree: Dir) -> Result[(), String] waits {
+    let Some(tip) = head(mut repo)? else {
+        return Ok(())
+    }
+    let target = pinned(mut repo, tip.id)?
+    let held = index_lock(repo)?
+    let staged = fill_files(mut repo, worktree, target.tree)
+    finish_index(
+        mut repo,
+        take held,
+        match take staged {
+            Ok(take raw) => Ok(Some(take raw)),
+            Error(take why) => Error(take why),
+        },
+    )?
+    Ok(())
+}
+
+/// The files of a new worktree that share a place on a disk that ignores case, so that only one of
+/// each group is there. They are in order without regard to case.
+pub fn collided_paths(mut repo: Repository, worktree: Dir) -> Result[List[Bytes], String] waits {
+    if result.is_err(host.stat(repo.common, "OBJECTS")) {
+        return Ok([])
+    }
+    let rows = index_listing(mut repo, false)?.rows
+    let mut times: Map[Bytes, u64] = map.new()
+    for row in rows {
+        let key = lowered(object.path_bytes(row.path))
+        let seen = map.get_or(times, key, 0)
+        map.insert(mut times, take key, seen + 1)
+    }
+    let mut real = folders()
+    let mut found: List[(Bytes, Bytes, u64)] = []
+    let mut sharing: Map[u64, u64] = map.new()
+    for row in rows {
+        let name = object.path_bytes(row.path)
+        let key = lowered(name)
+        // Only the disk knows which other letters are the same.
+        let mut plain = true
+        for b in name {
+            plain = plain && b < 128
+        }
+        if row.skip_worktree || plain && map.get_or(times, key, 0) < 2 {
+            continue
+        }
+        let Some(stat) = look(worktree, mut real, name)? else {
+            continue
+        }
+        let others = map.get_or(sharing, stat.inode, 0)
+        map.insert(mut sharing, stat.inode, others + 1)
+        list.push(mut found, (take key, clone(name), stat.inode))
+    }
+    if repo.ignore_case {
+        list.sort_stable(
+            mut found,
+            fn(a: (Bytes, Bytes, u64), b: (Bytes, Bytes, u64)) -> Order {
+                list.compare_bytes(a.0, b.0)
+            },
+        )
+    }
+    let mut out: List[Bytes] = []
+    for (_, name, inode) in found {
+        if map.get_or(sharing, inode, 0) > 1 {
+            list.push(mut out, clone(name))
+        }
+    }
+    Ok(take out)
+}
+
+fn fill_files(mut repo: Repository, worktree: Dir, tree: object.Id) -> Result[Bytes, String] waits {
+    let mut work = work_files(repo, worktree, ".", [])
+    let mut plan = replace_plan(mut work, mut repo, [], Some(clone(tree)), Overwrite)?
+    if let Error(take why) = apply_work(mut work, mut repo, mut plan, None) {
+        let mut lost: List[String] = []
+        let mut rest: List[WorkEdit] = []
+        for edit in plan.edits {
+            if let Some(at) = edit.target && plan.rows[at].mode != Submodule {
+                let id = clone(plan.rows[at].id)
+                if !has(mut repo, id)? {
+                    ensure_parents(mut work, edit.path, false)?
+                    list.push(
+                        mut lost, "unable to read sha1 file of \(string.lossy_utf8(edit.path)) (\(object.hex(id)))",
+                    )
+                    continue
+                }
+            }
+            list.push(mut rest, clone(edit))
+        }
+        if list.is_empty(lost) {
+            return Error(take why)
+        }
+        plan.edits = take rest
+        apply_work(mut work, mut repo, mut plan, None)?
+        let mut text = string.new()
+        string.join(mut text, lost, "\n")
+        return Error(take text)
+    }
+    let raw = index.write_rows(repo.format, index_data(mut repo)?, plan.rows, false)?
+    name_trees(mut repo, take raw, tree)
+}

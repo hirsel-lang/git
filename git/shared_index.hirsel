@@ -1,0 +1,192 @@
+// What the next index file is to be: split if the last one was, or whatever the command says.
+type IndexForm: key = AsBefore | Whole | Split
+
+const SHARED: String = "sharedindex."
+
+// The whole index that a file stands for, given where it lies, and the shared index it builds on.
+// `strict` also checks the checksums of both files.
+fn whole_index(
+    repo: Repository,
+    dir: Dir,
+    at: String,
+    take raw: Bytes,
+    strict: bool,
+) -> Result[(Bytes, Option[object.Id]), String] waits {
+    let Some(take id) = index.shared_id(repo.format, raw) else {
+        return Ok((take raw, None))
+    }
+    let whole = join_shared(repo, dir, at, raw, id, strict)?
+    Ok((take whole, Some(take id)))
+}
+
+fn join_shared(
+    repo: Repository,
+    dir: Dir,
+    at: String,
+    raw: Bytes,
+    id: object.Id,
+    strict: bool,
+) -> Result[Bytes, String] waits {
+    let shared = read_shared(repo, dir, at, id, strict)?
+    if strict {
+        index.check_trailer(repo.format, raw)?
+    }
+    index.joined(repo.format, raw, shared)
+}
+
+fn read_shared(
+    repo: Repository,
+    dir: Dir,
+    at: String,
+    id: object.Id,
+    strict: bool,
+) -> Result[Bytes, String] waits {
+    let path = "\(at)\(SHARED)\(object.hex(id))"
+    let shown = ".git/\(path)"
+    let mut shared: Bytes = []
+    match read_whole(dir, mut shared, path) {
+        Ok(()) => (),
+        Error(
+            Missing,
+        ) => return Error("\(shown): index file open failed: No such file or directory"),
+        Error(why) => return Error(read_error(why, path)),
+    }
+    if strict {
+        index.check_trailer(repo.format, shared)?
+    }
+    let width = object.width(repo.format)
+    let size = list.len(shared)
+    let from = order.max(size, width) - width
+    if object.from_bytes(repo.format, list.slice(shared, from, size)) != Some(clone(id)) {
+        let found = std.hex.encode_slice(shared, from, size)
+        return Error("broken index, expect \(object.hex(id)) in \(shown), got \(found)")
+    }
+    renew(dir, path)
+    Ok(take shared)
+}
+
+// Gives a shared index a new file time, because Git deletes those that nothing used for a while.
+// It stays usable if that fails, as in a repository that cannot be written.
+fn renew(dir: Dir, path: String) waits {
+    if let Ok(take file) = host.open(dir, path, ReadWrite) {
+        let mut same = take file
+        // These are the bytes that stand there.
+        let _ = host.write_at(mut same, 0, b"DIRC")
+        let _ = host.close(take same)
+    }
+}
+
+fn split_setting(repo: Repository) -> Result[Option[bool], String] {
+    switch_value(repo.settings, "core.splitindex")
+}
+
+// The split form of a new index, or nothing if it is to be whole. Writes a new shared index where
+// there is none or too many rows are not in it.
+fn split_form(mut repo: Repository, raw: Bytes) -> Result[Option[Bytes], String] waits {
+    let last = replace(mut repo.shared_index, None)
+    let form = replace(mut repo.index_form, AsBefore)
+    let wanted = match form {
+        Whole => false,
+        Split => split_setting(repo)? != Some(false),
+        AsBefore => option.unwrap_or(split_setting(repo)?, last != None),
+    }
+    if !wanted {
+        return Ok(None)
+    }
+    if let Some(id) = last {
+        let shared = read_shared(repo, repo.head, "", id, false)?
+        let made = index.split(repo.format, raw, shared)?
+        let most = most_fresh(repo)
+        if most == 100 || most != 0 && made.fresh * 100 <= made.rows * most {
+            return Ok(Some(clone(made.data)))
+        }
+    }
+    let shared = index.shared_form(repo.format, raw)?
+    let size = list.len(shared)
+    let width = object.width(repo.format)
+    let id = option.unwrap(object.from_bytes(repo.format, list.slice(shared, size - width, size)))
+    let name = "\(SHARED)\(object.hex(id))"
+    replace_as(repo.head, ".hirsel-tmp-", name, shared, repo.hardens.index)
+        ?=> |_| "cannot write the shared Git index"
+    let made = index.split(repo.format, raw, shared)?
+    repo.new_shared = Some(take id)
+    Ok(Some(clone(made.data)))
+}
+
+// How many percent of the rows a split index may hold that the shared one lacks.
+fn most_fresh(repo: Repository) -> u64 {
+    let found = result.unwrap_or(config_number(repo, "splitindex.maxpercentchange", 20), 20)
+    if found > 100 {
+        20
+    } else {
+        found
+    }
+}
+
+// Puts a written index in place, then deletes the shared ones that a new one replaces and that
+// nothing used for a while. An index is never without the shared one it names.
+fn publish_index(mut repo: Repository, mut held: lockfile.Held) -> Result[(), IoError] waits {
+    let Some((_, name)) = index_place(repo) else {
+        return Error(NotFound)
+    }
+    lockfile.publish(mut held, name)?
+    if let Some(id) = replace(mut repo.new_shared, None) {
+        expire_shared(repo, "\(SHARED)\(object.hex(id))")
+    }
+    Ok(())
+}
+
+fn expire_shared(repo: Repository, current: String) waits {
+    let Ok(meta) = host.stat(repo.head, current) else {
+        return
+    }
+    let value = option.unwrap_or(config_value(repo, "splitindex.sharedindexexpire"), "2.weeks.ago")
+    let Some(cutoff) = dates.expiry(value, dates.utc(meta.modified_ns / 1000000000)) else {
+        return
+    }
+    let mut files: List[std.dir.Entry] = []
+    if result.is_err(std.dir.list(repo.head, mut files, None)) {
+        return
+    }
+    for file in files {
+        if !string.starts_with(file.name, SHARED) || file.name == current {
+            continue
+        }
+        if let Ok(old) = host.stat(repo.head, file.name) && old.modified_ns / 1000000000 <= cutoff {
+            // One that stays is only unused.
+            let _ = host.remove(repo.head, file.name)
+        }
+    }
+}
+
+/// Writes the next index as a split one, unless `core.splitIndex` forbids that, or as a whole one.
+pub fn draft_split(mut repo: Repository, mut draft: IndexDraft, on: bool) {
+    repo.index_form = if on {
+        Split
+    } else {
+        Whole
+    }
+    let is_split = repo.shared_index != None
+    draft.changed = draft.changed || is_split != on
+    draft.split_said = true
+}
+
+/// The file name of the shared index that the index builds on.
+pub fn shared_index(mut repo: Repository) -> Result[Option[String], String] waits {
+    let _ = index_file_data(mut repo)?
+    match view repo.shared_index {
+        Some(id) => Ok(Some("\(SHARED)\(object.hex(id))")),
+        None => Ok(None),
+    }
+}
+
+// Whether `core.splitIndex` asks for another form than the index has.
+fn turns_split(mut repo: Repository) -> bool waits {
+    let Ok(Some(on)) = split_setting(repo) else {
+        return false
+    }
+    let Ok(Some(_)) = index_file_data(mut repo) else {
+        return false
+    }
+    (repo.shared_index != None) != on
+}

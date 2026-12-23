@@ -1,0 +1,299 @@
+pkg fn asks_remote(words: List[String]) -> bool {
+    for word in words {
+        if word == "--" {
+            break
+        }
+        if word == "--remote" || string.starts_with(word, "--remote=") {
+            return true
+        }
+    }
+    false
+}
+
+fn argument(mut out: Bytes, word: String) -> Result[(), String] {
+    let line = git.repository.raw_bytes("argument \(word)\n")
+    if list.len(line) + 4 > 65520 {
+        return Error("archive argument too long")
+    }
+    git.wire.packet_header(mut out, list.len(line) + 4)
+    list.append(mut out, line)
+    Ok(())
+}
+
+pkg fn remote(
+    grant: Dir,
+    cwd: String,
+    words: List[String],
+    streams: Option[(Stdin, Stdout)],
+    found: git.settings.Settings,
+    get: scoped fn(name: String) -> Result[String, String],
+    serve: scoped fn(
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut name = ""
+    let mut path = ""
+    let mut program: Option[String] = None
+    let mut args: List[String] = []
+    let mut at = 1u64
+    let mut options_done = false
+    while at < list.len(words) {
+        let start = at
+        let word = view words[at]
+        if word == "--" {
+            options_done = true
+        }
+        if options_done || !string.starts_with(word, "-") || word == "-" {
+            list.push(mut args, clone(word))
+            at += 1
+            continue
+        }
+        let items = support_parse_options.step(usage(), options(), words, mut at, mut diagnostics)?
+        let mut forward = false
+        for item in items {
+            match item.name {
+                "remote" => {
+                    name = option.unwrap_or(clone(item.value), "")
+                },
+                "exec" => {
+                    program = clone(item.value)
+                },
+                "output" => {
+                    path = option.unwrap_or(clone(item.value), "")
+                },
+                _ => {
+                    forward = true
+                },
+            }
+        }
+        if forward {
+            for i in start .. at {
+                list.push(mut args, clone(words[i]))
+            }
+        }
+    }
+    if name == "" {
+        return Error("missing archive remote")
+    }
+    let mut url = git.repository.address(found, name)
+    let mut typed = true
+    if let Some(peer) = git.repository.remote_in(found, name)? {
+        url = clone(peer.urls[0])
+        typed = false
+    }
+    let by = network.rules(found, get)
+    network.allow(by, url, mut diagnostics)?
+    let local = !network.is_server(url)
+        && network.helper_of(url) == None
+        && (!string.contains(url, "://") || string.starts_with(url, "file://"))
+    if !local && !network.is_ssh(url) && !string.starts_with(url, "git://") {
+        return Error("unsupported archive option --remote")
+    }
+    let mut words: List[String] = ["archive"]
+    if path != "" {
+        for (format, _) in known_formats(found) {
+            if string.ends_with(path, ".\(format)") {
+                list.push(mut words, "--format=\(format)")
+                break
+            }
+        }
+    }
+    for word in args {
+        list.push(mut words, clone(word))
+    }
+    let mut raw: Bytes = []
+    let mut out: Option[HostFile] = None
+    let write = scoped fn(data: Bytes) -> Result[(), String] waits {
+        write_part(grant, cwd, path, streams, mut out, mut raw, data)
+    }
+    let mut failure = ""
+    let done = if local {
+        if let Some(command) = program {
+            return Error("unsupported archive option --exec=\(command) for a local path")
+        }
+        let mut report = support_errors.new_diagnostics()
+        let result = cmd_upload_archive.from_path(
+            grant,
+            cwd,
+            network.local_path(url),
+            [],
+            words,
+            get,
+            mut report,
+            write,
+        )
+        if let Error(why) = result {
+            if report.status == None {
+                string.push(mut report.stderr, "fatal: \(why)\n")
+            }
+            failure = cmd_upload_archive.FAILED
+        }
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_split(report.stderr, at, "\n") {
+            if line != "" {
+                support_errors.show(mut diagnostics, "remote: \(line)        \n")
+            }
+            at = next
+        }
+        Ok(())
+    } else {
+        let mut request: Bytes = []
+        for i in 1u64 .. list.len(words) {
+            argument(mut request, words[i])?
+        }
+        list.append(mut request, b"0000")
+        serve(
+            network.Call(
+                bypass: None,
+                url: take url,
+                typed,
+                quiet: false,
+                verbose: false,
+                service: UploadArchive,
+                manner: network.Manner(program: take program, family: None, words: []),
+                by: take by,
+            ),
+            scoped fn(
+                talk: scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+                _: bool,
+            ) -> Result[(), String] waits {
+                receive_archive(talk, request, write, mut failure)
+            },
+        )
+    }
+    if let Some(take file) = out {
+        host.close(take file) ?=> |_| "cannot write '\(path)'"
+    }
+    if failure != "" {
+        let extra = if local {
+            "fatal: sent error to the client: \(failure)\n"
+        } else {
+            ""
+        }
+        return support_errors.stop(mut diagnostics, 1, "remote: \(failure)\n\(extra)")
+    }
+    done?
+    Ok(take raw)
+}
+
+type Stage = Reply | AfterAck | Contents
+
+fn receive_archive(
+    talk: scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+    request: Bytes,
+    write: scoped fn(Bytes) -> Result[(), String] waits,
+    mut failure: String,
+) -> Result[(), String] waits {
+    let mut buf: Bytes = []
+    let mut unused: Bytes = []
+    let _ = talk(Open, [], mut unused)?
+    let _ = talk(Send, request, mut unused)?
+    let mut stage: Stage = Reply
+    let mut at = 0u64
+    loop {
+        let left = list.len(buf) - at
+
+        if left >= 4 {
+            let Some(length) = git.wire.packet_size(list.slice(buf, at, at + 4)) else {
+                return Error("invalid remote archive packet")
+            }
+            if length > 65520 || length > 0 && length < 4 {
+                return Error("invalid remote archive length")
+            }
+            let size = order.max(length, 4)
+            if left >= size {
+                let data = list.slice(buf, at + 4, at + size)
+                at += size
+                match stage {
+                    Reply => {
+                        if list.starts_with(data, b"ERR ") {
+                            let reason = git
+                                .repository
+                                .raw_text(list.slice(data, 4, list.len(data)))
+                            return Error("remote error: \(string.trim_ascii(reason))")
+                        }
+                        if data != b"ACK\n" {
+                            return Error("remote archive refused: \(git.repository.raw_text(data))")
+                        }
+                        stage = AfterAck
+                    },
+                    AfterAck => {
+                        if length != 0 {
+                            return Error("expected flush after archive ACK")
+                        }
+                        stage = Contents
+                    },
+                    Contents => {
+                        if length == 0 {
+                            break
+                        }
+                        if list.is_empty(data) {
+                            return Error("missing archive band")
+                        }
+                        let payload = list.slice(data, 1, list.len(data))
+                        match data[0] {
+                            1 => write(payload)?,
+                            2 => {
+                                let _ = talk(Note, payload, mut unused)?
+                            },
+                            3 => {
+                                failure = git.repository.raw_text(payload)
+                                return Ok(())
+                            },
+                            _ => return Error("invalid archive band"),
+                        }
+                    },
+                }
+                continue
+            }
+        }
+        if at != 0 {
+            buf = clone(list.slice(buf, at, list.len(buf)))
+            at = 0
+        }
+        if talk(Receive, [], mut buf)? == 0 {
+            return Error("unexpected end of remote archive")
+        }
+    }
+    let _ = talk(Finish, [], mut unused)?
+    Ok(())
+}
+
+// Pin the selected ref before handing its tree path to the revision parser.
+fn ref_revision(mut repo: git.repository.Repository, text: String) -> Result[String, String] waits {
+    let (base, tail) = if let Some((name, path)) = string.split_once(text, ":") {
+        (clone(name), ":\(path)")
+    } else {
+        (clone(text), "")
+    }
+    let name = if base == "@" {
+        "HEAD"
+    } else {
+        clone(base)
+    }
+    if git.repository.check_ref_format(name, true, false, false) != None {
+        for full in [
+            clone(
+                name,
+            ), "refs/\(name)", "refs/tags/\(name)", "refs/heads/\(name)", "refs/remotes/\(name)", "refs/remotes/\(name)/HEAD",
+        ] {
+            if full != "HEAD"
+                && !git.repository.valid_ref(full)
+                && !git.repository.root_ref_spelling(full, true) {
+                continue
+            }
+            if let Ok(Some(id)) = git.repository.reference_id(mut repo, full)? {
+                if string.starts_with(tail, ":./") || string.starts_with(tail, ":../") {
+                    return Error("relative path syntax can't be used outside working tree")
+                }
+                return Ok("\(git.object.hex(id))\(tail)")
+            }
+        }
+    }
+    Error("no such ref: \(base)")
+}

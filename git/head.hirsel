@@ -1,0 +1,225 @@
+type Position {
+    branch: Option[String],
+    tip: Option[object.Id],
+}
+
+fn head_position(mut repo: Repository) -> Result[Position, String] waits {
+    let mut packed = cached_refs(mut repo)
+    let found = follow_ref(repo, repo.head, "HEAD", true, mut packed)
+    repo.packed = take packed
+    let (take name, take value) = found?
+    if name != "HEAD" {
+        if !string.starts_with(name, "refs/heads/") || !valid_ref(name) {
+            return Error("expected a local Git branch")
+        }
+        let mut tip: Option[object.Id] = None
+        if let Some(raw) = value {
+            tip = object.parse(repo.format, raw)
+        }
+        return Ok(Position(branch: Some(take name), tip: take tip))
+    }
+    Ok(Position(branch: None, tip: Some(state_id(repo, "HEAD")?)))
+}
+
+fn position_name(at: Position) -> String {
+    if let Some(name) = at.branch {
+        return clone(string.slice(name, 11, string.byte_len(name)))
+    }
+    "HEAD"
+}
+
+/// Holds HEAD and its branch while operation runs. A returned commit is published to the branch,
+/// or to HEAD itself when detached, before the locks are released.
+fn with_head[T](
+    mut repo: Repository,
+    operation: scoped fn(
+        mut repo: Repository,
+        at: Position,
+    ) -> Result[(T, Option[object.Id]), String] waits,
+) -> Result[T, String] waits {
+    let mut lock = lockfile.open(repo.head, "HEAD.lock") ?=> |_| "cannot lock ref 'HEAD'"
+    let mut moved = false
+    let mut lines: Bytes = []
+    let outcome = with_position(
+        mut repo,
+        mut lock.file,
+        mut moved,
+        scoped fn(
+            mut repo: Repository,
+            at: Position,
+        ) -> Result[(T, Option[object.Id]), String] waits {
+            let (take value, take next) = operation(mut repo, at)?
+            if let Some(id) = next {
+                lines = head_lines(repo, at, id)?
+            }
+            Ok((take value, take next))
+        },
+    )
+    let staged: Result[Publication, String] = Ok(
+        if moved && result.is_ok(outcome) {
+            Applied
+        } else {
+            Already
+        },
+    )
+    let finished = finish_ref("HEAD", take lock, take staged, false)
+    let phase: HookPhase = if result.is_ok(finished) && result.is_ok(outcome) {
+        Committed
+    } else {
+        Aborted
+    }
+    transaction_hook(mut repo, phase, lines)?
+    let _ = finished?
+    take outcome
+}
+
+fn with_position[T](
+    mut repo: Repository,
+    mut head: HostFile,
+    mut moved: bool,
+    operation: scoped fn(
+        mut repo: Repository,
+        at: Position,
+    ) -> Result[(T, Option[object.Id]), String] waits,
+) -> Result[T, String] waits {
+    let current = head_position(mut repo)?
+    let Some(name) = current.branch else {
+        let (take value, next) = operation(mut repo, current)?
+        if let Some(id) = next {
+            write_ref_lock(repo, mut head, id)?
+            moved = true
+        }
+        return Ok(take value)
+    }
+    let mut real = ref_places(repo)
+    ref_folders(repo.common, mut real, name)?
+    let mut lock = ref_lock(repo.common, mut real, name) ?=> |_| "cannot lock ref '\(name)'"
+    let outcome = with_branch(mut repo, name, mut lock.file, operation)
+    let staged: Result[Publication, String] = match view outcome {
+        Ok((_, true)) => Ok(Applied),
+        _ => Ok(Already),
+    }
+    let _ = finish_raw_ref(repo.common, mut real, name, take lock, take staged)?
+    let (take value, _) = take outcome?
+    Ok(take value)
+}
+
+fn with_branch[T](
+    mut repo: Repository,
+    name: String,
+    mut lock: HostFile,
+    operation: scoped fn(
+        mut repo: Repository,
+        at: Position,
+    ) -> Result[(T, Option[object.Id]), String] waits,
+) -> Result[(T, bool), String] waits {
+    let mut packed = Rows(packed_for_edit(repo, name)?)
+    let tip = direct_from(repo, name, mut packed)?
+    let (
+        take value,
+        next,
+    ) = operation(mut repo, Position(branch: Some(clone(name)), tip: take tip))?
+    let Some(id) = next else {
+        return Ok((take value, false))
+    }
+    write_ref_lock(repo, mut lock, id)?
+    Ok((take value, true))
+}
+
+fn check_logs(repo: Repository, at: Position) -> Result[(), String] waits {
+    let mut real = ref_places(repo)
+    for name in [clone(option.unwrap_or(at.branch, "HEAD")), "HEAD"] {
+        match ref_stat(log_dir(repo, name), mut real, "logs/\(name)") {
+            Ok(Stat(kind: File, ..)) | Error(NotFound) => (),
+            _ => return Error("cannot write Git logs/\(name)"),
+        }
+    }
+    Ok(())
+}
+
+fn zero_id(repo: Repository) -> String {
+    let mut zero = string.new()
+    string.push_repeat(mut zero, "0", repo.width * 2)
+    take zero
+}
+
+fn head_lines(repo: Repository, at: Position, next: object.Id) -> Result[Bytes, String] waits {
+    let name = option.unwrap_or(clone(at.branch), "HEAD")
+    transaction_lines(repo, [HookMove(name: take name, old: clone(at.tip), new: Some(clone(next)))])
+}
+
+fn log_move(
+    mut repo: Repository,
+    at: Position,
+    next: object.Id,
+    who: String,
+    action: String,
+) -> Result[(), String] waits {
+    log_moves(mut repo, at, [(clone(next), clone(action))], who)
+}
+
+// Records `lines` for HEAD, and as Git does for each link that leads from it to `branch`.
+fn record_through(
+    mut repo: Repository,
+    branch: Option[String],
+    lines: String,
+) -> Result[(), String] waits {
+    record_movement(mut repo, "HEAD", lines)?
+    let Some(end) = branch else {
+        return Ok(())
+    }
+    let mut at = "HEAD"
+    for _ in 0u64 .. 16 {
+        let Some(take next) = symbolic_target(mut repo, at, false)? else {
+            break
+        }
+        if next == end {
+            break
+        }
+        record_movement(mut repo, next, lines)?
+        at = take next
+    }
+    Ok(())
+}
+
+/// Records each commit HEAD passes through, with one write per log.
+fn log_moves(
+    mut repo: Repository,
+    at: Position,
+    moves: List[(object.Id, String)],
+    who: String,
+) -> Result[(), String] waits {
+    if let Some((id, _)) = list.last(moves) {
+        let lines = head_lines(repo, at, id)?
+        transaction_hook(mut repo, Prepared, lines)?
+    }
+    let mut old = clone(at.tip)
+    let mut branch = string.new()
+    let mut all = string.new()
+    for (next, action) in moves {
+        let from = if let Some(id) = old {
+            object.hex(id)
+        } else {
+            zero_id(repo)
+        }
+        let line = log_line(from, object.hex(next), who, action)
+        if old != Some(clone(next)) {
+            string.push(mut branch, line)
+        }
+        string.push(mut all, line)
+        old = Some(clone(next))
+    }
+    if let Some(name) = at.branch {
+        if !string.is_empty(branch) {
+            record_movement(mut repo, name, branch)?
+        }
+        if !string.is_empty(all) {
+            record_through(mut repo, Some(clone(name)), all)?
+        }
+        return Ok(())
+    }
+    if !string.is_empty(branch) {
+        record_movement(mut repo, "HEAD", branch)?
+    }
+    Ok(())
+}

@@ -1,0 +1,787 @@
+/// Which entries of a log go.
+pub type LogCut = Newest(u64) | OlderThan(u64) | Expired(LogLimits)
+
+/// Entries from before `all` go, as do those from before `unreachable` that the reference can no
+/// longer reach.
+pub type LogLimits {
+    all: u64,
+    unreachable: u64,
+}
+
+/// What the references reach, for finding entries whose commits lack an object.
+pub opaque type LogSurvey {
+    reached: Map[object.Id, ()],
+    // Objects known to have everything they need.
+    sound: Map[object.Id, ()],
+    roots: Map[String, ()],
+}
+
+/// What was read to judge one log, kept for the next.
+pub opaque type LogReach {
+    history: Option[History],
+    // The commits that every reference names.
+    heads: Option[List[u64]],
+}
+
+pub fn log_reach() -> LogReach {
+    LogReach(history: None, heads: None)
+}
+
+pub type LogEdit {
+    // Whether each kept entry starts where the one before it ended.
+    rewrite: bool,
+    // Whether the reference moves to the last entry kept.
+    move_ref: bool,
+    dry_run: bool,
+}
+
+/// Why a log was left as it was. A lock is named by its path below the Git directory.
+pub type LogFault: key = NoLog | LogLocked(String) | LogMoved
+
+pub type LogTrim {
+    log: Reflog,
+    keep: List[bool],
+}
+
+fn first_kept(log: Reflog, before: u64) -> Option[u64] {
+    let mut at = log_size(log)
+    while at > 0 {
+        at -= 1
+        if log_seconds(log, at) < before {
+            return Some(at)
+        }
+    }
+    None
+}
+
+// Marks the wanted commits that some tip reaches. Nearer commits come first, so that a log of
+// recent work needs little of the history.
+fn mark_wanted(
+    mut repo: Repository,
+    mut history: History,
+    tips: List[u64],
+    wanted: List[u64],
+) -> Result[Bytes, String] waits {
+    let mut marks = list.filled(history_size(history), 0u8)
+    let mut left = 0u64
+    let mut floor = ABOVE
+    for pos in wanted {
+        if marks[pos] == 0 {
+            marks[pos] = 2
+            left += 1
+        }
+        floor = order.min(floor, history_level(mut history, pos)?)
+    }
+    let mut todo: List[u64] = []
+    for pos in tips {
+        if marks[pos] & 1 == 0 {
+            left -= int.widen::[u8, u64](marks[pos] >> 1)
+            marks[pos] |= 1
+            list.push(mut todo, pos)
+        }
+    }
+    let mut at = 0u64
+    let mut parents: List[u64] = []
+    while at < list.len(todo) && left > 0 {
+        let pos = todo[at]
+        at += 1
+        if pos < history.graph.count && history_level(mut history, pos)? <= floor {
+            continue
+        }
+        history_links(mut repo, mut history, pos, mut parents)?
+        cover(mut marks, history)
+        for parent in parents {
+            if marks[parent] & 1 == 0 && history_level(mut history, parent)? >= floor {
+                left -= int.widen::[u8, u64](marks[parent] >> 1)
+                marks[parent] |= 1
+                list.push(mut todo, parent)
+            }
+        }
+    }
+    Ok(take marks)
+}
+
+// The commits a log is measured against: its own reference, or every reference for a HEAD.
+fn log_tips(
+    mut repo: Repository,
+    name: String,
+    mut history: History,
+    mut heads: Option[List[u64]],
+) -> Result[List[u64], String] waits {
+    let mut tips: List[u64] = []
+    if name == "HEAD" || string.ends_with(name, "/HEAD") && !string.starts_with(name, "refs/") {
+        if let Some(known) = view heads {
+            return Ok(clone(known))
+        }
+        for row in list_refs(mut repo, AllRefs, None, "", false, [])?.entries {
+            if let Some(pos) = history_ref(mut repo, mut history, row.id)? {
+                list.push(mut tips, pos)
+            }
+        }
+        heads = Some(clone(tips))
+        return Ok(take tips)
+    }
+    if let Some((_, hex)) = log_value(mut repo, name)? {
+        let id = option.unwrap(object.parse(repo.format, hex))
+        if option.is_some(object_kind(mut repo, id)?) {
+            if let Some(pos) = history_ref(mut repo, mut history, id)? {
+                list.push(mut tips, pos)
+            }
+        }
+    }
+    Ok(take tips)
+}
+
+fn commit_at(
+    mut repo: Repository,
+    mut history: History,
+    mut found: Map[object.Id, Option[u64]],
+    id: object.Id,
+) -> Result[Option[u64], String] waits {
+    if let Some(pos) = map.get(found, id) {
+        return Ok(clone(pos))
+    }
+    let pos = if let Some(
+        row,
+    ) = position(
+        mut history.graph,
+        list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+    )? {
+        Some(row)
+    } else if object_kind(mut repo, id)? == Some(Commit) {
+        history_ref(mut repo, mut history, id)?
+    } else {
+        None
+    }
+    map.insert(mut found, clone(id), pos)
+    Ok(pos)
+}
+
+type LostSides {
+    before: bool,
+    after: bool,
+}
+
+// Which of the commits each row names the reference cannot reach. None when it reaches nothing.
+fn unreached(
+    mut repo: Repository,
+    name: String,
+    log: Reflog,
+    judged: List[bool],
+    mut reach: LogReach,
+) -> Result[Option[List[LostSides]], String] waits {
+    let mut history = match replace(mut reach.history, None) {
+        Some(take known) => take known,
+        None => open_history(mut repo)?,
+    }
+    let out = lost_sides(mut repo, name, log, judged, mut history, mut reach.heads)?
+    reach.history = Some(take history)
+    Ok(take out)
+}
+
+fn lost_sides(
+    mut repo: Repository,
+    name: String,
+    log: Reflog,
+    judged: List[bool],
+    mut history: History,
+    mut heads: Option[List[u64]],
+) -> Result[Option[List[LostSides]], String] waits {
+    let tips = log_tips(mut repo, name, mut history, mut heads)?
+    if list.is_empty(tips) {
+        return Ok(None)
+    }
+    let mut rows: List[(Option[u64], Option[u64])] = []
+    let mut wanted: List[u64] = []
+    let mut found: Map[object.Id, Option[u64]] = map.new()
+    for at in 0 .. log_size(log) {
+        if !judged[at] {
+            list.push(mut rows, (None, None))
+            continue
+        }
+        let old = commit_at(mut repo, mut history, mut found, log_before(log, at))?
+        let new = commit_at(mut repo, mut history, mut found, log_after(log, at))?
+        for side in [old, new] {
+            if let Some(pos) = side {
+                list.push(mut wanted, pos)
+            }
+        }
+        list.push(mut rows, (old, new))
+    }
+    let marks = if list.is_empty(wanted) {
+        list.new()
+    } else {
+        mark_wanted(mut repo, mut history, tips, wanted)?
+    }
+    let lost = fn(marks: Bytes, side: Option[u64]) -> bool {
+        if let Some(pos) = side {
+            return marks[pos] & 1 == 0
+        }
+        false
+    }
+    let mut out: List[LostSides] = []
+    for (old, new) in rows {
+        list.push(mut out, LostSides(before: lost(marks, old), after: lost(marks, new)))
+    }
+    Ok(Some(take out))
+}
+
+/// Finds what the references reach. A reference to a missing object is an error.
+pub fn survey_logs(mut repo: Repository) -> Result[LogSurvey, String] waits {
+    let roots = shallow_roots(repo)?
+    let mut reached: Map[object.Id, ()] = map.new()
+    let mut todo: List[object.Id] = []
+    for row in list_refs(mut repo, AllRefs, None, "", false, [])?.entries {
+        if object_kind(mut repo, row.id)? == None {
+            return Error("unable to parse object: \(row.name)")
+        }
+        list.push(mut todo, clone(row.id))
+    }
+    if let Some((_, hex)) = log_value(mut repo, "HEAD")? {
+        let id = option.unwrap(object.parse(repo.format, hex))
+        if object_kind(mut repo, id)? == None {
+            return Error("unable to parse object: HEAD")
+        }
+        list.push(mut todo, take id)
+    }
+    while let Some(take next) = list.pop(mut todo) {
+        if map.contains(reached, next) {
+            continue
+        }
+        let kind = object_kind(mut repo, next)?
+        if kind == Some(Commit) || kind == Some(Tag) {
+            let obj = load_id(mut repo, next)?
+            let names: List[String] = if kind == Some(Tag) {
+                [clone(field(obj.body, "object ", 1)?)]
+            } else {
+                parents(repo, roots, object.hex(next), obj)?
+            }
+            for name in names {
+                list.push(mut todo, named_object(repo, name)?)
+            }
+        }
+        map.insert(mut reached, take next, ())
+    }
+    Ok(LogSurvey(reached: take reached, sound: map.new(), roots))
+}
+
+fn named_object(repo: Repository, name: String) -> Result[object.Id, String] {
+    let Some(take id) = object.parse(repo.format, name) else {
+        return Error("invalid Git object reference")
+    }
+    Ok(take id)
+}
+
+// Whether everything a logged object needs is here. Anything the references reach will do as it
+// is. The search below other commits stops at reached ones, once their files are seen to be here.
+fn whole(mut repo: Repository, mut survey: LogSurvey, id: object.Id) -> Result[bool, String] waits {
+    if map.contains(survey.reached, id) {
+        return Ok(object_kind(mut repo, id)? != None)
+    }
+    let mut seen: Map[object.Id, ()] = map.new()
+    let mut todo: List[object.Id] = [clone(id)]
+    while let Some(take next) = list.pop(mut todo) {
+        if map.contains(survey.sound, next) || map.contains(seen, next) {
+            continue
+        }
+        let Some(kind) = object_kind(mut repo, next)? else {
+            return Ok(false)
+        }
+        if kind == Tree {
+            let obj = load_id(mut repo, next)?
+            let entries = tree.decode(repo.format, obj.body) ?=> |_| "invalid Git tree"
+            for entry in entries {
+                if entry.mode != Submodule {
+                    list.push(mut todo, clone(entry.id))
+                }
+            }
+        } else if kind == Commit || kind == Tag {
+            let obj = load_id(mut repo, next)?
+            let mut names: List[String] = if kind == Tag {
+                [clone(field(obj.body, "object ", 1)?)]
+            } else if map.contains(survey.reached, next) {
+                []
+            } else {
+                parents(repo, survey.roots, object.hex(next), obj)?
+            }
+            if kind == Commit {
+                list.push(mut names, clone(field(obj.body, "tree ", 1)?))
+            }
+            for name in names {
+                list.push(mut todo, named_object(repo, name)?)
+            }
+        }
+        map.insert(mut seen, take next, ())
+    }
+    for (key, _) in seen {
+        map.insert(mut survey.sound, clone(key), ())
+    }
+    Ok(true)
+}
+
+fn zero_object(repo: Repository) -> object.Id {
+    option.unwrap(object.parse(repo.format, zero_id(repo)))
+}
+
+fn chosen_rows(
+    mut repo: Repository,
+    name: String,
+    log: Reflog,
+    cut: LogCut,
+    rewrite: bool,
+    mut survey: Option[LogSurvey],
+    mut reach: LogReach,
+) -> Result[List[bool], String] waits {
+    let size = log_size(log)
+    let mut keep: List[bool] = list.filled(size, true)
+    match cut {
+        Newest(back) => if back < size {
+            keep[size - 1 - back] = false
+        },
+        OlderThan(when) => if let Some(at) = first_kept(log, when) {
+            keep[at] = false
+        },
+        Expired(limits) => {
+            let mut late: List[bool] = list.filled(size, false)
+            for at in 0 .. size {
+                let when = log_seconds(log, at)
+                keep[at] = when >= limits.all
+                late[at] = keep[at] && when < limits.unreachable
+            }
+            let lost = if list.contains(late, true) {
+                unreached(
+                    mut repo,
+                    name,
+                    log,
+                    if rewrite {
+                        keep
+                    } else {
+                        late
+                    },
+                    mut reach,
+                )?
+            } else {
+                Some(list.new())
+            }
+            // With `rewrite`, an entry is judged by where it will start, not where it did.
+            let mut above: Option[u64] = None
+            for at in 0 .. size {
+                if keep[at] && option.is_some(survey) {
+                    let mut old = log_before(log, at)
+                    if rewrite {
+                        old = if let Some(up) = above {
+                            log_after(log, up)
+                        } else {
+                            zero_object(repo)
+                        }
+                    }
+                    if let Some(mut found) = survey {
+                        for id in [old, log_after(log, at)] {
+                            keep[
+                                at
+                            ] = keep[at]
+                                && (id == zero_object(repo) || whole(mut repo, mut found, id)?)
+                        }
+                    }
+                }
+                if keep[at] && late[at] {
+                    if let Some(sides) = lost {
+                        let before = if !rewrite {
+                            sides[at].before
+                        } else if let Some(up) = above {
+                            sides[up].after
+                        } else {
+                            false
+                        }
+                        keep[at] = !before && !sides[at].after
+                    } else {
+                        keep[at] = false
+                    }
+                }
+                if keep[at] {
+                    above = Some(at)
+                }
+            }
+        },
+    }
+    Ok(take keep)
+}
+
+fn kept_bytes(repo: Repository, trim: LogTrim, rewrite: bool) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(trim.log.raw))
+    let mut last = zero_id(repo)
+    for at in 0 .. log_size(trim.log) {
+        if !trim.keep[at] {
+            continue
+        }
+        let next = object.hex(log_after(trim.log, at))
+        list.append(
+            mut out,
+            string.as_bytes(
+                if rewrite {
+                    clone(last)
+                } else {
+                    object.hex(log_before(trim.log, at))
+                },
+            ),
+        )
+        list.push(mut out, b' ')
+        list.append(mut out, string.as_bytes(next))
+        list.push(mut out, b' ')
+        list.append(mut out, log_who(trim.log, at))
+        list.push(mut out, b'\t')
+        list.append(mut out, log_message(trim.log, at))
+        list.push(mut out, b'\n')
+        last = take next
+    }
+    take out
+}
+
+fn log_stamp(dir: Dir, mut real: Folders, path: String) -> Option[(u64, u64)] waits {
+    if let Ok(Stat(inode, size, ..)) = ref_stat(dir, mut real, path) {
+        return Some((inode, size))
+    }
+    None
+}
+
+// Runs with the reference locked. The lock takes the reference's place when it must move.
+fn trim_held(
+    mut repo: Repository,
+    mut real: Folders,
+    name: String,
+    place: LogPlace,
+    cut: LogCut,
+    edit: LogEdit,
+    mut survey: Option[LogSurvey],
+    mut reach: LogReach,
+    take pre_read: Option[(Option[(u64, u64)], Reflog)],
+    mut lock: HostFile,
+    mut moved: bool,
+) -> Result[Result[LogTrim, LogFault], String] waits {
+    let LogPlace(dir, at: below, path) = place
+    let file = "\(below)logs/\(path)"
+    let stamp = log_stamp(dir, mut real, file)
+    let log = match take pre_read {
+        Some((saved_stamp, take saved_log)) if saved_stamp == stamp => take saved_log,
+        _ => match log_at(repo, mut real, place)? {
+            Some(take loaded) => take loaded,
+            None => return Ok(Error(NoLog)),
+        },
+    }
+    let keep = chosen_rows(mut repo, name, log, cut, edit.rewrite, mut survey, mut reach)?
+    let trim = LogTrim(log: take log, keep: take keep)
+    if edit.dry_run {
+        return Ok(Ok(take trim))
+    }
+    let mut last: Option[object.Id] = None
+    if edit.move_ref && (string.ends_with(name, "HEAD") || string.starts_with(path, "refs/")) {
+        let mut packed = Searched(0)
+        let (target, _) = follow_from(repo, dir, below, path, false, mut real, mut packed)?
+        let mut at = log_size(trim.log)
+        while target == path && at > 0 && last == None {
+            at -= 1
+            if trim.keep[at] {
+                last = Some(log_after(trim.log, at))
+            }
+        }
+    }
+    let lockfile.Lock(held: take guard, file: take taken) = match ref_lock(dir, mut real, file) {
+        Ok(take made) => take made,
+        Error(Exists) => return Ok(Error(LogLocked(take file))),
+        Error(_) => return Error("cannot create the log lock of '\(name)'"),
+    }
+    let mut held = take guard
+    let mut next = take taken
+    let written = host.write(mut next, kept_bytes(repo, trim, edit.rewrite))
+    let closed = host.close(take next)
+    let mut outcome: Result[Option[LogFault], String] = Ok(None)
+    if result.is_err(written) || result.is_err(closed) {
+        outcome = Error("cannot write the log of '\(name)'")
+    } else if let Some(id) = last {
+        if let Error(take why) = write_ref_lock(repo, mut lock, id) {
+            outcome = Error(take why)
+        }
+    }
+    // Another client may add to the log of HEAD while it holds only the branch.
+    if outcome == Ok(None) && log_stamp(dir, mut real, file) != stamp {
+        outcome = Ok(Some(LogMoved))
+    }
+    if outcome == Ok(None) && result.is_err(ref_publish(mut held, dir, mut real, file)) {
+        outcome = Error("cannot replace the log of '\(name)'")
+    }
+    if let Some(fault) = outcome? {
+        return Ok(Error(take fault))
+    }
+    moved = last != None
+    Ok(Ok(take trim))
+}
+
+fn hold_log(
+    repo: Repository,
+    mut real: Folders,
+    name: String,
+) -> Result[Result[(LogPlace, lockfile.Lock), LogFault], String] waits {
+    let Some(take place) = log_place(repo, name)? else {
+        return Ok(Error(NoLog))
+    }
+    let file = "\(place.at)\(place.path)"
+    ref_folders(place.dir, mut real, file)?
+    match ref_lock(place.dir, mut real, file) {
+        Ok(take lock) => Ok(Ok((take place, take lock))),
+        Error(Exists) => Ok(Error(LogLocked(take file))),
+        Error(_) => Error("cannot lock ref '\(name)'"),
+    }
+}
+
+fn release_log(
+    held: LogPlace,
+    mut real: Folders,
+    take lock: lockfile.Lock,
+    moved: bool,
+) -> Result[(), String] waits {
+    let lockfile.Lock(held: take given, file: take file) = take lock
+    let mut guard = take given
+    let closed = host.close(take file)
+    if moved && result.is_ok(closed) {
+        // An empty directory may stand where a packed reference gets its loose value.
+        let file = "\(held.at)\(held.path)"
+        let _ = vacate(held.dir, mut real, file)
+        ref_publish(mut guard, held.dir, mut real, file) ?=> |_| "cannot rename Git reference"
+        return Ok(())
+    }
+    lockfile.release(mut guard) ?=> |_| "cannot remove Git reference lock"
+    if string.starts_with(held.path, "refs/") {
+        return prune_parents_below(held.dir, mut real, held.at, held.path)
+    }
+    Ok(())
+}
+
+// The log, when no limit is past any entry and every line can be read. New entries are later than
+// these, so this needs no lock. When not fresh, returns the loaded log and its stamp so `trim_held`
+// can avoid re-reading it.
+fn fresh_log(
+    repo: Repository,
+    mut real: Folders,
+    name: String,
+    limits: LogLimits,
+) -> Result[(Option[Reflog], Option[(Option[(u64, u64)], Reflog)]), String] waits {
+    let Some(place) = log_place(repo, name)? else {
+        return Ok((None, None))
+    }
+    let file = "\(place.at)logs/\(place.path)"
+    let stamp = log_stamp(place.dir, mut real, file)
+    let Some(take log) = log_at(repo, mut real, place)? else {
+        return Ok((None, None))
+    }
+    let before = order.max(limits.all, limits.unreachable)
+    let mut end = 0u64
+    let mut fresh = true
+    for row in log.rows {
+        if row.start != end || row.seconds < before {
+            fresh = false
+            break
+        }
+        end = row.end + 1
+    }
+    if fresh && end == list.len(log.raw) {
+        return Ok((Some(take log), None))
+    }
+    Ok((None, Some((stamp, take log))))
+}
+
+/// Removes entries from the log with this full name. The reference stays locked meanwhile. A
+/// `survey` also removes entries whose commits lack an object.
+pub fn trim_log(
+    mut repo: Repository,
+    name: String,
+    cut: LogCut,
+    edit: LogEdit,
+    mut survey: Option[LogSurvey],
+    mut reach: LogReach,
+) -> Result[Result[LogTrim, LogFault], String] waits {
+    let mut real = replace(mut repo.ref_dirs, folders())
+    let done = trim_with(mut repo, mut real, name, cut, edit, mut survey, mut reach)
+    repo.ref_dirs = take real
+    done
+}
+
+fn trim_with(
+    mut repo: Repository,
+    mut real: Folders,
+    name: String,
+    cut: LogCut,
+    edit: LogEdit,
+    mut survey: Option[LogSurvey],
+    mut reach: LogReach,
+) -> Result[Result[LogTrim, LogFault], String] waits {
+    check_writable(repo)?
+    let mut pre_read: Option[(Option[(u64, u64)], Reflog)] = None
+    if let Expired(limits) = view cut && option.is_none(survey) && !edit.rewrite && !edit.move_ref {
+        let (take fresh, take saved) = fresh_log(repo, mut real, name, limits)?
+        if let Some(take log) = take fresh {
+            let keep = list.filled(log_size(log), true)
+            return Ok(Ok(LogTrim(log: take log, keep: take keep)))
+        }
+        pre_read = take saved
+    }
+    let (held, take lock) = match hold_log(repo, mut real, name)? {
+        Ok(take both) => take both,
+        Error(take fault) => return Ok(Error(take fault)),
+    }
+    let mut file = take lock
+    let mut moved = false
+    let outcome = trim_held(
+        mut repo,
+        mut real,
+        name,
+        held,
+        cut,
+        edit,
+        mut survey,
+        mut reach,
+        take pre_read,
+        mut file.file,
+        mut moved,
+    )
+    let released = release_log(held, mut real, take file, moved)
+    if moved {
+        repo.packed = Searched(0)
+    }
+    let done = outcome?
+    released?
+    Ok(take done)
+}
+
+/// Removes a whole log. False when there is none.
+pub fn drop_log(mut repo: Repository, name: String) -> Result[bool, String] waits {
+    check_writable(repo)?
+    let Some(LogPlace(dir, at, path)) = log_place(repo, name)? else {
+        return Ok(false)
+    }
+    match ref_remove(dir, mut repo.ref_dirs, "\(at)logs/\(path)") {
+        Ok(()) => (),
+        Error(NotFound) => return Ok(false),
+        Error(_) => return Error("cannot remove the log of '\(name)'"),
+    }
+    let mut file = "logs/\(path)"
+    loop {
+        let next = match std.path.parent(file) {
+            Some(above) => {
+                if !drop_ref_folder(dir, mut repo.ref_dirs, "\(at)\(above)") {
+                    break
+                }
+                clone(above)
+            },
+            None => break,
+        }
+        file = next
+    }
+    Ok(true)
+}
+
+/// Adds one entry to a log, which need not exist yet, without moving the reference.
+pub fn write_log(
+    mut repo: Repository,
+    name: String,
+    before: Option[object.Id],
+    after: Option[object.Id],
+    who: Signature,
+    note: String,
+) -> Result[Result[(), LogFault], String] waits {
+    let mut real = ref_places(repo)
+    check_writable(repo)?
+    let person = signature_line(who)?
+    let (held, take lock) = match hold_log(repo, mut real, name)? {
+        Ok(take both) => take both,
+        Error(take fault) => return Ok(Error(take fault)),
+    }
+    let hex = fn(repo: Repository, id: Option[object.Id]) -> String {
+        if let Some(value) = id {
+            return object.hex(value)
+        }
+        zero_id(repo)
+    }
+    let line = log_line(hex(repo, before), hex(repo, after), person, note)
+    let path = "\(held.at)logs/\(held.path)"
+    let _ = vacate(held.dir, mut real, path)
+    let written = append_line(held.dir, mut real, path, line)
+    release_log(held, mut real, take lock, false)?
+    written?
+    Ok(Ok(()))
+}
+
+// A log message is one line.
+fn log_note(text: String) -> String {
+    let mut out = string.new()
+    let mut at = 0u64
+    let raw = string.as_bytes(text)
+    let mut start = 0u64
+    while at <= list.len(raw) {
+        let blank = at == list.len(raw) || raw[at] == b' ' || raw[at] >= b'\t' && raw[at] <= b'\r'
+        if blank {
+            if at > start {
+                if !string.is_empty(out) {
+                    string.push(mut out, " ")
+                }
+                string.push(mut out, string.slice(text, start, at))
+            }
+            start = at + 1
+        }
+        at += 1
+    }
+    take out
+}
+
+fn log_line(before: String, after: String, who: String, note: String) -> String {
+    let words = log_note(note)
+    let tail = if string.is_empty(words) {
+        ""
+    } else {
+        "\t\(words)"
+    }
+    "\(before) \(after) \(who)\(tail)\n"
+}
+
+/// Sets what reflogs call the operation, in place of each command's own name for itself.
+pub fn set_log_action(mut repo: Repository, take action: Option[String]) {
+    repo.log_action = take action
+}
+
+/// What a reflog calls an operation that calls itself `own`.
+pub fn log_action(repo: Repository, own: String) -> String {
+    clone(option.unwrap_or(clone(repo.log_action), own))
+}
+
+fn reset_note(repo: Repository, shown: String) -> String {
+    if let Some(action) = view repo.log_action {
+        "\(action): updating HEAD"
+    } else {
+        "reset: moving to \(shown)"
+    }
+}
+
+fn append_line(
+    root: Dir,
+    mut real: Folders,
+    path: String,
+    line: String,
+) -> Result[(), String] waits {
+    let mut dirs: Map[String, ()] = map.new()
+    append_line_known(root, mut real, mut dirs, path, line)
+}
+
+fn append_line_known(
+    root: Dir,
+    mut real: Folders,
+    mut dirs: Map[String, ()],
+    path: String,
+    line: String,
+) -> Result[(), String] waits {
+    ref_folders_known(root, mut real, mut dirs, path)?
+    let mut file = ref_append(root, mut real, path) ?=> |_| "cannot open Git reflog"
+    let written = host.write(mut file, raw_bytes(line))
+    let closed = host.close(take file)
+    written ?=> |_| "cannot write Git reflog"
+    closed ?=> |_| "cannot close Git reflog"
+    Ok(())
+}

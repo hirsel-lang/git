@@ -1,0 +1,624 @@
+/// How to check a pack the user supplies.
+pub type Import: key {
+    /// Also check each object and that everything it needs is present.
+    strict: bool,
+    /// The most bytes to accept.
+    limit: u64,
+    /// Take delta bases the pack lacks from the repository.
+    thin: bool,
+    /// Write a .rev file or not, whatever the settings say.
+    reverse: Option[bool],
+    /// The form of the index, or nothing for what `pack.indexVersion` says.
+    index: Option[wire.IndexForm],
+    /// What to note beside the pack, if a remote has promised what its objects lead to.
+    promised: Option[String],
+}
+
+// Checks every object in the pack. Returns what they need that the pack lacks.
+fn check_strict(
+    mut pack: wire.Pack,
+    format: object.Format,
+    shallow: Map[String, ()],
+) -> Result[Map[object.Id, object.Kind], String] waits {
+    let mut log = strict_object_log()
+    let mut files: List[(object.Id, SpecialFile)] = []
+    check_pack_links(mut pack, format, shallow, mut log, mut files)
+}
+
+fn check_pack_links(
+    mut pack: wire.Pack,
+    format: object.Format,
+    shallow: Map[String, ()],
+    mut log: FsckLog,
+    mut files: List[(object.Id, SpecialFile)],
+) -> Result[Map[object.Id, object.Kind], String] waits {
+    let mut outside: Map[object.Id, object.Kind] = map.new()
+    for i in 0 .. wire.count(pack) {
+        let row = wire.record(pack, i)
+        if row.kind == Blob {
+            continue
+        }
+        let body = wire.object(
+            mut pack,
+            list.slice(inline.as_list(object.raw_bytes(row.id)), 0, object.size(row.id)),
+            row.kind,
+        )?
+        if log.receive && log.strict {
+            let mut special: List[(u64, SpecialFile)] = []
+            inspect_strict_object(mut log, format, row.id, row.kind, body, mut special)
+            for (at, file) in special {
+                let Some(
+                    take id,
+                ) = object.from_bytes(
+                    format,
+                    list.slice(body, at, at + object.width(format)),
+                ) else {
+                    return Error("invalid Git tree")
+                }
+                list.push(mut files, (take id, clone(file)))
+            }
+            if log.report.status != 0 {
+                return Error("fsck error in packed object")
+            }
+        }
+        let needed = checked_links(
+            format,
+            row.id,
+            Object(kind: row.kind, body: take body),
+            shallow,
+            log.receive,
+        )
+            ?=> |why| "object \(object.hex(row.id)): \(why)"
+        for link in needed {
+            let Some(expected) = link.expected else {
+                continue
+            }
+            if let Some(
+                found,
+            ) = wire.metadata(
+                pack,
+                list.slice(inline.as_list(object.raw_bytes(link.id)), 0, object.size(link.id)),
+            ) {
+                check_kind(link.id, found, expected)?
+            } else {
+                map.insert(mut outside, clone(link.id), expected)
+            }
+        }
+    }
+    Ok(take outside)
+}
+
+// Checks the pack's objects, and that the pack or the repository has all they need.
+fn check_complete(mut pack: wire.Pack, mut repo: Repository) -> Result[(), String] waits {
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            let shallow = shallow_roots(repo)?
+            for (id, expected) in check_strict(mut pack, repo.format, shallow)? {
+                let Some(found) = object_kind(mut repo, id)? else {
+                    return Error("did not receive expected object \(object.hex(id))")
+                }
+                check_kind(id, found, expected)?
+            }
+            Ok(())
+        },
+    )
+}
+
+fn check_kind(id: object.Id, found: object.Kind, expected: object.Kind) -> Result[(), String] {
+    if found != expected {
+        return Error(
+            "object \(object.hex(id)) is a \(object.name(found)), not a \(object.name(expected))",
+        )
+    }
+    Ok(())
+}
+
+/// Verifies a pack and compares it with its index, and with its reverse index where there is one.
+pub fn verify_pack(
+    dir: Dir,
+    pack: String,
+    index: String,
+    reverse: String,
+    format: object.Format,
+) -> Result[wire.Pack, String] waits {
+    let file = host.open(dir, pack, Read) ?=> |_| "cannot read \(pack)"
+    let mut idx = unread_index(
+        (dir, clone(pack)),
+        (dir, clone(index)),
+        (dir, clone(index)),
+        map.new(),
+    )
+    let mut pack = wire.pack_file(format, wire.local_limits(wire.NO_LIMIT), take file)?
+    let width = object.width(format)
+    let mut file: Option[HostFile] = None
+    open_index(mut idx, mut file, width, Verified) ?=> |fault| load_error(fault)
+    let end = idx.table.size - width
+    let sum = table_order(mut idx.table, mut file, end - width, wire.checksum(pack))
+        ?=> |fault| load_error(fault)
+    if idx.count != wire.count(pack) || sum != Equal {
+        return Error("Git pack index mismatch")
+    }
+    wire.rank(mut pack)
+    for i in 0u64 .. idx.count {
+        let row = wire.record(pack, wire.ranked(pack, i))
+        let at = pack_position(mut idx, mut file, width, i) ?=> |_| "Git pack index mismatch"
+        let name = index_offset(idx, width, i)
+        let named = table_order(
+            mut idx.table,
+            mut file,
+            name,
+            list.slice(inline.as_list(object.raw_bytes(row.id)), 0, object.size(row.id)),
+        )
+            ?=> |fault| load_error(fault)
+        let mut crc: u64 = int.widen(row.crc)
+        if !idx.v1 {
+            crc = table_word(mut idx.table, mut file, 1032 + idx.count * width + i * 4)
+                ?=> |fault| load_error(fault)
+        }
+        if named != Equal || at != row.offset || crc != int.widen::[u32, u64](row.crc) {
+            return Error("Git pack index mismatch")
+        }
+    }
+    check_reverse(dir, reverse, format, mut pack)?
+    Ok(take pack)
+}
+
+/// Verifies a pack and writes its index as `name` in `place`. Returns the pack's checksum. `repo`
+/// may hold objects that a strict check needs.
+pub fn index_file(
+    take file: HostFile,
+    place: Dir,
+    name: String,
+    format: object.Format,
+    rules: Import,
+    mut repo: Option[Repository],
+) -> Result[String, String] waits {
+    let Some(stem) = string.strip_suffix(name, ".idx") else {
+        return Error("packfile name '\(name)' does not end with '.idx'")
+    }
+    let reverse = if let Some(found) = repo {
+        wants_reverse(found, rules.reverse)?
+    } else {
+        option.unwrap_or(rules.reverse, true)
+    }
+    let form = if let Some(found) = repo {
+        index_form(found, rules.index)?
+    } else {
+        option.unwrap_or(rules.index, wire.USUAL_FORM)
+    }
+    let mut pack = wire.pack_file(format, wire.local_limits(rules.limit), take file)?
+    if rules.strict {
+        wire.refuse_copies(mut pack)?
+        if let Some(mut found) = repo {
+            check_complete(mut pack, mut found)?
+        } else {
+            for (id, _) in check_strict(mut pack, format, map.new())? {
+                return Error("did not receive expected object \(object.hex(id))")
+            }
+        }
+    }
+    let hard = if let Some(found) = repo {
+        found.hardens.pack_metadata
+    } else {
+        STANDARD.pack_metadata
+    }
+    let failed = "cannot write \(name)"
+    let mut temp = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut temp, "tmp_idx_")
+    let index = wire.create_unused(place, mut temp) ?=> |_| clone(failed)
+    let mut outcome = wire.write_index_as(mut pack, take index, form)
+    if result.is_ok(outcome) && reverse {
+        let rev_places = received_places(mut pack)
+        if result
+            .is_err(write_reverse(
+            place, "\(stem).rev",
+            format,
+            rev_places,
+            wire.checksum(pack),
+            hard,
+        )) {
+            outcome = Error("cannot write \(stem).rev")
+        }
+    }
+    if result.is_ok(outcome) && !settle(place, temp, name, hard) {
+        outcome = Error(clone(failed))
+    }
+    if let Error(take why) = outcome {
+        host.remove(place, temp) ?=> |_| "\(why), and cannot remove \(temp)"
+        return Error(take why)
+    }
+    Ok(sum_name(pack))
+}
+
+// Gives a finished file its final name, once it is on disk when `hard`.
+fn settle(dir: Dir, temp: String, name: String, hard: bool) -> bool waits {
+    if !hard {
+        return result.is_ok(host.rename(dir, temp, name))
+    }
+    let Ok(take file) = host.open(dir, temp, ReadWrite) else {
+        return false
+    }
+    let mut done = take file
+    harden(mut done, true) && result.is_ok(host.rename(dir, temp, name))
+}
+
+fn sum_name(pack: wire.Pack) -> String {
+    let sum = wire.checksum(pack)
+    std.hex.encode_slice(sum, 0, list.len(sum))
+}
+
+/// Adds the part of `data` at `at` to an empty chunk, or nothing at its end.
+pub fn next_part(data: Bytes, mut at: u64, mut chunk: Bytes) {
+    let end = order.min(at + 65536, list.len(data))
+    list.append(mut chunk, list.slice(data, at, end))
+    at = end
+}
+
+/// Verifies a pack and installs it with its index. Returns the pack's checksum. `next` adds
+/// the pack's next bytes to an empty chunk, or none at its end.
+pub fn install_input(
+    mut repo: Repository,
+    rules: Import,
+    next: scoped fn(mut Bytes) -> Result[(), String] waits,
+) -> Result[String, String] waits {
+    check_writable(repo)?
+    let dir = new_pack_dir(mut repo)?
+    let mut staged: List[lockfile.Held] = []
+    let outcome = install_staged(mut repo, dir, mut staged, rules, next)
+    finish_staged(take staged, take outcome)
+}
+
+fn accept(
+    mut repo: Repository,
+    rules: Import,
+    take store: HostFile,
+    next: scoped fn(mut Bytes) -> Result[(), String] waits,
+) -> Result[wire.Pack, String] waits {
+    let format = clone(repo.format)
+    let limits = wire.local_limits(rules.limit)
+    let progress = wire.same_sender(repo.measure)
+    if !rules.thin {
+        return wire.measured_input(format, limits, take store, progress, next, wire.no_base)
+    }
+    let mut coder = new_coder(work_level(repo)?)
+    wire.measured_input(
+        format,
+        limits,
+        take store,
+        progress,
+        next,
+        scoped fn(raw: Bytes) -> Result[Option[wire.Lent], String] waits {
+            lend(mut repo, raw, mut coder)
+        },
+    )
+}
+
+fn lend(
+    mut repo: Repository,
+    raw: Bytes,
+    mut coder: Coder,
+) -> Result[Option[wire.Lent], String] waits {
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[Option[wire.Lent], String] waits {
+            let id = option.unwrap(object.from_bytes(repo.format, raw))
+            if !has(mut repo, id)? {
+                return Ok(None)
+            }
+            let obj = load_id(mut repo, id)?
+            let size = list.len(obj.body)
+            let kind = kind_number(obj.kind)
+            let mut record: Bytes = []
+            put_record_head(mut record, kind, size)
+            let head = int.narrow::[u64, u8](list.len(record))
+            compress_into(mut record, obj.body, mut coder)
+            Ok(Some(wire.Lent(kind, size, head, record: take record)))
+        },
+    )
+}
+
+// Makes a temporary file go away with its holder, so that a stopped command leaves none behind.
+fn held_temporary(dir: Dir, path: String) -> Result[lockfile.Held, String] {
+    Ok(lockfile.hold(dir, path) ?=> |_| "cannot store objects/pack/\(path)")
+}
+
+// Removes what is left of temporary files.
+fn finish_staged(
+    take staged: List[lockfile.Held],
+    take outcome: Result[String, String],
+) -> Result[String, String] waits {
+    let mut held = take staged
+    drop_staged(mut held)?
+    take outcome
+}
+
+fn drop_staged(mut staged: List[lockfile.Held]) -> Result[(), String] waits {
+    for i in 0u64 .. list.len(staged) {
+        match lockfile.release(mut staged[i]) {
+            Ok(()) | Error(NotFound) => (),
+            Error(_) => return Error("cannot remove \(lockfile.place(staged[i]))"),
+        }
+    }
+    Ok(())
+}
+
+fn install_staged(
+    mut repo: Repository,
+    dir: Dir,
+    mut staged: List[lockfile.Held],
+    rules: Import,
+    next: scoped fn(mut Bytes) -> Result[(), String] waits,
+) -> Result[String, String] waits {
+    let form = index_form(repo, rules.index)?
+    let mut path = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut path, "tmp_pack_")
+    let store = wire.spool(dir, mut path)?
+    list.push(mut staged, held_temporary(dir, path)?)
+    let mut pack = accept(mut repo, rules, take store, next)?
+    if rules.strict {
+        wire.refuse_copies(mut pack)?
+        check_complete(mut pack, mut repo)?
+    }
+    install_spooled(
+        mut repo,
+        dir,
+        path,
+        mut staged,
+        mut pack,
+        rules.reverse,
+        Some(form),
+        rules.promised,
+    )
+}
+
+// Indexes a spooled pack and gives both files their names. Returns the pack's checksum. Files
+// left under another name are in `staged`.
+const NO_INDEX: String = "\nfatal: fetch-pack: invalid index-pack output"
+
+fn install_spooled(
+    mut repo: Repository,
+    dir: Dir,
+    path: String,
+    mut staged: List[lockfile.Held],
+    mut pack: wire.Pack,
+    reverse: Option[bool],
+    index_as: Option[wire.IndexForm],
+    promised: Option[String],
+) -> Result[String, String] waits {
+    let wanted = wants_reverse(repo, reverse)?
+    let form = match index_form(repo, index_as) {
+        Ok(form) => form,
+        // As in Git, a fetch adds to what the indexing says.
+        Error(why) => return Error(
+            if index_as == None {
+                "fatal: \(why)\(NO_INDEX)"
+            } else {
+                why
+            },
+        ),
+    }
+    let mut index = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut index, "tmp_idx_")
+    let rows = wire.create_unused(dir, mut index) ?=> |_| "cannot store the pack index"
+    list.push(mut staged, held_temporary(dir, index)?)
+    wire.write_index_as(mut pack, take rows, form)?
+    let places = if wanted {
+        Some(received_places(mut pack))
+    } else {
+        None
+    }
+    place_pack(mut repo, dir, "pack-", path, index, places, None, sum_name(pack), promised)
+}
+
+fn placed_stem(dir: Dir, stem: String) -> Index {
+    unread_index((dir, "\(stem).pack"), (dir, "\(stem).idx"), (dir, clone(stem)), map.new())
+}
+
+fn keep_pack(dir: Dir, stem: String) -> Result[Option[lockfile.Held], String] waits {
+    let path = "\(stem).keep"
+    match lockfile.open(dir, path) {
+        Ok(lockfile.Lock(held: take held, file: take file)) => {
+            host.close(take file) ?=> |_| "cannot close \(path)"
+            Ok(Some(take held))
+        },
+        Error(Exists) => Ok(None),
+        Error(_) => Error("cannot create \(path)"),
+    }
+}
+
+// Gives a finished pack and index their final names, and writes the .rev file for `places`.
+// `bitmap` is the temporary name of the pack's bitmaps.
+// `promised` is what to note about a pack from a remote that keeps what its objects name.
+fn place_pack(
+    mut repo: Repository,
+    dir: Dir,
+    prefix: String,
+    path: String,
+    index: String,
+    places: Option[List[u32]],
+    bitmap: Option[String],
+    take name: String,
+    promised: Option[String],
+) -> Result[String, String] waits {
+    let stem = "\(prefix)\(name)"
+    // Objects that Git would have kept loose may be in this pack, so asking for those covers it.
+    let hard = repo.hardens.pack || repo.hardens.loose
+    let hard_index = repo.hardens.pack_metadata || repo.hardens.loose
+    let mut keep = if let Some(request) = view repo.pack_request && request.keep {
+        keep_pack(dir, stem)?
+    } else {
+        None
+    }
+    let fresh = place_file(dir, path, "\(stem).pack", hard)?
+    if let Some(text) = promised {
+        let mut mark = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+        string.push(mut mark, "tmp_promisor_")
+        let mut file = std.file.create_temp(dir, mut mark) ?=> |_| "cannot store a promisor file"
+        let written = result.is_ok(host.write(mut file, string.as_bytes(text)))
+        if !written || !settle(dir, mark, "\(stem).promisor", false) {
+            host.remove(dir, mark) ?=> |_| "cannot remove \(mark)"
+            return Error("cannot store a promisor file")
+        }
+    }
+    // The index comes last, since it makes the pack visible.
+    let mut outcome: Result[(), String] = Ok(())
+    if let Some(rows) = places {
+        let sum = result.unwrap(std.hex.decode_string(name))
+        if result.is_err(write_reverse(dir, "\(stem).rev", repo.format, rows, sum, hard_index)) {
+            outcome = Error("cannot install Git reverse index")
+        }
+    }
+    if let Some(temp) = view bitmap && result.is_ok(outcome) {
+        if !settle(dir, temp, "\(stem).bitmap", hard_index) {
+            outcome = Error("cannot install Git pack bitmaps")
+        }
+    }
+    if result.is_ok(outcome) {
+        outcome = match place_file(dir, index, "\(stem).idx", hard_index) {
+            Ok(_) => Ok(()),
+            // One of another version may be there, and it stays, since a reader may have it open.
+            Error(take why) => match open_pair(placed_stem(dir, stem), repo.width, Verified) {
+                Ok(Some(_)) => Ok(()),
+                _ => Error(take why),
+            },
+        }
+    }
+    if let Error(take why) = outcome {
+        if fresh {
+            host.remove(dir, "\(stem).pack") ?=> |_| "\(why), and cannot remove \(stem).pack"
+            for ext in ["rev", "bitmap", "promisor"] {
+                match host.remove(dir, "\(stem).\(ext)") {
+                    Ok(()) | Error(NotFound) => (),
+                    Error(_) => return Error("\(why), and cannot remove \(stem).\(ext)"),
+                }
+            }
+        }
+        return Error(take why)
+    }
+    if let Some(mut request) = repo.pack_request {
+        request
+            .installed = Some(InstalledPack(checksum: clone(name), made_keep: option.is_some(keep)))
+    }
+    if let Some(mut held) = keep {
+        lockfile.retain(mut held)
+    }
+    repo.indexes = None
+    Ok(take name)
+}
+
+// Gives a finished file its final name. False when the same file already had it.
+fn place_file(dir: Dir, temp: String, name: String, hard: bool) -> Result[bool, String] waits {
+    // The file takes a link's place, and what the link led to stays.
+    if is_link(dir, name) {
+        return if settle(dir, temp, name, hard) {
+            Ok(false)
+        } else {
+            Error("cannot install Git pack file")
+        }
+    }
+    match host.open(dir, name, Read) {
+        Ok(take present) => {
+            let mut held = take present
+            let mut file = host.open(dir, temp, Read) ?=> |_| "cannot read Git pack file"
+            same_file(mut file, mut held)?
+            // A new file time keeps pruning away from an old pack that is in use again.
+            if settle(dir, temp, name, hard) {
+                Ok(false)
+            } else {
+                Error("cannot refresh Git pack file")
+            }
+        },
+        Error(NotFound) => if settle(dir, temp, name, hard) {
+            Ok(true)
+        } else {
+            Error("cannot install Git pack file")
+        },
+        Error(_) => Error("cannot read Git pack file"),
+    }
+}
+
+/// Verifies a pack and, unless this is a trial, writes each of its objects on its own.
+pub fn unpack_input(
+    mut repo: Repository,
+    rules: Import,
+    trial: bool,
+    next: scoped fn(mut Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    check_writable(repo)?
+    let mut name = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, "tmp_pack_")
+    let store = wire.spool(repo.common, mut name)?
+    host.remove(repo.common, name) ?=> |_| "cannot remove \(name)"
+    let mut pack = accept(mut repo, rules, take store, next)?
+    if trial {
+        return Ok(())
+    }
+    if rules.strict {
+        check_complete(mut pack, mut repo)?
+    }
+    store_loose(mut repo, mut pack)
+}
+
+fn store_loose(mut repo: Repository, mut pack: wire.Pack) -> Result[(), String] waits {
+    let count = wire.count(pack)
+    store_received(mut repo, mut pack, count, regular_level())
+}
+
+fn store_received(
+    mut repo: Repository,
+    mut pack: wire.Pack,
+    count: u64,
+    level: std.flate.Level,
+) -> Result[(), String] waits {
+    let size = wire.pack_size(pack)
+    let mut meter = wire.meter(repo.measure, Unpacking, count)
+    for i in 0 .. count {
+        wire.step_meter(mut meter, i, size)
+        let row = wire.record(pack, i)
+        if row.size > SHORT {
+            if let Some(take whole) = wire.open_whole(mut pack, i) {
+                store_whole(mut repo, mut pack, row, take whole, level)?
+                continue
+            }
+        }
+        let body = wire.object(
+            mut pack,
+            list.slice(inline.as_list(object.raw_bytes(row.id)), 0, object.size(row.id)),
+            row.kind,
+        )?
+        if write_with_level(mut repo, row.kind, body, level)? != row.id {
+            return Error("Git object ID mismatch")
+        }
+    }
+    wire.finish_meter(meter, size)
+    Ok(())
+}
+
+fn store_whole(
+    mut repo: Repository,
+    mut pack: wire.Pack,
+    row: wire.Record,
+    take whole: wire.Whole,
+    level: std.flate.Level,
+) -> Result[(), String] waits {
+    if holds(mut repo, row.id)? {
+        return Ok(())
+    }
+    let mut left = take whole
+    ready_fan_out(mut repo, row.id)?
+    write_loose(
+        repo.store,
+        repo.base,
+        row.id,
+        row.kind,
+        row.size,
+        repo.hardens.loose,
+        level,
+        scoped fn(_: u64, mut part: Bytes) -> Result[(), String] waits {
+            wire.next_whole(mut pack, mut left, mut part)
+        },
+    )
+        ?=> |why| not_placed(repo, row.id, why)
+    Ok(())
+}

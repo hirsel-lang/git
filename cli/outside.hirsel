@@ -1,0 +1,568 @@
+//! `diff --no-index`: compares two files, or two folders, without a repository.
+
+const USAGE: String = "usage: git diff --no-index [<options>] <path> <path> [<pathspec>...]\n\n"
+
+// What one of the two paths names.
+type Operand {
+    // The path as it was given.
+    word: String,
+    // Where it is in the grant.
+    actual: String,
+    kind: OperandKind,
+    // Whether it is a folder or a link to one.
+    folder: bool,
+}
+
+type OperandKind: key = Nothing | Input | Item | Link | Folder
+
+// A file to compare: its name as shown, and its place in the grant.
+type Found {
+    shown: String,
+    actual: String,
+}
+
+/// Whether `diff` compares these words as files: it was told to, or one of two paths is outside
+/// the worktree.
+pkg fn wanted(grant: Dir, root: String, prefix: String, words: List[String]) -> bool waits {
+    for w in words {
+        if w == "--" {
+            break
+        }
+        if w == "--no-index" {
+            return true
+        }
+    }
+    let Ok(o) = cmd_diff.parse(cmd_diff.defaults(), words, true) else {
+        return false
+    }
+    list.len(o.revisions) == 2
+        && !list.contains(o.revisions, "-")
+        && (
+            leaves(grant, root, prefix, o.revisions[0])
+                || leaves(grant, root, prefix, o.revisions[1])
+        )
+}
+
+fn leaves(grant: Dir, root: String, prefix: String, word: String) -> bool waits {
+    if !std.host_path.is_absolute(word) && !list.contains(steps(word), "..") {
+        return false
+    }
+    let Ok(cwd) = support_location.granted(root, prefix) else {
+        return false
+    }
+    let named = support_location.granted(cwd, word)
+    if let Ok(place) = view named && is_within(root, place) {
+        return false
+    }
+    match place_of(grant, cwd, word) {
+        Ok(place) => !is_within(root, place),
+        Error(_) => true,
+    }
+}
+
+fn is_within(root: String, place: String) -> bool {
+    root == "." || place == root || string.starts_with(place, "\(root)/")
+}
+
+/// Compares the two paths that the words name.
+pkg fn compare(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    cwd: String,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if let Some(problem) = misplaced(words) {
+        return usage(mut diagnostics, problem)
+    }
+    let settings = clone(git.repository.repository_settings(repo))
+    support_programs.attach_drivers(diagnostics.programs, mut repo, cwd)
+    let mut start = cmd_diff.defaults()
+    start.external = true
+    start.textconv = true
+    cmd_diff.follow_settings(mut start, settings, false, mut diagnostics)?
+    let mut o = match cmd_diff.parse(take start, words, true) {
+        Ok(take asked) => take asked,
+        Error(why) => return cmd_diff.refused(why, mut diagnostics),
+    }
+    cmd_diff.open_output(o.outputs, mut diagnostics)?
+    o.exit_code = true
+    if list.len(o.revisions) < 2 {
+        let asked = list.contains(words, "--no-index")
+        return usage(
+            mut diagnostics,
+            if asked {
+                ""
+            } else {
+                "warning: Not a git repository. Use --no-index to compare two paths outside a working tree\n"
+            },
+        )
+    }
+    o.high = support_output.quotes_high(repo)?
+    o.relative = Whole
+    cmd_diff.settle_marks(mut o, repo)?
+    if !list.is_empty(o.sought) {
+        return Error("unsupported --find-object with --no-index")
+    }
+    // As in Git, files outside a repository keep their order.
+    o.start = None
+    let (take paint, take choice) = support_color.paint(settings)?
+    o.paint = take paint
+    if string.is_empty(o.coloring) {
+        o.coloring = if list.is_empty(o.outputs) {
+            take choice
+        } else {
+            "never"
+        }
+    }
+    o.color = support_color.colors(
+        o.coloring,
+        if option.is_some(diagnostics.target) {
+            None
+        } else {
+            streams
+        },
+        get,
+    )
+    cmd_diff.stat_screen(mut o, diagnostics)
+    cmd_diff.stat_settings(mut o, settings, get)?
+    let prefix = clone(o.line_prefix)
+    cmd_diff.narrow(mut o, prefix)
+    if o.mnemonic {
+        o.marks = ("1/", "2/")
+    }
+    let mut left = operand(grant, cwd, o.revisions[0], mut diagnostics)?
+    let mut right = operand(grant, cwd, o.revisions[1], mut diagnostics)?
+    let spec = if list.len(o.revisions) > 2 {
+        if !left.folder || !right.folder {
+            return usage(
+                mut diagnostics,
+                "warning: Limiting comparison with pathspecs is only supported if both paths are directories.\n",
+            )
+        }
+        Some(git.repository.pathspec(list.slice(o.revisions, 2, list.len(o.revisions)), ".")?)
+    } else {
+        None
+    }
+    if left.kind == Input && right.folder || right.kind == Input && left.folder {
+        return support_errors.stop(
+            mut diagnostics,
+            128,
+            "fatal: cannot compare stdin to a directory\n",
+        )
+    }
+    // A file is compared with the one of its name in a folder.
+    if left.folder && !right.folder {
+        left = operand(grant, cwd, beside(left.word, right.word), mut diagnostics)?
+    } else if right.folder && !left.folder {
+        right = operand(grant, cwd, beside(right.word, left.word), mut diagnostics)?
+    }
+    if left.kind == Input && right.kind == Input {
+        return Ok([])
+    }
+    let mut typed: Bytes = []
+    if left.kind == Input || right.kind == Input {
+        typed = clone(input)
+        if let Some((source, _)) = streams {
+            std.io.read_all(source, mut typed) ?=> |_| "cannot read standard input"
+        }
+    }
+    let mut files: Map[Bytes, (Option[Found], Option[Found])] = map.new()
+    gather(grant, left, false, spec, mut files, mut diagnostics)?
+    gather(grant, right, true, spec, mut files, mut diagnostics)?
+    let mut keys: List[Bytes] = []
+    for (name, _) in files {
+        list.push(mut keys, clone(name))
+    }
+    list.sort(
+        mut keys,
+        fn(a: Bytes, b: Bytes) -> Order {
+            list.compare_bytes(a, b)
+        },
+    )
+    let most = if cmd_diff.needs_lines(o) {
+        None
+    } else {
+        Some(git.repository.big_file_threshold(repo)?)
+    }
+    let mut rows: List[git.repository.Change] = []
+    for key in keys {
+        let Some((take old, take next)) = map.remove(mut files, key) else {
+            continue
+        }
+        let mut shut = ""
+        let before = read(mut repo, grant, old, typed, most, mut shut, mut diagnostics)?
+        let after = read(mut repo, grant, next, typed, most, mut shut, mut diagnostics)?
+        if before == after {
+            continue
+        }
+        let a = name_of(old)
+        let b = name_of(next)
+        let status: git.repository.Status = match (before, after) {
+            (None, _) => Added,
+            (_, None) => Deleted,
+            (Some((x, _)), Some((y, _))) if (x == Link) != (y == Link) => TypeChanged,
+            _ => Modified,
+        }
+        let source = attribute_path(
+            if before == None {
+                b
+            } else {
+                a
+            },
+        )
+        let mut path = attribute_path(
+            if after == None {
+                a
+            } else {
+                b
+            },
+        )
+        if map.contains(o.outside, path) {
+            path = option
+                .unwrap(git
+                .object
+                .path(string.as_bytes(
+                "\(list.len(rows))/\(string.lossy_utf8(git.object.path_bytes(path)))",
+            )))
+        }
+        if !string.is_empty(shut) {
+            map.insert(mut o.unread, clone(path), "open(\"\(shut)\"): Permission denied")
+        }
+        map.insert(
+            mut o.outside,
+            clone(path),
+            cmd_diff.Typed(
+                left: string.into_bytes(take a),
+                right: string.into_bytes(take b),
+                path: take source,
+                shut: take shut,
+            ),
+        )
+        list.push(
+            mut rows,
+            git.repository.Change(path: take path, status, before: take before, after: take after),
+        )
+    }
+    let mut modules = support_modules.start(grant, cwd, [], settings, Nothing)
+    cmd_diff.finish_stream(
+        mut repo,
+        o,
+        take rows,
+        map.new(),
+        [],
+        mut modules,
+        get,
+        mut diagnostics,
+        true,
+    )
+}
+
+fn usage(mut diagnostics: support_errors.Diagnostics, before: String) -> Result[Bytes, String] {
+    support_errors.stop(mut diagnostics, 129, "\(before)\(USAGE)\(cmd_diff.COMMON_USAGE)")
+}
+
+// The complaint about an option of `diff` that means nothing without a repository.
+fn misplaced(words: List[String]) -> Option[String] {
+    for w in list.slice(words, 1, list.len(words)) {
+        match w {
+            "--" => return None,
+            "-h" => return Some(""),
+            "--cached"
+                | "--staged"
+                | "--cc"
+                | "--ours"
+                | "--theirs"
+                | "--base"
+                | "--merge-base" => {
+                let name = string.slice(w, 2, string.byte_len(w))
+                return Some("error: unknown option `\(name)'\n")
+            },
+            "-c" | "-0" | "-1" | "-2" | "-3" => {
+                return Some("error: unknown switch `\(string.slice(w, 1, 2))'\n")
+            },
+            _ => (),
+        }
+    }
+    None
+}
+
+pkg fn steps(path: String) -> List[String] {
+    let mut parts: List[String] = []
+    let mut at = 0u64
+    while let Some(end) = string.find(path, at, "/") {
+        list.push(mut parts, clone(string.slice(path, at, end)))
+        at = end + 1
+    }
+    list.push(mut parts, clone(string.slice(path, at, string.byte_len(path))))
+    take parts
+}
+
+// A name in a folder as both were given.
+fn beside(folder: String, file: String) -> String {
+    let parts = steps(file)
+    below(folder, parts[list.len(parts) - 1])
+}
+
+fn below(folder: String, name: String) -> String {
+    if string.ends_with(folder, "/") {
+        "\(folder)\(name)"
+    } else {
+        "\(folder)/\(name)"
+    }
+}
+
+fn lost[T](word: String, mut diagnostics: support_errors.Diagnostics) -> Result[T, String] {
+    support_errors.stop(mut diagnostics, 1, "error: Could not access '\(word)'\n")
+}
+
+// Programs here can only open files and folders by name.
+fn unreadable[T](word: String) -> Result[T, String] {
+    Error("unsupported pipe or device '\(word)'")
+}
+
+fn operand(
+    grant: Dir,
+    cwd: String,
+    word: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Operand, String] waits {
+    let typed = word == "-" || support_input.is_standard(word)
+    if word == "/dev/null" || typed {
+        return Ok(Operand(
+            word: clone(word),
+            actual: "",
+            kind: if typed {
+                Input
+            } else {
+                Nothing
+            },
+            folder: false,
+        ))
+    }
+    if string.is_empty(word) {
+        return lost(word, mut diagnostics)
+    }
+    let actual = match place_of(grant, cwd, word) {
+        Ok(take place) => take place,
+        Error(why) if support_location.is_outside(why) => return Error(why),
+        Error(_) => return lost(word, mut diagnostics),
+    }
+    if support_location.is_directory(grant, actual) {
+        return Ok(Operand(word: clone(word), actual: take actual, kind: Folder, folder: true))
+    }
+    if string.ends_with(word, "/") {
+        return lost(word, mut diagnostics)
+    }
+    let Ok(meta) = host.stat(grant, actual) else {
+        return lost(word, mut diagnostics)
+    }
+    let kind: OperandKind = match meta.kind {
+        Symlink => Link,
+        File => Item,
+        _ => return unreadable(word),
+    }
+    let mut folder = false
+    if kind == Link {
+        if let Ok(target) = support_location.physical(grant, cwd, word) {
+            let parts = steps(target)
+            // How Linux names the pipe that a shell passes as a file.
+            if string.starts_with(parts[list.len(parts) - 1], "pipe:[") {
+                return unreadable(word)
+            }
+            folder = support_location.is_directory(grant, target)
+        }
+    }
+    Ok(Operand(word: clone(word), actual: take actual, kind, folder))
+}
+
+// The place of a path in the grant. Links on the way are followed, but not one at its end.
+fn place_of(grant: Dir, cwd: String, path: String) -> Result[String, String] waits {
+    let slash = string.ends_with(path, "/")
+    let mut bare = clone(path)
+    while string.byte_len(bare) > 1 && string.ends_with(bare, "/") {
+        bare = clone(string.slice(bare, 0, string.byte_len(bare) - 1))
+    }
+    let parts = steps(bare)
+    let leaf = view parts[list.len(parts) - 1]
+    if slash || leaf == "" || leaf == "." || leaf == ".." {
+        return support_location.physical(grant, cwd, bare)
+    }
+    if list.len(parts) == 1 {
+        return support_location.granted(cwd, bare)
+    }
+    let end = string.byte_len(bare) - string.byte_len(leaf) - 1
+    let parent = if end == 0 {
+        "/"
+    } else {
+        clone(string.slice(bare, 0, end))
+    }
+    let dir = support_location.physical(grant, cwd, parent)?
+    Ok(support_config.beside(dir, leaf))
+}
+
+// Adds the files of one side by their names in it, with folders in the order Git reads them.
+fn gather(
+    grant: Dir,
+    from: Operand,
+    second: bool,
+    spec: Option[git.repository.Pathspec],
+    mut files: Map[Bytes, (Option[Found], Option[Found])],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    if from.kind == Nothing {
+        return Ok(())
+    }
+    if from.kind != Folder {
+        let found = Found(shown: clone(from.word), actual: clone(from.actual))
+        add(mut files, [], take found, second)
+        return Ok(())
+    }
+    let mut folders: List[String] = [""]
+    while let Some(take at) = list.pop(mut folders) {
+        let shown = if at == "" {
+            clone(from.word)
+        } else {
+            below(from.word, at)
+        }
+        let actual = if at == "" {
+            clone(from.actual)
+        } else {
+            support_config.beside(from.actual, at)
+        }
+        let mut entries: List[std.dir.Entry] = []
+        match std.dir.list(
+            grant,
+            mut entries,
+            if actual == "." {
+                None
+            } else {
+                Some(actual)
+            },
+        ) {
+            Ok(()) => (),
+            Error(NotUtf8) => return Error("unsupported name that is not UTF-8 in '\(shown)'"),
+            Error(
+                _,
+            ) => return support_errors.stop(
+                mut diagnostics,
+                1, "error: Could not open directory \(shown)\n",
+            ),
+        }
+        for entry in entries {
+            let name = if at == "" {
+                clone(entry.name)
+            } else {
+                "\(at)/\(entry.name)"
+            }
+            if let Directory = entry.kind {
+                list.push(mut folders, take name)
+                continue
+            }
+            if let Some(chosen) = view spec {
+                let Some(path) = git.object.path(string.as_bytes(name)) else {
+                    continue
+                }
+                if !git.repository.selected(path, File, chosen) {
+                    continue
+                }
+            }
+            if let Other = entry.kind {
+                return support_errors.stop(
+                    mut diagnostics,
+                    128, "error: \(below(shown, entry.name)): unsupported file type\nfatal: cannot hash \(below(shown, entry.name))\n",
+                )
+            }
+            let mut key = clone(string.as_bytes(name))
+            for i in 0u64 .. list.len(key) {
+                if key[i] == b'/' {
+                    key[i] = 0
+                }
+            }
+            add(
+                mut files,
+                key,
+                Found(
+                    shown: below(from.word, name),
+                    actual: support_config.beside(from.actual, name),
+                ),
+                second,
+            )
+        }
+    }
+    Ok(())
+}
+
+fn add(
+    mut files: Map[Bytes, (Option[Found], Option[Found])],
+    key: Bytes,
+    take found: Found,
+    second: bool,
+) {
+    let (take left, take right) = option.unwrap_or(map.remove(mut files, key), (None, None))
+    map.insert(
+        mut files,
+        clone(key),
+        if second {
+            (take left, Some(take found))
+        } else {
+            (Some(take found), take right)
+        },
+    )
+}
+
+fn name_of(file: Option[Found]) -> String {
+    if let Some(found) = file {
+        return clone(found.shown)
+    }
+    "/dev/null"
+}
+
+fn read(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    file: Option[Found],
+    typed: Bytes,
+    most: Option[u64],
+    mut shut: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[(git.tree.Mode, git.object.Id)], String] waits {
+    let Some(found) = file else {
+        return Ok(None)
+    }
+    if found.actual == "" && (found.shown == "-" || support_input.is_standard(found.shown)) {
+        return Ok(Some((File, git.repository.borrow_text(mut repo, clone(typed)))))
+    }
+    let name = git.object.path_bytes(attribute_path(found.shown))
+    let shown = string.as_bytes(found.shown)
+    match git.repository.borrow_file(mut repo, grant, found.actual, name, shown, most) {
+        Ok(None) => lost(found.shown, mut diagnostics),
+        Ok(take version) => Ok(take version),
+        Error("cannot open worktree file") => {
+            if string.is_empty(shut) {
+                shut = clone(found.shown)
+            }
+            // Something that no other file holds.
+            let mark = string.into_bytes("\(found.shown) cannot be read\n")
+            Ok(Some((File, git.repository.borrow_text(mut repo, take mark))))
+        },
+        Error(take why) => Error(take why),
+    }
+}
+
+// The path that attributes are looked up by: the typed one without steps that lead nowhere or up.
+fn attribute_path(shown: String) -> git.object.Path {
+    let mut kept = ""
+    for part in steps(shown) {
+        if part != "" && part != "." && part != ".." {
+            if kept != "" {
+                string.push(mut kept, "/")
+            }
+            string.push(mut kept, part)
+        }
+    }
+    option.unwrap(git.object.path(string.as_bytes(kept)))
+}

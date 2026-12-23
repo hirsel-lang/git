@@ -1,0 +1,1128 @@
+type Goal {
+    // The remote's name, or the address the user wrote.
+    name: String,
+    remote: Option[git.repository.Remote],
+    urls: List[String],
+}
+
+// What the other side can do.
+type Able {
+    atomic: bool,
+    options: bool,
+    certificates: bool,
+    deletes: bool,
+    // Whether each request stands alone, as over HTTPS.
+    stateless: bool,
+    // How the receiver names its objects.
+    format: git.object.Format,
+}
+
+// What a break leaves of a push. After `Late` the report still counts. `Unheard` tells whether
+// only a login was missing, and `Severed` and `Odd` end the command. After `Barred` nothing was sent.
+type Break: key = Late | Unheard(bool) | Severed | Odd(String) | Barred
+
+// Whether a push goes on. `Nothing` means that the two sides have no ref in common, and `Unfit`
+// why the receiver cannot take this push.
+type Outlook: key = Ready | Stopped | Nothing | Unfit(String)
+
+const DISCONNECTED: String = "send-pack: unexpected disconnect while reading sideband packet\n"
+
+const HUNG_UP: String = "fatal: the remote end hung up unexpectedly\n"
+
+fn goal_of(
+    mut repo: git.repository.Repository,
+    named: Option[String],
+) -> Result[Goal, String] waits {
+    let mut name = option.unwrap_or(clone(named), "")
+    let mut chosen = option.is_some(named)
+    if !chosen {
+        let mut keys: List[String] = ["remote.pushdefault"]
+        if let Some(branch) = git.repository.head_branch(mut repo)? {
+            keys = ["branch.\(branch).pushremote", "remote.pushdefault", "branch.\(branch).remote"]
+        }
+        for key in keys {
+            if let Some(take value) = git.repository.config_value(repo, key) && !chosen {
+                name = take value
+                chosen = true
+            }
+        }
+        if !chosen {
+            name = git.repository.default_remote(mut repo)?
+        }
+    }
+    if string.is_empty(name) {
+        return Error("bad repository ''")
+    }
+    if let Some(take remote) = git.repository.remote(repo, name)? {
+        let urls = clone(remote.push_urls)
+        return Ok(Goal(name: take name, remote: Some(take remote), urls: take urls))
+    }
+    if !chosen {
+        return Error(
+            "No configured push destination.\nPush to a URL, or add a remote and push to that:\n\n    git remote add <name> <url>\n    git push <name>\n",
+        )
+    }
+    let url = git.repository.push_url(repo, name)
+    Ok(Goal(name: take name, remote: None, urls: [take url]))
+}
+
+// Turns the operands after the repository into refspecs.
+fn typed_specs(ask: Ask, operands: List[String]) -> Result[List[git.refspec.Spec], String] {
+    let mut out: List[git.refspec.Spec] = []
+    let mut i = 1u64
+    while i < list.len(operands) {
+        let mut text = clone(operands[i])
+        i += 1
+        if text == "tag" {
+            if i >= list.len(operands) {
+                return Error("tag shorthand without <tag>")
+            }
+            text = "refs/tags/\(operands[i])"
+            i += 1
+        }
+        if ask.delete {
+            if string.contains(text, ":") {
+                return Error("--delete only accepts plain target ref names")
+            }
+            text = ":\(text)"
+        }
+        list.push(mut out, git.refspec.parse_push(text)?)
+    }
+    Ok(take out)
+}
+
+fn no_upstream(remote: String, branch: String) -> String {
+    "The current branch \(branch) has no upstream branch.\nTo push it and set its upstream, run:\n\n    git push --set-upstream \(remote) \(branch)\n\nTo do this for every new branch, set push.autoSetupRemote to true (see 'git help config').\n"
+}
+
+fn other_name(
+    repo: git.repository.Repository,
+    remote: String,
+    merge: String,
+    explicit: bool,
+) -> String {
+    let mut out = "The upstream branch of your current branch does not match\nthe name of your current branch.\nTo push to the upstream branch, run:\n\n    git push \(remote) HEAD:\(cmd_fetch.short(merge))\n\nTo push to a branch with the name of yours, run:\n\n    git push \(remote) HEAD\n"
+    if !explicit {
+        string.push(
+            mut out,
+            "\nTo always do one of these, set push.default (see 'git help config').\n",
+        )
+    }
+    if git.repository.config_value(repo, "branch.autosetupmerge") != Some("simple") {
+        string.push(
+            mut out,
+            "\nWith branch.autoSetupMerge set to simple, a new branch only gets an upstream\nwith the same name (see 'git help config').\n",
+        )
+    }
+    take out
+}
+
+// The refspec that push.default stands for. `follow` is set when the branch should get the
+// destination as its upstream.
+fn default_spec(
+    mut repo: git.repository.Repository,
+    goal: Goal,
+    configured: Option[git.repository.PushDefault],
+    mut follow: bool,
+) -> Result[git.refspec.Spec, String] waits {
+    let mode = option.unwrap_or(clone(configured), Simple)
+    if mode == Matching {
+        return git.refspec.parse_push(":")
+    }
+    if mode == Nowhere {
+        return Error("You didn't specify any refspecs to push, and push.default is \"nothing\".")
+    }
+    let Some(take branch) = git.repository.head_branch(mut repo)? else {
+        return Error(
+            "You are not currently on a branch.\nTo push the current commit, name the remote branch:\n\n    git push \(goal.name) HEAD:<branch>\n",
+        )
+    }
+    let full = "refs/heads/\(branch)"
+    let merges = git.repository.merged_names(repo, branch)
+    let elsewhere = goal.name != git.repository.default_remote(mut repo)?
+    if mode == Upstream && elsewhere {
+        return Error(
+            "You are pushing to remote '\(goal.name)', which is not the upstream of\nyour current branch '\(branch)', without telling me what to push\nto update which remote branch.",
+        )
+    }
+    let mut place = clone(full)
+    let automatic = option.unwrap_or(
+        git.repository.config_switch(repo, "push.autosetupremote")?,
+        false,
+    )
+    if list.is_empty(merges) && automatic {
+        follow = true
+    } else if mode == Upstream || mode == Simple && !elsewhere {
+        if list.is_empty(merges)
+            || git.repository.config_value(repo, "branch.\(branch).remote") == None {
+            return Error(no_upstream(goal.name, branch))
+        }
+        if list.len(merges) > 1 {
+            return Error(
+                "The current branch \(branch) has multiple upstream branches, refusing to push.",
+            )
+        }
+        if mode == Simple && merges[0] != full {
+            return Error(other_name(repo, goal.name, merges[0], option.is_some(configured)))
+        }
+        place = clone(merges[0])
+    }
+    git.refspec.parse_push("\(full):\(place)")
+}
+
+fn has_refs(refs: List[git.protocol.Ref]) -> bool {
+    for row in refs {
+        if string.starts_with(row.name, "refs/") {
+            return true
+        }
+    }
+    false
+}
+
+fn reaches_server(rows: List[git.repository.PushRow], atomic: bool) -> bool {
+    let mut changes = false
+    for row in rows {
+        if row.state == Pending {
+            changes = true
+        } else if atomic && row.state != UpToDate {
+            return false
+        }
+    }
+    changes
+}
+
+fn before_push(
+    mut repo: git.repository.Repository,
+    remote: String,
+    url: String,
+    rows: List[git.repository.PushRow],
+) -> Result[bool, String] waits {
+    let mut sends: List[git.repository.HookSend] = []
+    for row in rows {
+        if row.state != Pending {
+            continue
+        }
+        let from = match row.new {
+            Some(id) => Some((clone(row.source), clone(id))),
+            None => None,
+        }
+        list.push(
+            mut sends,
+            git.repository.HookSend(from, to: clone(row.name), held: clone(row.old)),
+        )
+    }
+    let place = git.repository.hook_place(repo)
+    git.repository.run_event(
+        mut repo,
+        "push",
+        PrePush(clone(remote), clone(url), take sends),
+        place,
+    )
+}
+
+fn prepare(
+    mut repo: git.repository.Repository,
+    refs: List[git.protocol.Ref],
+    able: Able,
+    ask: Ask,
+    wish: git.repository.PushAsk,
+    take checked: Option[git.repository.PushSources],
+    url: String,
+    mut rows: List[git.repository.PushRow],
+    mut err: String,
+) -> Result[Outlook, String] waits {
+    let mut problems = ""
+    rows = match take checked {
+        Some(
+            take sources,
+        ) => git.repository.plan_checked_push(mut repo, refs, wish, take sources, mut problems)?,
+        None => git.repository.plan_push(mut repo, refs, wish, mut problems)?,
+    }
+    if problems != "" {
+        string.push(mut err, problems)
+        return Ok(Stopped)
+    }
+    if ask.verify && !before_push(mut repo, wish.remote, url, rows)? {
+        return Ok(Stopped)
+    }
+    if list.is_empty(rows) && !has_refs(refs) {
+        string.push(
+            mut err,
+            "No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.\n",
+        )
+        return Ok(Nothing)
+    }
+    if able.stateless && !reaches_server(rows, ask.atomic) {
+        if ask.atomic {
+            let _ = git.repository.hold_back(mut rows)
+        }
+        return Ok(Ready)
+    }
+    if able.format != git.repository.format(repo) {
+        return Ok(Unfit(git.repository.OTHER_HASH))
+    }
+    if !able.certificates && !(able.stateless && ask.dry) {
+        match ask.signing {
+            Always => return Ok(Unfit("the receiving end does not support --signed push")),
+            IfAsked => string.push(
+                mut err,
+                "warning: not sending a push certificate since the receiving end does not support --signed push\n",
+            ),
+            Never => (),
+        }
+    }
+    if ask.atomic && !able.atomic {
+        return Ok(Unfit("the receiving end does not support --atomic push"))
+    }
+    if !list.is_empty(ask.options) && !able.options {
+        return Ok(Unfit("the receiving end does not support push options"))
+    }
+    if !able.deletes {
+        for i in 0u64 .. list.len(rows) {
+            if rows[i].state == Pending && rows[i].new == None {
+                rows[i].state = Declined(NoDeletes)
+            }
+        }
+    }
+    if ask.atomic {
+        if let Some((name, reason)) = git.repository.hold_back(mut rows) {
+            string.push(
+                mut err, "error: atomic push failed for ref \(name). status: \(code_of(reason))\n",
+            )
+        }
+    }
+    if able.stateless && !able.deletes {
+        let mut surviving: List[git.repository.PushRow] = []
+        for row in rows {
+            if row.state == Declined(WithOthers) {
+                continue
+            }
+            let mut shown = clone(row)
+            if row.state == Declined(NoDeletes) {
+                shown.state = Refused("")
+            }
+            list.push(mut surviving, take shown)
+        }
+        rows = take surviving
+    }
+    Ok(Ready)
+}
+
+fn apply_report(
+    pushed: git.protocol.Pushed,
+    mut rows: List[git.repository.PushRow],
+    mut err: String,
+) {
+    if let Some(why) = pushed.unpack {
+        string.push(mut err, "error: remote unpack failed: \(why)\n")
+    }
+    for i in 0 .. list.len(rows) {
+        if rows[i].state != Pending {
+            continue
+        }
+        if let Some(why) = map.get(pushed.refused, rows[i].name) {
+            rows[i].state = Refused(clone(why))
+        } else if list.contains(pushed.silent, rows[i].name) {
+            rows[i].state = Unreported
+        }
+    }
+}
+
+fn local_certificate(
+    access: Option[signing.Access],
+    place: cmd_fetch.Place,
+    repo: git.repository.Repository,
+    peer: git.repository.Repository,
+    url: String,
+    nonce: String,
+    options: List[String],
+    commands: List[git.protocol.Command],
+) -> Result[List[(String, String)], String] waits {
+    let Some(a) = view access else {
+        return Error("push --signed requires a signing program")
+    }
+    let signed = signing.certificate(
+        a,
+        place.d,
+        repo,
+        place.who,
+        public_url(url),
+        nonce,
+        options,
+        commands,
+    )?
+    let body = git.repository.raw_bytes(signed)
+    let (dir, _) = git.repository.directories(peer)
+    let verdict = signing.verify(
+        access,
+        dir,
+        git.repository.signing(peer)?,
+        Tag,
+        git.repository.format(peer),
+        body,
+    )?
+    let id = git.repository.write(peer, Blob, body)?
+    Ok([
+        ("GIT_PUSH_CERT", git.object.hex(id)),
+        ("GIT_PUSH_CERT_STATUS", clone(verdict.status)),
+        ("GIT_PUSH_CERT_SIGNER", clone(verdict.signer)),
+        ("GIT_PUSH_CERT_KEY", clone(verdict.key)),
+        ("GIT_PUSH_CERT_NONCE", clone(nonce)),
+        ("GIT_PUSH_CERT_NONCE_STATUS", "OK"),
+    ])
+}
+
+fn push_near(
+    access: Option[signing.Access],
+    place: cmd_fetch.Place,
+    overrides: List[(String, Option[String])],
+    mut repo: git.repository.Repository,
+    mut peer: git.repository.Repository,
+    url: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    inside: scoped fn(
+        String,
+        List[String],
+        mut support_errors.Diagnostics,
+    ) -> Result[u8, String] waits,
+    ask: Ask,
+    wish: git.repository.PushAsk,
+    mut advertised: List[String],
+    mut rows: List[git.repository.PushRow],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    if let Some(
+        program,
+    ) = view ask.program && program != "git-receive-pack" && program != "git receive-pack" {
+        return Error("unsupported --receive-pack for a local push")
+    }
+    let rules = git.repository.receiver(peer)?
+    let refs = git.repository.advertised(mut peer, "receive")?
+    if ask.helper {
+        helper_names(refs, mut advertised)
+    }
+    let able = Able(
+        atomic: rules.atomic,
+        options: rules.options,
+        certificates: rules.certificates,
+        deletes: true,
+        stateless: false,
+        format: git.repository.format(peer),
+    )
+    match prepare(mut repo, refs, able, ask, wish, None, url, mut rows, mut diagnostics.stderr)? {
+        Unfit(why) => return support_errors.stop(mut diagnostics, 128, "fatal: \(why)\n\(HUNG_UP)"),
+        Nothing if ask.send => return support_errors.stop(mut diagnostics, 128, HUNG_UP),
+        Nothing => {
+            string.push(mut diagnostics.stderr, HUNG_UP)
+            return Ok(false)
+        },
+        Stopped => return Ok(false),
+        Ready => (),
+    }
+    let commands = git.repository.push_commands(rows)
+    if list.is_empty(commands) {
+        return Ok(true)
+    }
+    if ask.submodules != PushOff
+        && !support_submodule_recurse.push_submodules(
+            mut repo,
+            place.grant,
+            place.cwd,
+            overrides,
+            ask.submodules,
+            rows,
+            refs,
+            ask.dry,
+            ask.quiet,
+            ask.verbose,
+            ask.family,
+            get,
+            inside,
+            mut diagnostics,
+        )? {
+        list.clear(mut rows)
+        return Ok(true)
+    }
+    if ask.dry {
+        return Ok(true)
+    }
+    let Some(
+        site,
+    ) = support_opening.served(place.grant, place.cwd, network.local_path(url), Usual)? else {
+        return Error("the receiving repository is gone")
+    }
+    git.repository.set_place(mut peer, support_location.top(site.at), "", [])
+    let mut extra: List[(String, String)] = []
+    if ask.signing != Never && rules.certificates {
+        let Some(
+            nonce,
+        ) = git.repository.receive_nonce(peer, support_identity.here(get)?.now)? else {
+            return Error("the receiving end does not support --signed push")
+        }
+        extra = local_certificate(access, place, repo, peer, url, nonce, ask.options, commands)?
+    }
+    support_hooks.load_peer(
+        mut peer,
+        place.grant,
+        site.at,
+        git.repository.repository_settings(repo),
+        extra,
+        get,
+    )?
+    git.repository.share_runner(repo, mut peer)
+    let mut notes = string.new()
+    let report = git.repository.push_into(
+        mut repo,
+        mut peer,
+        rules,
+        commands,
+        ask.options,
+        ask.atomic,
+        place.who,
+        scoped fn(linked: Option[String]) -> Result[git.repository.PushedTree, String] waits {
+            support_hooks.open_pushed(place.grant, site.at, linked, get, mut diagnostics)
+        },
+        mut notes,
+    )?
+    let mut held: Bytes = []
+    let mut shown: Bytes = []
+    support_errors.remote_lines(mut held, string.as_bytes(notes), mut shown)
+    list.append(mut shown, support_errors.remote_rest(held))
+    string.push(mut diagnostics.stderr, string.lossy_utf8(shown))
+    apply_report(report, mut rows, mut diagnostics.stderr)
+    Ok(true)
+}
+
+fn push_far(
+    access: Option[signing.Access],
+    place: cmd_fetch.Place,
+    overrides: List[(String, Option[String])],
+    call: network.Call,
+    mut repo: git.repository.Repository,
+    ask: Ask,
+    wish: git.repository.PushAsk,
+    get: scoped fn(name: String) -> Result[String, String],
+    serve: scoped fn(
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+    inside: scoped fn(
+        String,
+        List[String],
+        mut support_errors.Diagnostics,
+    ) -> Result[u8, String] waits,
+    mut advertised: List[String],
+    mut rows: List[git.repository.PushRow],
+    mut diagnostics: support_errors.Diagnostics,
+    mut lost: Option[Break],
+) -> Result[bool, String] waits {
+    let mut problems = ""
+    let sources = git.repository.check_push_sources(mut repo, wish.specs, mut problems)?
+    if problems != "" {
+        string.push(mut diagnostics.stderr, problems)
+        return Ok(false)
+    }
+    let mut checked: List[git.repository.PushSources] = [take sources]
+    let mut ready = false
+    serve(
+        call,
+        scoped fn(
+            talk: scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            stateless: bool,
+        ) -> Result[(), String] waits {
+            let mut session = git.protocol.greet(talk, stateless)?
+            let able = Able(
+                atomic: git.protocol.supports(session, "atomic"),
+                options: git.protocol.supports(session, "push-options"),
+                certificates: git.protocol.supports(session, "push-cert"),
+                deletes: git.protocol.supports(session, "delete-refs"),
+                stateless,
+                format: git.protocol.format(session),
+            )
+            let refs = clone(git.protocol.refs(session))
+            if ask.helper {
+                helper_names(refs, mut advertised)
+            }
+            let Some(take selected) = list.pop(mut checked) else {
+                return Error("the push has already been planned")
+            }
+            match prepare(
+                mut repo,
+                refs,
+                able,
+                ask,
+                wish,
+                Some(take selected),
+                call.url,
+                mut rows,
+                mut diagnostics.stderr,
+            )? {
+                Ready => {
+                    ready = true
+                },
+                Stopped => (),
+                Nothing if ask.send
+                    && !stateless => return support_errors.stop(mut diagnostics, 128, HUNG_UP),
+                Nothing => if stateless {
+                    ready = true
+                } else {
+                    string.push(mut diagnostics.stderr, HUNG_UP)
+                },
+                Unfit(why) => {
+                    if !stateless {
+                        return Error("fatal: \(why)\nfatal: the remote end hung up unexpectedly")
+                    }
+                    string.push(mut diagnostics.stderr, "fatal: \(why)\n\(HUNG_UP)")
+                    lost = Some(Barred)
+                },
+            }
+            let commands = git.repository.push_commands(rows)
+            if ready && ask.submodules != PushOff && !list.is_empty(commands) {
+                let checked = support_submodule_recurse.push_submodules(
+                    mut repo,
+                    place.grant,
+                    place.cwd,
+                    overrides,
+                    ask.submodules,
+                    rows,
+                    refs,
+                    ask.dry,
+                    ask.quiet,
+                    ask.verbose,
+                    ask.family,
+                    get,
+                    inside,
+                    mut diagnostics,
+                )
+                match checked {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        list.clear(mut rows)
+                        if result.is_err(git.protocol.push_nothing(talk, session)) {
+                            lost = Some(Late)
+                        }
+                        return Ok(())
+                    },
+                    Error(why) => {
+                        let _ = git.protocol.push_nothing(talk, session)
+                        return Error(clone(why))
+                    },
+                }
+            }
+            if !ready || ask.dry || list.is_empty(commands) {
+                if result.is_err(git.protocol.push_nothing(talk, session)) {
+                    lost = Some(Late)
+                }
+                return Ok(())
+            }
+            let chosen = git.repository.missing_objects(mut repo, session, commands, ask.thin)?
+            let offsets = git.protocol.supports(session, "ofs-delta")
+            let mut shallow: List[git.object.Id] = []
+            for (id, _) in git.repository.shallow_edge(repo)? {
+                list.push(mut shallow, clone(id))
+            }
+            let mut certificate: Option[String] = None
+            if ask.signing != Never && able.certificates {
+                let Some(a) = view access else {
+                    return Error("push --signed requires a signing program")
+                }
+                certificate = Some(
+                    signing.certificate(
+                        a,
+                        place.d,
+                        repo,
+                        place.who,
+                        public_url(call.url),
+                        git.protocol.push_nonce(session)?,
+                        ask.options,
+                        commands,
+                    )?,
+                )
+            }
+            let terms = git.protocol.PushTerms(
+                certificate: take certificate,
+                atomic: ask.atomic,
+                quiet: ask.quiet,
+                options: clone(ask.options),
+                shallow: take shallow,
+            )
+            let pushed = git.protocol.push(
+                talk,
+                mut session,
+                commands,
+                scoped fn(
+                    put: scoped fn(Bytes) -> Result[(), String] waits,
+                ) -> Result[(), String] waits {
+                    if list.any(
+                        commands,
+                        fn(c: git.protocol.Command) -> bool {
+                            option.is_some(c.new)
+                        },
+                    ) {
+                        git.repository.send_selection(mut repo, chosen, offsets, put)?
+                    }
+                    Ok(())
+                },
+                terms,
+            )
+            match pushed {
+                Ok(take pushed) => {
+                    if pushed.end == Cut {
+                        string.push(mut diagnostics.stderr, DISCONNECTED)
+                        string.push(
+                            mut diagnostics.stderr,
+                            "error: error in sideband demultiplexer\n",
+                        )
+                    }
+                    // Git trusts no report of an HTTP reply that breaks off.
+                    if pushed.end != Closed && stateless {
+                        lost = Some(Unheard(false))
+                        return Ok(())
+                    }
+                    if pushed.end != Closed {
+                        lost = Some(Late)
+                    }
+                    apply_report(pushed, mut rows, mut diagnostics.stderr)
+                    Ok(())
+                },
+                Error(NotSent(why)) => Error(clone(why)),
+                Error(Unknown(why)) => {
+                    lost = Some(Odd(clone(why)))
+                    Ok(())
+                },
+                Error(Lost) if !stateless => {
+                    string.push(mut diagnostics.stderr, DISCONNECTED)
+                    lost = Some(Severed)
+                    Ok(())
+                },
+                Error(fault) => {
+                    string.push(mut diagnostics.stderr, DISCONNECTED)
+                    string.push(mut diagnostics.stderr, HUNG_UP)
+                    lost = Some(Unheard(fault == NoLogin))
+                    Ok(())
+                },
+            }
+        },
+    )?
+    Ok(ready)
+}
+
+fn follow_pushed(
+    mut repo: git.repository.Repository,
+    rows: List[git.repository.PushRow],
+    remote: String,
+    ask: Ask,
+    mut out: String,
+    mut err: String,
+) -> Result[(), String] waits {
+    for row in rows {
+        if failed(row) || option.is_none(row.new) {
+            continue
+        }
+        let mut source = clone(row.source)
+        if source == "HEAD" {
+            if let Some(take branch) = git.repository.head_branch(mut repo)? {
+                source = "refs/heads/\(branch)"
+            }
+        }
+        let Some(branch) = string.strip_prefix(source, "refs/heads/") else {
+            continue
+        }
+        let Some(there) = string.strip_prefix(row.name, "refs/heads/") else {
+            continue
+        }
+        if ask.dry {
+            if !ask.quiet {
+                string.push(
+                    mut out, "Would set upstream of '\(branch)' to '\(there)' of '\(remote)'\n",
+                )
+            }
+            continue
+        }
+        match git.repository.record_upstream(mut repo, branch, remote, [clone(row.name)], false) {
+            Ok(kept) => for key in kept {
+                string.push(mut err, "warning: \(key) has multiple values\n")
+            },
+            Error(why) => {
+                string.push(mut err, "error: \(why)\n")
+                continue
+            },
+        }
+        if !ask.quiet {
+            string.push(mut out, "branch '\(branch)' set up to track '\(remote)/\(there)'.\n")
+        }
+    }
+    Ok(())
+}
+
+fn move_tracking(
+    place: cmd_fetch.Place,
+    mut repo: git.repository.Repository,
+    rows: List[git.repository.PushRow],
+    remote: String,
+    ask: Ask,
+    mut err: String,
+) -> Result[(), String] waits {
+    let home = cmd_fetch.shared_folder(place)
+    for ref in git.repository.track_pushed(mut repo, rows, remote, place.who)? {
+        if ask.verbose {
+            string.push(mut err, "updating local tracking ref '\(ref.name)'\n")
+        }
+        let Some(fault) = ref.fault else {
+            continue
+        }
+        if fault.why == Blocked(clone(fault.name)) {
+            let mut why = "cannot lock ref '\(ref.name)': unable to resolve reference '\(ref.name)': reference broken"
+            if let Ok(Some((again, by))) = git.repository.symbolic_loop(mut repo, ref.name) {
+                why = "multiple updates for '\(again)' (including one via symref '\(by)') are not allowed"
+            }
+            string.push(mut err, "error: update_ref failed for ref '\(ref.name)': \(why)\n")
+            continue
+        }
+        let file = if fault.why == HeadLocked {
+            "HEAD"
+        } else {
+            clone(fault.name)
+        }
+        let why = match fault.why {
+            Locked
+                | HeadLocked => "Unable to create '\(home)/\(file).lock': File exists.\n\nAnother Git command may be at work in this repository, perhaps an open editor.\nLet it finish and try again. If none is running, an earlier one crashed:\ndelete the .lock file, then try again.",
+            Moved => "it changed during the push",
+            Blocked(other) => "'\(other)' exists; cannot create '\(fault.name)'",
+        }
+        string.push(
+            mut err, "error: update_ref failed for ref '\(ref.name)': cannot lock ref '\(ref.name)': \(why)\n",
+        )
+    }
+    Ok(())
+}
+
+fn push_to(
+    access: Option[signing.Access],
+    place: cmd_fetch.Place,
+    overrides: List[(String, Option[String])],
+    mut repo: git.repository.Repository,
+    goal: Goal,
+    url: String,
+    typed: bool,
+    ask: Ask,
+    wish: git.repository.PushAsk,
+    plain: scoped fn(name: String) -> Result[String, String],
+    serve: scoped fn(
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+    inside: scoped fn(
+        String,
+        List[String],
+        mut support_errors.Diagnostics,
+    ) -> Result[u8, String] waits,
+    mut diagnostics: support_errors.Diagnostics,
+    mut out: String,
+) -> Result[bool, String] waits {
+    let shown = public_url(url)
+    if ask.verbose && !ask.send {
+        string.push(mut diagnostics.stderr, "Pushing to \(shown)\n")
+    }
+    let mut rows: List[git.repository.PushRow] = []
+    let mut lost: Option[Break] = None
+    let mut advertised: List[String] = []
+    let near = if ask.stateless {
+        None
+    } else {
+        network.allow(place.by, url, mut diagnostics)?
+        if !network.is_server(url) {
+            support_ownership.peer(
+                place.grant,
+                place.cwd,
+                network.local_path(url),
+                plain,
+                None,
+                mut diagnostics,
+            )?
+        }
+        network.near(place.grant, place.root, place.cwd, url, Appending, place.by, mut diagnostics)?
+    }
+    let ready = if let Some(take peer) = near {
+        let mut other = take peer
+        push_near(
+            access,
+            place,
+            overrides,
+            mut repo,
+            mut other,
+            url,
+            plain,
+            inside,
+            ask,
+            wish,
+            mut advertised,
+            mut rows,
+            mut diagnostics,
+        )?
+    } else {
+        push_far(
+            access,
+            place,
+            overrides,
+            network.Call(
+                bypass: proxy.check(
+                    place.by.routes,
+                    url,
+                    if typed {
+                        ""
+                    } else {
+                        goal.name
+                    },
+                )?,
+                url: clone(url),
+                typed,
+                quiet: ask.quiet,
+                verbose: ask.verbose,
+                service: ReceivePack,
+                manner: network.Manner(
+                    program: clone(ask.program),
+                    family: clone(ask.family),
+                    words: [],
+                ),
+                by: clone(place.by),
+            ),
+            mut repo,
+            ask,
+            wish,
+            plain,
+            serve,
+            inside,
+            mut advertised,
+            mut rows,
+            mut diagnostics,
+            mut lost,
+        )?
+    }
+    if let Some(Odd(why)) = lost {
+        return support_errors.stop(
+            mut diagnostics,
+            128, "error: \(why)\nfatal: lost the connection to '\(shown)' after sending the push; it may have been applied or not\n",
+        )
+    }
+    if lost == Some(Severed) {
+        return support_errors.stop(mut diagnostics, 128, HUNG_UP)
+    }
+    if ask.send {
+        if lost != None {
+            return support_errors.stop(mut diagnostics, 128, "")
+        }
+        if !ready {
+            if !ask.stateless && !string.ends_with(diagnostics.stderr, HUNG_UP) {
+                string.push(mut diagnostics.stderr, HUNG_UP)
+            }
+            return support_errors.stop(mut diagnostics, 255, "")
+        }
+        if !ask.dry && option.is_some(goal.remote) {
+            move_tracking(place, mut repo, rows, goal.name, ask, mut diagnostics.stderr)?
+        }
+        return send_report(mut repo, rows, advertised, shown, ask, mut diagnostics, mut out)
+    }
+    if let Some(Unheard(login)) = lost {
+        if login {
+            string.push(mut diagnostics.stderr, "error: failed to push some refs to '\(shown)'\n")
+        } else if ask.porcelain {
+            string.push(mut out, "Done\n")
+        } else if !ask.quiet {
+            string.push(mut diagnostics.stderr, "Everything up-to-date\n")
+        }
+        return Ok(false)
+    }
+    if lost == Some(Barred) {
+        let mut held: List[git.repository.PushRow] = []
+        for row in rows {
+            if failed(row) {
+                list.push(mut held, clone(row))
+            }
+        }
+        rows = take held
+        print_rows(mut repo, rows, shown, ask, mut diagnostics.stderr, mut out)?
+    }
+    let mut good = ready && lost == None
+    if ready {
+        if ask.quiet && list.any(rows, failed) {
+            let mut report = clone(ask)
+            report.quiet = false
+            print_rows(mut repo, rows, shown, report, mut diagnostics.stderr, mut out)?
+        } else {
+            print_rows(mut repo, rows, shown, ask, mut diagnostics.stderr, mut out)?
+        }
+        if ask.upstream {
+            follow_pushed(mut repo, rows, goal.name, ask, mut out, mut diagnostics.stderr)?
+        }
+        if !ask.dry {
+            // The push has happened, so trouble here does not make it a failure.
+            let mut notes = string.new()
+            if let Error(why) = move_tracking(place, mut repo, rows, goal.name, ask, mut notes) {
+                string.push(mut notes, "error: cannot update tracking refs: \(why)\n")
+            }
+            string.push(mut diagnostics.stderr, notes)
+        }
+        let mut quiet = ask.quiet || ask.porcelain
+        for row in rows {
+            quiet = quiet || row.state == Pending
+            good = good && !failed(row)
+        }
+        if ask.porcelain && lost == None {
+            string.push(mut out, "Done\n")
+        } else if good && !quiet {
+            string.push(mut diagnostics.stderr, "Everything up-to-date\n")
+        }
+    }
+    if !good {
+        string.push(mut diagnostics.stderr, "error: failed to push some refs to '\(shown)'\n")
+        let mut current: Option[String] = None
+        if let Some(take branch) = git.repository.head_branch(mut repo)? {
+            current = Some("refs/heads/\(branch)")
+        }
+        string.push(mut diagnostics.stderr, advice(repo, rows, current)?)
+    }
+    Ok(good)
+}
+
+pkg fn push(
+    access: Option[signing.Access],
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    overrides: List[(String, Option[String])],
+    mut repo: git.repository.Repository,
+    words: List[String],
+    plain: scoped fn(name: String) -> Result[String, String],
+    get: scoped fn(name: String) -> Result[String, String],
+    serve: scoped fn(
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+    inside: scoped fn(
+        String,
+        List[String],
+        mut support_errors.Diagnostics,
+    ) -> Result[u8, String] waits,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let configured = match git.repository.push_default(repo) {
+        Ok(take found) => take found,
+        Error(why) => return support_errors.stop(mut diagnostics, 128, why),
+    }
+    let (take given, take operands) = options_of(mut repo, words, mut diagnostics)?
+    let mut ask = take given
+    let mut named = clone(ask.repo)
+    if !list.is_empty(operands) {
+        named = Some(clone(operands[0]))
+    }
+    let goal = goal_of(mut repo, named)?
+    let mut mirror = ask.mirror
+    let mut configured_specs: List[git.refspec.Spec] = []
+    if let Some(remote) = goal.remote {
+        mirror = mirror || remote.mirror
+        for text in remote.push {
+            list.push(mut configured_specs, git.refspec.parse_push(text)?)
+        }
+    }
+    let several = list.len(operands) > 1
+    if several && mirror {
+        return Error("--mirror can't be combined with refspecs")
+    }
+    if several && ask.all {
+        return Error("--all can't be combined with refspecs")
+    }
+    let mut specs = typed_specs(ask, operands)?
+    let typed = list.len(specs)
+    if mirror {
+        list.push(mut specs, git.refspec.parse_push("+refs/*:refs/*")?)
+    } else if ask.all {
+        list.push(mut specs, git.refspec.parse_push("refs/heads/*")?)
+    }
+    if ask.tags {
+        list.push(mut specs, git.refspec.parse_push("refs/tags/*")?)
+    }
+    if list.is_empty(specs) {
+        if list.is_empty(configured_specs) {
+            let mut follow = false
+            list.push(mut specs, default_spec(mut repo, goal, configured, mut follow)?)
+            ask.upstream = ask.upstream || follow && !ask.dry
+        } else {
+            specs = clone(configured_specs)
+        }
+    }
+    if mirror || ask.all || ask.prune {
+        // The receiver keeps its own reference of such a name.
+        let listed = git.repository.readable_refs(mut repo, AllRefs, None, "", false, [])?
+        for name in listed.broken {
+            if mirror || string.starts_with(name, "refs/heads/") {
+                support_errors.show(mut diagnostics, "warning: ignoring broken ref \(name)\n")
+            }
+        }
+    }
+    let _ = git.repository.check_push_hooks(
+        repo,
+        ask.verify,
+        !ask.dry && option.is_some(goal.remote),
+    )?
+    let place = cmd_fetch.Place(
+        grant,
+        d,
+        cwd: clone(cwd),
+        root: support_location.INSTALL_ROOT,
+        who: support_identity.reflog_signature(get)?,
+        action: "",
+        shared: support_site.shared(get, cwd),
+        by: network.rules(git.repository.repository_settings(repo), get),
+    )
+    let wish = git.repository.PushAsk(
+        remote: clone(goal.name),
+        specs: take specs,
+        typed,
+        configured: take configured_specs,
+        to_upstream: configured == Some(Upstream),
+        force: ask.force || mirror,
+        mirror,
+        prune: ask.prune,
+        follow_tags: ask.follow_tags,
+        leases: clone(ask.leases),
+        lease_all: ask.lease_all,
+        includes: ask.includes,
+        deletes: true,
+    )
+    let mut out = string.new()
+    let mut good = true
+    for url in goal.urls {
+        let done = push_to(
+            access,
+            place,
+            overrides,
+            mut repo,
+            goal,
+            url,
+            option.is_none(goal.remote),
+            ask,
+            wish,
+            plain,
+            serve,
+            inside,
+            mut diagnostics,
+            mut out,
+        )
+        diagnostics.progress = clone(out)
+        good = done? && good
+    }
+    if !good {
+        return support_errors.stop(mut diagnostics, 1, "")
+    }
+    Ok(git.repository.raw_bytes(out))
+}

@@ -1,0 +1,472 @@
+// Reads a pack's .bitmap file (version 1) to check whether a set of wanted tips reaches every
+// object stored in that single pack. When it does, copies and cryptographically verifies the pack
+// directly through `wire.stream` + `wire.watch_names` without walking all commits and trees.
+
+fn skip_ewah(bm: Bytes, mut at: u64, end: u64) -> bool noalloc {
+    if at + 12 > end {
+        return false
+    }
+    let words: u64 = int.widen(list.word_be::[u32](bm, at + 4))
+    if words > (end - at - 12) / 8 {
+        return false
+    }
+    at += 12 + words * 8
+    true
+}
+
+fn decode_bitmap_or(
+    bm: Bytes,
+    entries: List[BitmapEntry],
+    entry: u64,
+    mut covered: List[u64],
+) -> bool {
+    let mut chain: List[u64] = []
+    let mut cur = entry
+    loop {
+        list.push(mut chain, cur)
+        let xoff: u64 = int.widen(entries[cur].back)
+        if xoff == 0 {
+            break
+        }
+        if xoff > cur {
+            return false
+        }
+        cur -= xoff
+    }
+    let mut bits: List[u64] = list.filled(list.len(covered), 0)
+    while let Some(step) = list.pop(mut chain) {
+        if !xor_ewah(bm, entries[step].from, mut bits) {
+            return false
+        }
+    }
+    for i in 0u64 .. list.len(covered) {
+        covered[i] |= bits[i]
+    }
+    true
+}
+
+fn all_bits_set(bits: List[u64], count: u64) -> bool noalloc {
+    let full = count / 64
+    for i in 0u64 .. full {
+        if bits[i] != 0xffffffffffffffff {
+            return false
+        }
+    }
+    let rem = count & 63
+    if rem > 0 {
+        let mask = (1u64 << rem) - 1
+        if (bits[full] & mask) != mask {
+            return false
+        }
+    }
+    true
+}
+
+fn row_in_pack(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    id: object.Id,
+) -> Result[Option[u64], LoadFault] waits {
+    let stored = object.raw_bytes(id)
+    let raw = list.slice(inline.as_list(stored), 0, object.size(id))
+    let mut none = idx.count
+    row_near(mut idx, mut file, width, mut none, raw)
+}
+
+fn rev_pos_of(
+    rev: Bytes,
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    idx_row: u64,
+) -> Result[Option[u64], LoadFault] waits {
+    let from = pack_position(mut idx, mut file, width, idx_row)?
+    match rev_find(rev, mut idx, mut file, width, from, 0, idx.count)? {
+        Some((pos, _)) => Ok(Some(pos)),
+        None => Ok(None),
+    }
+}
+
+type PackBits {
+    pack: u64,
+    bm: Bytes,
+    rev: Bytes,
+    entries: List[BitmapEntry],
+    by_row: Map[u32, u64],
+}
+
+// The row and the bit of an object, if the pack has it.
+fn pack_bit(
+    mut peer: Repository,
+    bits: PackBits,
+    mut file: Option[HostFile],
+    id: object.Id,
+) -> Option[(u64, u64)] waits {
+    let mut available = option.unwrap(replace(mut peer.indexes, None))
+    let width = peer.width
+    let mut found: Option[(u64, u64)] = None
+    if let Ok(Some(row)) = row_in_pack(mut available[bits.pack], mut file, width, id) {
+        if let Ok(
+            Some(pos),
+        ) = rev_pos_of(bits.rev, mut available[bits.pack], mut file, width, row) {
+            found = Some((row, pos))
+        }
+    }
+    peer.indexes = Some(take available)
+    found
+}
+
+// Walks from the objects in `open` to ones with bits, since a writer may leave the newest without.
+// False when something isn't in the pack or can't be read, or after `left` objects.
+fn cover_rest(
+    mut peer: Repository,
+    bits: PackBits,
+    mut open: List[object.Id],
+    mut left: u64,
+    mut covered: List[u64],
+) -> bool waits {
+    let mut file: Option[HostFile] = None
+    while let Some(take id) = list.pop(mut open) {
+        let Some((row, pos)) = pack_bit(mut peer, bits, mut file, id) else {
+            return false
+        }
+        if has_bit(covered, pos) {
+            continue
+        }
+        if let Some(e) = map.get(bits.by_row, int.narrow(row)) {
+            if !decode_bitmap_or(bits.bm, bits.entries, e, mut covered) {
+                return false
+            }
+            continue
+        }
+        if left == 0 {
+            return false
+        }
+        left -= 1
+        set_bit(mut covered, pos)
+        let Ok(obj) = read(mut peer, id) else {
+            return false
+        }
+        let mut at = 0u64
+        match obj.kind {
+            Commit => {
+                let Some(take top) = parse_link(peer.format, obj.body, mut at, b"tree ") else {
+                    return false
+                }
+                // Parents come off first, and their bits spare most of the tree.
+                list.push(mut open, take top)
+                while let Some(
+                    take parent,
+                ) = parse_link(peer.format, obj.body, mut at, b"parent ") {
+                    list.push(mut open, take parent)
+                }
+            },
+            Tag => {
+                let Some(take next) = parse_link(peer.format, obj.body, mut at, b"object ") else {
+                    return false
+                }
+                list.push(mut open, take next)
+            },
+            Tree => loop {
+                let step = match tree_step(obj.body, mut at, peer.width) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => break,
+                    Error(_) => return false,
+                }
+                let raw = list.slice(obj.body, step.end + 1, step.end + 1 + peer.width)
+                let below = option.unwrap(object.from_bytes(peer.format, raw))
+                if step.kind == 2 {
+                    list.push(mut open, take below)
+                } else if step.kind != 1 {
+                    let Some((_, place)) = pack_bit(mut peer, bits, mut file, below) else {
+                        return false
+                    }
+                    set_bit(mut covered, place)
+                }
+            },
+            Blob => (),
+        }
+    }
+    true
+}
+
+// Checks whether a single pack in `peer` has a valid .bitmap proving that `starts` (plus included
+// tags when `tags` is true) reaches all objects in that pack. Returns `(pack_db, pack_path)` if so.
+fn bitmapped_whole_pack(
+    mut peer: Repository,
+    refs: List[protocol.Ref],
+    starts: List[object.Id],
+    tags: bool,
+    reach: FetchReach,
+) -> Result[Option[(Dir, String, u64)], String] waits {
+    if list.is_empty(starts) {
+        return Ok(None)
+    }
+    ensure_indexes(mut peer) ?=> |fault| load_error(fault)
+    let Some((pack, _)) = locate_row(mut peer, starts[0]) ?=> |fault| load_error(fault) else {
+        return Ok(None)
+    }
+    let width = peer.width
+    let format = clone(peer.format)
+    let mut available = option.unwrap(replace(mut peer.indexes, None))
+    let mut idx_file: Option[HostFile] = None
+    let opened = open_index(mut available[pack], mut idx_file, width, peer.trust)
+    if result.is_err(opened) {
+        peer.indexes = Some(take available)
+        return Ok(None)
+    }
+    let count = available[pack].count
+    let pack_db = available[pack].db
+    let pack_path = clone(available[pack].path)
+    let idx_size = available[pack].table.size
+    if count == 0
+        || (!reach.progress && reach.promised == None && count < reach.unpack)
+        || idx_size < 2 * width {
+        peer.indexes = Some(take available)
+        return Ok(None)
+    }
+    let (bitmap_dir, bitmap_path) = side_file(available[pack], "bitmap")
+    let (rev_dir, rev_path) = side_file(available[pack], "rev")
+    let mut bm: Bytes = []
+    if result.is_err(read_whole(bitmap_dir, mut bm, bitmap_path)) {
+        peer.indexes = Some(take available)
+        return Ok(None)
+    }
+    let bm_len = list.len(bm)
+    if bm_len < 12 + 2 * width
+        || !list.starts_with(bm, b"BITM")
+        || list.word_be::[u16](bm, 4) != 1
+        || (list.word_be::[u16](bm, 6) & 1) == 0 {
+        peer.indexes = Some(take available)
+        return Ok(None)
+    }
+    let sum_ok = match table_order(
+        mut available[pack].table,
+        mut idx_file,
+        idx_size - 2 * width,
+        list.slice(bm, 12, 12 + width),
+    ) {
+        Ok(Equal) => true,
+        _ => false,
+    }
+    if !sum_ok {
+        peer.indexes = Some(take available)
+        return Ok(None)
+    }
+    let entry_count: u64 = int.widen(list.word_be::[u32](bm, 8))
+    let bm_end = bm_len - width
+    if entry_count > count || !check_bitmap_sum(format, bm, bm_end) {
+        peer.indexes = Some(take available)
+        return Ok(None)
+    }
+    let mut at = 12 + width
+    for _ in 0u64 .. 4 {
+        if !skip_ewah(bm, mut at, bm_end) {
+            peer.indexes = Some(take available)
+            return Ok(None)
+        }
+    }
+    let mut entries: List[BitmapEntry] = list.with_capacity(entry_count)
+    let mut by_row: Map[u32, u64] = map.new()
+    for e in 0u64 .. entry_count {
+        if at + 6 > bm_end {
+            peer.indexes = Some(take available)
+            return Ok(None)
+        }
+        let commit_row: u32 = list.word_be(bm, at)
+        let xor_offset = bm[at + 4]
+        let ewah_at = at + 6
+        at = ewah_at
+        if !skip_ewah(bm, mut at, bm_end) {
+            peer.indexes = Some(take available)
+            return Ok(None)
+        }
+        list.push(mut entries, BitmapEntry(back: xor_offset, from: ewah_at))
+        map.insert(mut by_row, commit_row, e)
+    }
+    let mut covered: List[u64] = list.filled((count + 63) / 64, 0)
+    peer.indexes = Some(take available)
+    let mut named: List[(object.Id, object.Id)] = []
+    if tags {
+        for row in refs {
+            if let Some(target) = view row.peeled && string.starts_with(row.name, "refs/tags/") {
+                list.push(mut named, (clone(target), clone(row.id)))
+            }
+        }
+    }
+    let mut rev: Bytes = []
+    if result.is_err(read_whole(rev_dir, mut rev, rev_path))
+        || list.len(rev) != 12 + count * 4 + 2 * width
+        || !list.starts_with(rev, b"RIDX\0\0\0\x01")
+        || list.word_be::[u32](rev, 8) != hash_code(format) {
+        return Ok(None)
+    }
+    let bits = PackBits(
+        pack,
+        bm: take bm,
+        rev: take rev,
+        entries: take entries,
+        by_row: take by_row,
+    )
+    let mut left = count / 16 + 1024
+    let mut open = clone(starts)
+    if !cover_rest(mut peer, bits, mut open, mut left, mut covered) {
+        return Ok(None)
+    }
+    // A tag goes along once what it names does.
+    let mut file: Option[HostFile] = None
+    for (target, tag) in named {
+        if let Some(
+            (_, pos),
+        ) = pack_bit(mut peer, bits, mut file, target) && has_bit(covered, pos) {
+            list.push(mut open, clone(tag))
+        }
+    }
+    if !cover_rest(mut peer, bits, mut open, mut left, mut covered) {
+        return Ok(None)
+    }
+    if !all_bits_set(covered, count) {
+        return Ok(None)
+    }
+    Ok(Some((pack_db, take pack_path, count)))
+}
+
+// Fast path for `copy_stored` when a single bitmapped pack holds every reachable object.
+// Streams the pack bytes through `wire.stream` + `wire.watch_names` and verifies cryptographically
+// that every wanted tip is present and nothing inside the pack references anything outside it.
+fn copy_bitmapped_pack(
+    mut peer: Repository,
+    mut repo: Repository,
+    refs: List[protocol.Ref],
+    starts: List[object.Id],
+    tags: bool,
+    reach: FetchReach,
+    mut loose_pack: Option[(u64, u64)],
+) -> Result[Option[Arrived], String] waits {
+    let report = reach.progress
+        && (option.is_some(peer.measure) || option.is_some(repo.pack_request))
+    let Some(
+        (pack_db, pack_path, count),
+    ) = bitmapped_whole_pack(mut peer, refs, starts, tags, reach)? else {
+        return Ok(None)
+    }
+    let Ok(mut src) = host.open(pack_db, pack_path, Read) else {
+        return Ok(None)
+    }
+    let Ok(Stat(kind: File, size, ..)) = host.stat_file(mut src) else {
+        return Ok(None)
+    }
+    if size > reach.limits.pack {
+        return Ok(None)
+    }
+    if reach.promised == None && count < reach.unpack {
+        // The receiver stores individual objects. Keep the whole pack's size for the
+        // progress line only if the ordinary walk confirms the same object count.
+        if report {
+            loose_pack = Some((count, size))
+        }
+        return Ok(None)
+    }
+    if report {
+        whole_pack_progress(peer, repo, count, size)
+    }
+    // Release peer caches before indexing the copied pack.
+    peer.held = []
+    peer.indexes = None
+    peer.graph = None
+    let dir = new_pack_dir(mut repo)?
+    let mut staged: List[lockfile.Held] = []
+    let outcome = copy_bitmapped_staged(mut repo, dir, mut staged, mut src, starts, reach)
+    match take outcome {
+        Ok(Some(take arrived)) => Ok(Some(take arrived)),
+        other => {
+            drop_staged(mut staged)?
+            take other
+        },
+    }
+}
+
+fn copy_bitmapped_staged(
+    mut repo: Repository,
+    dir: Dir,
+    mut staged: List[lockfile.Held],
+    mut src: HostFile,
+    starts: List[object.Id],
+    reach: FetchReach,
+) -> Result[Option[Arrived], String] waits {
+    let mut path = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut path, "tmp_pack_")
+    let store = wire.spool(dir, mut path)?
+    list.push(mut staged, held_temporary(dir, path)?)
+    let mut stream = wire.stream(repo.format, wire.local_limits(reach.limits.pack), take store)
+    wire.watch_names(mut stream)
+    wire.measure(mut stream, repo.measure, 0)
+    wire.accept_help(mut stream, index_help(repo, dir, path))
+    let mut chunk: Bytes = list.with_capacity(262144)
+    let mut at = 0u64
+    loop {
+        list.clear(mut chunk)
+        let n = host.read_at(mut src, at, mut chunk) ?=> |_| "cannot read Git pack file"
+        if n == 0 {
+            break
+        }
+        if result.is_err(wire.feed(mut stream, chunk)) {
+            return Ok(None)
+        }
+        at += n
+    }
+    let Ok(mut pack) = wire.close_pack(take stream) else {
+        return Ok(None)
+    }
+    let Some(take outside) = wire.outside(pack) else {
+        return Ok(None)
+    }
+    if !list.is_empty(outside.tips)
+        || !list.is_empty(outside.trees)
+        || !list.is_empty(outside.blobs) {
+        return Ok(None)
+    }
+    for want in starts {
+        let raw = list.slice(inline.as_list(object.raw_bytes(want)), 0, object.size(want))
+        if wire.metadata(pack, raw) == None {
+            return Ok(None)
+        }
+    }
+    let name = install_spooled(
+        mut repo,
+        dir,
+        path,
+        mut staged,
+        mut pack,
+        None,
+        None,
+        reach.promised,
+    )?
+    Ok(Some(Arrived(pack: take name, trees: wire.trees(pack), outside: take outside)))
+}
+
+fn whole_pack_progress(peer: Repository, repo: Repository, count: u64, size: u64) waits {
+    let sending = option.is_some(peer.measure)
+    let mut text = string.new()
+    pack_line(mut text, sending, "Enumerating objects: \(count), done.", true)
+    if sending {
+        pass_on(peer, string.into_bytes(take text))
+        text = string.new()
+        let mut meter = wire.meter(peer.measure, Receiving, count)
+        for i in 1u64 .. count + 1 {
+            wire.step_meter(mut meter, i, 0)
+        }
+        wire.finish_meter(meter, size)
+    }
+    pack_line(
+        mut text,
+        sending, "Total \(count) (delta 0), reused 0 (delta 0), pack-reused \(count) (from 1)",
+        true,
+    )
+    if sending {
+        pass_on(peer, string.into_bytes(take text))
+    } else {
+        pass_on(repo, string.into_bytes(take text))
+    }
+}

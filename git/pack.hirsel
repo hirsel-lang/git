@@ -1,0 +1,889 @@
+type Index {
+    db: Dir,
+    // Which of the repository's object databases has the pack.
+    store: u64,
+    // The pack's path. The index sits beside it.
+    path: String,
+    table: Table,
+    // False until the table is open and its shape is known.
+    ready: bool,
+    count: u64,
+    v1: bool,
+    // The open index, kept between lookups.
+    file: Option[HostFile],
+    // Its place in the pack folder without an ending, before any link is followed.
+    home: Dir,
+    stem: String,
+    // Where its other files are, by ending, if they are links.
+    links: Map[String, (Dir, String)],
+    fitness: Fitness,
+}
+
+// Whether the pack is the one its index describes, or what Git says is wrong with it.
+type Fitness: key = Unchecked | Fit | Unfit(String)
+
+// Later packs open their index for each lookup, so that many packs cannot use up the descriptors.
+const OPEN_INDEXES: u64 = 16
+
+fn be32(b: Bytes, offset: u64) -> u64 noalloc {
+    int.widen(list.word_be::[u32](b, offset))
+}
+
+fn new_index(db: Dir, stem: String) -> Index {
+    placed_index(PackPlace(dir: db, base: "", links: map.new()), stem)
+}
+
+// The index called `name` in a pack folder, with the links there followed.
+fn placed_index(place: PackPlace, name: String) -> Index {
+    let (pack_dir, take pack_path) = placed(place, "\(name).pack")
+    let (idx_dir, take idx_path) = placed(place, "\(name).idx")
+    let mut links: Map[String, (Dir, String)] = map.new()
+    if !map.is_empty(place.links) {
+        for ext in ["rev", "mtimes", "bitmap"] {
+            if let Some(linked) = map.get(place.links, "\(name).\(ext)") {
+                map.insert(mut links, clone(ext), clone(linked))
+            }
+        }
+    }
+    unread_index(
+        (pack_dir, take pack_path),
+        (idx_dir, take idx_path),
+        (place.dir, "\(place.base)\(name)"),
+        take links,
+    )
+}
+
+// The same index, not opened yet.
+fn again(idx: Index) -> Index {
+    unread_index(
+        (idx.db, clone(idx.path)),
+        (idx.table.db, clone(idx.table.path)),
+        (idx.home, clone(idx.stem)),
+        clone(idx.links),
+    )
+}
+
+fn unread_index(
+    take pack: (Dir, String),
+    take table: (Dir, String),
+    take home: (Dir, String),
+    take links: Map[String, (Dir, String)],
+) -> Index {
+    let (db, path) = take pack
+    let (table_db, table_path) = take table
+    let (home_dir, stem) = take home
+    Index(
+        db,
+        store: 0,
+        path: take path,
+        table: Table(
+            db: table_db,
+            path: take table_path,
+            size: 0,
+            paged: false,
+            whole: true,
+            pages: [],
+            starts: [],
+            turn: 1,
+            places: [],
+            patience: INDEX_PATIENCE,
+            searches: 0,
+        ),
+        ready: false,
+        count: 0,
+        v1: false,
+        file: None,
+        home: home_dir,
+        stem: take stem,
+        links: take links,
+        fitness: Unchecked,
+    )
+}
+
+// Where a pack's file with another ending is.
+fn side_file(idx: Index, ext: String) -> (Dir, String) {
+    match map.get(idx.links, ext) {
+        Some(linked) => clone(linked),
+        None => (idx.home, "\(idx.stem).\(ext)"),
+    }
+}
+
+fn indexes(place: PackPlace, mut out: List[Index]) -> Result[(), String] waits {
+    for stem in paired_stems(place)? {
+        if leads_nowhere(place, "\(stem).pack") || leads_nowhere(place, "\(stem).idx") {
+            continue
+        }
+        list.push(mut out, placed_index(place, stem))
+    }
+    Ok(())
+}
+
+// The packs in a folder that have an index. Any name will do: Git's own maintenance calls some
+// loose-HASH.
+fn paired_stems(place: PackPlace) -> Result[List[String], String] waits {
+    let failed = "cannot list Git packs"
+    let mut packs: List[String] = []
+    let mut stems: List[String] = []
+    match host.entries(place.dir, own_root(place.base)) {
+        Ok(take scan) => {
+            let mut entries = take scan
+            visit_scan(
+                mut entries,
+                failed,
+                fn(name, _) {
+                    if let Some(stem) = string.strip_suffix(name, ".pack") {
+                        list.push(mut packs, clone(stem))
+                    } else if let Some(stem) = string.strip_suffix(name, ".idx") {
+                        list.push(mut stems, clone(stem))
+                    }
+                    Ok(())
+                },
+            )?
+        },
+        Error(NotFound) => (),
+        Error(_) => return Error(failed),
+    }
+    list.sort_ordered(mut packs)
+    list.sort_ordered(mut stems)
+    let mut at = 0u64
+    list.retain(
+        mut stems,
+        fn(stem) {
+            while at < list.len(packs) && packs[at] < stem {
+                at += 1
+            }
+            at < list.len(packs) && packs[at] == stem
+        },
+    )
+    Ok(take stems)
+}
+
+fn fanout_start(idx: Index) -> u64 noalloc {
+    if idx.v1 {
+        0
+    } else {
+        8
+    }
+}
+
+fn open_index(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    trust: Trust,
+) -> Result[(), LoadFault] waits {
+    if idx.ready {
+        return Ok(())
+    }
+    let whole = trust == Verified
+    idx.table = open_table(
+        idx.table.db,
+        idx.table.path,
+        if whole {
+            SHORT
+        } else {
+            SMALL_TABLE
+        },
+        mut file,
+    )?
+    let n = idx.table.size
+    if n < 1024 + width * 2 {
+        return Error(Invalid("truncated Git pack index"))
+    }
+    idx.v1 = table_word(mut idx.table, mut file, 0)? != 0xff744f63
+    if !idx.v1 && table_word(mut idx.table, mut file, 4)? != 2 {
+        return Error(Invalid("unsupported Git pack index"))
+    }
+    let start = fanout_start(idx)
+    idx.count = table_word(mut idx.table, mut file, start + 1020)?
+    let extra = if idx.v1 {
+        4u64
+    } else {
+        8u64
+    }
+    let size = start + 1024 + idx.count * (width + extra) + width * 2
+    if size > n || (idx.v1 && n != size) || (n - size) % 8 != 0 {
+        return Error(Invalid("invalid Git pack index size"))
+    }
+    let paged = !idx.table.whole
+    if whole && !paged {
+        let raw = view idx.table.pages[0]
+        let format: object.Format = if width == 20 {
+            Sha1
+        } else {
+            Sha256
+        }
+        let sum = object.checksum(format, list.slice(raw, 0, n - width))
+        if sum != std.hex.encode_slice(raw, n - width, n) {
+            return Error(Invalid("wrong Git pack index checksum"))
+        }
+    }
+    if !check_fanout(mut idx.table, mut file, start, idx.count)? {
+        return Error(Invalid("invalid Git pack fanout"))
+    }
+    if whole && paged {
+        check_long_index(mut idx, mut file, width)?
+    } else if whole {
+        index_order(idx, width) ?=> |why| Invalid(clone(why))
+    }
+    idx.ready = true
+    Ok(())
+}
+
+// Checks the checksum and the order of the names in one pass that holds only a part.
+fn check_long_index(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+) -> Result[(), LoadFault] waits {
+    let format: object.Format = if width == 20 {
+        Sha1
+    } else {
+        Sha256
+    }
+    let mut ends: List[u64] = []
+    for fan in 0u64 .. 256 {
+        list.push(mut ends, table_word(mut idx.table, mut file, fanout_start(idx) + fan * 4)?)
+    }
+    let stride = index_stride(idx, width)
+    let names = index_offset(idx, width, 0)
+    let names_end = names + stride * idx.count - (stride - width)
+    let end = idx.table.size - width
+    let mut sum = wire.new_sum(format)
+    let mut part: Bytes = list.with_capacity(PART)
+    let mut prior: Bytes = []
+    let mut at = 0u64
+    let mut row = 0u64
+    let mut fan = 0u64
+    while at < end {
+        // Parts of the names start and end with whole rows.
+        let next = if at < names {
+            names
+        } else if at < names_end {
+            order.min(names_end, at + PART / stride * stride)
+        } else {
+            order.min(end, at + PART)
+        }
+        read_index_part(mut idx, mut file, at, next - at, mut part)?
+        wire.add_sum(mut sum, part, list.len(part))
+        if at >= names && at < names_end {
+            let mut from = 0u64
+            while from < list.len(part) {
+                while fan < 256 && row == ends[fan] {
+                    fan += 1
+                }
+                if int.widen::[u8, u64](part[from]) != fan {
+                    return Error(Invalid("invalid Git pack fanout"))
+                }
+                let name = list.slice(part, from, from + width)
+                let order = if from == 0 {
+                    list.compare_bytes(prior, name)
+                } else {
+                    list.compare_bytes(list.slice(part, from - stride, from - stride + width), name)
+                }
+                if order == Greater {
+                    return Error(Invalid("unsorted Git pack index"))
+                }
+                row += 1
+                from += stride
+            }
+            prior = clone(list.slice(part, from - stride, from - stride + width))
+        }
+        at = next
+    }
+    if table_order(mut idx.table, mut file, end, wire.sum_of(sum))? != Equal {
+        return Error(Invalid("wrong Git pack index checksum"))
+    }
+    Ok(())
+}
+
+// Reads exactly `n` bytes of an index, growing `part` if needed.
+fn read_index_part(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    at: u64,
+    n: u64,
+    mut part: Bytes,
+) -> Result[(), LoadFault] waits {
+    if option.is_none(file) {
+        file = Some(open_table_file(idx.table.db, idx.table.path)?)
+    }
+    list.clear(mut part)
+    list.try_reserve(mut part, n) ?=> |_| Invalid("not enough memory to read Git \(idx.table.path)")
+    if let Some(mut handle) = file {
+        while list.len(part) < n {
+            let got = host.read_at(mut handle, at + list.len(part), mut part)
+                ?=> |_| Invalid("cannot read Git \(idx.table.path)")
+            if got == 0 {
+                return Error(Invalid("truncated Git \(idx.table.path)"))
+            }
+        }
+    }
+    list.truncate(mut part, n)
+    Ok(())
+}
+
+// Adds every name in the index, in order.
+fn add_names(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    mut out: Bytes,
+) -> Result[(), LoadFault] waits {
+    let stride = index_stride(idx, width)
+    let mut part: Bytes = list.with_capacity(PART)
+    let mut row = 0u64
+    while row < idx.count {
+        let rows = order.min(PART / stride, idx.count - row)
+        let at = index_offset(idx, width, row)
+        read_index_part(mut idx, mut file, at, rows * stride - (stride - width), mut part)?
+        if stride == width {
+            list.append(mut out, part)
+        } else {
+            for i in 0u64 .. rows {
+                list.append(mut out, list.slice(part, i * stride, i * stride + width))
+            }
+        }
+        row += rows
+    }
+    Ok(())
+}
+
+fn index_order(index: Index, width: u64) -> Result[(), String] {
+    let raw = view index.table.pages[0]
+    let start = fanout_start(index)
+    let stride = index_stride(index, width)
+    let mut name = index_offset(index, width, 0)
+    let mut at = 0u64
+    let mut prior = 0u64
+    for fan in 0u64 .. 256 {
+        let next = be32(raw, start + fan * 4)
+        while at < next {
+            let word: u64 = list.word_be(raw, name)
+            if word >> 56 != fan {
+                return Error("invalid Git pack fanout")
+            }
+            if word <= prior && at > 0 && order_of(raw, name - stride, name, width) == Greater {
+                return Error("unsorted Git pack index")
+            }
+            prior = word
+            name += stride
+            at += 1
+        }
+    }
+    Ok(())
+}
+
+// Rows may repeat an ID, since a pack may hold an object more than once.
+fn order_of(raw: Bytes, prior: u64, next: u64, width: u64) -> Order noalloc {
+    list.compare_bytes(list.slice(raw, prior, prior + width), list.slice(raw, next, next + width))
+}
+
+fn index_stride(idx: Index, width: u64) -> u64 noalloc {
+    if idx.v1 {
+        width + 4
+    } else {
+        width
+    }
+}
+
+fn index_offset(idx: Index, width: u64, i: u64) -> u64 noalloc {
+    if idx.v1 {
+        1028 + (width + 4) * i
+    } else {
+        1032 + width * i
+    }
+}
+
+fn ensure_indexes(mut repo: Repository) -> Result[(), LoadFault] waits {
+    if option.is_none(repo.indexes) {
+        report_unlent(mut repo)
+        let mut found: List[Index] = []
+        for i in 0u64 .. list.len(repo.databases) {
+            let first = list.len(found)
+            if let Some(place) = view repo.pack_places[i] {
+                indexes(place, mut found) ?=> |why| Invalid(clone(why))
+            }
+            for added in first .. list.len(found) {
+                found[added].store = i
+            }
+        }
+        if repo.trust == Verified {
+            for i in 0u64 .. list.len(found) {
+                let mut file: Option[HostFile] = None
+                open_index(mut found[i], mut file, repo.width, Verified)?
+            }
+        }
+        repo.indexes = Some(take found)
+        repo.scans += 1
+        repo.held = []
+    }
+    Ok(())
+}
+
+// Opens every index, for work that needs their counts.
+fn open_indexes(mut repo: Repository) -> Result[(), LoadFault] waits {
+    ensure_indexes(mut repo)?
+    if let Some(mut available) = repo.indexes {
+        for i in 0u64 .. list.len(available) {
+            let mut file: Option[HostFile] = None
+            open_index(mut available[i], mut file, repo.width, repo.trust)?
+        }
+    }
+    Ok(())
+}
+
+fn pack_position_whole(
+    idx: Index,
+    raw: Bytes,
+    width: u64,
+    i: u64,
+) -> Result[u64, LoadFault] noalloc {
+    if idx.v1 {
+        return Ok(be32(raw, index_offset(idx, width, i) - 4))
+    }
+    let offsets = 1032 + idx.count * (width + 4)
+    let offset = be32(raw, offsets + i * 4)
+    if offset < 2147483648 {
+        return Ok(offset)
+    }
+    let at = offsets + idx.count * 4 + (offset - 2147483648) * 8
+    if at + 8 + width * 2 > idx.table.size {
+        return Error(Invalid("invalid large Git pack offset"))
+    }
+    Ok(list.word_be(raw, at))
+}
+
+fn find_position_whole(
+    idx: Index,
+    width: u64,
+    name: Bytes,
+) -> Result[Option[u64], LoadFault] noalloc {
+    let raw = view idx.table.pages[0]
+    let fanout = fanout_start(idx)
+    let b0 = int.widen::[u8, u64](name[0])
+    let mut lo = if b0 == 0 {
+        0u64
+    } else {
+        be32(raw, fanout + 4 * (b0 - 1))
+    }
+    let mut hi = be32(raw, fanout + 4 * b0)
+    if hi <= lo {
+        return Ok(None)
+    }
+    let first = index_offset(idx, width, 0)
+    let stride = index_stride(idx, width)
+    let key: u64 = list.word_be(name, 0)
+    let part = (key >> 24) & 0xffffffffu64
+    let rows = order.min(hi - lo, 0xffffffff)
+    let mut mid = lo + ((hi - lo) * part >> 32)
+    let mut guesses = 0u64
+    while lo < hi {
+        let at = first + mid * stride
+        let there: u64 = list.word_be(raw, at)
+        if there == key {
+            let cmp = list.compare_bytes(
+                list.slice(raw, at + 8, at + width),
+                list.slice(name, 8, width),
+            )
+            if cmp == Equal {
+                return Ok(Some(pack_position_whole(idx, raw, width, mid)?))
+            }
+            if cmp == Less {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+            mid = lo + (hi - lo) / 2
+            continue
+        }
+        let less = there < key
+        if less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+        guesses += 1
+        let gap = if less {
+            key - there
+        } else {
+            there - key
+        }
+        let far = (order.min(gap, 0xffffffffffffffu64) >> 24) * rows >> 32
+        mid = if guesses > 4 || gap >> 56 != 0 {
+            lo + (hi - lo) / 2
+        } else if less {
+            order.min(lo + far, order.max(hi, 1) - 1)
+        } else {
+            order.max(hi - order.min(hi, far + 1), lo)
+        }
+    }
+    Ok(None)
+}
+
+fn locate(mut repo: Repository, id: object.Id) -> Result[(u64, u64), LoadFault] waits {
+    let stored = object.raw_bytes(id)
+    let raw = list.slice(inline.as_list(stored), 0, object.size(id))
+    if let Some(spot) = expected_spot(repo, raw) {
+        return Ok(spot)
+    }
+    if let Some(available) = view repo.indexes {
+        let mut all_whole = true
+        for pack in 0u64 .. list.len(available) {
+            let idx = view available[pack]
+            if idx.ready
+                && idx.table.whole
+                && !list.is_empty(idx.table.pages[0])
+                && (idx.fitness == Fit || repo.trust == Verified) {
+                if let Some(pos) = find_position_whole(idx, repo.width, raw)? {
+                    return Ok((pack, pos))
+                }
+            } else {
+                all_whole = false
+                break
+            }
+        }
+        if all_whole {
+            return Error(MissingObject(object.hex(id)))
+        }
+    }
+    match locate_name(mut repo, raw)? {
+        Some(found) => Ok(found),
+        None => Error(MissingObject(object.hex(id))),
+    }
+}
+
+fn locate_name(mut repo: Repository, raw: Bytes) -> Result[Option[(u64, u64)], LoadFault] waits {
+    for pack in 0u64 .. pack_count(repo) {
+        if let Some(pos) = locate_in(mut repo, pack, raw)? {
+            return Ok(Some((pack, pos)))
+        }
+    }
+    Ok(None)
+}
+
+fn pack_count(repo: Repository) -> u64 {
+    if let Some(packs) = view repo.indexes {
+        list.len(packs)
+    } else {
+        0
+    }
+}
+
+// Like stock Git, finds nothing in a pack that is not the one its index describes, and says so
+// each time.
+fn locate_in(mut repo: Repository, pack: u64, raw: Bytes) -> Result[Option[u64], LoadFault] waits {
+    let Some(pos) = listed_in(mut repo, pack, raw)? else {
+        return Ok(None)
+    }
+    if is_fit(mut repo, pack)? {
+        Ok(Some(pos))
+    } else {
+        Ok(None)
+    }
+}
+
+fn is_fit(mut repo: Repository, pack: u64) -> Result[bool, LoadFault] waits {
+    // A full check looks at the packs itself.
+    if repo.trust == Verified {
+        return Ok(true)
+    }
+    let mut unread: Option[u64] = None
+    if let Some(available) = view repo.indexes {
+        match view available[pack].fitness {
+            Fit => return Ok(true),
+            Unfit(line) => {
+                pass_on(repo, string.into_bytes("error: \(line)\n"))
+                return Ok(false)
+            },
+            Unchecked => {
+                unread = Some(available[pack].store)
+            },
+        }
+    }
+    let Some(store) = unread else {
+        return Ok(true)
+    }
+    let place = store_shown(repo, store)
+    if let Some(mut available) = repo.indexes {
+        // A pack that is gone or cannot be opened fails when it is read.
+        let Ok(
+            take handle,
+        ) = host.open(available[pack].db, clone(available[pack].path), Read) else {
+            return Ok(true)
+        }
+        let mut body = handle
+        let shown = pack_shown(place, available[pack])
+        let mut file = replace(mut available[pack].file, None)
+        open_index(mut available[pack], mut file, repo.width, repo.trust)?
+        let fault = pack_fault(repo.format, mut body, mut available[pack], mut file, shown)
+        if pack < OPEN_INDEXES {
+            available[pack].file = take file
+        }
+        available[pack].fitness = match fault ?=> |why| Invalid(clone(why)) {
+            Some(take line) => Unfit(line),
+            None => Fit,
+        }
+    }
+    is_fit(mut repo, pack)
+}
+
+// How messages name an object database.
+fn store_shown(repo: Repository, store: u64) -> String {
+    if store > 0 {
+        return clone(repo.lenders[store - 1])
+    }
+    if let Some(name) = view repo.store_name {
+        return clone(name)
+    }
+    match view repo.home {
+        Some(home) => if home.name == "." {
+            "objects"
+        } else {
+            "\(home.name)/objects"
+        },
+        None => if is_worktree(repo) {
+            ".git/objects"
+        } else {
+            "objects"
+        },
+    }
+}
+
+fn listed_in(mut repo: Repository, pack: u64, raw: Bytes) -> Result[Option[u64], LoadFault] waits {
+    if let Some(mut available) = repo.indexes {
+        if available[pack].ready
+            && available[pack].table.whole
+            && !list.is_empty(available[pack].table.pages[0]) {
+            return find_position_whole(available[pack], repo.width, raw)
+        }
+        let mut file = replace(mut available[pack].file, None)
+        open_index(mut available[pack], mut file, repo.width, repo.trust)?
+        let found = find_position(mut available[pack], mut file, repo.width, raw)?
+        if pack < OPEN_INDEXES {
+            available[pack].file = take file
+        }
+        return Ok(found)
+    }
+    Ok(None)
+}
+
+// The first pack that holds an object, and the object's row in the pack's index.
+fn locate_row(mut repo: Repository, id: object.Id) -> Result[Option[(u64, u64)], LoadFault] waits {
+    let stored = object.raw_bytes(id)
+    let raw = list.slice(inline.as_list(stored), 0, object.size(id))
+    for pack in 0u64 .. pack_count(repo) {
+        let mut found: Option[u64] = None
+        if let Some(mut available) = repo.indexes {
+            let mut file = replace(mut available[pack].file, None)
+            open_index(mut available[pack], mut file, repo.width, repo.trust)?
+            let mut none = available[pack].count
+            found = row_near(mut available[pack], mut file, repo.width, mut none, raw)?
+            if pack < OPEN_INDEXES {
+                available[pack].file = take file
+            }
+        }
+        if let Some(row) = found {
+            if is_fit(mut repo, pack)? {
+                return Ok(Some((pack, row)))
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn new_marks(repo: Repository, pack: u64) -> PackMarks {
+    match repo.indexes {
+        Some(
+            available,
+        ) => PackMarks(
+            path: clone(available[pack].path),
+            rows: list.filled(available[pack].count, 0),
+        ),
+        None => PackMarks(path: "", rows: []),
+    }
+}
+
+fn is_pack(repo: Repository, pack: u64, path: String) -> bool {
+    match repo.indexes {
+        Some(available) => available[pack].path == path,
+        None => false,
+    }
+}
+
+// Where the pack holds an object, when its index lists it.
+fn find_position(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    name: Bytes,
+) -> Result[Option[u64], LoadFault] waits {
+    let mut none = idx.count
+    find_near(mut idx, mut file, width, mut none, name)
+}
+
+fn holds_name(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    i: u64,
+    name: Bytes,
+) -> Result[bool, LoadFault] waits {
+    if i >= idx.count {
+        return Ok(false)
+    }
+    let at = index_offset(idx, width, i)
+    Ok(table_order(mut idx.table, mut file, at, name)? == Equal)
+}
+
+fn find_near(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    mut near: u64,
+    name: Bytes,
+) -> Result[Option[u64], LoadFault] waits {
+    let Some(i) = row_near(mut idx, mut file, width, mut near, name)? else {
+        return Ok(None)
+    }
+    Ok(Some(pack_position(mut idx, mut file, width, i)?))
+}
+
+// Looks at one index row before searching for the name, and then moves past the name's row.
+fn row_near(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    mut near: u64,
+    name: Bytes,
+) -> Result[Option[u64], LoadFault] waits {
+    if !holds_name(mut idx, mut file, width, near, name)? {
+        let fanout = fanout_start(idx)
+        let first = index_offset(idx, width, 0)
+        let stride = index_stride(idx, width)
+        let found = table_find(mut idx.table, mut file, fanout, first, stride, idx.count, name)?
+        let Some(row) = found else {
+            return Ok(None)
+        }
+        near = row
+    }
+    let i = near
+    near += 1
+    Ok(Some(i))
+}
+
+// Whether the rows from `at` have the name, where a search for it ended, and the most leading digits
+// it shares with the rows on either side.
+fn row_neighbors(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    at: u64,
+    name: Bytes,
+) -> Result[(bool, u64), LoadFault] waits {
+    let stride = index_stride(idx, width)
+    let last = order.min(at + 2, idx.count)
+    let mut found = false
+    let mut shared = 0u64
+    let mut row = at - order.min(at, 1)
+    while row < last {
+        let (page, from) = hold(mut idx.table, mut file, index_offset(idx, width, row), width)?
+        let raw = view idx.table.pages[page]
+        let mut start = from
+        while row < last && start + width <= list.len(raw) {
+            let digits = digits_alike(raw, start, width, name)
+            if digits < 2 * width {
+                shared = order.max(shared, digits)
+                if row >= at {
+                    return Ok((found, shared))
+                }
+            } else {
+                found = true
+            }
+            row += 1
+            start += stride
+        }
+    }
+    Ok((found, shared))
+}
+
+fn digits_alike(raw: Bytes, from: u64, width: u64, name: Bytes) -> u64 noalloc {
+    let mut done = 0u64
+    while done < width {
+        // The last eight bytes overlap those before them.
+        let at = order.min(done, width - 8)
+        let apart = list.word_be::[u64](raw, from + at) ^ list.word_be::[u64](name, at)
+        if apart != 0 {
+            return 2 * at + int.widen::[u32, u64](int.leading_zeros(apart) / 4)
+        }
+        done += 8
+    }
+    2 * width
+}
+
+// Whether an index in memory lists the name, and the most leading digits it shares with another.
+fn neighbors_whole(idx: Index, width: u64, name: Bytes) -> Result[(bool, u64), LoadFault] noalloc {
+    let raw = view idx.table.pages[0]
+    let first = index_offset(idx, width, 0)
+    let stride = index_stride(idx, width)
+    let at = table_search_whole(raw, fanout_start(idx), first, stride, name)?
+    let mut found = false
+    let mut shared = if at > 0 {
+        digits_alike(raw, first + (at - 1) * stride, width, name)
+    } else {
+        0u64
+    }
+    for i in at .. order.min(at + 2, idx.count) {
+        let digits = digits_alike(raw, first + i * stride, width, name)
+        if digits != 2 * width {
+            shared = order.max(shared, digits)
+            break
+        }
+        found = true
+    }
+    Ok((found, shared))
+}
+
+fn index_name(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    i: u64,
+) -> Result[String, LoadFault] waits {
+    let at = index_offset(idx, width, i)
+    table_hex(mut idx.table, mut file, at, width)
+}
+
+fn prefix_start(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    name: Bytes,
+) -> Result[u64, LoadFault] waits {
+    let fanout = fanout_start(idx)
+    let first = index_offset(idx, width, 0)
+    let stride = index_stride(idx, width)
+    table_search(mut idx.table, mut file, fanout, first, stride, name)
+}
+
+fn pack_position(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    i: u64,
+) -> Result[u64, LoadFault] waits {
+    if idx.v1 {
+        let at = index_offset(idx, width, i) - 4
+        return table_word(mut idx.table, mut file, at)
+    }
+    let offsets = 1032 + idx.count * (width + 4)
+    let offset = table_word(mut idx.table, mut file, offsets + i * 4)?
+    if offset < 2147483648 {
+        return Ok(offset)
+    }
+    let at = offsets + idx.count * 4 + (offset - 2147483648) * 8
+    if at + 8 + width * 2 > idx.table.size {
+        return Error(Invalid("invalid large Git pack offset"))
+    }
+    table_long(mut idx.table, mut file, at)
+}

@@ -1,0 +1,370 @@
+// How a mail whose patch does not fit was applied by merging.
+type MailMerge = Merged | AlreadyApplied | Baseless(List[String]) | Unmerged(List[Block])
+
+const NO_ANCESTOR: String = "could not build fake ancestor"
+
+// The file a patch was made from: the one its index line names, or HEAD's where only a name or
+// mode changes.
+fn patched_from(
+    mut repo: Repository,
+    file: FilePatch,
+    head: object.Id,
+) -> Result[Result[Leaf, String], String] waits {
+    let name = string.lossy_utf8(file.name)
+    if file.base != "" {
+        let mut found: List[object.Id] = []
+        let mode = written_mode(option.unwrap_or(
+            file.original,
+            option.unwrap_or(file.recorded, tree.File),
+        ))
+        if mode == Submodule {
+            // The commit it names is in another repository.
+            if let Some(take id) = object.parse(repo.format, file.base) {
+                list.push(mut found, take id)
+            }
+        } else {
+            for take id in abbreviated(mut repo, file.base)? {
+                if object_kind(mut repo, id)? == Some(Blob) {
+                    list.push(mut found, take id)
+                }
+            }
+        }
+        if list.len(found) == 1 {
+            return Ok(Ok(Leaf(mode, id: clone(found[0]))))
+        }
+    } else if list.is_empty(file.edits)
+        && option.is_none(file.binary)
+        && !file.delete
+        && (file.mode != None || !list.is_empty(file.destination)) {
+        if let Entry(
+            take id,
+            Some(mode),
+        ) = walk_path(mut repo, head, file.name, false)? && mode != Directory {
+            return Ok(Ok(Leaf(mode, id: take id)))
+        }
+        return Ok(Error("mode change for \(name), which is not in current HEAD"))
+    }
+    Ok(Error("sha1 information is lacking or useless (\(name))."))
+}
+
+// Lists the files that changed since the patch was made, as Git does.
+fn changed_since(
+    mut repo: Repository,
+    held: List[(object.Path, Option[Leaf])],
+    head: object.Id,
+    mut said: String,
+) -> Result[(), String] waits {
+    let high = config_switch(repo, "core.quotepath")? != Some(false)
+    for (path, leaf) in held {
+        let old = option.unwrap(clone(leaf))
+        let mut letter = "A"
+        if let Entry(
+            take id,
+            Some(mode),
+        ) = walk_path(mut repo, head, object.path_bytes(path), false)? && mode != Directory {
+            if mode == old.mode && id == old.id || !same_kind(mode, old.mode) {
+                continue
+            }
+            letter = "M"
+        }
+        let mut shown: Bytes = []
+        tree.quote_name(mut shown, object.path_bytes(path), false, high)
+        string.push(mut said, "\(letter)\t\(string.lossy_utf8(shown))\n")
+    }
+    Ok(())
+}
+
+const LINKED_COMMIT: String = "Subproject commit "
+
+fn patch_source(mut repo: Repository, leaf: Leaf) -> Result[Bytes, String] waits {
+    if leaf.mode == Submodule {
+        return Ok(string.into_bytes("\(LINKED_COMMIT)\(object.hex(leaf.id))\n"))
+    }
+    blob(mut repo, leaf.id)
+}
+
+fn patch_result(
+    mut repo: Repository,
+    name: Bytes,
+    mode: tree.Mode,
+    body: Bytes,
+) -> Result[object.Id, String] waits {
+    if mode != Submodule {
+        return write_cached(mut repo, Blob, body)
+    }
+    let text = string.lossy_utf8(body)
+    let corrupt = "corrupt patch for submodule \(raw_text(name))"
+    let Some(raw) = string.strip_prefix(text, LINKED_COMMIT) else {
+        return Error(take corrupt)
+    }
+    let line = string.trim_ascii(raw)
+    // `diff` marks a submodule with changes of its own.
+    let mut hash = clone(line)
+    if let Some(bare) = string.strip_suffix(line, "-dirty") {
+        hash = clone(bare)
+    }
+    let Some(take id) = object.parse(repo.format, hash) else {
+        return Error(take corrupt)
+    }
+    Ok(take id)
+}
+
+// What a patch makes of the files in `held`, which has every file it names that is there.
+fn patched_files(
+    mut repo: Repository,
+    files: List[FilePatch],
+    held: Map[Bytes, Leaf],
+    fit: Fit,
+    mut problems: List[String],
+    mut heard: PatchNotes,
+) -> Result[List[(object.Path, Option[Leaf])], String] waits {
+    let mut made: Map[Bytes, Option[Leaf]] = map.new()
+    let mut leaving: Map[Bytes, ()] = map.new()
+    for file in files {
+        if file.delete || !list.is_empty(file.destination) && !file.copying {
+            map.insert(mut leaving, clone(file.name), ())
+        }
+    }
+    for file in files {
+        let mut mode = tree.File
+        let mut data: Bytes = []
+        if let Some(leaf) = map.get(held, file.name) {
+            if file.create && !map.contains(leaving, file.name) {
+                list.push(mut problems, "\(string.lossy_utf8(file.name)): already exists in index")
+                continue
+            }
+            if !file.create {
+                mode = leaf.mode
+                data = patch_source(mut repo, leaf)?
+            }
+        } else if !file.create {
+            list.push(mut problems, "\(string.lossy_utf8(file.name)): does not exist in index")
+            continue
+        }
+        let mut target = clone(file.name)
+        if !list.is_empty(file.destination) {
+            target = clone(file.destination)
+            if map.contains(held, target) && !map.contains(leaving, target) {
+                list.push(mut problems, "\(string.lossy_utf8(target)): already exists in index")
+                continue
+            }
+        }
+        match apply_fragments(repo.format, file, data, fit, mut heard) {
+            Error(take why) => list.push(mut problems, take why),
+            Ok(take body) => {
+                // A name that one part of a patch leaves may be taken by another.
+                if (!list.is_empty(file.destination) && !file.copying || file.delete)
+                    && !map.contains(made, file.name) {
+                    map.insert(mut made, clone(file.name), None)
+                }
+                if !file.delete {
+                    let to = written_mode(option.unwrap_or(file.mode, mode))
+                    let id = patch_result(mut repo, target, to, body)?
+                    map.insert(mut made, take target, Some(Leaf(mode: to, id: take id)))
+                }
+            },
+        }
+    }
+    let mut edits: List[(object.Path, Option[Leaf])] = []
+    for (name, leaf) in made {
+        list.push(mut edits, (joined([], name)?, clone(leaf)))
+    }
+    Ok(take edits)
+}
+
+type PatchMerge = Joined(MergeTree) | Unbased(List[String])
+
+// The files that a patch was made from, sorted and by name.
+type FakeBase {
+    files: List[(object.Path, Option[Leaf])],
+    held: Map[Bytes, Leaf],
+}
+
+fn fake_base(
+    mut repo: Repository,
+    files: List[FilePatch],
+    head: object.Id,
+) -> Result[Result[FakeBase, String], String] waits {
+    let mut held: Map[Bytes, Leaf] = map.new()
+    let mut base: List[(object.Path, Option[Leaf])] = []
+    for file in files {
+        if file.create {
+            continue
+        }
+        match patched_from(mut repo, file, head)? {
+            Error(take why) => return Ok(Error(take why)),
+            Ok(take leaf) => {
+                if !map.contains(held, file.name) {
+                    list.push(mut base, (joined([], file.name)?, Some(clone(leaf))))
+                    map.insert(mut held, clone(file.name), take leaf)
+                }
+            },
+        }
+    }
+    list.sort_stable(
+        mut base,
+        fn(a: (object.Path, Option[Leaf]), b: (object.Path, Option[Leaf])) -> Order {
+            path_order(a.0, b.0)
+        },
+    )
+    Ok(Ok(FakeBase(files: take base, held: take held)))
+}
+
+// Applies a patch to the files it was made from and merges the result into the tree `head`.
+// `said` gets what Git prints on the way.
+fn merge_patch(
+    mut repo: Repository,
+    files: List[FilePatch],
+    head: object.Id,
+    title: String,
+    fit: Fit,
+    mut said: String,
+    mut heard: PatchNotes,
+) -> Result[PatchMerge, String] waits {
+    match fake_base(mut repo, files, head)? {
+        Error(take why) => Ok(Unbased([take why, NO_ANCESTOR])),
+        Ok(take base) => merge_based(mut repo, files, base, head, title, fit, mut said, mut heard),
+    }
+}
+
+fn merge_based(
+    mut repo: Repository,
+    files: List[FilePatch],
+    base: FakeBase,
+    head: object.Id,
+    title: String,
+    fit: Fit,
+    mut said: String,
+    mut heard: PatchNotes,
+) -> Result[PatchMerge, String] waits {
+    string.push(mut said, "Using index info to reconstruct a base tree...\n")
+    changed_since(mut repo, base.files, head, mut said)?
+    let mut problems: List[String] = []
+    let edits = patched_files(mut repo, files, base.held, fit, mut problems, mut heard)?
+    if !list.is_empty(problems) || refuses(fit, heard) {
+        list.push(
+            mut problems,
+            "Did you hand edit your patch?\nIt does not apply to blobs recorded in its index.",
+        )
+        return Ok(Unbased(take problems))
+    }
+    string.push(mut said, "Falling back to patching base and 3-way merge...\n")
+    let nothing = write_entries(mut repo, [])?
+    let old = edited_root(mut repo, nothing, base.files, [])?
+    let new = edited_root(mut repo, old, edits, [])?
+    // The base holds only the patch's files, too few to tell where a folder went.
+    let mut rules = configured_merge(repo)?
+    rules.directories = Ignore
+    let names = SideNames(base: "constructed fake ancestor", ours: "HEAD", theirs: clone(title))
+    Ok(Joined(merge_roots(mut repo, old, head, new, names, rules, 0)?))
+}
+
+fn tell_merge(mut trip: MailTrip, take words: String) {
+    if !trip.quiet {
+        list.push(mut trip.notes, Said(take words))
+    }
+}
+
+// Applies a patch to the files it was made from and merges the result into HEAD. As Git does, this
+// checks the patch's whitespace once for finding those files and once for changing them.
+fn merge_mail(
+    mut repo: Repository,
+    d: Dir,
+    patch: Bytes,
+    at: Position,
+    mut lock: Option[lockfile.Lock],
+    mut snapshot: Option[Bytes],
+    mut trip: MailTrip,
+) -> Result[MailMerge, String] waits {
+    let from = tip_tree(mut repo, at)?
+    let head = if let Some(id) = from {
+        clone(id)
+    } else {
+        write_entries(mut repo, [])?
+    }
+    let mut found = patch_notes()
+    let mut unused = patch_notes()
+    let mut sources = mailed_files(patch, trip, mut unused)?
+    check_patches(mut repo, mut sources, trip.base_fit, mut found)?
+    let base = match fake_base(mut repo, sources, head)? {
+        Error(take why) => {
+            keep_faults(mut trip.notes, take found, Unsummed, Brief)
+            return Ok(Baseless([take why, NO_ANCESTOR]))
+        },
+        Ok(take base) => take base,
+    }
+    if refuses(trip.base_fit, found) {
+        keep_faults(mut trip.notes, take found, Refusing, Brief)
+        return Ok(Baseless([NO_ANCESTOR]))
+    }
+    keep_faults(mut trip.notes, take found, Counted, Brief)
+    let mut words = string.new()
+    let mut added = patch_notes()
+    let mut files = mailed_files(patch, trip, mut unused)?
+    check_patches(mut repo, mut files, trip.fit, mut added)?
+    let merged = match merge_based(
+        mut repo,
+        files,
+        base,
+        head,
+        trip.title,
+        trip.fit,
+        mut words,
+        mut added,
+    )? {
+        Unbased(take problems) => {
+            // The advice about a patch edited by hand always comes last.
+            let total = if list.len(problems) > 1 {
+                Unsummed
+            } else {
+                Refusing
+            }
+            keep_faults(mut trip.notes, take added, total, Brief)
+            if !trip.quiet {
+                trip.said = take words
+            }
+            return Ok(Baseless(take problems))
+        },
+        Joined(take merged) => take merged,
+    }
+    keep_faults(mut trip.notes, take added, Applying, Brief)
+    let input = index_data(mut repo)?
+    let rows = rows_to_edit(repo, input)?
+    let mut work = work_files(repo, d, "", rows)
+    let to = Some(clone(merged.root))
+    let warn = warner(repo)
+    repo.warn = None
+    let planned = carry_plan(mut work, mut repo, rows, from, to, false, merged.conflicts)
+    repo.warn = take warn
+    let mut plan = planned?
+    if !list.is_empty(plan.blocked) {
+        tell_merge(mut trip, take words)
+        return Ok(Unmerged(clone(plan.blocked)))
+    }
+    for line in merged.warnings {
+        string.push(mut words, "\(line)\n")
+    }
+    for note in merged.messages {
+        string.push(mut words, "\(note.text)\n")
+    }
+    tell_merge(mut trip, take words)
+    if merged.clean && merged.root == head {
+        return Ok(AlreadyApplied)
+    }
+    let mut alarms: List[String] = []
+    left_alarms(plan, [], mut alarms)
+    for take line in take alarms {
+        list.push(mut trip.notes, Alarm(take line))
+    }
+    if !merged.clean {
+        write_pseudoref(repo, "AUTO_MERGE", object.hex(merged.root))?
+    }
+    apply_work(mut work, mut repo, mut plan, None)?
+    let raw = index.write_contested(repo.format, input, plan.rows, merged.conflicts)?
+    finish_index(mut repo, option.unwrap(replace(mut lock, None)), Ok(Some(clone(raw))))?
+    if !merged.clean {
+        return Ok(Unmerged([]))
+    }
+    snapshot = Some(take raw)
+    Ok(Merged)
+}

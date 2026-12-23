@@ -1,0 +1,692 @@
+/// What looking into the submodules of one worktree needs.
+pkg type Modules {
+    grant: Dir,
+    // The worktree, below the grant.
+    root: String,
+    overrides: List[(String, Option[String])],
+    // What the command line says to leave out. Every setting gives way to it.
+    forced: Option[git.repository.ModuleIgnore],
+    // What to leave out of a submodule that no setting names.
+    usual: git.repository.ModuleIgnore,
+    // Whether a submodule that only gained untracked files counts as unchanged.
+    past_untracked: bool,
+    // Whether to look past settings that hide untracked files.
+    strict: bool,
+    // Whether there is no commit yet. Git then lists all that is staged.
+    unborn: bool,
+    // The settings of single submodules.
+    settings: git.settings.Settings,
+    known: Option[git.repository.Submodules],
+    // What the submodules entered so far hold, with the commit the index records.
+    seen: Map[String, (git.object.Id, git.repository.ModuleState)],
+}
+
+/// A submodule's repository, open for reading.
+pkg type Inner {
+    repo: git.repository.Repository,
+    d: Dir,
+    found: git.settings.Settings,
+    from: support_config.Sources,
+}
+
+pkg fn start(
+    grant: Dir,
+    root: String,
+    overrides: List[(String, Option[String])],
+    found: git.settings.Settings,
+    usual: git.repository.ModuleIgnore,
+) -> Modules {
+    Modules(
+        grant,
+        root: clone(root),
+        overrides: clone(overrides),
+        forced: None,
+        usual: clone(usual),
+        past_untracked: false,
+        strict: false,
+        unborn: false,
+        settings: git.settings.only(found, ["submodule."]),
+        known: None,
+        seen: map.new(),
+    )
+}
+
+/// Whether `--submodule` or `diff.submodule` can ask for changes in this form.
+pkg fn shape_named(value: String) -> bool {
+    list.contains(["short", "log", "diff"], value)
+}
+
+/// Follows `diff.ignoreSubmodules`, which only the commands people type do.
+pkg fn follow_usual(mut modules: Modules, found: git.settings.Settings) -> Result[(), String] {
+    if let Some(value) = usual_ignore(found)? {
+        modules.usual = value
+    }
+    Ok(())
+}
+
+pkg fn usual_ignore(
+    found: git.settings.Settings,
+) -> Result[Option[git.repository.ModuleIgnore], String] {
+    match git.settings.last(found, "diff.ignoresubmodules") {
+        Some(row) => Ok(Some(git.repository.parse_ignore(option.unwrap_or(clone(row.value), ""))?)),
+        None => Ok(None),
+    }
+}
+
+/// Takes an `--ignore-submodules` option. False leaves the word to the caller.
+pkg fn ignore_option(
+    mut forced: Option[git.repository.ModuleIgnore],
+    word: String,
+) -> Result[bool, String] {
+    if word == "--ignore-submodules" {
+        forced = Some(All)
+        return Ok(true)
+    }
+    let Some(value) = string.strip_prefix(word, "--ignore-submodules=") else {
+        return Ok(false)
+    }
+    forced = Some(git.repository.parse_ignore(value)?)
+    Ok(true)
+}
+
+/// A submodule's own file says where its worktree is. Once that is known to be the directory it
+/// was found through, the setting changes nothing.
+pkg fn settle_worktree(
+    mut found: git.settings.Settings,
+    from: support_config.Sources,
+    root: String,
+) {
+    let Some(git_dir) = view from.git_dir else {
+        return
+    }
+    let Some(row) = git.settings.last(found, "core.worktree") else {
+        return
+    }
+    let value = if let Some((_, body)) = row.raw {
+        git.repository.raw_text(body)
+    } else if let Some(text) = view row.value {
+        clone(text)
+    } else {
+        return
+    }
+    let resolved = match support_config.inside(git_dir, value) {
+        Ok(take place) => git.repository.raw_bytes(place),
+        Error(_) => return,
+    }
+    if row.scope != Local && row.scope != Worktree || resolved != git.repository.raw_bytes(root) {
+        return
+    }
+    let mut kept: List[git.settings.Row] = []
+    for item in found.rows {
+        if item.key != "core.worktree" {
+            list.push(mut kept, clone(item))
+        }
+    }
+    found.rows = take kept
+}
+
+pkg fn folder(grant: Dir, root: String) -> Result[Option[Dir], String] waits {
+    if root == "." {
+        return Ok(Some(grant))
+    }
+    let mut real = git.repository.raw_folders()
+    let mut start = 0u64
+    loop {
+        let end = option.unwrap_or(string.find(root, start, "/"), string.byte_len(root))
+        match git.repository.raw_stat(
+            grant,
+            mut real,
+            git.repository.raw_bytes(string.slice(root, 0, end)),
+        ) {
+            Ok(Stat(kind: Directory, ..)) | Ok(Stat(kind: Symlink, ..)) => (),
+            Ok(_) | Error(NotFound) => return Ok(None),
+            Error(_) => return Error("cannot inspect \(root)"),
+        }
+        if end == string.byte_len(root) {
+            break
+        }
+        start = end + 1
+    }
+    let d = git.repository.open_raw_dir(grant, git.repository.raw_bytes(root))
+        ?=> |_| "cannot open directory \(root)"
+    Ok(Some(d))
+}
+
+/// The submodules that `.gitmodules` in this worktree lists.
+pkg fn listed(
+    mut modules: Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[git.repository.Submodules, String] waits {
+    if let Some(known) = view modules.known {
+        return Ok(clone(known))
+    }
+    let Some(d) = folder(modules.grant, modules.root)? else {
+        // A submodule that is gone from the worktree lists nothing there.
+        return Ok(git.repository.Submodules(rows: [], warnings: []))
+    }
+    let mut text = git.repository.modules_file(d)?
+    if text == None {
+        let mut aside = support_errors.new_diagnostics()
+        if let Some(
+            take inner,
+        ) = opened(modules.grant, modules.root, modules.overrides, get, mut aside)? {
+            let Inner(repo: take held, d: _, found: _, from: _) = take inner
+            let mut repo = take held
+            let rows = git.repository.staged(mut repo)?
+            text = git.repository.modules_staged(mut repo, rows)?
+        }
+    }
+    let shown = support_config.beside(modules.root, ".gitmodules")
+    let found = parsed(option.unwrap_or(take text, []), shown, get, mut diagnostics)?
+    modules.known = Some(clone(found))
+    Ok(take found)
+}
+
+fn parsed(
+    text: Bytes,
+    shown: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[git.repository.Submodules, String] {
+    match git.repository.parse_modules(text) {
+        Ok(take found) => {
+            for line in found.warnings {
+                string.push(mut diagnostics.stderr, "warning: \(line)\n")
+            }
+            Ok(take found)
+        },
+        Error(BadLine(line)) => {
+            let top = support_location.INSTALL_ROOT
+            Error("bad config line \(line) in file \(support_config.joined(top, shown))")
+        },
+        Error(BadValue(key)) => Error("invalid value for '\(key)'"),
+    }
+}
+
+/// Opens the submodule at `path`. A broken one is named from the worktree that holds it.
+pkg fn opened_below(
+    modules: Modules,
+    path: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[Inner], String] waits {
+    let place = support_config.beside(modules.root, path)
+    match opened(modules.grant, place, modules.overrides, get, mut diagnostics) {
+        Ok(take inner) => Ok(take inner),
+        Error(take why) => {
+            for (
+                lead,
+                above,
+            ) in [
+                ("not a git repository: ", support_location.top(modules.root)),
+                ("invalid gitfile format: ", clone(modules.root)),
+            ] {
+                if let Some(rest) = string.strip_prefix(why, "\(lead)\(above)/") {
+                    return Error("\(lead)\(rest)")
+                }
+            }
+            Error(take why)
+        },
+    }
+}
+
+/// Opens the repository of the worktree at `root`, or returns nothing where there is none.
+pkg fn opened(
+    grant: Dir,
+    root: String,
+    overrides: List[(String, Option[String])],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[Inner], String] waits {
+    let Some(d) = folder(grant, root)? else {
+        return Ok(None)
+    }
+    if support_opening.missing(d, ".git") {
+        return Ok(None)
+    }
+    let broken = match host.stat(d, ".git") {
+        Ok(Stat(kind: File, ..)) => true,
+        _ => false,
+    }
+    let from = support_config.sources(grant, d, root, root, get)
+        ?=> |why| if string.starts_with(why, "not a git repository: ") {
+            clone(why)
+        } else {
+            "not a git repository: \(root): \(why)"
+        }
+    if broken && option.is_none(from.dir) {
+        return Error("invalid gitfile format: \(root)/.git")
+    }
+    entered(grant, d, from, root, overrides, get, mut diagnostics)
+}
+
+fn entered(
+    grant: Dir,
+    d: Dir,
+    from: support_config.Sources,
+    root: String,
+    overrides: List[(String, Option[String])],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[Inner], String] waits {
+    let Some(head) = from.dir else {
+        return Ok(None)
+    }
+    if support_opening.missing(head, "HEAD") {
+        return Ok(None)
+    }
+    let support_ownership.Checked(
+        refused,
+        outer: take outer,
+    ) = support_ownership.refusal(grant, from, root, get, overrides, mut diagnostics)?
+    if let Some(why) = refused {
+        return Error(clone(why))
+    }
+    let mut found = support_config.read_on(
+        grant,
+        from,
+        take outer,
+        get,
+        overrides,
+        mut diagnostics,
+    )?
+    settle_worktree(mut found, from, root)
+    support_setting_rules.check(found, ["status", "--porcelain"])
+        ?=> |why| "in submodule '\(root)': \(why)"
+    let shared = option.unwrap_or(clone(from.common), ".")
+    let common = if from.common == from.git_dir {
+        head
+    } else {
+        git.repository.open_raw_dir(grant, git.repository.raw_bytes(shared))
+            ?=> |_| "cannot open Git directory \(shared)"
+    }
+    let mut repo = git.repository.open_with(head, common, Structural, clone(found))?
+    support_opening.borrow(
+        grant,
+        support_location.INSTALL_ROOT,
+        ".",
+        mut repo,
+        support_config.beside(shared, "objects"),
+    )?
+    // The environment speaks of the parent repository alone.
+    support_opening.replace_objects(
+        mut repo,
+        fn(_: String) -> Result[String, String] {
+            Error("")
+        },
+    )?
+    Ok(Some(Inner(repo: take repo, d, found: take found, from: clone(from))))
+}
+
+/// Opens the submodule at `path`. One whose directory is gone is read from where the parent
+/// repository keeps it.
+pkg fn open_inner(
+    mut modules: Modules,
+    path: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[Inner], String] waits {
+    refuse_link(modules.grant, modules.root, path, mut diagnostics)?
+    if let Some(take inner) = opened_below(modules, path, get, mut diagnostics)? {
+        return Ok(Some(take inner))
+    }
+    open_kept(mut modules, path, get, mut diagnostics)
+}
+
+/// Opens the submodule at `path` from where the parent repository keeps it.
+pkg fn open_kept(
+    mut modules: Modules,
+    path: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[Inner], String] waits {
+    let place = support_config.beside(modules.root, path)
+    let all = listed(mut modules, get, mut diagnostics)?
+    let Some(row) = git.repository.module_for(all, path) else {
+        return Ok(None)
+    }
+    let Some(d) = folder(modules.grant, modules.root)? else {
+        return Ok(None)
+    }
+    let mut from = support_config.here(modules.grant, d, modules.root, get)?
+    let Some(dir) = from.dir else {
+        return Ok(None)
+    }
+    let kept = "modules/\(row.name)"
+    if git.repository.linked_parent(dir, kept)? != None
+        || support_opening.missing(dir, "\(kept)/HEAD") {
+        return Ok(None)
+    }
+    let below = support_config.beside(option.unwrap_or(clone(from.git_dir), "."), kept)
+    from
+        .dir = Some(
+        git.repository.open_raw_dir(dir, git.repository.raw_bytes(kept))
+            ?=> |_| "cannot open Git directory \(below)",
+    )
+    from.git_dir = Some(clone(below))
+    from.common = Some(clone(below))
+    from.shown = support_config.absolute(from, below)
+    from.branch = None
+    entered(modules.grant, d, from, place, modules.overrides, get, mut diagnostics)
+}
+
+/// The commit that the repository in the worktree's folder `path` has checked out.
+pkg fn head_of(
+    mut modules: Modules,
+    path: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[git.object.Id], String] waits {
+    if git.repository.linked_below(modules.grant, modules.root, path)? != None {
+        return Ok(None)
+    }
+    let Some(take inner) = opened_below(modules, path, get, mut diagnostics)? else {
+        return Ok(None)
+    }
+    let Inner(repo: take held, d: _, found: _, from: _) = take inner
+    let mut repo = take held
+    git.repository.head_id(mut repo)
+}
+
+/// How much of the submodule's state to leave out.
+pkg fn ignored(
+    mut modules: Modules,
+    path: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[git.repository.ModuleIgnore, String] waits {
+    if let Some(value) = view modules.forced {
+        return Ok(clone(value))
+    }
+    let all = listed(mut modules, get, mut diagnostics)?
+    let own = git.repository.module_ignore(modules.settings, all, path)?
+    Ok(option.unwrap_or(own, clone(modules.usual)))
+}
+
+/// What the submodule at `path` holds, less what the settings leave out.
+pkg fn inspect(
+    mut modules: Modules,
+    path: String,
+    recorded: git.object.Id,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[git.repository.ModuleState], String] waits {
+    let ignore = ignored(mut modules, path, get, mut diagnostics)?
+    if ignore == All {
+        return Ok(None)
+    }
+    if ignore != Dirty {
+        refuse_link(modules.grant, modules.root, path, mut diagnostics)?
+    } else if git.repository.linked_below(modules.grant, modules.root, path)? != None {
+        return Ok(None)
+    }
+    let place = support_config.beside(modules.root, path)
+    let Some(take inner) = opened_below(modules, path, get, mut diagnostics)? else {
+        return Ok(None)
+    }
+    let Inner(repo: take opened_repo, d, found: take found, from: _) = take inner
+    let mut repo = take opened_repo
+    let mut state = git.repository.ModuleState(
+        head: option.unwrap_or(git.repository.head_id(mut repo)?, clone(recorded)),
+        modified: false,
+        untracked: false,
+    )
+    if ignore != Dirty {
+        let mode: git.repository.Untracked = if ignore == Untracked
+            || !modules.strict && hides_untracked(found)? {
+            NoFiles
+        } else {
+            Normal
+        }
+        git.repository.use_worktree(mut repo, d)?
+        support_rule_files.load(mut repo, modules.grant, d, place, get)?
+        support_errors.hear(mut diagnostics, mut repo)
+        let mut deeper = start(modules.grant, place, modules.overrides, found, Nothing)
+        if modules.strict {
+            deeper.strict = true
+            deeper.forced = Some(Nothing)
+        } else {
+            follow_usual(mut deeper, found)?
+        }
+        let mut rows = git.repository.worktree_status(
+            mut repo,
+            d,
+            git.repository.whole_tree(),
+            mode,
+            0,
+            scoped fn(
+                path: String,
+                recorded: git.object.Id,
+            ) -> Result[Option[git.repository.ModuleState], String] waits {
+                inspect(mut deeper, path, recorded, get, mut diagnostics)
+            },
+        )?
+        hide(mut rows, mut deeper, get, mut diagnostics)?
+        state.untracked = !list.is_empty(rows.untracked)
+        for row in rows.tracked {
+            let only_untracked = if let Some(held) = view row.inside {
+                row.staged == None
+                    && row.stages == 0
+                    && held.untracked
+                    && !held.modified
+                    && map.contains(deeper.seen, name_of(row.path))
+                    && !moved(deeper, name_of(row.path))
+            } else {
+                false
+            }
+            if only_untracked {
+                state.untracked = true
+            } else {
+                state.modified = true
+            }
+        }
+        if ignore == Untracked {
+            state.untracked = false
+        }
+    }
+    map.insert(mut modules.seen, clone(path), (clone(recorded), clone(state)))
+    Ok(Some(take state))
+}
+
+fn name_of(path: git.object.Path) -> String {
+    string.lossy_utf8(git.object.path_bytes(path))
+}
+
+/// Whether the submodule stands at another commit than the index records.
+pkg fn moved(modules: Modules, path: String) -> bool {
+    if let Some((recorded, state)) = map.get(modules.seen, path) {
+        return recorded != state.head
+    }
+    false
+}
+
+fn hides_untracked(found: git.settings.Settings) -> Result[bool, String] {
+    let Some(row) = git.settings.last(found, "status.showuntrackedfiles") else {
+        return Ok(false)
+    }
+    let value = option.unwrap_or(clone(row.value), "true")
+    if value == "no" {
+        return Ok(true)
+    }
+    if value == "normal" || value == "all" {
+        return Ok(false)
+    }
+    let Some(on) = git.settings.boolean(row.value) else {
+        return Error("Invalid untracked files mode '\(value)'")
+    }
+    Ok(!on)
+}
+
+/// Drops the rows of submodules that are ignored altogether. Only the command line also hides
+/// what is staged.
+pkg fn hide(
+    mut rows: git.repository.WorkStatus,
+    mut modules: Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut kept: List[git.repository.TrackedChange] = []
+    for row in replace(mut rows.tracked, []) {
+        let mut next = clone(row)
+        if row.module
+            && row.stages == 0
+            && ignored(mut modules, name_of(row.path), get, mut diagnostics)? == All {
+            next.unstaged = None
+            next.inside = None
+            if modules.forced != None && !retyped(row) && !modules.unborn {
+                next.staged = None
+            }
+        } else if let Some(
+            inside,
+        ) = view row.inside && modules.past_untracked && row.staged == None {
+            if inside.untracked
+                && !inside.modified
+                && row.after == Some((Submodule, clone(inside.head))) {
+                next.unstaged = None
+            }
+        }
+        if next.staged != None || next.unstaged != None || next.stages != 0 {
+            list.push(mut kept, take next)
+        }
+    }
+    rows.tracked = take kept
+    Ok(())
+}
+
+// Whether the next commit replaces a submodule by a file, or a file by a submodule.
+fn retyped(row: git.repository.TrackedChange) -> bool {
+    row.staged == Some(TypeChanged)
+}
+
+pkg fn is_module(version: Option[(git.tree.Mode, git.object.Id)]) -> bool {
+    if let Some((mode, _)) = version {
+        return mode == Submodule
+    }
+    false
+}
+
+/// The changes without those to submodules that are ignored altogether.
+pkg fn shown_changes(
+    take changes: List[git.repository.Change],
+    mut modules: Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[List[git.repository.Change], String] waits {
+    if modules.unborn
+        || !list.any(
+            changes,
+            scoped fn(row: git.repository.Change) -> bool {
+                is_module(row.before) || is_module(row.after)
+            },
+        ) {
+        return Ok(take changes)
+    }
+    let mut kept: List[git.repository.Change] = []
+    for take row in changes {
+        if (is_module(row.before) || is_module(row.after))
+            && ignored(mut modules, name_of(row.path), get, mut diagnostics)? == All {
+            continue
+        }
+        list.push(mut kept, take row)
+    }
+    Ok(take kept)
+}
+
+// The variables that finding and reading a repository looks at.
+const PLACES: Inline[
+    String,
+    16,
+] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_NAMESPACE",
+    "HIRSEL_GIT_SITE",
+]
+
+/// Lets merges look into the submodules of the worktree at `root`.
+pkg fn use_in_merges(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    root: String,
+    overrides: List[(String, Option[String])],
+    get: scoped fn(name: String) -> Result[String, String],
+) {
+    let mut env: List[(String, String)] = []
+    for name in PLACES {
+        if let Ok(take value) = get(name) {
+            list.push(mut env, (clone(name), take value))
+        }
+    }
+    if let Ok(text) = get("GIT_CONFIG_COUNT") {
+        let count = result.unwrap_or(int.parse::[u64](text), 0)
+        for i in 0 .. std.order.min(count, 1000) {
+            for name in ["GIT_CONFIG_KEY_\(i)", "GIT_CONFIG_VALUE_\(i)"] {
+                if let Ok(take value) = get(name) {
+                    list.push(mut env, (clone(name), take value))
+                }
+            }
+        }
+    }
+    git.repository.use_modules(
+        mut repo,
+        git.repository.ModuleAccess(
+            grant,
+            root: clone(root),
+            overrides: clone(overrides),
+            env: take env,
+            open: open_for_merge,
+        ),
+    )
+}
+
+fn open_for_merge(
+    access: git.repository.ModuleAccess,
+    path: String,
+) -> Result[Option[git.repository.Repository], String] waits {
+    let mut aside = support_errors.new_diagnostics()
+    let get = scoped fn(name: String) -> Result[String, String] {
+        for (key, value) in access.env {
+            if key == name {
+                return Ok(clone(value))
+            }
+        }
+        Error("environment variable not found")
+    }
+    let place = support_config.beside(access.root, path)
+    if let Some(part) = git.repository.linked_below(access.grant, access.root, path)? {
+        return Error(
+            "expected \(within(part, path))submodule path '\(path)' not to be a symbolic link",
+        )
+    }
+    let mut found: Option[Inner] = None
+    if let Some(d) = folder(access.grant, place)? {
+        // One whose `.git` leads nowhere counts as not checked out.
+        let from = support_config.sources(access.grant, d, place, place, get)
+        if let Ok(from) = from && !support_opening.missing(d, ".git") {
+            found = entered(access.grant, d, from, place, access.overrides, get, mut aside)?
+        }
+    }
+    if option.is_none(found) {
+        let settings = git.settings.new()
+        let mut modules = start(access.grant, access.root, access.overrides, settings, Nothing)
+        found = open_kept(mut modules, path, get, mut aside)?
+    }
+    let Some(take inner) = found else {
+        return Ok(None)
+    }
+    let Inner(repo: take repo, d: _, found: _, from: _) = take inner
+    Ok(Some(take repo))
+}

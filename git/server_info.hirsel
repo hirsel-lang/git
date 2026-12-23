@@ -1,0 +1,239 @@
+/// Why a list for clients that fetch plain files over HTTP is not up to date.
+pub type ListFault = Unread(IoError) | Unwritten(IoError) | Unknown(String)
+
+pub type ListFailure {
+    path: String,
+    // Whether the path belongs to the object store, which may lie outside the repository.
+    stored: bool,
+    fault: ListFault,
+}
+
+/// Brings `info/refs` and `objects/info/packs` up to date. A list that already says the right thing
+/// is not written, and one that cannot be written does not stop the other.
+pub fn update_server_info(mut repo: Repository) -> List[ListFailure] waits {
+    update_server_info_forced(mut repo, false)
+}
+
+/// Brings `info/refs` and `objects/info/packs` up to date. When `force` is true, both files are
+/// rewritten from scratch without preserving the previous pack order.
+pub fn update_server_info_forced(mut repo: Repository, force: bool) -> List[ListFailure] waits {
+    let mut failures: List[ListFailure] = []
+    match reference_list(mut repo) {
+        Ok(text) => {
+            refresh_list(repo.common, "info/refs", false, text, force, mut failures)
+        },
+        Error(
+            _,
+        ) => list.push(
+            mut failures,
+            ListFailure(path: "info/refs", stored: false, fault: Unwritten(NotFound)),
+        ),
+    }
+    refresh_packs(repo, force, mut failures)
+    take failures
+}
+
+fn reference_list(mut repo: Repository) -> Result[Bytes, String] waits {
+    let all = readable_refs(mut repo, AllRefs, None, "", false, [])?.entries
+    let mut out: Bytes = list.with_capacity(list.len(all) * 76)
+    for entry in all {
+        let name = raw_bytes(entry.name)
+        let id = object.hex(entry.id)
+        list.append(mut out, string.as_bytes(id))
+        list.push(mut out, b'\t')
+        list.append(mut out, name)
+        list.push(mut out, b'\n')
+        match view entry.peels {
+            To(target) => {
+                list.append(mut out, string.as_bytes(object.hex(target)))
+                list.push(mut out, b'\t')
+                list.append(mut out, name)
+                list.append(mut out, b"^{}\n")
+            },
+            Itself => (),
+            Unknown => {
+                if object_kind(mut repo, entry.id)? == Some(Tag) {
+                    let obj = read(mut repo, entry.id)?
+                    let (
+                        hex,
+                        _,
+                    ) = peel(mut repo, clone(id), take obj, Untagged, entry.name)
+                        ?=> |why| resolution_error(why)
+                    list.append(mut out, string.as_bytes(hex))
+                    list.push(mut out, b'\t')
+                    list.append(mut out, name)
+                    list.append(mut out, b"^{}\n")
+                }
+            },
+        }
+    }
+    Ok(take out)
+}
+
+// What stands at the path, or in the way of its folder. The host only says that it is refused.
+fn obstacle(dir: Dir, path: String, cause: IoError) -> IoError waits {
+    if let Ok(info) = host.stat(dir, folder_of(path)) {
+        if let File = info.kind {
+            return Other(20)
+        }
+    }
+    if let Ok(info) = host.stat(dir, path) {
+        if let Directory = info.kind {
+            return Other(21)
+        }
+    }
+    cause
+}
+
+// A link is replaced, never followed.
+fn read_list(
+    dir: Dir,
+    path: String,
+    stored: bool,
+    mut failures: List[ListFailure],
+) -> Option[Bytes] waits {
+    if let Ok(info) = host.stat(dir, path) {
+        if let Symlink = info.kind {
+            return None
+        }
+    }
+    let mut raw: Bytes = []
+    let cause: IoError = match std.file.read(dir, mut raw, path) {
+        Ok(_) => return Some(take raw),
+        Error(Io(NotFound)) => return None,
+        Error(Io(why)) => obstacle(dir, path, why),
+        Error(_) => Other(5),
+    }
+    if let Other(20) = cause {
+        return None
+    }
+    list.push(mut failures, ListFailure(path: clone(path), stored, fault: Unread(cause)))
+    None
+}
+
+fn refresh_list(
+    dir: Dir,
+    path: String,
+    stored: bool,
+    text: Bytes,
+    force: bool,
+    mut failures: List[ListFailure],
+) waits {
+    if force || read_list(dir, path, stored, mut failures) != Some(clone(text)) {
+        write_list(dir, path, stored, text, mut failures)
+    }
+}
+
+fn write_list(
+    dir: Dir,
+    path: String,
+    stored: bool,
+    text: Bytes,
+    mut failures: List[ListFailure],
+) waits {
+    if let Other(21) = obstacle(dir, path, NotFound) {
+        return
+    }
+    let _ = std.dir.create_dir_all(dir, folder_of(path))
+    let cause: IoError = match open_temp(dir, "\(folder_of(path))/.hirsel-tmp-") {
+        Ok((take temp, take file)) => {
+            if result.is_ok(fill_and_move(dir, temp, take file, path, text, false)) {
+                return
+            }
+            Other(5)
+        },
+        Error(why) => obstacle(dir, path, why),
+    }
+    list.push(mut failures, ListFailure(path: clone(path), stored, fault: Unwritten(cause)))
+}
+
+fn refresh_packs(repo: Repository, force: bool, mut failures: List[ListFailure]) waits {
+    let path = "\(repo.base)info/packs"
+    let mut entries: List[std.dir.Entry] = []
+    if result.is_err(list_pack_files(repo, mut entries)) {
+        list.push(
+            mut failures,
+            ListFailure(path: take path, stored: true, fault: Unwritten(Denied)),
+        )
+        return
+    }
+    let mut files: Map[String, ()] = map.new()
+    for entry in entries {
+        map.insert(mut files, clone(entry.name), ())
+    }
+    let mut packs: List[String] = []
+    for entry in entries {
+        if let Some(
+            stem,
+        ) = string.strip_suffix(entry.name, ".pack") && map.contains(files, "\(stem).idx") {
+            list.push(mut packs, clone(entry.name))
+        }
+    }
+    list.sort_ordered(mut packs)
+    let old = if force {
+        None
+    } else {
+        read_list(repo.store, path, true, mut failures)
+    }
+    let mut order: List[String] = []
+    if let Some(raw) = view old {
+        order = listed_packs(raw, packs, path, mut failures)
+    }
+    let mut placed: Map[String, ()] = map.new()
+    let mut text = ""
+    for names in [order, packs] {
+        for name in names {
+            if !map.contains(placed, name) {
+                map.insert(mut placed, clone(name), ())
+                string.push(mut text, "P \(name)\n")
+            }
+        }
+    }
+    string.push(mut text, "\n")
+    let text = string.as_bytes(text)
+    if force || old != Some(clone(text)) {
+        write_list(repo.store, path, true, text, mut failures)
+    }
+}
+
+fn listed_packs(
+    raw: Bytes,
+    packs: List[String],
+    path: String,
+    mut failures: List[ListFailure],
+) -> List[String] {
+    let mut positions: Map[String, u64] = map.new()
+    for name in packs {
+        map.insert(mut positions, clone(name), 0)
+    }
+    let input = string.lossy_utf8(raw)
+    let mut at: u64 = 0
+    let mut seen: List[String] = []
+    while let Some((line, next)) = string.next_line(input, at) {
+        at = next
+        if string.starts_with(line, "D") || string.starts_with(line, "T") {
+            return []
+        }
+        if let Some(name) = string.strip_prefix(line, "P ") {
+            if !map.contains(positions, name) {
+                return []
+            }
+            list.push(mut seen, clone(name))
+            map.insert(mut positions, clone(name), list.len(seen))
+        } else if !string.is_empty(line) {
+            list.push(
+                mut failures,
+                ListFailure(path: clone(path), stored: true, fault: Unknown(clone(line))),
+            )
+        }
+    }
+    let mut order: List[String] = []
+    let mut index: u64 = 0
+    for name in seen {
+        index = index + 1
+        if let Some(last) = map.get(positions, name) && last == index {
+            list.push(mut order, clone(name))
+        }
+    }
+    take order
+}

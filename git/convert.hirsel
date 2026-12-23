@@ -1,0 +1,681 @@
+// What Git changes in a file's content between the worktree and its blob.
+
+type EndingRule: key = Kept | Always | Guessed
+
+type Conversion {
+    endings: EndingRule,
+    // Whether lines end in CRLF in the worktree.
+    crlf: bool,
+    // Whether Git needs the whole content before it can write the file.
+    whole: bool,
+    ident: bool,
+    charset: Option[(encoding.Encoding, String)],
+    filter: Option[FileFilter],
+}
+
+type SafeEndings: key = Ignored | Warned | Refused
+
+// The settings that decide line endings.
+type LineSettings {
+    auto: Option[bool],
+    crlf: bool,
+    safe: SafeEndings,
+    round_trips: String,
+}
+
+/// How much a reader says about content that would not come back the same.
+pub type Care: key = Quiet | Warn | WarnTwice | Enforce
+
+fn line_settings(from: settings.Settings) -> Result[LineSettings, String] {
+    let mut auto: Option[bool] = None
+    if let Some(row) = settings.last(from, "core.autocrlf") {
+        let input = std.string.eq_ignore_ascii_case(option.unwrap_or(clone(row.value), ""), "input")
+        if input {
+            auto = Some(false)
+        } else if switch_value(from, "core.autocrlf")? == Some(true) {
+            auto = Some(true)
+        }
+    }
+    let mut crlf = auto == Some(true)
+    if let Some(row) = settings.last(from, "core.eol") && auto == None {
+        crlf = std.string.eq_ignore_ascii_case(option.unwrap_or(clone(row.value), ""), "crlf")
+    }
+    let mut safe: SafeEndings = Warned
+    if let Some(row) = settings.last(from, "core.safecrlf") {
+        if !std.string.eq_ignore_ascii_case(option.unwrap_or(clone(row.value), ""), "warn") {
+            safe = if switch_value(from, "core.safecrlf")? == Some(true) {
+                Refused
+            } else {
+                Ignored
+            }
+        }
+    }
+    let round_trips = option.unwrap_or(setting(from, "core.checkroundtripencoding")?, "SHIFT-JIS")
+    Ok(LineSettings(auto, crlf, safe, round_trips))
+}
+
+/// A line Git prints while it converts files. The conversion goes on once `printed` hears back.
+pub type Warning: send {
+    text: Bytes,
+    printed: Sender[()],
+}
+
+/// Sends what Git warns about while it converts files.
+pub fn warn_to(mut repo: Repository, warn: Sender[Warning]) {
+    repo.warn = Some(channel.sender(warn))
+}
+
+/// Sends how far long tasks on this repository have come.
+pub fn measure_to(mut repo: Repository, to: Sender[wire.Advance]) {
+    repo.measure = Some(channel.sender(to))
+}
+
+fn warner(repo: Repository) -> Option[Sender[Warning]] {
+    if let Some(warn) = view repo.warn {
+        Some(channel.sender(warn))
+    } else {
+        None
+    }
+}
+
+// Prints a line about the file between `before` and `after`.
+fn say(repo: Repository, before: String, name: Bytes, after: String) waits {
+    let mut text = clone(string.as_bytes(before))
+    list.append(mut text, name)
+    list.append(mut text, string.as_bytes(after))
+    list.push(mut text, b'\n')
+    pass_on(repo, take text)
+}
+
+fn pass_on(repo: Repository, take text: Bytes) waits {
+    warn_about(repo.warn, take text)
+}
+
+// Returns once the lines are printed.
+fn warn_about(to: Option[Sender[Warning]], take text: Bytes) waits {
+    if let Some(warn) = view to {
+        let (printed, done) = channel.new::[()](1)
+        if result.is_ok(channel.send(warn, Warning(text: take text, printed: take printed))) {
+            let _ = channel.receive(done)
+        }
+    }
+}
+
+fn no_conversion() -> Conversion {
+    Conversion(endings: Kept, crlf: false, whole: false, ident: false, charset: None, filter: None)
+}
+
+fn converts(rule: Conversion) -> bool {
+    rule.endings != Kept
+        || rule.ident
+        || option.is_some(rule.charset)
+        || option.is_some(rule.filter)
+}
+
+fn named_ending(state: AttributeState, mut crlf: Option[bool]) -> Option[EndingRule] {
+    match state {
+        Set => Some(Always),
+        Unset => Some(Kept),
+        Value(b"auto") => Some(Guessed),
+        Value(b"input") => {
+            crlf = Some(false)
+            Some(Always)
+        },
+        _ => None,
+    }
+}
+
+// As `conversion`, reading attributes through the folders already open. `real` must be of the
+// worktree that the attributes come from. The program holds an open folder until it ends, so a
+// second handle for each one that is not UTF-8 would halve how many of them a command can reach.
+fn conversion_in(
+    mut repo: Repository,
+    mut real: Folders,
+    path: Bytes,
+    writing: bool,
+) -> Result[Conversion, String] waits {
+    if string.view_utf8(path) != None {
+        return conversion(mut repo, path, writing)
+    }
+    for (folder, dir) in repo.attributes.open {
+        if !map.contains(real.open, folder) {
+            map.insert(mut real.open, clone(folder), dir)
+        }
+    }
+    repo.attributes.open = replace(mut real.open, map.new())
+    let found = conversion(mut repo, path, writing)
+    real.open = replace(mut repo.attributes.open, map.new())
+    take found
+}
+
+// How a path's content changes on its way into Git, or with `writing` into the worktree.
+fn conversion(
+    mut repo: Repository,
+    path: Bytes,
+    writing: bool,
+) -> Result[Conversion, String] waits {
+    if repo.lines.auto == None && still_quiet(repo, path, writing) {
+        return Ok(Conversion(
+            endings: Kept,
+            crlf: false,
+            whole: false,
+            ident: false,
+            charset: None,
+            filter: None,
+        ))
+    }
+    if let Some(take known) = known_conversion(mut repo, path, writing)? {
+        return Ok(take known)
+    }
+    let rule = resolve_conversion(mut repo, path, writing, writing)?
+    keep_conversion(mut repo, writing, rule)
+    Ok(take rule)
+}
+
+fn resolve_conversion(
+    mut repo: Repository,
+    path: Bytes,
+    outgoing: bool,
+    writing: bool,
+) -> Result[Conversion, String] waits {
+    let fields = attributes(
+        mut repo,
+        path,
+        ["text", "crlf", "eol", "ident", "working-tree-encoding", "filter"],
+        writing,
+    )?
+    let mut target: Option[bool] = None
+    let mut selected = named_ending(fields[0], mut target)
+    if selected == None {
+        selected = named_ending(fields[1], mut target)
+    }
+    if selected != Some(Kept) {
+        if let Value(name) = view fields[2] {
+            if name == b"lf" {
+                target = Some(false)
+            } else if name == b"crlf" {
+                target = Some(true)
+            }
+        }
+        if selected == None && target != None {
+            selected = Some(Always)
+        }
+    }
+    let automatic: EndingRule = match repo.lines.auto {
+        None => Kept,
+        Some(_) => Guessed,
+    }
+    let endings = option.unwrap_or(selected, automatic)
+    let crlf = endings != Kept && option.unwrap_or(target, repo.lines.crlf)
+    let charset = path_charset(fields[4], path)?
+    let filter = file_filter(repo, fields[5], outgoing, path)?
+    let whole = option.is_some(charset)
+        || option.is_some(filter)
+        || endings == Guessed && (crlf || selected != None && target == None)
+    Ok(Conversion(
+        endings: endings,
+        crlf: crlf,
+        whole: whole,
+        ident: fields[3] == Set,
+        charset: take charset,
+        filter: take filter,
+    ))
+}
+
+fn path_charset(
+    state: AttributeState,
+    path: Bytes,
+) -> Result[Option[(encoding.Encoding, String)], String] {
+    let name = match state {
+        Unspecified | Unset => return Ok(None),
+        Set => return Error("true/false are no valid working-tree-encodings"),
+        Value(raw) => string.lossy_utf8(raw),
+    }
+    if string.is_empty(string.trim_ascii(name)) || encoding.is_utf8(name) {
+        return Ok(None)
+    }
+    let Some(set) = encoding.lookup(name) else {
+        return Error(unsupported_attribute("working-tree-encoding", state, path))
+    }
+    Ok(Some((set, take name)))
+}
+
+type FileEndings {
+    lf: u64,
+    crlf: u64,
+    cr: u64,
+    binary: bool,
+}
+
+fn count_lines(body: Bytes) -> FileEndings noalloc {
+    let size = list.len(body)
+    let mut feeds = 0u64
+    let mut returns = 0u64
+    let mut pairs = 0u64
+    let mut controls = 0u64
+    let mut nul = false
+    for at in 0u64 .. size {
+        let byte = body[at]
+        if byte >= 32 && byte != 127 {
+            continue
+        }
+        if byte == 10 {
+            feeds = feeds + 1
+            if at > 0 && body[at - 1] == 13 {
+                pairs = pairs + 1
+            }
+        } else if byte == 13 {
+            returns = returns + 1
+        } else if byte == 0 {
+            nul = true
+        } else if byte != 8 && byte != 9 && byte != 12 && byte != 27 {
+            controls = controls + 1
+        }
+    }
+    let ordinary = size - returns - feeds - controls
+    // A final DOS end-of-file marker contributes to neither side.
+    if size > 0 && body[size - 1] == 26 {
+        controls = controls - 1
+    }
+    FileEndings(
+        lf: feeds - pairs,
+        crlf: pairs,
+        cr: returns - pairs,
+        binary: nul || returns != pairs || controls > ordinary / 128,
+    )
+}
+
+fn has_byte(body: Bytes, byte: u8) -> bool noalloc {
+    std.list.find_byte(body, 0, list.len(body), byte) != None
+}
+
+// The blob that the index has for a path: ours while it is unmerged.
+fn index_blob(rows: List[index.Entry], path: Bytes) -> Option[object.Id] {
+    let mut at = first_row(rows, path)
+    while at < list.len(rows) && object.path_bytes(rows[at].path) == path {
+        if rows[at].stage == 0 || rows[at].stage == 2 {
+            return Some(clone(rows[at].id))
+        }
+        at += 1
+    }
+    None
+}
+
+// Whether the content a path has in the index holds CRLF, which Git then keeps on the way in.
+fn returns_held(mut repo: Repository, old: Option[object.Id]) -> Result[bool, String] waits {
+    let Some(id) = old else {
+        return Ok(false)
+    }
+    let Ok(Object(kind: Blob, body: take body)) = read(mut repo, id) else {
+        return Ok(false)
+    }
+    if !has_byte(body, b'\r') {
+        return Ok(false)
+    }
+    let counts = count_lines(body)
+    Ok(counts.crlf > 0 && !counts.binary)
+}
+
+fn endings_into_git(
+    mut repo: Repository,
+    rule: Conversion,
+    name: Bytes,
+    take body: Bytes,
+    old: Option[object.Id],
+    care: Care,
+) -> Result[Bytes, String] waits {
+    let found = count_lines(body)
+    if rule.endings == Guessed {
+        if found.binary || found.cr > 0 {
+            return Ok(take body)
+        }
+        if found.crlf > 0 && returns_held(mut repo, old)? {
+            return Ok(take body)
+        }
+    }
+    let changes = if rule.crlf {
+        found.lf > 0
+    } else {
+        found.crlf > 0
+    }
+    if changes && care != Quiet && repo.lines.safe != Ignored {
+        let (source, target) = if rule.crlf {
+            ("LF", "CRLF")
+        } else {
+            ("CRLF", "LF")
+        }
+        if care == Enforce && repo.lines.safe == Refused {
+            return Error("\(source) would be replaced by \(target) in \(string.lossy_utf8(name))")
+        }
+        let message = "', \(source) will be replaced by \(target) the next time Git touches it"
+        say(repo, "warning: in the working copy of '", name, message)
+    }
+    if found.crlf == 0 {
+        return Ok(take body)
+    }
+    let size = list.len(body)
+    let mut clean: Bytes = list.with_capacity(size - found.crlf)
+    let mut start = 0u64
+    let mut scan = 0u64
+    while let Some(at) = std.list.find_byte(body, scan, size, b'\r') {
+        scan = at + 1
+        if scan < size && body[scan] == b'\n' {
+            list.append(mut clean, list.slice(body, start, at))
+            start = scan
+        }
+    }
+    list.append(mut clean, list.slice(body, start, size))
+    Ok(take clean)
+}
+
+// Turns each CRLF into LF. Other carriage returns stay.
+fn drop_returns(body: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(body))
+    let mut at = 0u64
+    while let Some(next) = std.list.find_byte(body, at, list.len(body), b'\r') {
+        list.append(mut out, list.slice(body, at, next))
+        if next + 1 == list.len(body) || body[next + 1] != b'\n' {
+            list.push(mut out, b'\r')
+        }
+        at = next + 1
+    }
+    list.append(mut out, list.slice(body, at, list.len(body)))
+    take out
+}
+
+fn endings_into_worktree(rule: Conversion, take body: Bytes) -> Bytes {
+    if !rule.crlf || !has_byte(body, b'\n') {
+        return take body
+    }
+    let counts = count_lines(body)
+    if counts.lf == 0
+        || rule.endings == Guessed && (counts.crlf > 0 || counts.cr > 0 || counts.binary) {
+        return take body
+    }
+    let mut out: Bytes = list.with_capacity(list.len(body) + counts.lf)
+    let mut at = 0u64
+    while let Some(next) = std.list.find_byte(body, at, list.len(body), b'\n') {
+        list.append(mut out, list.slice(body, at, next))
+        if next == 0 || body[next - 1] != b'\r' {
+            list.push(mut out, b'\r')
+        }
+        list.push(mut out, b'\n')
+        at = next + 1
+    }
+    list.append(mut out, list.slice(body, at, list.len(body)))
+    take out
+}
+
+// The end of an expanded `$Id: ... $` whose text starts at `from`, if its line holds one.
+fn ident_end(body: Bytes, from: u64) -> Option[u64] noalloc {
+    match std.list.find_byte2(body, from, list.len(body), b'$', b'\n') {
+        Some(end) if body[end] == b'$' => Some(end),
+        _ => None,
+    }
+}
+
+fn ident_into_git(take body: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    let mut at = 0u64
+    let mut start = 0u64
+    while let Some(next) = std.list.find_byte(body, start, list.len(body), b'$') {
+        start = next + 1
+        if !std.list.starts_with_at(body, next, b"$Id:") {
+            continue
+        }
+        if let Some(end) = ident_end(body, next + 4) {
+            list.append(mut out, list.slice(body, at, next))
+            list.append(mut out, b"$Id$")
+            at = end + 1
+            start = at
+        }
+    }
+    if at == 0 {
+        return take body
+    }
+    list.append(mut out, list.slice(body, at, list.len(body)))
+    take out
+}
+
+fn keep_marker(body: Bytes, start: u64, stop: u64, streamed: bool) -> bool noalloc {
+    if stop <= start + 2 {
+        return false
+    }
+    if streamed {
+        return body[start] == b' '
+            && std.list.find_byte3(body, start + 1, stop - 1, b' ', b'\t', b'\r') != None
+    }
+    std.list.find_byte(body, start + 1, stop - 1, b' ') != None
+}
+
+fn ident_into_worktree(take body: Bytes, blob: object.Id, streamed: bool) -> Bytes {
+    let size = list.len(body)
+    let mut scan = 0u64
+    let mut saved = 0u64
+    let mut out: Bytes = []
+    let replacement = "$Id: \(object.hex(blob)) $"
+    while let Some(open) = std.list.find_byte(body, scan, size, b'$') {
+        if size - open < 4 {
+            break
+        }
+        scan = open + 1
+        if body[scan] != b'I' {
+            if streamed {
+                scan += 1
+            }
+            continue
+        }
+        if body[open + 2] != b'd' {
+            if streamed {
+                scan += 2
+            }
+            continue
+        }
+        let last = open + 3
+        scan = last + 1
+        if body[last] == b':' {
+            let Some(close) = ident_end(body, scan) else {
+                continue
+            }
+            if keep_marker(body, scan, close, streamed) {
+                scan = if streamed {
+                    close + 1
+                } else {
+                    close
+                }
+                continue
+            }
+            scan = close + 1
+        } else if body[last] != b'$' {
+            continue
+        }
+        list.append(mut out, list.slice(body, saved, open))
+        list.append(mut out, string.as_bytes(replacement))
+        saved = scan
+    }
+    if saved == 0 {
+        return take body
+    }
+    list.append(mut out, list.slice(body, saved, size))
+    take out
+}
+
+// Whether a list with spaces or commas between its names has the name.
+fn names_charset(names: String, name: String) -> bool {
+    let raw = string.as_bytes(names)
+    let mut start = 0u64
+    while start < list.len(raw) {
+        let end = option.unwrap_or(
+            std.list.find_byte2(raw, start, list.len(raw), b' ', b','),
+            list.len(raw),
+        )
+        if std.string.eq_ignore_ascii_case(string.slice(names, start, end), name) {
+            return true
+        }
+        start = end + 1
+    }
+    false
+}
+
+fn text_into_git(
+    repo: Repository,
+    set: encoding.Encoding,
+    shown: String,
+    name: Bytes,
+    body: Bytes,
+    care: Care,
+) -> Result[Option[Bytes], String] waits {
+    let mut hint: Option[(String, String)] = None
+    let mut why: Option[(String, String)] = None
+    match encoding.check_bom(set, body) {
+        BomMissing(bits) => {
+            hint = Some((
+                "hint: '", "' doesn't tell its byte order. Start it with a byte order mark, or set its working-tree-encoding to UTF-\(bits)LE or UTF-\(bits)BE.",
+            ))
+            why = Some(("BOM is required in '", "' if encoded as \(shown)"))
+        },
+        BomForbidden(bits) => {
+            hint = Some((
+                "hint: '", "' starts with a byte order mark, which this encoding doesn't allow. Set its working-tree-encoding to UTF-\(bits) to keep the mark.",
+            ))
+            why = Some(("BOM is prohibited in '", "' if encoded as \(shown)"))
+        },
+        BomFits => (),
+    }
+    let mut done: Option[Bytes] = None
+    if why == None {
+        done = encoding.decode(set, body)
+        match view done {
+            None => {
+                why = Some(("failed to encode '", "' from \(shown) to UTF-8"))
+            },
+            Some(text) => {
+                if care == Enforce
+                    && names_charset(repo.lines.round_trips, shown)
+                    && encoding.encode(set, text) != Some(clone(body)) {
+                    return Error(
+                        "encoding '\(string.lossy_utf8(name))' from \(shown) to UTF-8 and back is not the same",
+                    )
+                }
+            },
+        }
+    }
+    if let Some((before, after)) = why {
+        let times = if care == WarnTwice {
+            2
+        } else {
+            1
+        }
+        for _ in 0 .. times {
+            if let Some((start, end)) = hint {
+                say(repo, start, name, end)
+            }
+            if care == Enforce {
+                return Error("\(before)\(string.lossy_utf8(name))\(after)")
+            }
+            say(repo, "error: \(before)", name, after)
+        }
+    }
+    Ok(take done)
+}
+
+// Content without what line endings and `ident` can change.
+fn unconverted(take body: Bytes) -> Bytes {
+    ident_into_git(drop_returns(body))
+}
+
+// Turns a file's content into what its blob holds. `old` is the path's blob in the index.
+fn into_git(
+    mut repo: Repository,
+    rule: Conversion,
+    name: Bytes,
+    take body: Bytes,
+    old: Option[object.Id],
+    care: Care,
+) -> Result[Bytes, String] waits {
+    let mut now = apply_filter(repo, rule, name, take body, false)?
+    if list.is_empty(now) {
+        return Ok(take now)
+    }
+    if let Some((set, shown)) = view rule.charset {
+        if let Some(take text) = text_into_git(repo, set, shown, name, now, care)? {
+            now = take text
+        }
+    }
+    if rule.endings != Kept {
+        now = endings_into_git(mut repo, rule, name, take now, old, care)?
+    }
+    if rule.ident {
+        now = ident_into_git(take now)
+    }
+    Ok(take now)
+}
+
+// Turns a blob's content into what its file holds.
+fn into_worktree(
+    repo: Repository,
+    rule: Conversion,
+    name: String,
+    take body: Bytes,
+    id: Option[object.Id],
+    streamed: bool,
+) -> Bytes waits {
+    let mut now = take body
+    if list.is_empty(now) {
+        return take now
+    }
+    if rule.ident && has_byte(now, b'$') {
+        let blob = match id {
+            Some(known) => clone(known),
+            None => object.identify(repo.format, Blob, now),
+        }
+        now = ident_into_worktree(take now, blob, streamed && !rule.whole)
+    }
+    now = endings_into_worktree(rule, take now)
+    if let Some((set, shown)) = view rule.charset {
+        match encoding.encode(set, now) {
+            Some(take text) => {
+                now = take text
+            },
+            None => say(
+                repo,
+                "error: failed to encode '",
+                string.as_bytes(name), "' from UTF-8 to \(shown)",
+            ),
+        }
+    }
+    take now
+}
+
+// Converts content on its way into the worktree. Long content stays in its file unless its
+// path has a conversion. `streamed` says whether Git writes this file as it reads the blob.
+fn content_for_worktree(
+    mut repo: Repository,
+    mut real: Folders,
+    name: Bytes,
+    take content: Content,
+    id: Option[object.Id],
+    streamed: bool,
+) -> Result[Content, String] waits {
+    let rule = conversion_in(mut repo, mut real, name, true)?
+    if !converts(rule) {
+        return Ok(take content)
+    }
+    let Object(kind, body: take body) = match take content {
+        Held(take obj) => take obj,
+        Long(take blob) => whole_content(take blob)?,
+    }
+    if kind != Blob {
+        return Error("invalid blob for '\(string.lossy_utf8(name))'")
+    }
+    Ok(Held(Object(
+        kind: Blob,
+        body: apply_filter(
+            repo,
+            rule,
+            name,
+            into_worktree(repo, rule, string.lossy_utf8(name), take body, id, streamed),
+            true,
+        )?,
+    )))
+}

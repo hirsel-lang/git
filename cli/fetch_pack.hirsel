@@ -1,0 +1,586 @@
+pkg const PACK_USAGE: String =
+    "usage: git fetch-pack [--all] [--stdin] [--quiet | -q] [--keep | -k] [--thin] [--include-tag] [--upload-pack=<git-upload-pack>] [--depth=<n>] [--no-progress] [--diag-url] [-v] [<host>:]<directory> [<refs>...]\n"
+
+type PackAsk {
+    fetch: Ask,
+    thin: bool,
+    tags: bool,
+    lock: bool,
+    check: bool,
+    promisor: bool,
+    stateless: bool,
+    diagnose: bool,
+}
+
+fn pack_options(
+    words: List[String],
+    get: scoped fn(String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(PackAsk, u64), String] {
+    let mut ask = PackAsk(
+        fetch: defaults(),
+        thin: false,
+        tags: false,
+        lock: false,
+        check: false,
+        promisor: false,
+        stateless: false,
+        diagnose: false,
+    )
+    let mut filters: List[String] = []
+    let mut relative = false
+    let mut depth = 0u64
+    for i in 1 .. list.len(words) {
+        let word = view words[i]
+        match word {
+            "--all" => {
+                ask.fetch.all = Some(true)
+            },
+            "--stdin" => {
+                ask.fetch.stdin = true
+            },
+            "--stateless-rpc" => {
+                ask.stateless = true
+            },
+            "--quiet" | "-q" => {
+                ask.fetch.quiet = true
+            },
+            "-v" => {
+                ask.fetch.verbose = true
+            },
+            "--keep" | "-k" => {
+                ask.fetch.keep = true
+            },
+            "--include-tag" => {
+                ask.tags = true
+            },
+            "--lock-pack" => {
+                ask.lock = true
+            },
+            "--check-self-contained-and-connected" => {
+                ask.check = true
+            },
+            "--from-promisor" => {
+                ask.promisor = true
+            },
+            "--refetch" => {
+                ask.fetch.again = true
+            },
+            "--no-progress" => {
+                ask.fetch.progress = Some(false)
+            },
+            "--update-shallow" | "--cloning" => {
+                ask.fetch.shallow_ok = true
+            },
+            "--deepen-relative" => {
+                relative = true
+            },
+            "--diag-url" => {
+                ask.diagnose = true
+            },
+            "--thin" => {
+                ask.thin = true
+            },
+            _ => {
+                if !string.starts_with(word, "-") {
+                    if depth != 0 {
+                        ask.fetch.depth = if relative {
+                            Relative(depth)
+                        } else {
+                            Absolute(depth)
+                        }
+                    }
+                    return Ok((take ask, i))
+                }
+                if let Some((flag, text)) = string.split_once(word, "=") {
+                    match flag {
+                        "--upload-pack" | "--exec" => {
+                            ask.fetch.program = Some(clone(text))
+                        },
+                        "--depth" => {
+                            depth = result.unwrap_or(int.parse::[u64](text), 0)
+                        },
+                        "--shallow-since" => {
+                            ask.fetch.since = Some(since_of(text, now_of(get)?))
+                        },
+                        "--shallow-exclude" => list.push(mut ask.fetch.without, clone(text)),
+                        "--filter" => {
+                            list.push(mut filters, clone(text))
+                            ask.fetch.filter = Some(git.repository.combined_filter(filters)?)
+                        },
+                        _ => return support_errors.stop(mut diagnostics, 129, PACK_USAGE),
+                    }
+                } else {
+                    return support_errors.stop(mut diagnostics, 129, PACK_USAGE)
+                }
+            },
+        }
+    }
+    support_errors.stop(mut diagnostics, 129, PACK_USAGE)
+}
+
+fn diagnose_url(url: String) -> Result[Bytes, String] {
+    let mut out = "Diag: url=\(url)\n"
+    if network.is_ssh(url) {
+        let ssh = git.repository.ssh_address(url)?
+        let host = if ssh.user == "" {
+            clone(ssh.host)
+        } else {
+            "\(ssh.user)@\(ssh.host)"
+        }
+        let port = if ssh.port == 0 {
+            "NONE"
+        } else {
+            "\(ssh.port)"
+        }
+        string.push(
+            mut out, "Diag: protocol=ssh\nDiag: userandhost=\(host)\nDiag: port=\(port)\nDiag: path=\(ssh.path)\n",
+        )
+    } else {
+        let mut scheme = "file"
+        let mut host = ""
+        let mut path = clone(url)
+        if let Some((name, rest)) = string.split_once(url, "://") {
+            if name != "file" && name != "git" {
+                return Error("protocol '\(name)' is not supported")
+            }
+            scheme = clone(name)
+            let Some((server, tail)) = string.split_once(rest, "/") else {
+                return Error("no path specified; see 'git help pull' for valid url syntax")
+            }
+            host = clone(server)
+            path = "/\(tail)"
+        }
+        string.push(
+            mut out, "Diag: protocol=\(scheme)\nDiag: hostandport=\(host)\nDiag: path=\(path)\n",
+        )
+    }
+    Ok(string.into_bytes(take out))
+}
+
+fn requested_names(format: git.object.Format, words: List[String]) -> List[String] {
+    let mut names: List[String] = []
+    let mut seen: Map[String, ()] = map.new()
+    for word in words {
+        let mut name = clone(word)
+        if let Some(
+            (hex, tail),
+        ) = string.split_once(word, " ") && git.object.parse(format, hex) != None {
+            name = clone(tail)
+        }
+        if !map.contains(seen, name) {
+            map.insert(mut seen, clone(name), ())
+            list.push(mut names, take name)
+        }
+    }
+    list.sort_stable(mut names, git.repository.compare_raw)
+    take names
+}
+
+fn pack_refs(
+    offer: Offer,
+    names: List[String],
+    ask: PackAsk,
+    mut missing: String,
+) -> List[(String, git.object.Id)] {
+    let mut wanted: Map[String, ()] = map.new()
+    for name in names {
+        map.insert(mut wanted, clone(name), ())
+    }
+    let mut rows: List[(String, git.object.Id)] = []
+    for row in offer.refs {
+        let all = ask.fetch.all == Some(true)
+            && !(ask.fetch.depth != Unchanged && string.starts_with(row.name, "refs/tags/"))
+        if all || map.contains(wanted, row.name) {
+            list.push(mut rows, (clone(row.name), clone(row.id)))
+            let _ = map.remove(mut wanted, row.name)
+        }
+    }
+    for name in names {
+        if map.contains(wanted, name) {
+            if let Some(take id) = git.object.parse(offer.format, name) {
+                list.push(mut rows, (clone(name), take id))
+            } else {
+                string.push(mut missing, "error: no such remote ref \(name)\n")
+            }
+        }
+    }
+    take rows
+}
+
+fn pack_receipt(
+    place: Place,
+    repo: git.repository.Repository,
+    ask: PackAsk,
+    installed: git.repository.InstalledPack,
+    arrived: Option[git.repository.Arrived],
+) -> String {
+    let mut out = string.new()
+    if ask.lock && installed.made_keep {
+        let base = if let Some(name) = git.repository.store_name(repo) {
+            clone(name)
+        } else if let Some(common) = place.shared {
+            "\(common)/objects"
+        } else if git.repository.is_worktree(repo) {
+            ".git/objects"
+        } else {
+            "./objects"
+        }
+        string.push(mut out, "lock \(base)/pack/pack-\(installed.checksum).keep\n")
+    }
+    if !ask.lock {
+        let kind = if installed.made_keep {
+            "keep"
+        } else {
+            "pack"
+        }
+        string.push(mut out, "\(kind)\t\(installed.checksum)\n")
+    }
+    if let Some(
+        got,
+    ) = arrived && ask.check
+        && list.is_empty(got.outside.tips)
+        && list.is_empty(got.outside.trees)
+        && list.is_empty(got.outside.blobs) {
+        string.push(mut out, "connectivity-ok\n")
+    }
+    take out
+}
+
+pkg fn fetch_pack(
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    mut repo: git.repository.Repository,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    serve: scoped fn(
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let (take ask, at) = pack_options(words, get, mut diagnostics)?
+    if ask.diagnose {
+        return diagnose_url(words[at])
+    }
+    let place = Place(
+        grant,
+        d,
+        cwd: clone(cwd),
+        root: support_location.INSTALL_ROOT,
+        who: support_identity.reflog_signature(get)?,
+        action: "",
+        shared: support_site.shared(get, cwd),
+        by: network.rules(git.repository.repository_settings(repo), get),
+    )
+    let source = Source(
+        name: "",
+        given: clone(words[at]),
+        url: clone(words[at]),
+        typed: true,
+        remote: None,
+        settings: Some(clone(git.repository.repository_settings(repo))),
+        manner: network.Manner(program: clone(ask.fetch.program), family: None, words: []),
+    )
+    let mut rpc = network.rpc(streams, input)
+    let mut given: List[String] = []
+    for i in at + 1 .. list.len(words) {
+        list.push(mut given, clone(words[i]))
+    }
+    if ask.fetch.stdin {
+        network.read_refs(mut rpc, ask.stateless, mut given)?
+    }
+    let names = requested_names(git.repository.format(repo), given)
+    let bounded = ask.fetch.depth != Unchanged
+        || ask.fetch.since != None
+        || !list.is_empty(ask.fetch.without)
+    let before = git.repository.shallow_edge(repo)?
+    let mut notes = string.new()
+    let mut missing = string.new()
+    let mut rows: List[(String, git.object.Id)] = []
+    let mut receipt = string.new()
+    let progress = ask.fetch.progress != Some(false)
+    support_errors.measure(
+        mut diagnostics,
+        mut repo,
+        support_errors.Progress(pack: progress && !ask.fetch.quiet, files: false),
+        get,
+    )?
+    let err = diagnostics.err
+    let work = scoped fn(
+        offer: Offer,
+        obtain: scoped fn(
+            mut repo: git.repository.Repository,
+            wants: List[git.object.Id],
+            tags: bool,
+            reach: git.repository.FetchReach,
+        ) -> Result[git.repository.Boundary, String] waits,
+    ) -> Result[(), String] waits {
+        git.repository.check_format(repo, offer.format)?
+        rows = pack_refs(offer, names, ask, mut missing)
+        if list.is_empty(rows) {
+            return Ok(())
+        }
+        let mut ids: List[git.object.Id] = []
+        let mut seen: Map[git.object.Id, ()] = map.new()
+        let mut here: Map[git.object.Id, ()] = map.new()
+        if !bounded && !ask.fetch.again {
+            let local = git.repository.readable_refs(mut repo, AllRefs, None, "", false, [])?
+            for entry in local.entries {
+                map.insert(mut here, clone(entry.id), ())
+            }
+            if ask.fetch.verbose {
+                trace_complete(mut repo, offer.refs, here, mut notes)
+            }
+        }
+        for (name, id) in rows {
+            let known = map.contains(here, id)
+            if ask.fetch.verbose {
+                let action = if known {
+                    "already have"
+                } else {
+                    "want"
+                }
+                string.push(mut notes, "\(action) \(git.object.hex(id)) (\(name))\n")
+            }
+            if !known && !map.contains(seen, id) {
+                map.insert(mut seen, clone(id), ())
+                list.push(mut ids, clone(id))
+            }
+        }
+        if list.is_empty(ids) {
+            return Ok(())
+        }
+        let mut filter = clone(ask.fetch.filter)
+        if !offer.filters && filter != None {
+            string.push(mut notes, "warning: filtering not recognized by server, ignoring\n")
+            filter = None
+        }
+        // The peer can start printing as soon as we ask for the pack.
+        if let Some(stream) = err && !string.is_empty(notes) {
+            let _ = stderr.write_bytes(stream, string.as_bytes(notes))
+            string.clear(mut notes)
+        }
+        let filtered = filter != None
+        let reach = git.repository.FetchReach(
+            depth: clone(ask.fetch.depth),
+            since: ask.fetch.since,
+            without: clone(ask.fetch.without),
+            tips: None,
+            filter: take filter,
+            promised: if ask.promisor {
+                Some("")
+            } else {
+                None
+            },
+            again: ask.fetch.again,
+            progress,
+            shallow_ok: ask.fetch.shallow_ok,
+            unpack: if ask.fetch.keep {
+                0
+            } else {
+                unpack_limit(repo)?
+            },
+            limits: git.wire.local_limits(git.wire.NO_LIMIT),
+        )
+        let (
+            take edge,
+            take installed,
+        ) = git.repository.fetch_pack(
+            mut repo,
+            ask.thin,
+            ask.fetch.keep,
+            scoped fn(
+                mut dst: git.repository.Repository,
+            ) -> Result[git.repository.Boundary, String] waits {
+                obtain(mut dst, ids, ask.tags, reach)
+            },
+        )?
+        let after = git.repository.next_edge(mut repo, edge, bounded)?
+        if !filtered && !ask.promisor {
+            git.repository.complete(mut repo, ids, [], before, after, edge.arrived)?
+        }
+        if bounded || ask.fetch.shallow_ok {
+            git.repository.move_edge(mut repo, before, after)?
+        }
+        if let Some(got) = installed {
+            receipt = pack_receipt(place, repo, ask, got, edge.arrived)
+        }
+        Ok(())
+    }
+    let done = if ask.stateless {
+        with_server(
+            place,
+            source,
+            ask.fetch.quiet,
+            ask.fetch.verbose,
+            ask.fetch.verbose,
+            [],
+            mut diagnostics,
+            scoped fn(
+                _call: network.Call,
+                run: scoped fn(
+                    scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+                    bool,
+                ) -> Result[(), String] waits,
+            ) -> Result[(), String] waits {
+                network.stateless(mut rpc, run)
+            },
+            work,
+        )
+    } else {
+        visit_peer(
+            place,
+            source,
+            ask.fetch.quiet,
+            ask.fetch.verbose,
+            ask.fetch.verbose,
+            [],
+            mut diagnostics,
+            serve,
+            work,
+        )
+    }
+    string.push(mut diagnostics.stderr, notes)
+    string.push(mut diagnostics.stderr, rpc.notes)
+    done?
+    string.push(mut diagnostics.stderr, missing)
+    diagnostics.difference = list.is_empty(rows) || !string.is_empty(missing)
+    if !ask.stateless {
+        for (name, id) in rows {
+            string.push(mut receipt, "\(git.object.hex(id)) \(name)\n")
+        }
+    }
+    list.append(mut rpc.output, git.repository.raw_bytes(receipt))
+    Ok(replace(mut rpc.output, []))
+}
+
+// Older greetings list individual capabilities. Version 2 has no such report.
+fn server_support(has: scoped fn(String) -> bool) -> String {
+    let mut out = string.new()
+    for name in [
+        "shallow",
+        "multi_ack_detailed",
+        "side-band-64k",
+        "allow-tip-sha1-in-want",
+        "allow-reachable-sha1-in-want",
+        "thin-pack",
+        "no-progress",
+        "include-tag",
+        "ofs-delta",
+        "filter",
+        "deepen-since",
+        "deepen-not",
+        "deepen-relative",
+    ] {
+        if has(name) {
+            string.push(mut out, "Server supports \(name)\n")
+        }
+    }
+    take out
+}
+
+fn trace_walk(
+    mut repo: git.repository.Repository,
+    ids: Map[git.object.Id, ()],
+) -> Result[git.repository.CommitWalk, String] waits {
+    let mut tips: List[git.repository.WalkTip] = []
+    for (id, _) in ids {
+        if git.repository.object_kind(mut repo, id)? == Some(Commit) {
+            list.push(
+                mut tips,
+                git.repository.WalkTip(id: clone(id), exclude: false, left: false, source: 0),
+            )
+        }
+    }
+    git.repository.walk_stored(
+        mut repo,
+        tips,
+        git.repository.WalkOptions(
+            order: Newest,
+            first: false,
+            roots: git.repository.whole_tree(),
+            rewrite: false,
+            bodies: false,
+            parents: false,
+            oldest: None,
+            whole: false,
+            simplify: git.repository.plain_history(),
+        ),
+    )
+}
+
+// Marking stops at the date of the newest advertised commit we can read.
+fn trace_complete(
+    mut repo: git.repository.Repository,
+    refs: List[git.protocol.Ref],
+    here: Map[git.object.Id, ()],
+    mut notes: String,
+) waits {
+    if map.len(here) == 0 {
+        return
+    }
+    let advertised = git.protocol.advertised_ids(refs)
+    let Ok(mut offered) = trace_walk(mut repo, advertised) else {
+        return
+    }
+    let Ok(Some(limit)) = git.repository.next_unread(mut repo, mut offered) else {
+        return
+    }
+    let Ok(mut walk) = trace_walk(mut repo, here) else {
+        return
+    }
+    while let Ok(Some(row)) = git.repository.next_unread(mut repo, mut walk) {
+        if row.date < limit.date {
+            break
+        }
+        string.push(mut notes, "Marking \(git.object.hex(row.id)) as complete\n")
+    }
+}
+
+// A local peer can check each proposed commit directly. Keep the trace separate from
+// the selection so asking for it never changes the transferred objects.
+fn trace_common(
+    mut repo: git.repository.Repository,
+    mut peer: git.repository.Repository,
+    refs: List[git.protocol.Ref],
+    mut diagnostics: support_errors.Diagnostics,
+) waits {
+    let mut out = string.new()
+    let mut answers = string.new()
+    let mut last = ""
+    if let Ok(local) = git.repository.readable_refs(mut repo, AllRefs, None, "", false, []) {
+        let advertised = git.protocol.advertised_ids(refs)
+        let mut tips: Map[git.object.Id, ()] = map.new()
+        for row in local.entries {
+            map.insert(mut tips, clone(row.id), ())
+        }
+        if let Ok(mut walk) = trace_walk(mut repo, tips) {
+            let mut shown = 0u64
+            while let Ok(Some(row)) = git.repository.next_unread(mut repo, mut walk) {
+                let hex = git.object.hex(row.id)
+                string.push(mut out, "have \(hex)\n")
+                if git.repository.object_kind(mut peer, row.id) == Ok(Some(Commit)) {
+                    string.push(mut answers, "got ack (3) \(hex)\n")
+                    last = clone(hex)
+                }
+                shown += 1
+                if map.contains(advertised, row.id) || shown == 32 {
+                    break
+                }
+            }
+        }
+    }
+    string.push(mut out, "done\n")
+    string.push(mut out, answers)
+    if last != "" {
+        string.push(mut out, "got ack (1) \(last)\n")
+    }
+    support_errors.show(mut diagnostics, out)
+}

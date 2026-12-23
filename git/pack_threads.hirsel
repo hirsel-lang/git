@@ -1,0 +1,475 @@
+// Threads picked without being asked: more of them gain little here and each holds a window.
+const PICKED_THREADS: u64 = 4
+
+const MOST_THREADS: u64 = 64
+
+// Below this, starting threads costs more than it saves.
+const FEW_OBJECTS: u64 = 2000
+
+// The least worth giving a thread.
+const PART_OBJECTS: u64 = 250
+
+// Parts for each thread, so that one that ends early finds more to do.
+const PARTS_EACH: u64 = 4
+
+// What all windows may hold together. Each may hold what one thread's may while that fits, and
+// never has to do with less than LEAST_WINDOW. An object fits by itself.
+const ALL_WINDOWS: u64 = 536870912
+
+const LEAST_WINDOW: u64 = 33554432
+
+// Memory one part may use before it fails: its window, the object and the deltas being compared,
+// the bases its pack reader keeps, and the records it hands back.
+const PART_MEMORY: u64 = 536870912
+
+const KEPT_BITS: u64 = 40
+
+// Name, size, pack, longest reused chain, stored code, kind, and 1 when only the receiver
+// has it or 2 when its record can be copied.
+const ASKED_BYTES: u64 = 17
+
+// Base, depth, whether a record follows, its raw length, and its place and length.
+const FOUND_BYTES: u64 = 31
+
+type SearchPart: cross {
+    source: BlobSource,
+    deltas: bool,
+    window: u64,
+    depth: u16,
+    level: std.flate.Level,
+    window_bytes: u64,
+    kept_bytes: u64,
+    kept_whole: u64,
+    asked: Bytes,
+    islands: Islands,
+}
+
+type SearchFound: cross {
+    found: Bytes,
+    kept: Bytes,
+    error: Option[String],
+}
+
+fn asked_threads(repo: Repository) -> Result[Option[i64], String] {
+    let mut count: Option[i64] = None
+    for row in repo.settings.rows {
+        if row.key != "pack.threads" {
+            continue
+        }
+        let text = option.unwrap_or(clone(row.value), "")
+        match settings.number(text) {
+            Ok(n) if n < 0 && n >= -2147483648 => {
+                return Error("invalid number of threads specified (\(n))")
+            },
+            Ok(n) if n >= 0 && n <= 2147483647 => {
+                count = Some(n)
+            },
+            found => {
+                let why = match found {
+                    Error(why) => why,
+                    Ok(_) => Range,
+                }
+                let origin = settings.origin(repo.settings, row)
+                return Error(clone(settings.number_problem(text, "pack.threads", origin, why).why))
+            },
+        }
+    }
+    if option.is_some(repo.pack_threads) {
+        count = repo.pack_threads
+    }
+    Ok(count)
+}
+
+// A bad setting stops even a command that was told the form.
+fn index_form(repo: Repository, asked: Option[wire.IndexForm]) -> Result[wire.IndexForm, String] {
+    match read_index_form(repo, asked) {
+        Ok(form) => Ok(form),
+        Error(Outside(why, _)) | Error(Unreadable(why)) => Error(clone(why)),
+    }
+}
+
+type FormFault = Outside(String, settings.Row) | Unreadable(String)
+
+fn read_index_form(
+    repo: Repository,
+    asked: Option[wire.IndexForm],
+) -> Result[wire.IndexForm, FormFault] {
+    let key = "pack.indexversion"
+    let mut form = wire.USUAL_FORM
+    for row in repo.settings.rows {
+        if row.key != key {
+            continue
+        }
+        let text = option.unwrap_or(clone(row.value), "")
+        form = match settings.number(text) {
+            Ok(0 | 1) => One(wire.FAR - 1),
+            Ok(2) => Two(wire.FAR - 1),
+            Ok(n) if n >= -2147483648 && n <= 2147483647 => {
+                return Error(Outside("bad pack.indexVersion=\(n & 0xffffffff)", clone(row)))
+            },
+            found => {
+                let why = match found {
+                    Error(why) => why,
+                    Ok(_) => Range,
+                }
+                let origin = settings.origin(repo.settings, row)
+                return Error(Unreadable(clone(settings.number_problem(text, key, origin, why).why)))
+            },
+        }
+    }
+    Ok(option.unwrap_or(asked, form))
+}
+
+fn search_workers(repo: Repository, rules: PackRules, count: u64) -> u64 {
+    let picked = order.min(repo.cpus, PICKED_THREADS)
+    let wanted = match rules.threads {
+        None => if rules.deltas || count < FEW_OBJECTS {
+            1
+        } else {
+            picked
+        },
+        Some(0) => picked,
+        Some(n) => if n < 0 {
+            1
+        } else {
+            order.min(int.narrow::[i64, u64](n), MOST_THREADS)
+        },
+    }
+    order.min(wanted, count / PART_OBJECTS)
+}
+
+// The threads that may help to index a pack that arrives in `dir`, as `pack.threads` allows.
+fn index_help(repo: Repository, dir: Dir, name: String) -> Option[wire.Help] {
+    let tasks = repo.tasks?
+    let picked = order.min(repo.cpus, PICKED_THREADS)
+    let workers = match asked_threads(repo) {
+        Ok(Some(n)) if n > 0 => order.min(int.narrow::[i64, u64](n), MOST_THREADS),
+        _ => picked,
+    }
+    Some(wire.Help(tasks, dir, name: clone(name), workers))
+}
+
+fn weight(set: PackSet, row: Candidate) -> u64 noalloc {
+    set.entries[row.rank & 0xffffffff].size + 512
+}
+
+// Where each part ends. Parts weigh about the same, and like paths stay together when they can.
+fn part_ends(set: PackSet, rows: List[Candidate], parts: u64) -> List[u64] {
+    let n = list.len(rows)
+    let mut total = 0u64
+    for at in 0u64 .. n {
+        total += weight(set, rows[at])
+    }
+    let share = total / parts + 1
+    let mut ends: List[u64] = []
+    let mut filled = 0u64
+    let mut late = 0u64
+    for at in 0u64 .. n {
+        if filled >= share {
+            // A large group, such as all commits, is cut in the middle.
+            if rows[at].group >> PATH_BIT != rows[at - 1].group >> PATH_BIT
+                || late == PART_OBJECTS {
+                list.push(mut ends, at)
+                filled = 0
+                late = 0
+            } else {
+                late += 1
+            }
+        }
+        filled += weight(set, rows[at])
+    }
+    list.push(mut ends, n)
+    take ends
+}
+
+fn deepen(mut set: PackSet, row: u64) noalloc {
+    let e = entry(set, row)
+    if e.base != NO_ROW {
+        let base: u64 = int.widen(e.base)
+        let mut b = entry(set, base)
+        b.below = order.max(b.below, e.below + 1)
+        put_entry(mut set, base, b)
+    }
+}
+
+// A cut separates like objects. Compares each whole object just after a cut with those before it
+// that a single thread would have compared it with.
+fn join_parts(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+    rows: List[Candidate],
+    ends: List[u64],
+    whole: u64,
+    mut kept: List[Bytes],
+) -> Result[(), String] waits {
+    let n = list.len(rows)
+    for i in 0u64 .. n {
+        deepen(mut set, rows[n - 1 - i].rank & 0xffffffff)
+    }
+    let mut coder = new_coder(rules.level)
+    for part in 1u64 .. list.len(ends) {
+        let cut = ends[part - 1]
+        let bases = order.min(cut, rules.window)
+        let mut near: List[Candidate] = []
+        for at in cut - bases .. cut {
+            list.push(mut near, rows[at])
+        }
+        for at in cut .. order.min(ends[part], cut + rules.window) {
+            let row = rows[at].rank & 0xffffffff
+            if base_of(set, row) == NO_ROW && !outside_of(set, row) {
+                list.push(mut near, rows[at])
+            }
+        }
+        if list.len(near) == bases {
+            continue
+        }
+        search_window(
+            mut repo,
+            mut set,
+            rules,
+            near,
+            SearchBounds(
+                bases,
+                window_bytes: rules.memory,
+                kept_bytes: KEPT_BYTES,
+                kept_whole: whole,
+                kept_part: KEPT_PART,
+            ),
+            mut kept,
+            mut coder,
+        )?
+        // Bases come before what is built on them, so one pass sets every depth right.
+        for at in cut .. ends[part] {
+            let row = rows[at].rank & 0xffffffff
+            let base = base_of(set, row)
+            if base != NO_ROW {
+                let mut e = entry(set, row)
+                e.depth = depth_of(set, int.widen(base)) + 1
+                put_entry(mut set, row, e)
+            }
+        }
+    }
+    Ok(())
+}
+
+// Searches in several threads. Each has its own window and reads objects by itself, and only this
+// one changes the set or writes. False when a thread could not start or ran out of memory, and it
+// must be done here.
+fn search_apart(
+    mut repo: Repository,
+    mut set: PackSet,
+    rules: PackRules,
+    rows: List[Candidate],
+    workers: u64,
+    whole: u64,
+    mut kept: List[Bytes],
+    tick: scoped fn() -> Result[(), String] waits,
+) -> Result[bool, String] waits {
+    let Some(tasks) = repo.tasks else {
+        return Ok(false)
+    }
+    let source = present_source(mut repo)
+    let parts = order.min(workers * PARTS_EACH, list.len(rows) / PART_OBJECTS)
+    let ends = part_ends(set, rows, parts)
+    let mut work: List[task.Work[SearchPart]] = list.with_capacity(list.len(ends))
+    let mut start = 0u64
+    for end in ends {
+        let mut asked: Bytes = list.with_capacity((end - start) * (set.width + ASKED_BYTES))
+        let mut members: List[u64] = list.with_capacity(end - start)
+        for at in start .. end {
+            let row = rows[at].rank & 0xffffffff
+            let e = entry(set, row)
+            list.push(mut members, row)
+            list.append(mut asked, entry_name(set, row))
+            list.put_word_le(mut asked, e.size)
+            list.put_word_le(mut asked, e.pack)
+            list.put_word_le(mut asked, e.below)
+            list.push(mut asked, e.code)
+            list.push(mut asked, e.kind)
+            list.push(
+                mut asked,
+                if e.outside {
+                    1u8
+                } else if e.reuse {
+                    2u8
+                } else {
+                    0u8
+                },
+            )
+        }
+        list.push(
+            mut work,
+            task.Work(
+                budget: PART_MEMORY,
+                input: SearchPart(
+                    source: clone(source),
+                    deltas: rules.deltas,
+                    window: rules.window,
+                    depth: rules.depth,
+                    level: rules.level,
+                    window_bytes: order.min(
+                        rules.memory,
+                        order.max(ALL_WINDOWS / workers, LEAST_WINDOW),
+                    ),
+                    kept_bytes: order.max(KEPT_BYTES, KEPT_WHOLE * workers) / list.len(ends),
+                    kept_whole: whole * workers / list.len(ends),
+                    asked: take asked,
+                    islands: islands_of(set.islands, members),
+                ),
+            ),
+        )
+        start = end
+    }
+    list.reverse(mut work)
+    let mut groups: List[SearchFound] = list.with_capacity(list.len(ends))
+    match task.each_ordered(
+        tasks,
+        workers,
+        scoped fn() -> Option[task.Work[SearchPart]] waits {
+            list.pop(mut work)
+        },
+        search_part,
+        scoped fn(take group: SearchFound) -> Result[(), String] waits {
+            list.push(mut groups, take group)
+            tick()
+        },
+    ) {
+        Ok(_) => (),
+        Error(Sink(_, take why)) => return Error(take why),
+        Error(_) => return Ok(false),
+    }
+    for group in groups {
+        if let Some(why) = view group.error {
+            return Error(clone(why))
+        }
+    }
+    start = 0
+    for take group in take groups {
+        let SearchFound(found, kept: take records, ..) = take group
+        let part = list.len(kept)
+        let n = list.len(found) / FOUND_BYTES
+        for i in 0u64 .. n {
+            let row = rows[start + i].rank & 0xffffffff
+            let at = i * FOUND_BYTES
+            let mut e = entry(set, row)
+            let base: u32 = list.word_le(found, at)
+            if base != NO_ROW {
+                e.base = int.narrow(rows[start + int.widen(base)].rank & 0xffffffff)
+                e.depth = list.word_le(found, at + 4)
+                e.reuse = false
+            }
+            if found[at + 6] != 0 {
+                let place: u64 = list.word_le(found, at + 15)
+                let length: u64 = list.word_le(found, at + 23)
+                e.ready = true
+                e.length = list.word_le(found, at + 7)
+                map.insert(
+                    mut set.kept_spans,
+                    int.narrow(row),
+                    ((part << KEPT_BITS) | place, length),
+                )
+            }
+            put_entry(mut set, row, e)
+        }
+        list.push(mut kept, take records)
+        start += n
+    }
+    join_parts(mut repo, mut set, rules, rows, ends, whole, mut kept)?
+    Ok(true)
+}
+
+fn search_part(take part: SearchPart) -> SearchFound waits {
+    match search_given(take part) {
+        Ok(take done) => take done,
+        Error(take why) => SearchFound(found: [], kept: [], error: Some(take why)),
+    }
+}
+
+fn search_given(take part: SearchPart) -> Result[SearchFound, String] waits {
+    let SearchPart(
+        source: take source,
+        deltas,
+        window,
+        depth,
+        level,
+        window_bytes,
+        kept_bytes,
+        kept_whole,
+        asked,
+        islands: take islands,
+    ) = take part
+    let mut repo = open_blobs(take source)
+    let width = repo.width
+    let stride = width + ASKED_BYTES
+    let n = list.len(asked) / stride
+    let mut set = new_set(width)
+    set.islands = take islands
+    widen_set(mut set, n)
+    let mut order: List[Candidate] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let at = i * stride
+        let (row, _) = add_entry(mut set, list.slice(asked, at, at + width))?
+        let mut e = entry(set, row)
+        e.size = list.word_le(asked, at + width)
+        e.pack = list.word_le(asked, at + width + 8)
+        e.below = list.word_le(asked, at + width + 12)
+        e.code = asked[at + width + 14]
+        e.kind = asked[at + width + 15]
+        e.outside = asked[at + width + 16] == 1
+        e.reuse = asked[at + width + 16] == 2
+        put_entry(mut set, row, e)
+        list.push(mut order, Candidate(group: 0, rank: row))
+    }
+    let rules = PackRules(
+        deltas,
+        objects: deltas,
+        window,
+        depth,
+        memory: window_bytes,
+        level,
+        offsets: true,
+        threads: None,
+        size: 0,
+        index: wire.USUAL_FORM,
+        alike: ByName,
+        islands: false,
+    )
+    let mut kept: List[Bytes] = []
+    let mut coder = new_coder(level)
+    search_window(
+        mut repo,
+        mut set,
+        rules,
+        order,
+        SearchBounds(bases: 0, window_bytes, kept_bytes, kept_whole, kept_part: kept_bytes),
+        mut kept,
+        mut coder,
+    )?
+    let mut found: Bytes = list.with_capacity(n * FOUND_BYTES)
+    for row in 0u64 .. n {
+        let e = entry(set, row)
+        let mut place = 0u64
+        let mut length = 0u64
+        if let Some((at, size)) = map.get(set.kept_spans, int.narrow(row)) {
+            place = at
+            length = size
+        }
+        list.put_word_le(mut found, e.base)
+        list.put_word_le(mut found, e.depth)
+        list.push(
+            mut found,
+            if e.ready {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        list.put_word_le(mut found, e.length)
+        list.put_word_le(mut found, place)
+        list.put_word_le(mut found, length)
+    }
+    // One list has room for all that may be kept here, and a list of lists cannot leave the thread.
+    let records = option.unwrap_or(list.pop(mut kept), [])
+    Ok(SearchFound(found: take found, kept: take records, error: None))
+}

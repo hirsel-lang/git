@@ -1,0 +1,298 @@
+// Reads every loose object of one object folder, or only lists them when just links matter.
+fn check_loose_files(
+    mut repo: Repository,
+    mut run: FsckRun,
+    store: u64,
+) -> Result[(), String] waits {
+    let (db, base) = clone(repo.databases[store])
+    let shown = clone(run.stores[store])
+    if !run.plan.connectivity {
+        say_checking(mut run, "object directory")
+    }
+    let mut decoder = std.flate.decoder(Zlib)
+    let mut fans: List[std.dir.Entry] = []
+    std.dir.list(db, mut fans, own_root(base)) ?=> |_| "cannot list Git object database"
+    sort_entries(mut fans)
+    for fan in fans {
+        if !oid(1, fan.name) {
+            continue
+        }
+        if !is_directory(fan.kind) {
+            report_line(mut run.log, "error: unable to open \(shown)/\(fan.name): Not a directory")
+            continue
+        }
+        let mut files: List[std.dir.Entry] = []
+        std.dir.list(db, mut files, Some("\(base)\(fan.name)"))
+            ?=> |_| "cannot list loose Git objects"
+        for file in files {
+            let path = "\(fan.name)/\(file.name)"
+            let hex = "\(fan.name)\(file.name)"
+            let id = match object.parse(repo.format, hex) {
+                Some(take id) if object.hex(id) == hex => take id,
+                _ => {
+                    if !run.plan.connectivity && !string.starts_with(file.name, "tmp_obj_") {
+                        report_line(mut run.log, "bad sha1 file: \(shown)/\(path)")
+                    }
+                    continue
+                },
+            }
+            if run.plan.connectivity {
+                note_listed(mut run, hex)
+                continue
+            }
+            if is_directory(file.kind) {
+                return Error(NO_MAP)
+            }
+            let spot = "\(shown)/\(path)"
+            let found = read_loose_copy(
+                mut run.log,
+                repo.format,
+                mut decoder,
+                db, "\(base)\(path)",
+                spot,
+                hex,
+            )
+            let Some((real, kind, body)) = found else {
+                decoder = std.flate.decoder(Zlib)
+                fault(mut run.log, BAD_OBJECT, "\(hex): object corrupt or missing: \(spot)")
+                note_bad(mut run.graph, id, false)
+                continue
+            }
+            if real != id {
+                let line = "\(object.hex(real)): hash-path mismatch, found at: \(spot)"
+                fault(mut run.log, BAD_OBJECT, line)
+                note_bad(mut run.graph, id, false)
+                continue
+            }
+            let row = id_row(mut run.graph, id)
+            let before = run.graph.flags[row] & (READ | WALKED) != 0
+            if !take_object(mut run, repo.format, id, kind, body) {
+                fault(mut run.log, BAD_OBJECT, "\(hex): object could not be parsed: \(spot)")
+            }
+            place_checked(mut run.graph, row, before)
+        }
+    }
+    if !run.plan.connectivity {
+        whole_task(mut run, "Checking object directories", 256, 256)
+    }
+    Ok(())
+}
+
+fn sort_entries(mut entries: List[std.dir.Entry]) {
+    list.sort_stable(
+        mut entries,
+        fn(a: std.dir.Entry, b: std.dir.Entry) -> Order {
+            order.compare(a.name, b.name)
+        },
+    )
+}
+
+// One loose file's real name, kind and content. A long blob is only named, and its content left out.
+fn read_loose_copy(
+    mut log: FsckLog,
+    format: object.Format,
+    mut decoder: std.flate.Decoder,
+    db: Dir,
+    path: String,
+    shown: String,
+    hex: String,
+) -> Option[(object.Id, object.Kind, Bytes)] waits {
+    let mut file = match host.open(db, clone(path), Read) {
+        Ok(take opened) => take opened,
+        Error(why) => {
+            let line = match why {
+                Denied => "unable to mmap \(shown): Permission denied",
+                _ => "unable to open \(shown)",
+            }
+            report_line(mut log, "error: \(line)")
+            return None
+        },
+    }
+    let mut input: Bytes = list.with_capacity(PART)
+    let mut at = option.unwrap_or(result.ok(host.read_at(mut file, 0, mut input)), 0)
+    if at == 0 {
+        report_line(mut log, "error: object file \(shown) is empty")
+        report_line(mut log, "error: unable to mmap \(shown): No such file or directory")
+        return None
+    }
+    std.flate.next_member(mut decoder)
+    let mut out: Bytes = list.with_capacity(LOOSE_HEADER)
+    let Ok(first) = std.flate.decode_step(mut decoder, mut out, input, 0, at) else {
+        say_loose_fault(mut log, db, path)
+        report_line(mut log, "error: unable to unpack header of \(shown)")
+        return None
+    }
+    let Ok((kind, size, start)) = loose_start(out) else {
+        let end = std.list.find_byte(out, 0, list.len(out), 0)
+        let line = match end {
+            None => "error: unable to unpack header of \(shown)",
+            Some(nul) => {
+                let head = raw_text(list.slice(out, 0, nul))
+                let word = match string.split_once(head, " ") {
+                    Some((word, _)) => clone(word),
+                    None => "blob",
+                }
+                if list.contains(["blob", "tree", "commit", "tag"], word) {
+                    "error: unable to parse header of \(shown)"
+                } else {
+                    "error: unable to parse type from header '\(head)' of \(shown)"
+                }
+            },
+        }
+        report_line(mut log, line)
+        return None
+    }
+    let long = kind == Blob && size > SHORT
+    let mut sum = start_name(format, kind, size)
+    let mut body: Bytes = clone(list.slice(out, start, list.len(out)))
+    let mut seen = list.len(body)
+    let mut used = first.consumed
+    let mut done = first.stop == Done
+    let mut sound = true
+    if !done {
+        let room = if long {
+            PART
+        } else {
+            order.min(size, SHORT)
+        }
+        sound = result.is_ok(list.try_reserve(mut body, room + RECORD_SPARE))
+    }
+    while !done && sound {
+        let before = list.len(body)
+        match std.flate.decode_step(mut decoder, mut body, input, used, list.len(input)) {
+            Error(_) => {
+                sound = false
+            },
+            Ok(step) => {
+                used += step.consumed
+                seen += list.len(body) - before
+                match step.stop {
+                    Done => {
+                        done = true
+                    },
+                    NeedOutput => {
+                        if long {
+                            wire.add_sum(mut sum, body, list.len(body))
+                            list.clear(mut body)
+                        } else {
+                            let more = list.len(body) + PART
+                            sound = result.is_ok(list.try_reserve(mut body, more))
+                        }
+                    },
+                    NeedInput => {
+                        list.clear(mut input)
+                        used = 0
+                        match host.read_at(mut file, at, mut input) {
+                            Ok(n) if n > 0 => {
+                                at += n
+                            },
+                            _ => {
+                                sound = false
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if sound && used == list.len(input) {
+        list.clear(mut input)
+        used = 0
+        let _ = host.read_at(mut file, at, mut input)
+    }
+    if !sound {
+        say_loose_fault(mut log, db, path)
+    }
+    if !sound || used < list.len(input) {
+        report_line(
+            mut log,
+            if sound {
+                "error: garbage at end of loose object '\(hex)'"
+            } else {
+                "error: corrupt loose object '\(hex)'"
+            },
+        )
+        report_line(mut log, "error: unable to unpack contents of \(shown)")
+        return None
+    }
+    // Git doesn't notice what lies beyond the length in the header when all of it came with that.
+    if seen > size && (long || start + seen > LOOSE_HEADER) {
+        report_line(mut log, "error: corrupt loose object '\(hex)'")
+        report_line(mut log, "error: unable to unpack contents of \(shown)")
+        return None
+    }
+    if !long {
+        // The name is that of as many bytes as the header says.
+        list.truncate(mut body, order.min(size, seen))
+        list.fill(mut body, size - list.len(body), 0)
+        return Some((object.identify(format, kind, body), kind, take body))
+    }
+    wire.add_sum(mut sum, body, list.len(body))
+    if size - seen > FILL_LIMIT {
+        return Some((object.identify(format, kind, []), kind, []))
+    }
+    list.clear(mut body)
+    list.fill(mut body, PART, 0)
+    while seen < size {
+        let more = order.min(size - seen, PART)
+        wire.add_sum(mut sum, body, more)
+        seen += more
+    }
+    Some((finished_name(format, sum), kind, []))
+}
+
+// How much content may be missing for its name to be worth finding out.
+const FILL_LIMIT: u64 = 4294967296
+
+fn note_bad(mut graph: FsckGraph, id: object.Id, packed: bool) {
+    let row = id_row(mut graph, id)
+    map.insert(mut graph.bad, row, packed)
+}
+
+fn say_loose_fault(mut log: FsckLog, db: Dir, path: String) waits {
+    let mut raw: Bytes = []
+    if let Ok(()) = read_whole(db, mut raw, path) {
+        if let Bad(why) = stream_fault(raw, 0) {
+            report_line(mut log, "error: inflate: data stream error (\(why))")
+        }
+    }
+}
+
+// Reads the blobs whose name in some tree gives their content rules of its own.
+fn check_special_files(mut repo: Repository, mut run: FsckRun) -> Result[(), String] waits {
+    for row in 0u64 .. list.len(run.graph.flags) {
+        let flags = run.graph.flags[row]
+        if flags & (MODULES_FILE | ATTRIBUTES_FILE) == 0 {
+            continue
+        }
+        for (
+            bit,
+            file,
+            rule,
+            name,
+        ) in [
+            (MODULES_FILE, Modules, "gitmodules", ".gitmodules"),
+            (ATTRIBUTES_FILE, Attributes, "gitattributes", ".gitattributes"),
+        ] {
+            if flags & bit == 0 {
+                continue
+            }
+            let id = id_at_row(repo, run.graph, row)
+            if flags & HERE == 0 {
+                if !is_missing_by_promise(mut repo, mut run, row)? {
+                    let text = "unable to read \(name) blob"
+                    object_fault(mut run.log, Blob, id, "\(rule)Missing", text)
+                }
+                continue
+            }
+            let obj = load_once(mut repo, id, 0, NO_LIMIT, Unverified) ?=> |why| load_error(why)
+            if obj.kind != Blob {
+                let text = "non-blob found at \(name)"
+                object_fault(mut run.log, obj.kind, id, "\(rule)Blob", text)
+                continue
+            }
+            check_special(mut run.log, id, file, obj.body)
+        }
+    }
+    Ok(())
+}

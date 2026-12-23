@@ -1,0 +1,1228 @@
+/// Whether conflict resolutions are remembered, and whether replayed ones are staged. Without
+/// `enabled` they are remembered once the repository has a cache for them.
+pub type RerereRules: key + send {
+    enabled: Option[bool],
+    update: bool,
+    text: TextRules,
+}
+
+// A path whose conflict is being resolved. Several resolutions of one conflict are variants.
+type Remembered {
+    path: String,
+    id: String,
+    variant: Option[u64],
+}
+
+/// A remembered conflict beside what its file holds now, or the error line when it cannot be read.
+pub type RerereChange {
+    path: String,
+    id: String,
+    before: Bytes,
+    after: Result[Bytes, String],
+}
+
+/// The rerere rules the configuration asks for.
+pub fn configured_rerere(repo: Repository) -> Result[RerereRules, String] {
+    let enabled = config_switch(repo, "rerere.enabled")?
+    let update = option.unwrap_or(config_switch(repo, "rerere.autoupdate")?, false)
+    Ok(RerereRules(enabled, update, text: configured_merge(repo)?.text))
+}
+
+pub fn remembers(repo: Repository, rules: RerereRules) -> bool waits {
+    if let Some(chosen) = rules.enabled {
+        return chosen
+    }
+    has_cache(repo)
+}
+
+fn has_cache(repo: Repository) -> bool waits {
+    match host.stat(repo.common, "rr-cache") {
+        Ok(Stat(kind: Directory, ..)) => true,
+        _ => false,
+    }
+}
+
+fn image_name(kind: String, variant: u64) -> String {
+    if variant == 0 {
+        clone(kind)
+    } else {
+        "\(kind).\(variant)"
+    }
+}
+
+fn remembered(repo: Repository) -> Result[List[Remembered], String] waits {
+    let mut raw: Bytes = []
+    match read_whole(repo.head, mut raw, "MERGE_RR") {
+        Ok(()) => (),
+        Error(Missing) => return Ok([]),
+        Error(why) => return Error(read_error(why, "MERGE_RR")),
+    }
+    let mut out: List[Remembered] = []
+    let end = list.len(raw)
+    let digits = 2 * object.width(repo.format)
+    let mut at = 0u64
+    while at < end {
+        let stop = option.unwrap_or(std.list.find_byte(raw, at, end, 0), end)
+        let row = string.view_utf8(list.slice(raw, at, stop))
+            ?=> |_| "expected UTF-8 worktree paths"
+        at = stop + 1
+        let Some((name, path)) = string.split_once(row, "\t") else {
+            return Error("corrupt MERGE_RR")
+        }
+        let mut id = clone(name)
+        let mut variant = 0u64
+        if let Some((left, right)) = string.split_once(name, ".") {
+            id = clone(left)
+            // Git reads no digits as zero.
+            let mut number = clone(right)
+            if let Some(rest) = string.strip_prefix(right, "+") {
+                number = clone(rest)
+            }
+            if right != "" {
+                variant = int.parse(number) ?=> |_| "corrupt MERGE_RR"
+            }
+        }
+        if string.byte_len(id) != digits || result.is_err(std.hex.decode_string(id)) {
+            return Error("corrupt MERGE_RR")
+        }
+        list.push(mut out, Remembered(path: clone(path), id: take id, variant: Some(variant)))
+    }
+    list.sort_stable(
+        mut out,
+        fn(a: Remembered, b: Remembered) -> Order {
+            list.compare_bytes(string.as_bytes(a.path), string.as_bytes(b.path))
+        },
+    )
+    // The last row counts where a path has several.
+    let mut each: List[Remembered] = []
+    for i in 0u64 .. list.len(out) {
+        if i + 1 == list.len(out) || out[i + 1].path != out[i].path {
+            list.push(mut each, clone(out[i]))
+        }
+    }
+    Ok(take each)
+}
+
+fn remembered_lock(repo: Repository) -> Result[lockfile.Lock, String] waits {
+    match lockfile.open(repo.head, "MERGE_RR.lock") {
+        Ok(take file) => Ok(take file),
+        Error(Exists) => Error("MERGE_RR locked"),
+        Error(_) => Error("cannot lock MERGE_RR"),
+    }
+}
+
+// Runs `operation` on the paths in MERGE_RR and saves what it leaves.
+fn with_remembered(
+    mut repo: Repository,
+    operation: scoped fn(
+        mut repo: Repository,
+        mut rows: List[Remembered],
+    ) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if !has_cache(repo) {
+        ensure_child(repo.common, "rr-cache")?
+    }
+    let mut rows = remembered(repo)?
+    let mut lock = remembered_lock(repo)?
+    let done = operation(mut repo, mut rows)
+    let mut raw: Bytes = []
+    for row in rows {
+        if let Some(variant) = row.variant {
+            list.append(mut raw, string.as_bytes("\(image_name(row.id, variant))\t\(row.path)\0"))
+        }
+    }
+    let written = host.write(mut lock.file, raw)
+    let lockfile.Lock(held: take guard, file: take file) = take lock
+    let mut held = take guard
+    let closed = host.close(take file)
+    if result.is_ok(done) && result.is_ok(written) && result.is_ok(closed) {
+        lockfile.publish(mut held, "MERGE_RR") ?=> |_| "cannot write MERGE_RR"
+        return Ok(())
+    }
+    lockfile.release(mut held) ?=> |_| "cannot unlock MERGE_RR"
+    done?
+    Error("cannot write MERGE_RR")
+}
+
+// Every path here is below the repository's own handle: an opened directory stays open until the
+// program ends, and there can be thousands of conflicts.
+fn cache_path(id: String) -> String {
+    "rr-cache/\(id)"
+}
+
+fn is_cached(repo: Repository, id: String) -> bool waits {
+    match host.stat(repo.common, cache_path(id)) {
+        Ok(meta) => is_directory(meta.kind),
+        Error(_) => false,
+    }
+}
+
+fn image(
+    repo: Repository,
+    id: String,
+    kind: String,
+    variant: u64,
+) -> Result[Option[Bytes], String] waits {
+    let name = image_name(kind, variant)
+    let mut raw: Bytes = []
+    let path = "\(cache_path(id))/\(name)"
+    match read_whole(repo.common, mut raw, path) {
+        Ok(()) => Ok(Some(take raw)),
+        Error(Missing) => Ok(None),
+        Error(why) => Error(read_error(why, path)),
+    }
+}
+
+// Readers only ever see a whole image, so an interrupted write is never replayed. The caller
+// holds the lock on MERGE_RR.
+fn save_image(
+    repo: Repository,
+    id: String,
+    kind: String,
+    variant: u64,
+    data: Bytes,
+) -> Result[(), String] waits {
+    let name = image_name(kind, variant)
+    let draft = "\(cache_path(id))/.image"
+    let mut file = host.open(repo.common, draft, Write)
+        ?=> |_| "cannot write '\(name)' in the conflict cache"
+    let written = host.write(mut file, data)
+    let closed = host.close(take file)
+    if result.is_ok(written)
+        && result.is_ok(closed)
+        && result.is_ok(host.rename(repo.common, draft, "\(cache_path(id))/\(name)")) {
+        return Ok(())
+    }
+    let _ = host.remove(repo.common, draft)
+    Error("cannot write '\(name)' in the conflict cache")
+}
+
+fn has_image(
+    repo: Repository,
+    id: String,
+    kind: String,
+    variant: u64,
+) -> Result[bool, String] waits {
+    let name = image_name(kind, variant)
+    let path = "\(cache_path(id))/\(name)"
+    match host.stat(repo.common, path) {
+        Ok(meta) if !is_directory(meta.kind) => Ok(true),
+        Ok(_) => Error("cannot read \(path)"),
+        Error(NotFound) => Ok(false),
+        Error(_) => Error("cannot read \(path)"),
+    }
+}
+
+// Scans a chunk for any line beginning with `size` copies of `<` followed by a space.
+fn chunk_has_conflict_start(chunk: Bytes, len: u64, size: u64, mut pos: u64) -> bool noalloc {
+    let mut i = 0u64
+    while i < len {
+        if pos > size {
+            if let Some(nl) = std.list.find_byte(chunk, i, len, b'\n') {
+                pos = 0
+                i = nl + 1
+            } else {
+                return false
+            }
+        } else {
+            let b = chunk[i]
+            i += 1
+            if pos < size {
+                if b == b'<' {
+                    pos += 1
+                } else if b == b'\n' {
+                    pos = 0
+                } else {
+                    pos = size + 1
+                }
+            } else if b == b' ' {
+                return true
+            } else if b == b'\n' {
+                pos = 0
+            } else {
+                pos = size + 1
+            }
+        }
+    }
+    false
+}
+
+// Opens a regular worktree file without reading it whole. Returns None when the caller should
+// fall back to `conflict_file`.
+fn open_regular(worktree: Dir, path: String) -> Result[Option[HostFile], String] waits {
+    let mut real = folders()
+    let Found(take at) = follow_worktree(worktree, mut real, string.as_bytes(path))? else {
+        return Ok(None)
+    }
+    let Some(target) = string.view_utf8(at) else {
+        return Ok(None)
+    }
+    match host.open(worktree, target, Read) {
+        Ok(take file) => Ok(Some(take file)),
+        Error(_) => Ok(None),
+    }
+}
+
+// Streams a worktree file to see whether it is free of `<` conflict markers.
+fn stream_resolved(worktree: Dir, path: String, size: u64) -> Result[bool, String] waits {
+    let Some(take opened) = open_regular(worktree, path)? else {
+        return Ok(false)
+    }
+    let mut file = take opened
+    let mut part: Bytes = list.with_capacity(65536)
+    let mut pos = 0u64
+    let mut clean = true
+    loop {
+        list.clear(mut part)
+        match host.read(mut file, mut part) {
+            Ok(0) => break,
+            Ok(n) => {
+                if chunk_has_conflict_start(part, n, size, mut pos) {
+                    clean = false
+                    break
+                }
+            },
+            Error(_) => {
+                clean = false
+                break
+            },
+        }
+    }
+    let _ = host.close(take file)
+    Ok(clean)
+}
+
+// Streams a resolved worktree file straight into the conflict cache without holding it in memory.
+// Returns false when the file still has conflict markers or needs `conflict_file`'s handling.
+fn stream_record_resolution(
+    repo: Repository,
+    worktree: Dir,
+    path: String,
+    id: String,
+    variant: u64,
+    size: u64,
+) -> Result[bool, String] waits {
+    let Some(take opened) = open_regular(worktree, path)? else {
+        return Ok(false)
+    }
+    let mut src = take opened
+    ensure_child(repo.common, cache_path(id))?
+    let need_save = !has_image(repo, id, "postimage", variant)?
+    let name = image_name("postimage", variant)
+    let draft = "\(cache_path(id))/.image"
+    let mut dst: Option[HostFile] = if need_save {
+        match host.open(repo.common, draft, Write) {
+            Ok(take f) => Some(take f),
+            Error(_) => {
+                let _ = host.close(take src)
+                return Error("cannot write '\(name)' in the conflict cache")
+            },
+        }
+    } else {
+        None
+    }
+    let mut part: Bytes = list.with_capacity(65536)
+    let mut pos = 0u64
+    let mut clean = true
+    let mut write_failed = false
+    loop {
+        list.clear(mut part)
+        match host.read(mut src, mut part) {
+            Ok(0) => break,
+            Ok(n) => {
+                if chunk_has_conflict_start(part, n, size, mut pos) {
+                    clean = false
+                    break
+                }
+                if let Some(mut out) = dst {
+                    if result.is_err(host.write(mut out, part)) {
+                        write_failed = true
+                        break
+                    }
+                }
+            },
+            Error(_) => {
+                clean = false
+                break
+            },
+        }
+    }
+    let _ = host.close(take src)
+    if let Some(take out) = take dst {
+        let closed = host.close(take out)
+        if !clean {
+            let _ = host.remove(repo.common, draft)
+            return Ok(false)
+        }
+        if write_failed
+            || result.is_err(closed)
+            || result.is_err(host.rename(repo.common, draft, "\(cache_path(id))/\(name)")) {
+            let _ = host.remove(repo.common, draft)
+            return Error("cannot write '\(name)' in the conflict cache")
+        }
+    }
+    Ok(clean)
+}
+
+fn drop_images(
+    repo: Repository,
+    id: String,
+    variant: u64,
+    kinds: List[String],
+) -> Result[(), String] waits {
+    if !is_cached(repo, id) {
+        return Ok(())
+    }
+    for kind in kinds {
+        let name = image_name(kind, variant)
+        match host.remove(repo.common, "\(cache_path(id))/\(name)") {
+            Ok(()) | Error(NotFound) => (),
+            Error(_) => return Error("cannot remove '\(name)' from the conflict cache"),
+        }
+    }
+    let mut real = folders()
+    let _ = remove_empty(repo.common, mut real, string.as_bytes(cache_path(id)))
+    Ok(())
+}
+
+// The variants that have files, with whether each has a preimage and a postimage.
+fn variants(repo: Repository, id: String) -> Result[List[(u64, bool, bool)], String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(repo.common, mut entries, Some(cache_path(id)))
+        ?=> |_| "cannot read the conflict cache"
+    let mut found: Map[u64, (bool, bool)] = map.new()
+    for entry in entries {
+        let mut kind = clone(entry.name)
+        let mut variant = 0u64
+        if let Some((left, right)) = string.split_once(entry.name, ".") {
+            let Ok(number) = int.parse::[u64](right) else {
+                continue
+            }
+            if "\(number)" != right {
+                continue
+            }
+            kind = clone(left)
+            variant = number
+        }
+        let mut before = false
+        let mut after = false
+        if let Some((first, second)) = map.get(found, variant) {
+            before = first
+            after = second
+        }
+        match kind {
+            "preimage" => {
+                before = true
+            },
+            "postimage" => {
+                after = true
+            },
+            _ => continue,
+        }
+        map.insert(mut found, variant, (before, after))
+    }
+    let mut out: List[(u64, bool, bool)] = []
+    for (variant, (before, after)) in found {
+        list.push(mut out, (variant, before, after))
+    }
+    list.sort_ordered(mut out)
+    Ok(take out)
+}
+
+fn lowest_free(taken: List[(u64, bool, bool)]) -> u64 {
+    let mut free = 0u64
+    for (variant, _, _) in taken {
+        if variant == free {
+            free += 1
+        }
+    }
+    free
+}
+
+// Applies the change from `before` to `after` to a text with the same conflicts.
+fn replayed(
+    mut repo: Repository,
+    path: String,
+    before: Bytes,
+    now: Bytes,
+    after: Bytes,
+) -> Result[Option[Bytes], String] waits {
+    let mut rules = text_rules()
+    rules.algorithm = Myers
+    let names = SideNames(base: "", ours: "", theirs: "")
+    match merge_content(
+        mut repo,
+        string.as_bytes(path),
+        before,
+        now,
+        after,
+        side_labels(names),
+        rules,
+        false,
+    )? {
+        Combined(take merged, 0) => Ok(Some(take merged)),
+        _ => Ok(None),
+    }
+}
+
+// The first remembered resolution that fits, with the variant it is.
+fn recalled(
+    mut repo: Repository,
+    path: String,
+    id: String,
+    now: Bytes,
+) -> Result[Option[(u64, Bytes, Bytes)], String] waits {
+    if !is_cached(repo, id) {
+        return Ok(None)
+    }
+    for (variant, before, after) in variants(repo, id)? {
+        if !before || !after {
+            continue
+        }
+        save_image(repo, id, "thisimage", variant, now)?
+        let (
+            Some(old),
+            Some(take fixed),
+        ) = (image(repo, id, "preimage", variant)?, image(repo, id, "postimage", variant)?) else {
+            continue
+        }
+        if let Some(take text) = replayed(mut repo, path, old, now, fixed)? {
+            return Ok(Some((variant, take text, take fixed)))
+        }
+    }
+    Ok(None)
+}
+
+// A file that cannot be read or has broken markers comes with the line that says so.
+type ConflictFile = Gone(String) | Garbled(String) | Normal(NormalText, Bytes, Bytes)
+
+type WorktreeFile = Found(Bytes) | NotFound | IsDir | Loop | NotDir | Outside
+
+// Follows symbolic links in every part of `name`, staying below `worktree`.
+fn follow_worktree(
+    worktree: Dir,
+    mut real: Folders,
+    name: Bytes,
+) -> Result[WorktreeFile, String] waits {
+    let mut place: Bytes = []
+    let mut rest = clone(name)
+    let mut links = 0u64
+    while !list.is_empty(rest) {
+        let slash = next_slash(rest, 0)
+        let more = slash != None
+        let end = option.unwrap_or(slash, list.len(rest))
+        let part = clone(list.slice(rest, 0, end))
+        let mut after: Bytes = []
+        list.append(mut after, list.slice(rest, order.min(end + 1, list.len(rest)), list.len(rest)))
+        rest = take after
+        if list.is_empty(part) || part == b"." {
+            continue
+        }
+        if part == b".." {
+            if list.is_empty(place) {
+                return Ok(Outside)
+            }
+            let size = list.len(parent_of(place))
+            list.truncate(mut place, size)
+            continue
+        }
+        let next = if list.is_empty(place) {
+            clone(part)
+        } else {
+            path_in(place, part)
+        }
+        match stat_path(worktree, mut real, next) {
+            Ok(Stat(kind: Symlink, ..)) => {
+                links += 1
+                if links > 40 {
+                    return Ok(Loop)
+                }
+                let mut target: Bytes = list.with_capacity(4096)
+                let dir = parent_handle(worktree, mut real, next)?
+                let _ = host.read_link(dir, filename(next)?, mut target)
+                    ?=> |_| "cannot read worktree link"
+                if list.is_empty(target) {
+                    return Ok(NotFound)
+                }
+                if list.starts_with(target, b"/") {
+                    return Ok(Outside)
+                }
+                if more {
+                    list.push(mut target, b'/')
+                    list.append(mut target, rest)
+                }
+                rest = take target
+            },
+            Ok(Stat(kind: Directory, ..)) => {
+                if list.is_empty(rest) {
+                    return Ok(IsDir)
+                }
+                place = take next
+            },
+            Ok(_) => {
+                if more {
+                    return Ok(NotDir)
+                }
+                return Ok(Found(take next))
+            },
+            Error(NotFound) => return Ok(NotFound),
+            Error(_) => return Error("cannot inspect '\(string.lossy_utf8(next))'"),
+        }
+    }
+    Ok(IsDir)
+}
+
+fn path_marker(
+    mut repo: Repository,
+    path: String,
+    mut report: String,
+) -> Result[u64, String] waits {
+    let found = path_attributes(mut repo, string.as_bytes(path), ["conflict-marker-size"])?
+    let mut notes: Bytes = []
+    let size = marker_size(found[0], mut notes)
+    string.push(mut report, string.lossy_utf8(notes))
+    Ok(size)
+}
+
+fn conflict_file(
+    repo: Repository,
+    worktree: Dir,
+    path: String,
+    size: u64,
+    mut report: String,
+) -> Result[ConflictFile, String] waits {
+    let mut real = folders()
+    let mut data: Option[Bytes] = None
+    let mut place: Bytes = []
+    let mut why = "No such file or directory"
+    match follow_worktree(worktree, mut real, string.as_bytes(path))? {
+        Found(take at) => match read_path(worktree, mut real, at, None, repo.trust_filemode)? {
+            Some((_, take raw)) => {
+                data = Some(take raw)
+                place = take at
+            },
+            None => (),
+        },
+        NotFound => (),
+        IsDir => {
+            why = "Is a directory"
+        },
+        Loop => {
+            why = "Too many levels of symbolic links"
+        },
+        NotDir => {
+            why = "Not a directory"
+        },
+        Outside => {
+            why = "link leaves the worktree"
+        },
+    }
+    let Some(take raw) = take data else {
+        let line = "error: could not open '\(path)': \(why)\n"
+        string.push(mut report, line)
+        return Ok(Gone(take line))
+    }
+    let Some(take text) = normal_text(raw, size) else {
+        let line = "error: could not parse conflict hunks in '\(path)'\n"
+        string.push(mut report, line)
+        return Ok(Garbled(take line))
+    }
+    Ok(Normal(take text, take raw, take place))
+}
+
+fn regular_file(mode: tree.Mode) -> bool {
+    mode == File || mode == Executable || mode == GroupWritable
+}
+
+fn both_files(rows: List[index.Entry]) -> bool {
+    let mut sides = 0u64
+    for row in rows {
+        if row.stage >= 2 && regular_file(row.mode) {
+            sides += 1
+        }
+    }
+    sides == 2
+}
+
+// The unmerged paths, with whether both sides are files whose merge could leave markers.
+fn unmerged_paths(rows: List[index.Entry]) -> Result[List[(object.Path, bool)], String] {
+    let mut out: List[(object.Path, bool)] = []
+    let mut at = 0u64
+    while at < list.len(rows) {
+        let first = at
+        while at < list.len(rows) && rows[at].path == rows[first].path {
+            at += 1
+        }
+        if rows[first].stage != 0 {
+            let tracked = both_files(list.slice(rows, first, at))
+            list.push(mut out, (clone(rows[first].path), tracked))
+        }
+    }
+    Ok(take out)
+}
+
+fn conflict_id(repo: Repository, text: NormalText) -> String {
+    object.checksum(repo.format, text.key)
+}
+
+/// Remembers the conflicts in the worktree and how the earlier ones were resolved, and resolves
+/// those it has seen before. Call it once the index records the conflicts. `report` gets a line
+/// for each path, also when this fails.
+pub fn rerere(
+    mut repo: Repository,
+    worktree: Dir,
+    rules: RerereRules,
+    mut report: String,
+) -> Result[(), String] waits {
+    if !remembers(repo, rules) {
+        return Ok(())
+    }
+    with_remembered(
+        mut repo,
+        scoped fn(mut repo: Repository, mut kept: List[Remembered]) -> Result[(), String] waits {
+            let rows = staged(mut repo)?
+            attributes_below(mut repo, worktree)
+            find_conflicts(mut repo, worktree, rows, mut kept, mut report)?
+            let mut left: List[Remembered] = []
+            let mut fixed: List[String] = []
+            for row in kept {
+                let size = path_marker(mut repo, row.path, mut report)?
+                if let Some(take next) = settle_path(
+                    mut repo,
+                    worktree,
+                    row,
+                    size,
+                    // Only a path in the index is staged.
+                    rules.update && in_index(rows, string.as_bytes(row.path)),
+                    mut fixed,
+                    mut report,
+                )? {
+                    list.push(mut left, take next)
+                }
+            }
+            kept = take left
+            stage_resolved(mut repo, worktree, fixed)
+        },
+    )
+}
+
+fn in_index(rows: List[index.Entry], path: Bytes) -> bool {
+    let at = first_row(rows, path)
+    at < list.len(rows) && object.path_bytes(rows[at].path) == path
+}
+
+// Brings the remembered paths up to date with the conflicts now in the worktree.
+fn find_conflicts(
+    mut repo: Repository,
+    worktree: Dir,
+    rows: List[index.Entry],
+    mut kept: List[Remembered],
+    mut report: String,
+) -> Result[(), String] waits {
+    for (raw, tracked) in unmerged_paths(rows)? {
+        if !tracked {
+            continue
+        }
+        let Some(path) = string.view_utf8(object.path_bytes(raw)) else {
+            string.push(
+                mut report, "error: cannot remember the conflict in '\(shown_path(raw))': the name is not valid UTF-8\n",
+            )
+            continue
+        }
+        let size = path_marker(mut repo, path, mut report)?
+        if stream_resolved(worktree, path, size)? {
+            continue
+        }
+        let mut id: Option[String] = None
+        match conflict_file(repo, worktree, path, size, mut report)? {
+            Normal(text, _, _) => {
+                if text.conflicts == 0 {
+                    continue
+                }
+                id = Some(conflict_id(repo, text))
+            },
+            _ => (),
+        }
+        let mut at = 0u64
+        while at < list.len(kept)
+            && list.compare_bytes(string.as_bytes(kept[at].path), string.as_bytes(path)) == Less {
+            at += 1
+        }
+        if at < list.len(kept) && kept[at].path == path {
+            let old = list.remove(mut kept, at)
+            if let Some(variant) = old.variant {
+                drop_images(repo, old.id, variant, ["preimage", "postimage"])?
+            }
+        }
+        if let Some(take name) = take id {
+            list.insert(mut kept, at, Remembered(path: clone(path), id: take name, variant: None))
+        }
+    }
+    Ok(())
+}
+
+// Records, replays or remembers one path, and returns what MERGE_RR keeps of it.
+fn settle_path(
+    mut repo: Repository,
+    worktree: Dir,
+    row: Remembered,
+    size: u64,
+    update: bool,
+    mut fixed: List[String],
+    mut report: String,
+) -> Result[Option[Remembered], String] waits {
+    let mut now: Option[Bytes] = None
+    let mut place: Bytes = []
+    let mut unread = ""
+    let mut garbled = false
+    if let Some(
+        variant,
+    ) = row.variant && stream_record_resolution(repo, worktree, row.path, row.id, variant, size)? {
+        string.push(mut report, "Recorded resolution for '\(row.path)'.\n")
+        return Ok(None)
+    }
+    match conflict_file(repo, worktree, row.path, size, mut report)? {
+        Normal(take text, take data, take at) => {
+            if let Some(variant) = row.variant && text.conflicts == 0 {
+                ensure_child(repo.common, cache_path(row.id))?
+                // Another checkout may have resolved the same conflict first. Git keeps that one.
+                if image(repo, row.id, "postimage", variant)? == None {
+                    save_image(repo, row.id, "postimage", variant, data)?
+                }
+                string.push(mut report, "Recorded resolution for '\(row.path)'.\n")
+                return Ok(None)
+            }
+            now = Some(clone(text.data))
+            place = take at
+        },
+        Gone(take line) => {
+            unread = take line
+        },
+        Garbled(take line) => {
+            unread = take line
+            garbled = true
+        },
+    }
+    if let Some(data) = view now {
+        if let Some((found, take text, take fix)) = recalled(mut repo, row.path, row.id, data)? {
+            let Some(target) = string.view_utf8(place) else {
+                return Error("cannot write '\(row.path)'")
+            }
+            std.file.write(worktree, target, text) ?=> |_| "cannot write '\(row.path)'"
+            // Expiry counts from the last use.
+            save_image(repo, row.id, "postimage", found, fix)?
+            if let Some(variant) = row.variant && variant != found {
+                drop_images(repo, row.id, variant, ["preimage", "postimage"])?
+            }
+            if update {
+                list.push(mut fixed, clone(row.path))
+                string.push(mut report, "Staged '\(row.path)' using previous resolution.\n")
+            } else {
+                string.push(mut report, "Resolved '\(row.path)' using previous resolution.\n")
+            }
+            return Ok(None)
+        }
+    } else {
+        // Git reads the file again for each resolution it tries, and to record the conflict.
+        if is_cached(repo, row.id) {
+            for (_, before, after) in variants(repo, row.id)? {
+                if before && after {
+                    string.push(mut report, unread)
+                }
+            }
+        }
+        string.push(mut report, unread)
+    }
+    let variant = if let Some(listed) = row.variant {
+        // Before the new preimage, so that an interruption never pairs it with an old resolution.
+        drop_images(
+            repo,
+            row.id,
+            listed,
+            if garbled {
+                ["postimage", "preimage"]
+            } else {
+                ["postimage"]
+            },
+        )?
+        listed
+    } else {
+        ensure_child(repo.common, cache_path(row.id))?
+        lowest_free(variants(repo, row.id)?)
+    }
+    if let Some(data) = view now {
+        ensure_child(repo.common, cache_path(row.id))?
+        save_image(repo, row.id, "preimage", variant, data)?
+    }
+    string.push(mut report, "Recorded preimage for '\(row.path)'\n")
+    Ok(Some(Remembered(path: clone(row.path), id: clone(row.id), variant: Some(variant))))
+}
+
+fn stage_resolved(
+    mut repo: Repository,
+    worktree: Dir,
+    names: List[String],
+) -> Result[(), String] waits {
+    if list.is_empty(names) {
+        return Ok(())
+    }
+    let lock = index_lock(repo)?
+    let made = resolved_index(mut repo, worktree, names)
+    finish_index(mut repo, take lock, take made)
+}
+
+fn resolved_index(
+    mut repo: Repository,
+    worktree: Dir,
+    names: List[String],
+) -> Result[Option[Bytes], String] waits {
+    let input = index_data(mut repo)?
+    let rows = index.read_rows(repo.format, input)?
+    let mut out: List[index.Entry] = []
+    let mut blobs: List[NewBlob] = []
+    let mut seen = visited_dirs()
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        let name = shown_path(row.path)
+        if string.view_utf8(object.path_bytes(row.path)) == None || !list.contains(names, name) {
+            list.push(mut out, clone(row))
+            continue
+        }
+        if i > 0 && rows[i - 1].path == row.path {
+            continue
+        }
+        let mut mode = row.mode
+        if row.stage == 1 {
+            mode = rows[i + 1].mode
+        }
+        check_nested(worktree, string.as_bytes(name), mut seen)?
+        let Some(take place) = place_through(worktree, mut seen.real, string.as_bytes(name))? else {
+            return Error("missing worktree file '\(name)'")
+        }
+        let Some(
+            take found,
+        ) = staged_from(
+            mut repo,
+            worktree,
+            mut seen.real,
+            place,
+            string.as_bytes(name),
+            Some(mode),
+            index_blob(rows, string.as_bytes(name)),
+            Enforce,
+        )? else {
+            return Error("missing worktree file '\(name)'")
+        }
+        list.push(mut out, index.fresh(repo.format, row.path, found.mode, found.id)?)
+        list.push(mut blobs, new_blob(place, take found))
+    }
+    store_blobs(mut repo, worktree, take blobs)?
+    Ok(Some(index.write_rows(repo.format, input, out, true)?))
+}
+
+/// The paths whose resolution will be recorded.
+pub fn rerere_status(repo: Repository, rules: RerereRules) -> Result[List[String], String] waits {
+    let mut out: List[String] = []
+    if remembers(repo, rules) {
+        for row in remembered(repo)? {
+            list.push(mut out, clone(row.path))
+        }
+    }
+    Ok(take out)
+}
+
+/// The paths still to be resolved: conflicts that can't be remembered, and remembered paths
+/// unless the index has them resolved.
+pub fn rerere_remaining(
+    mut repo: Repository,
+    rules: RerereRules,
+) -> Result[List[String], String] waits {
+    let mut out: List[String] = []
+    if !remembers(repo, rules) {
+        return Ok(take out)
+    }
+    let rows = staged(mut repo)?
+    let mut paths: Map[String, ()] = map.new()
+    for row in remembered(repo)? {
+        let path = string.as_bytes(row.path)
+        if !in_index(rows, path) || rows[first_row(rows, path)].stage != 0 {
+            map.insert(mut paths, clone(row.path), ())
+        }
+    }
+    for (raw, tracked) in unmerged_paths(rows)? {
+        if !tracked {
+            map.insert(mut paths, clone(shown_path(raw)), ())
+        }
+    }
+    for (path, _) in paths {
+        list.push(mut out, clone(path))
+    }
+    list.sort_stable(
+        mut out,
+        fn(a: String, b: String) -> Order {
+            list.compare_bytes(string.as_bytes(a), string.as_bytes(b))
+        },
+    )
+    Ok(take out)
+}
+
+pub fn rerere_changes(
+    repo: Repository,
+    worktree: Dir,
+    rules: RerereRules,
+) -> Result[List[RerereChange], String] waits {
+    let mut out: List[RerereChange] = []
+    if !remembers(repo, rules) {
+        return Ok(take out)
+    }
+    let mut real = folders()
+    for row in remembered(repo)? {
+        let variant = option.unwrap_or(row.variant, 0)
+        let mut before: Option[Bytes] = None
+        if is_cached(repo, row.id) {
+            before = image(repo, row.id, "preimage", variant)?
+        }
+        let Some(take old) = take before else {
+            list.push(
+                mut out,
+                RerereChange(
+                    path: clone(row.path),
+                    id: image_name(row.id, variant),
+                    before: [],
+                    after: Error(
+                        "error: Could not stat .git/\(cache_path(row.id))/\(image_name("preimage", variant)): No such file or directory",
+                    ),
+                ),
+            )
+            break
+        }
+        let after: Result[
+            Bytes,
+            String,
+        ] = match follow_worktree(worktree, mut real, string.as_bytes(row.path))? {
+            Found(take at) => match read_path(worktree, mut real, at, None, repo.trust_filemode)? {
+                Some((_, take data)) => Ok(take data),
+                None => Error("error: Could not stat \(row.path): No such file or directory"),
+            },
+            NotFound => Error("error: Could not stat \(row.path): No such file or directory"),
+            IsDir => Error("error: Could not open \(row.path): Is a directory"),
+            Loop => Error("error: Could not stat \(row.path): Too many levels of symbolic links"),
+            NotDir => Error("error: Could not stat \(row.path): Not a directory"),
+            Outside => Error("error: Could not open \(row.path): link leaves the worktree"),
+        }
+        list.push(
+            mut out,
+            RerereChange(
+                path: clone(row.path),
+                id: image_name(row.id, variant),
+                before: take old,
+                after: take after,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+// What the merge of the conflicted versions leaves in the file.
+fn conflict_again(
+    mut repo: Repository,
+    rows: List[index.Entry],
+    size: u64,
+    rules: RerereRules,
+) -> Result[Option[NormalText], String] waits {
+    let mut sides: List[Bytes] = [[], [], []]
+    for row in rows {
+        if row.mode != Submodule {
+            sides[int.widen(row.stage) - 1] = blob(mut repo, row.id)?
+        }
+    }
+    let mut text = rules.text
+    text.algorithm = Myers
+    let names = SideNames(base: "", ours: "ours", theirs: "theirs")
+    let Combined(
+        raw,
+        _,
+    ) = merge_content(
+        mut repo,
+        object.path_bytes(rows[0].path),
+        sides[0],
+        sides[1],
+        sides[2],
+        side_labels(names),
+        text,
+        false,
+    )? else {
+        return Ok(None)
+    }
+    let Some(take normal) = normal_text(raw, size) else {
+        return Ok(None)
+    }
+    Ok(
+        if normal.conflicts == 0 {
+            None
+        } else {
+            Some(take normal)
+        },
+    )
+}
+
+/// Drops the resolution remembered for each selected conflict, so that the next one replaces it.
+pub fn rerere_forget(
+    mut repo: Repository,
+    worktree: Dir,
+    rules: RerereRules,
+    spec: Pathspec,
+    mut report: String,
+) -> Result[(), String] waits {
+    if !remembers(repo, rules) {
+        return Ok(())
+    }
+    with_remembered(
+        mut repo,
+        scoped fn(mut repo: Repository, mut kept: List[Remembered]) -> Result[(), String] waits {
+            let Some((data, _)) = index_data(mut repo)? else {
+                return Ok(())
+            }
+            let rows = index.decode(repo.format, data)?
+            let mut open = index.resolved(repo.format, data)?
+            for row in rows {
+                if row.stage != 0 {
+                    list.push(mut open, clone(row))
+                }
+            }
+            list.sort_stable(
+                mut open,
+                fn(a: index.Entry, b: index.Entry) -> Order {
+                    list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+                },
+            )
+            attributes_below(mut repo, worktree)
+            let mut at = 0u64
+            while at < list.len(open) {
+                let first = at
+                while at < list.len(open) && open[at].path == open[first].path {
+                    at += 1
+                }
+                let path = path_text(open[first].path)?
+                if !path_selected(spec, string.as_bytes(path), false) {
+                    continue
+                }
+                let sides = list.slice(open, first, at)
+                if !both_files(sides) {
+                    continue
+                }
+                let size = path_marker(mut repo, path, mut report)?
+                let Some(text) = conflict_again(mut repo, sides, size, rules)? else {
+                    string.push(mut report, "error: could not parse conflict hunks in '\(path)'\n")
+                    continue
+                }
+                let id = conflict_id(repo, text)
+                let Some((variant, _, _)) = recalled(mut repo, path, id, text.data)? else {
+                    string.push(mut report, "error: no remembered resolution for '\(path)'\n")
+                    continue
+                }
+                host.remove(repo.common, "\(cache_path(id))/\(image_name("postimage", variant))")
+                    ?=> |_| "cannot remove the resolution of '\(path)'"
+                save_image(repo, id, "preimage", variant, text.data)?
+                string.push(
+                    mut report, "Updated preimage for '\(path)'\nForgot resolution for '\(path)'\n",
+                )
+                let mut spot = 0u64
+                while spot < list.len(kept)
+                    && list.compare_bytes(string.as_bytes(kept[spot].path), string.as_bytes(path))
+                        == Less {
+                    spot += 1
+                }
+                if spot < list.len(kept) && kept[spot].path == path {
+                    let _ = list.remove(mut kept, spot)
+                }
+                list.insert(
+                    mut kept,
+                    spot,
+                    Remembered(path: clone(path), id: take id, variant: Some(variant)),
+                )
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Forgets the conflicts that have no resolution yet.
+pub fn rerere_clear(repo: Repository, rules: RerereRules) -> Result[(), String] waits {
+    if !remembers(repo, rules) {
+        return Ok(())
+    }
+    let rows = remembered(repo)?
+    let lock = remembered_lock(repo)?
+    let dropped = drop_unresolved(repo, rows)
+    let removed = remove_state(repo, ["MERGE_RR"])
+    release_guard(take lock)?
+    dropped?
+    removed
+}
+
+fn drop_unresolved(repo: Repository, rows: List[Remembered]) -> Result[(), String] waits {
+    for row in rows {
+        let variant = option.unwrap_or(row.variant, 0)
+        if is_cached(repo, row.id) {
+            let path = "\(cache_path(row.id))/\(image_name("postimage", variant))"
+            if let Error(NotFound) = host.stat(repo.common, path) {
+                drop_images(repo, row.id, variant, ["preimage", "thisimage"])?
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drops resolutions not used and conflicts not seen since these times, in seconds.
+pub fn rerere_expire(
+    repo: Repository,
+    rules: RerereRules,
+    resolved: i64,
+    unresolved: i64,
+) -> Result[(), String] waits {
+    if !remembers(repo, rules) {
+        return Ok(())
+    }
+    if !has_cache(repo) {
+        ensure_child(repo.common, "rr-cache")?
+    }
+    let lock = remembered_lock(repo)?
+    let done = expire_images(repo, resolved, unresolved)
+    release_guard(take lock)?
+    done
+}
+
+fn expire_images(repo: Repository, resolved: i64, unresolved: i64) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(repo.common, mut entries, Some("rr-cache"))
+        ?=> |_| "cannot read the conflict cache"
+    for entry in entries {
+        if string.byte_len(entry.name) != 2 * object.width(repo.format)
+            || result.is_err(std.hex.decode_string(entry.name)) {
+            continue
+        }
+        if !is_directory(entry.kind) && !is_cached(repo, entry.name) {
+            continue
+        }
+        let found = variants(repo, entry.name)?
+        for (variant, _, after) in found {
+            let (kind, limit) = if after {
+                ("postimage", resolved)
+            } else {
+                ("preimage", unresolved)
+            }
+            let path = "\(cache_path(entry.name))/\(image_name(kind, variant))"
+            if let Ok(meta) = host.stat(repo.common, path) {
+                if meta.modified_ns / 1000000000 < limit {
+                    drop_images(repo, entry.name, variant, ["preimage", "postimage", "thisimage"])?
+                }
+            }
+        }
+        if list.is_empty(found) {
+            let mut real = folders()
+            let _ = remove_empty(repo.common, mut real, string.as_bytes(cache_path(entry.name)))
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,541 @@
+/// How far history may reach. `Relative` counts from the present boundary.
+pub type Depth: key = Unchanged | Absolute(u64) | Relative(u64)
+
+/// `git fetch --unshallow` asks for this depth.
+pub const WHOLE_DEPTH: u64 = 2147483647
+
+pub type Fetch {
+    wants: List[object.Id],
+    shallow: List[object.Id],
+    depth: Depth,
+    since: Option[u64],
+    without: List[String],
+    filter: Option[String],
+    tags: bool,
+    progress: bool,
+    // Whether to note what the pack's objects name `outside` it.
+    watch: bool,
+    // Packs of fewer objects than this are unpacked. Only the text of errors depends on it.
+    unpack: u64,
+    // Where to report how much of the pack has come, unless it is to be unpacked.
+    measure: Option[Sender[wire.Advance]],
+    // Threads that may help to index the pack.
+    help: Option[wire.Help],
+}
+
+pub type Fetched {
+    pack: wire.Pack,
+    shallow: List[object.Id],
+    unshallow: List[object.Id],
+}
+
+type Turn {
+    common: List[object.Id],
+    ready: bool,
+    shallow: List[object.Id],
+    unshallow: List[object.Id],
+}
+
+fn bounded(ask: Fetch) -> bool {
+    ask.depth != Unchanged || option.is_some(ask.since) || !list.is_empty(ask.without)
+}
+
+/// Whether the server can leave out the objects a filter names.
+pub fn can_filter(s: Session) -> bool {
+    fetch_supports(s, "filter")
+}
+
+fn check_fetch(s: Session, ask: Fetch) -> Result[(), String] {
+    if (bounded(ask) || !list.is_empty(ask.shallow)) && !fetch_supports(s, "shallow") {
+        return Error(
+            if s.version == 2 {
+                "Server does not support shallow requests"
+            } else {
+                "Server does not support shallow clients"
+            },
+        )
+    }
+    if s.version != 2 {
+        if !supports(s, "side-band-64k") {
+            return Error("Server does not support side-band-64k")
+        }
+        if let Relative(_) = ask.depth && !supports(s, "deepen-relative") {
+            return Error("Server does not support --deepen")
+        }
+        if option.is_some(ask.since) && !supports(s, "deepen-since") {
+            return Error("Server does not support --shallow-since")
+        }
+        if !list.is_empty(ask.without) && !supports(s, "deepen-not") {
+            return Error("Server does not support --shallow-exclude")
+        }
+    }
+    Ok(())
+}
+
+fn boundary_lines(mut out: Bytes, s: Session, ask: Fetch) {
+    for id in ask.shallow {
+        wire.line(mut out, "shallow \(object.hex(id))")
+    }
+    match ask.depth {
+        Unchanged => (),
+        Absolute(n) => wire.line(mut out, "deepen \(n)"),
+        Relative(n) => {
+            wire.line(mut out, "deepen \(n)")
+            if s.version == 2 {
+                wire.line(mut out, "deepen-relative")
+            }
+        },
+    }
+    if let Some(date) = ask.since {
+        wire.line(mut out, "deepen-since \(date)")
+    }
+    for name in ask.without {
+        wire.line(mut out, "deepen-not \(name)")
+    }
+}
+
+fn opening(s: Session, ask: Fetch, thin: bool) -> Bytes {
+    let mut words: List[String] = ["ofs-delta"]
+    if thin {
+        list.push(mut words, "thin-pack")
+    }
+    if !ask.progress {
+        list.push(mut words, "no-progress")
+    }
+    if ask.tags {
+        list.push(mut words, "include-tag")
+    }
+    if s.version == 2 {
+        let mut out = begin(s, "fetch")
+        for word in words {
+            wire.line(mut out, word)
+        }
+        for id in ask.wants {
+            wire.line(mut out, "want \(object.hex(id))")
+        }
+        boundary_lines(mut out, s, ask)
+        if let Some(spec) = ask.filter {
+            wire.line(mut out, "filter \(spec)")
+        }
+        return take out
+    }
+    let mut features = " side-band-64k"
+    if supports(s, "multi_ack_detailed") {
+        string.push(mut features, " multi_ack_detailed")
+    }
+    for word in words {
+        if supports(s, word) {
+            string.push(mut features, " \(word)")
+        }
+    }
+    if let Relative(_) = ask.depth {
+        string.push(mut features, " deepen-relative")
+    }
+    if option.is_some(ask.since) {
+        string.push(mut features, " deepen-since")
+    }
+    if !list.is_empty(ask.without) {
+        string.push(mut features, " deepen-not")
+    }
+    if option.is_some(ask.filter) {
+        string.push(mut features, " filter")
+    }
+    if s.named {
+        string.push(mut features, " object-format=\(wire.format_name(s.format))")
+    }
+    let mut out: Bytes = []
+    for id in ask.wants {
+        wire.line(mut out, "want \(object.hex(id))\(features)")
+        features = ""
+    }
+    boundary_lines(mut out, s, ask)
+    if let Some(spec) = ask.filter {
+        wire.line(mut out, "filter \(spec)")
+    }
+    list.append(mut out, b"0000")
+    take out
+}
+
+fn boundary_row(mut turn: Turn, format: object.Format, text: String) -> Result[bool, String] {
+    if let Some(hex) = string.strip_prefix(text, "shallow ") {
+        list.push(mut turn.shallow, identifier(format, hex)?)
+        return Ok(true)
+    }
+    if let Some(hex) = string.strip_prefix(text, "unshallow ") {
+        list.push(mut turn.unshallow, identifier(format, hex)?)
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+// Returns whether the line ends this list of answers.
+fn answer(mut turn: Turn, format: object.Format, text: String) -> Result[bool, String] {
+    if text == "NAK" {
+        return Ok(true)
+    }
+    if text == "ready" {
+        turn.ready = true
+        return Ok(false)
+    }
+    let Some(tail) = string.strip_prefix(text, "ACK ") else {
+        return Error("protocol error: expected ACK/NAK, got '\(text)'")
+    }
+    let Some((hex, status)) = string.split_once(tail, " ") else {
+        list.push(mut turn.common, identifier(format, tail)?)
+        return Ok(true)
+    }
+    list.push(mut turn.common, identifier(format, hex)?)
+    if status == "ready" {
+        turn.ready = true
+    }
+    Ok(false)
+}
+
+fn boundary_list(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    mut turn: Turn,
+) -> Result[(), String] waits {
+    list.clear(mut turn.shallow)
+    list.clear(mut turn.unshallow)
+    while let Data(start, end) = packet(talk, mut s)? {
+        let text = row(s, start, end)?
+        if !boundary_row(mut turn, s.format, text)? {
+            return Error("protocol error: expected shallow/unshallow, got '\(text)'")
+        }
+    }
+    Ok(())
+}
+
+fn receive_pack(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    limits: wire.Limits,
+    watch: bool,
+    unpack: u64,
+    measure: Option[Sender[wire.Advance]],
+    take help: Option[wire.Help],
+    take store: HostFile,
+) -> Result[wire.Stream, String] waits {
+    let mut stream = wire.stream(s.format, limits, take store)
+    wire.measure(mut stream, measure, unpack)
+    wire.accept_help(mut stream, take help)
+    if watch {
+        wire.watch_names(mut stream)
+    }
+    let mut none: Bytes = []
+    loop {
+        let next = packet(talk, mut s) ?=> |why| lost_pack(stream, unpack, why)
+        let Data(start, end) = next else {
+            break
+        }
+        if start == end {
+            continue
+        }
+        let chunk = list.slice(s.input, start + 1, end)
+        match s.input[start] {
+            1 => wire.feed(mut stream, chunk)?,
+            2 => {
+                let _ = talk(Note, chunk, mut none)?
+            },
+            3 => return Error("remote error: \(plain(chunk))"),
+            _ => return Error("protocol error: bad band #\(s.input[start])"),
+        }
+    }
+    let _ = talk(Settle, [], mut none)?
+    Ok(take stream)
+}
+
+// What Git says when the connection ends before the pack's last packet.
+fn lost_pack(stream: wire.Stream, unpack: u64, why: String) -> String {
+    if why != HUNG_UP {
+        return clone(why)
+    }
+    let effect = match wire.progress(stream) {
+        Unstarted => "protocol error: bad pack header",
+        Whole => "error in sideband demultiplexer",
+        Partial(count) => if count < unpack {
+            "early EOF\nfatal: unpack-objects failed"
+        } else {
+            "early EOF\nfatal: fetch-pack: invalid index-pack output"
+        },
+    }
+    "fetch-pack: unexpected disconnect while reading sideband packet\nfatal: \(effect)"
+}
+
+// What Git says when a response ends too early. Only a server that forgets each request can end
+// one without closing the connection.
+fn cut_short(s: Session, section: String, why: String) -> String {
+    if !s.stateless || why != HUNG_UP {
+        return clone(why)
+    }
+    match section {
+        "shallow-info" => "error processing shallow info: 4",
+        "" => "expected 'packfile'",
+        _ => clone(why),
+    }
+}
+
+// Reads a version 2 response. The pack follows once the server has heard enough.
+fn sections(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    mut turn: Turn,
+    offered: u64,
+) -> Result[bool, String] waits {
+    let mut section = string.new()
+    let mut seen: Map[String, ()] = map.new()
+    let mut nak = false
+    loop {
+        let next = packet(talk, mut s) ?=> |why| cut_short(s, section, why)
+        match next {
+            Data(start, end) => {
+                let text = row(s, start, end)?
+                if string.is_empty(section) {
+                    if text == "packfile" {
+                        return Ok(true)
+                    }
+                    if text != "acknowledgments" && text != "shallow-info" {
+                        return Error("protocol error: unexpected section '\(text)'")
+                    }
+                    if map.contains(seen, text) {
+                        return Error("protocol error: repeated fetch section")
+                    }
+                    map.insert(mut seen, clone(text), ())
+                    section = take text
+                } else if section == "acknowledgments" {
+                    if nak || turn.ready || text == "NAK" && !list.is_empty(turn.common) {
+                        return Error("protocol error: inconsistent acknowledgments")
+                    }
+                    nak = text == "NAK"
+                    let _ = answer(mut turn, s.format, text)?
+                    if list.len(turn.common) > offered {
+                        return Error("protocol error: too many acknowledgments")
+                    }
+                } else if !boundary_row(mut turn, s.format, text)? {
+                    return Error("protocol error: expected shallow/unshallow, got '\(text)'")
+                }
+            },
+            Delimiter => {
+                if string.is_empty(section) {
+                    return Error("protocol error: missing fetch section")
+                }
+                section = ""
+            },
+            _ => return Ok(false),
+        }
+    }
+}
+
+/// Fetches a pack that holds `ask.wants` and what they reach, less what `more` says is here
+/// already. `more` returns up to the given number of commits, newest first, and hears which
+/// earlier ones the server has too. `store` is a new file that keeps the pack.
+pub fn fetch(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    ask: Fetch,
+    more: scoped fn(common: List[object.Id], count: u64) -> Result[List[object.Id], String] waits,
+    limits: wire.Limits,
+    take store: HostFile,
+) -> Result[Fetched, String] waits {
+    let (
+        take stream,
+        take shallow,
+        take unshallow,
+    ) = fetch_stream(talk, mut s, ask, more, limits, take store, false)?
+    Ok(Fetched(
+        pack: wire.close_pack(take stream)?,
+        shallow: take shallow,
+        unshallow: take unshallow,
+    ))
+}
+
+pkg fn fetch_stream(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    ask: Fetch,
+    more: scoped fn(common: List[object.Id], count: u64) -> Result[List[object.Id], String] waits,
+    limits: wire.Limits,
+    take store: HostFile,
+    thin: bool,
+) -> Result[(wire.Stream, List[object.Id], List[object.Id]), String] waits {
+    let mut awaited = ""
+    let got = exchange(talk, mut s, ask, more, limits, take store, thin, mut awaited)
+    if let Error(why) = got {
+        return Error(missing(talk, why, awaited))
+    }
+    take got
+}
+
+pub const NO_ANSWER: String = "expected 'acknowledgments', received 'packfile'"
+
+/// Offers `batch` to a version 2 server without asking for anything. Returns those it has, less
+/// those that others among them reach.
+pub fn acknowledged(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    batch: List[object.Id],
+) -> Result[List[object.Id], String] waits {
+    if !fetch_supports(s, "wait-for-done") {
+        return Error("server does not support wait-for-done")
+    }
+    let mut body = begin(s, "fetch")
+    wire.line(mut body, "wait-for-done")
+    for id in batch {
+        wire.line(mut body, "have \(object.hex(id))")
+    }
+    list.append(mut body, b"0000")
+    let mut none: Bytes = []
+    let _ = talk(Send, body, mut none)?
+    let mut turn = Turn(common: [], ready: false, shallow: [], unshallow: [])
+    if sections(talk, mut s, mut turn, list.len(batch))? {
+        return Error(NO_ANSWER)
+    }
+    let _ = talk(Settle, [], mut none)?
+    Ok(replace(mut turn.common, []))
+}
+
+/// What a server's refs name, with the targets of tags.
+pub fn advertised_ids(refs: List[Ref]) -> Map[object.Id, ()] {
+    let mut out: Map[object.Id, ()] = map.new()
+    for entry in refs {
+        map.insert(mut out, clone(entry.id), ())
+        if let Some(target) = view entry.peeled {
+            map.insert(mut out, clone(target), ())
+        }
+    }
+    take out
+}
+
+pkg const FIRST_OFFER: u64 = 16
+
+fn read_legacy_answers(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    mut turn: Turn,
+    offered: u64,
+) -> Result[(), String] waits {
+    loop {
+        let Data(start, end) = packet(talk, mut s)? else {
+            return Error("protocol error: expected ACK/NAK")
+        }
+        let text = row(s, start, end)?
+        if answer(mut turn, s.format, text)? {
+            if text != "NAK" {
+                turn.ready = true
+            }
+            return Ok(())
+        }
+        if list.len(turn.common) > offered + 1 || text == "ready" {
+            return Error("protocol error: invalid acknowledgments")
+        }
+    }
+}
+
+fn exchange(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    ask: Fetch,
+    more: scoped fn(common: List[object.Id], count: u64) -> Result[List[object.Id], String] waits,
+    limits: wire.Limits,
+    take store: HostFile,
+    thin: bool,
+    mut awaited: String,
+) -> Result[(wire.Stream, List[object.Id], List[object.Id]), String] waits {
+    check_fetch(s, ask)?
+    let modern = s.version == 2
+    let header = opening(s, ask, thin)
+    let mut none: Bytes = []
+    let mut turn = Turn(common: [], ready: false, shallow: [], unshallow: [])
+    let mut acknowledged_ids: Map[object.Id, ()] = map.new()
+    let mut offered: Map[object.Id, ()] = map.new()
+    let mut count = FIRST_OFFER
+    let mut first = true
+    loop {
+        let mut body: Bytes = []
+        if modern || first || s.stateless {
+            list.append(mut body, header)
+        }
+        if !modern && first && bounded(ask) && !s.stateless {
+            awaited = "expected shallow list"
+            let _ = talk(Send, body, mut none)?
+            list.clear(mut body)
+            boundary_list(talk, mut s, mut turn)?
+        }
+        if modern || s.stateless {
+            for (id, _) in acknowledged_ids {
+                wire.line(mut body, "have \(object.hex(id))")
+            }
+        }
+        let batch = if turn.ready {
+            []
+        } else {
+            more(turn.common, count)?
+        }
+        for id in batch {
+            if map.contains(offered, id) {
+                return Error("protocol error: repeated commit offer")
+            }
+            map.insert(mut offered, clone(id), ())
+            wire.line(mut body, "have \(object.hex(id))")
+        }
+        let done = list.len(batch) < count || !modern && !supports(s, "multi_ack_detailed")
+        if done {
+            wire.line(mut body, "done")
+        }
+        if modern || !done {
+            list.append(mut body, b"0000")
+        }
+        awaited = if modern {
+            "expected 'packfile'"
+        } else {
+            "expected ACK/NAK, got a flush packet"
+        }
+        let _ = talk(Send, body, mut none)?
+        list.clear(mut turn.common)
+        let mut packed = false
+        if modern {
+            packed = sections(talk, mut s, mut turn, list.len(batch) + map.len(acknowledged_ids))?
+            if !packed && (done || turn.ready) {
+                return Error("expected 'packfile'")
+            }
+        } else {
+            if s.stateless && bounded(ask) {
+                boundary_list(talk, mut s, mut turn)?
+            }
+            read_legacy_answers(talk, mut s, mut turn, map.len(offered))?
+        }
+        for id in turn.common {
+            if !map.contains(offered, id) {
+                return Error("protocol error: acknowledgment for an unoffered commit")
+            }
+            map.insert(mut acknowledged_ids, clone(id), ())
+        }
+        if packed || done {
+            break
+        }
+        if modern || s.stateless {
+            let _ = talk(Settle, [], mut none)?
+        }
+        first = false
+        count = order.min(
+            count * 2,
+            if modern || s.stateless {
+                2048
+            } else {
+                32
+            },
+        )
+    }
+    let stream = receive_pack(
+        talk,
+        mut s,
+        limits,
+        ask.watch,
+        ask.unpack,
+        ask.measure,
+        clone(ask.help),
+        take store,
+    )?
+    Ok((take stream, replace(mut turn.shallow, []), replace(mut turn.unshallow, [])))
+}

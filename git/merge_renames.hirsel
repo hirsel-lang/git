@@ -1,0 +1,926 @@
+type SideChanges {
+    side: Side,
+    root: object.Id,
+    changes: List[Change],
+    at: Map[object.Path, u64],
+    // Old path to the row that holds the new one.
+    moves: Map[object.Path, u64],
+    // Folders that directly hold a file this side added.
+    filled: Map[Bytes, ()],
+    // Rows a folder rename of the other side takes elsewhere, with the path each had.
+    sent: Map[u64, object.Path],
+    landed: Map[object.Path, u64],
+    // Whether some file this side deleted had to be looked for elsewhere.
+    searched: bool,
+}
+
+fn side_changes(
+    mut repo: Repository,
+    side: Side,
+    base: object.Id,
+    root: object.Id,
+) -> Result[SideChanges, String] waits {
+    let changes = tree_changes(mut repo, base, root, whole_tree())?
+    let mut at: Map[object.Path, u64] = map.new()
+    let mut filled: Map[Bytes, ()] = map.new()
+    for i in 0u64 .. list.len(changes) {
+        map.insert(mut at, clone(changes[i].path), i)
+        if changes[i].status == Added {
+            map.insert(mut filled, clone(parent_of(object.path_bytes(changes[i].path))), ())
+        }
+    }
+    Ok(SideChanges(
+        side,
+        root: clone(root),
+        changes: take changes,
+        at: take at,
+        moves: map.new(),
+        filled: take filled,
+        sent: map.new(),
+        landed: map.new(),
+        searched: false,
+    ))
+}
+
+fn as_leaf(version: Option[(tree.Mode, object.Id)]) -> Option[Leaf] {
+    if let Some((mode, id)) = version {
+        return Some(Leaf(mode: plain(mode), id: clone(id)))
+    }
+    None
+}
+
+// The side's version of a path the base holds as `base`.
+fn version_on(side: SideChanges, path: object.Path, base: Option[Leaf]) -> Option[Leaf] {
+    if let Some(i) = map.get(side.landed, path) {
+        return as_leaf(side.changes[i].after)
+    }
+    if let Some(i) = map.get(side.at, path) {
+        return as_leaf(side.changes[i].after)
+    }
+    clone(base)
+}
+
+fn inside(dir: Bytes, leaf: Bytes) -> Bytes {
+    if list.is_empty(dir) {
+        clone(leaf)
+    } else {
+        path_in(dir, leaf)
+    }
+}
+
+fn last_name(name: Bytes) -> View[Bytes] in name {
+    list.slice(name, rules.name_start(name), list.len(name))
+}
+
+// Whether this side dropped a folder of the base.
+fn dropped_folder(
+    mut repo: Repository,
+    base: object.Id,
+    side: SideChanges,
+    dir: Bytes,
+) -> Result[bool, String] waits {
+    Ok(is_folder(mut repo, base, dir)? && !is_folder(mut repo, side.root, dir)?)
+}
+
+// Whether the other side adds a file directly to some folder this side dropped.
+fn fills_dropped(
+    mut repo: Repository,
+    base: object.Id,
+    side: SideChanges,
+    other: SideChanges,
+) -> Result[bool, String] waits {
+    for (dir, _) in other.filled {
+        if !list.is_empty(dir) && dropped_folder(mut repo, base, side, dir)? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// Whether the other side adds files directly to `folder` or one around it that this side dropped.
+fn in_followed_folder(
+    mut repo: Repository,
+    mut seen: Map[Bytes, bool],
+    base: object.Id,
+    side: SideChanges,
+    other: SideChanges,
+    folder: Bytes,
+) -> Result[bool, String] waits {
+    let mut dir = clone(folder)
+    let mut found = false
+    while !list.is_empty(dir) && !found {
+        if let Some(known) = map.get(seen, dir) {
+            found = known
+            break
+        }
+        found = map.contains(other.filled, dir) && dropped_folder(mut repo, base, side, dir)?
+        dir = clone(parent_of(dir))
+    }
+    map.insert(mut seen, clone(folder), found)
+    Ok(found)
+}
+
+// The outermost folder around `folder`, or itself, that the other side left as it was.
+fn untouched_folder(
+    mut repo: Repository,
+    mut seen: Map[Bytes, Option[Bytes]],
+    base: object.Id,
+    other: SideChanges,
+    folder: Bytes,
+) -> Result[Option[Bytes], String] waits {
+    if list.is_empty(folder) {
+        return Ok(None)
+    }
+    if let Some(known) = map.get(seen, folder) {
+        return Ok(clone(known))
+    }
+    let mut found = untouched_folder(mut repo, mut seen, base, other, clone(parent_of(folder)))?
+    if found == None {
+        let place = joined([], folder)?
+        if lookup(mut repo, other.root, place)? == lookup(mut repo, base, place)? {
+            found = Some(clone(folder))
+        }
+    }
+    map.insert(mut seen, clone(folder), clone(found))
+    Ok(take found)
+}
+
+// Git looks into folders the other side left alone after all others, and the last one first.
+// Which of several equal files make a pair depends on that order.
+fn in_walk_order(
+    mut repo: Repository,
+    base: object.Id,
+    side: SideChanges,
+    other: SideChanges,
+    rows: List[u64],
+) -> Result[List[u64], String] waits {
+    let mut seen: Map[Bytes, Option[Bytes]] = map.new()
+    let mut out: List[u64] = []
+    let mut later: List[(Bytes, List[u64])] = []
+    for i in rows {
+        let folder = clone(parent_of(object.path_bytes(side.changes[i].path)))
+        let Some(take root) = untouched_folder(mut repo, mut seen, base, other, folder)? else {
+            list.push(mut out, i)
+            continue
+        }
+        let n = list.len(later)
+        if n != 0 && later[n - 1].0 == root {
+            list.push(mut later[n - 1].1, i)
+        } else {
+            list.push(mut later, (take root, [i]))
+        }
+    }
+    list.reverse(mut later)
+    for (_, group) in later {
+        for i in group {
+            list.push(mut out, i)
+        }
+    }
+    Ok(take out)
+}
+
+// Pairs deleted and added files if the other side needs an answer: it changed the old file, or
+// added files to a folder this side may have renamed. Then exact copies pair with any old file.
+fn find_moves(
+    mut repo: Repository,
+    mut side: SideChanges,
+    other: SideChanges,
+    base: object.Id,
+    threshold: u64,
+    folders: bool,
+    rename_limit: Option[u64],
+) -> Result[u64, String] waits {
+    let mut seen: Map[Bytes, bool] = map.new()
+    // Git never pairs empty files here, whatever became of them.
+    let empty = object.identify(repo.format, Blob, [])
+    let mut added: List[u64] = []
+    let mut deleted: List[u64] = []
+    let mut wanted: Map[u64, ()] = map.new()
+    let mut needed = false
+    for i in 0u64 .. list.len(side.changes) {
+        let change = view side.changes[i]
+        if change.status == Added {
+            if let Some(leaf) = as_leaf(change.after) && leaf.id != empty {
+                list.push(mut added, i)
+            }
+        } else if change.status == Deleted {
+            if let Some(leaf) = as_leaf(change.before) {
+                let folder = clone(parent_of(object.path_bytes(change.path)))
+                let asked = map.contains(other.at, change.path)
+                    || folders && in_followed_folder(mut repo, mut seen, base, side, other, folder)?
+                needed = needed || asked
+                if leaf.id != empty {
+                    list.push(mut deleted, i)
+                    if asked {
+                        map.insert(mut wanted, i, ())
+                    }
+                }
+            }
+        }
+    }
+    side.searched = needed
+    if !needed || list.is_empty(added) || list.is_empty(deleted) {
+        return Ok(0)
+    }
+    added = in_walk_order(mut repo, base, side, other, added)?
+    deleted = in_walk_order(mut repo, base, side, other, deleted)?
+    let mut unpaired = 0u64
+    for limit in [100u64, threshold] {
+        let exact = limit == 100
+        let mut rows: List[Change] = []
+        let mut places: List[u64] = []
+        let mut taken: Map[u64, ()] = map.new()
+        for (_, to) in side.moves {
+            map.insert(mut taken, to, ())
+        }
+        for i in added {
+            if !map.contains(taken, i) {
+                list.push(mut rows, clone(side.changes[i]))
+                list.push(mut places, i)
+            }
+        }
+        for i in deleted {
+            if (exact || map.contains(wanted, i))
+                && !map.contains(side.moves, side.changes[i].path) {
+                list.push(mut rows, clone(side.changes[i]))
+                list.push(mut places, i)
+            }
+        }
+        let pair_limit = if exact {
+            None
+        } else {
+            rename_limit
+        }
+        let saved_unpaired = repo.unpaired
+        repo.unpaired = 0
+        let found = find_pairs(
+            mut repo,
+            rows,
+            map.new(),
+            MoveSearch(copies: false, exhaustive: false, threshold: limit, limit: pair_limit),
+            Named,
+        )?
+        if !exact {
+            unpaired = order.max(unpaired, repo.unpaired)
+        }
+        repo.unpaired = saved_unpaired
+        for (to, from) in found {
+            map.insert(mut side.moves, clone(rows[from.source].path), places[to])
+        }
+        if threshold == 100 {
+            break
+        }
+    }
+    Ok(unpaired)
+}
+
+fn follow_renames(
+    mut repo: Repository,
+    mut work: MergeWork,
+    base: object.Id,
+    ours: object.Id,
+    theirs: object.Id,
+    threshold: u64,
+) -> Result[(), String] waits {
+    let mut left = side_changes(mut repo, Left, base, ours)?
+    let mut right = side_changes(mut repo, Right, base, theirs)?
+    let folders = threshold < 100
+        && work.rules.directories != Ignore
+        && (
+            fills_dropped(mut repo, base, left, right)?
+                || fills_dropped(mut repo, base, right, left)?
+        )
+    let rename_limit = merge_rename_limit(repo)?
+    let u_left = find_moves(mut repo, mut left, right, base, threshold, folders, rename_limit)?
+    let u_right = find_moves(mut repo, mut right, left, base, threshold, folders, rename_limit)?
+    work.rename_unpaired = order.max(work.rename_unpaired, order.max(u_left, u_right))
+    if folders {
+        let from_left = folder_targets(mut repo, mut work, base, left, right)?
+        let from_right = folder_targets(mut repo, mut work, base, right, left)?
+        send_files(mut repo, mut work, base, left, from_left, mut right, from_right)?
+        send_files(mut repo, mut work, base, right, from_right, mut left, from_left)?
+        land_files(mut repo, mut work, base, left, right)?
+        land_files(mut repo, mut work, base, right, left)?
+    }
+    let mut olds: List[object.Path] = []
+    for (path, _) in left.moves {
+        list.push(mut olds, clone(path))
+    }
+    for (path, _) in right.moves {
+        if !map.contains(left.moves, path) {
+            list.push(mut olds, clone(path))
+        }
+    }
+    list.sort_stable(mut olds, path_order)
+    for old in olds {
+        let i = map.get(left.moves, old)
+        let j = map.get(right.moves, old)
+        if let Some(x) = i {
+            if let Some(y) = j {
+                both_moved(mut repo, mut work, old, left, x, right, y)?
+            } else {
+                one_moved(mut repo, mut work, old, left, x, right)?
+            }
+        } else if let Some(y) = j {
+            one_moved(mut repo, mut work, old, right, y, left)?
+        }
+    }
+    Ok(())
+}
+
+fn put_triple(mut work: MergeWork, path: object.Path, take triple: Triple) {
+    map.insert(mut work.walk.crowded, clone(path), ())
+    map.insert(mut work.walk.triples, clone(path), take triple)
+}
+
+fn left_root(a: SideChanges, b: SideChanges) -> object.Id {
+    if a.side == Left {
+        clone(a.root)
+    } else {
+        clone(b.root)
+    }
+}
+
+// Takes away a file that moved. True when a directory of ours has its name now; that stays.
+fn drop_path(
+    mut repo: Repository,
+    mut work: MergeWork,
+    ours: object.Id,
+    path: object.Path,
+) -> Result[bool, String] waits {
+    let _ = map.remove(mut work.walk.triples, path)
+    if let Some(found) = lookup(mut repo, ours, path)? && found.mode == Directory {
+        return Ok(true)
+    }
+    map.insert(mut work.walk.edits, clone(path), None)
+    Ok(false)
+}
+
+fn sided(side: Side, mine: Option[Leaf], other: Option[Leaf], base: Option[Leaf]) -> Triple {
+    if side == Left {
+        new_triple(base, mine, other)
+    } else {
+        new_triple(base, other, mine)
+    }
+}
+
+fn side_label(work: MergeWork, side: Side) -> String {
+    if side == Left {
+        clone(work.names.ours)
+    } else {
+        clone(work.names.theirs)
+    }
+}
+
+fn opposite(side: Side) -> Side noalloc {
+    if side == Left {
+        Right
+    } else {
+        Left
+    }
+}
+
+// What a side holds at a path the other side renamed a file to, after its own renames.
+fn rival_at(work: MergeWork, side: SideChanges, path: object.Path) -> Option[Leaf] {
+    if let Some(triple) = map.get(work.walk.triples, path) {
+        return if side.side == Left {
+            clone(triple.ours)
+        } else {
+            clone(triple.theirs)
+        }
+    }
+    version_on(side, path, None)
+}
+
+fn sits_with(rival: Option[Leaf], mine: Option[Leaf]) -> bool noalloc {
+    if let Some(a) = rival {
+        if let Some(b) = mine {
+            return same_kind(a.mode, b.mode)
+        }
+    }
+    false
+}
+
+fn moved_onto(side: SideChanges, path: object.Path) -> bool {
+    for (_, to) in side.moves {
+        if side.changes[to].path == path {
+            return true
+        }
+    }
+    false
+}
+
+fn one_moved(
+    mut repo: Repository,
+    mut work: MergeWork,
+    old: object.Path,
+    mover: SideChanges,
+    to: u64,
+    other: SideChanges,
+) -> Result[(), String] waits {
+    let from = view mover.changes[option.unwrap(map.get(mover.at, old))]
+    let new = view mover.changes[to]
+    let base = as_leaf(from.before)
+    let mine = as_leaf(new.after)
+    let there = version_on(other, old, base)
+    let sent = map.get(mover.sent, to)
+    if new.path == old {
+        // A folder rename took the file back to where it was.
+        let mut triple = sided(mover.side, mine, there, base)
+        triple.moved = there == None || sent != None && work.rules.directories == Suggest
+        triple.retyped = work.rules.directories == Follow
+        if sent != None {
+            let kept = clone(object.path_bytes(old))
+            let sent_name = first_name(mover, to)?
+            triple.names = Some(
+                if mover.side == Left {
+                    SideLabels(base: clone(kept), ours: take sent_name, theirs: clone(kept))
+                } else {
+                    SideLabels(base: clone(kept), ours: clone(kept), theirs: take sent_name)
+                },
+            )
+        }
+        put_triple(mut work, old, take triple)
+        return Ok(())
+    }
+    if there == base && sent == None {
+        return Ok(())
+    }
+    if sent == None
+        && !map.contains(other.landed, new.path)
+        && !(there == None && moved_onto(other, new.path))
+        && mine == version_on(other, new.path, None) {
+        // Both sides hold the moved file already. Git drops the other side's edit without a word;
+        // here that edit stays, as a conflict with the deletion.
+        if there == None {
+            let _ = drop_path(mut repo, mut work, left_root(mover, other), old)?
+        }
+        return Ok(())
+    }
+    let rival = rival_at(work, other, new.path)
+    let _ = drop_path(mut repo, mut work, left_root(mover, other), old)?
+    let old_name = clone(object.path_bytes(old))
+    let new_name = clone(object.path_bytes(new.path))
+    let own_name = first_name(mover, to)?
+    let asks = sent != None && work.rules.directories == Suggest
+    let lands = map.contains(other.landed, new.path) && work.rules.directories == Suggest
+    if there == None {
+        let by = side_label(work, mover.side)
+        let gone_in = side_label(work, opposite(mover.side))
+        let text = "CONFLICT (rename/delete): \(raw_text(old_name)) renamed to \(raw_text(new_name)) in \(by), but deleted in \(gone_in)."
+        note(mut work, new.path, [clone(old)], "CONFLICT (rename/delete)", text)
+        work.clean = false
+        let mut triple = if rival == None {
+            sided(mover.side, mine, None, base)
+        } else {
+            sided(mover.side, mine, rival, None)
+        }
+        triple.moved = rival == None
+        if rival != None {
+            triple.stages = Some([None, clone(triple.ours), clone(triple.theirs)])
+            triple.names = Some(names_at(new.path, mover, other)?)
+        }
+        put_triple(mut work, new.path, take triple)
+        return Ok(())
+    }
+    if let Some(kept) = there && !same_kind(option.unwrap(clone(base)).mode, kept.mode) {
+        // The other side put something else there, so for it the moved file is gone.
+        put_triple(mut work, old, sided(mover.side, None, there, None))
+        let mut triple = sided(mover.side, mine, rival, base)
+        triple.moved = asks || lands || !sits_with(rival, mine)
+        triple.retyped = sent == None || work.rules.directories == Follow
+        put_triple(mut work, new.path, take triple)
+        return Ok(())
+    }
+    let names = if mover.side == Left {
+        SideLabels(base: clone(old_name), ours: clone(own_name), theirs: clone(old_name))
+    } else {
+        SideLabels(base: clone(old_name), ours: clone(old_name), theirs: clone(own_name))
+    }
+    let mut triple = sided(mover.side, mine, there, base)
+    triple.names = Some(clone(names))
+    triple.mover = Some(mover.side)
+    if rival != None {
+        let inner = if mover.side == Left {
+            SideLabels(base: clone(old_name), ours: clone(new_name), theirs: clone(old_name))
+        } else {
+            SideLabels(base: clone(old_name), ours: clone(old_name), theirs: clone(new_name))
+        }
+        let marker = work.rules.text.marker
+        work.rules.text.marker += 1
+        let (
+            merged,
+            clash,
+        ) = merge_leaves(
+            mut repo,
+            mut work,
+            old,
+            base,
+            option.unwrap(clone(triple.ours)),
+            option.unwrap(clone(triple.theirs)),
+            Some(take inner),
+        )?
+        work.rules.text.marker = marker
+        if clash {
+            let text = "CONFLICT (rename involved in collision): rename of \(raw_text(old_name)) -> \(raw_text(new_name)) has content conflicts AND collides with another path; this may result in nested conflict markers."
+            note(mut work, new.path, [clone(old)], "CONFLICT (rename involved in collision)", text)
+            work.clean = false
+        }
+        triple = sided(mover.side, Some(clone(merged)), rival, None)
+        if sent != None || map.contains(other.landed, new.path) {
+            triple.names = Some(names_at(new.path, mover, other)?)
+        }
+        if let Some(kept) = map.get(work.walk.triples, new.path) && kept.stages != None {
+            triple.stages = Some([None, clone(triple.ours), clone(triple.theirs)])
+        }
+    }
+    triple.moved = asks || lands
+    put_triple(mut work, new.path, take triple)
+    Ok(())
+}
+
+fn both_moved(
+    mut repo: Repository,
+    mut work: MergeWork,
+    old: object.Path,
+    left: SideChanges,
+    x: u64,
+    right: SideChanges,
+    y: u64,
+) -> Result[(), String] waits {
+    let base = as_leaf(left.changes[option.unwrap(map.get(left.at, old))].before)
+    let one = view left.changes[x]
+    let two = view right.changes[y]
+    let mine = as_leaf(one.after)
+    let other = as_leaf(two.after)
+    let folder = drop_path(mut repo, mut work, left.root, old)?
+    if one.path == two.path {
+        let mut triple = new_triple(base, mine, other)
+        if map.contains(left.sent, x) || map.contains(right.sent, y) {
+            triple.moved = work.rules.directories == Suggest
+            triple
+                .names = Some(SideLabels(
+                base: clone(object.path_bytes(one.path)),
+                ours: first_name(left, x)?,
+                theirs: first_name(right, y)?,
+            ))
+        }
+        put_triple(mut work, one.path, take triple)
+        return Ok(())
+    }
+    let old_name = clone(object.path_bytes(old))
+    let left_name = clone(object.path_bytes(one.path))
+    let right_name = clone(object.path_bytes(two.path))
+    let marker = work.rules.text.marker
+    work.rules.text.marker += 1
+    let (
+        merged,
+        _,
+    ) = merge_leaves(
+        mut repo,
+        mut work,
+        old,
+        base,
+        option.unwrap(clone(mine)),
+        option.unwrap(clone(other)),
+        Some(SideLabels(base: clone(old_name), ours: clone(left_name), theirs: clone(right_name))),
+    )?
+    work.rules.text.marker = marker
+    let text = "CONFLICT (rename/rename): \(raw_text(old_name)) renamed to \(raw_text(left_name)) in \(work.names.ours) and to \(raw_text(right_name)) in \(work.names.theirs)."
+    note(mut work, old, [clone(one.path), clone(two.path)], "CONFLICT (rename/rename)", text)
+    work.clean = false
+    if !folder && !map.contains(work.walk.crowded, old) {
+        push_stage(mut repo, mut work, old, base, 1)?
+    }
+    let first = rival_at(work, right, one.path)
+    let second = rival_at(work, left, two.path)
+    if first == None {
+        push_stage(mut repo, mut work, one.path, Some(clone(merged)), 2)?
+    }
+    if second == None {
+        push_stage(mut repo, mut work, two.path, Some(clone(merged)), 3)?
+    }
+    let mut left_file = new_triple(None, Some(clone(merged)), clone(first))
+    if first != None {
+        left_file.stages = Some([None, Some(clone(merged)), clone(first)])
+        left_file.names = Some(names_at(one.path, left, right)?)
+    }
+    let mut right_file = new_triple(None, clone(second), Some(clone(merged)))
+    if second != None {
+        right_file.stages = Some([None, clone(second), Some(clone(merged))])
+        right_file.names = Some(names_at(two.path, left, right)?)
+    }
+    put_triple(mut work, one.path, take left_file)
+    put_triple(mut work, two.path, take right_file)
+    Ok(())
+}
+
+// Where each directory that vanished on this side went, with the directories whose files were
+// split evenly.
+fn directory_moves(side: SideChanges) -> Result[Map[Bytes, List[(Bytes, u64)]], String] {
+    let mut out: Map[Bytes, List[(Bytes, u64)]] = map.new()
+    for (old, to) in side.moves {
+        let mut from = clone(parent_of(object.path_bytes(old)))
+        let mut into = clone(parent_of(object.path_bytes(side.changes[to].path)))
+        while from != into && !list.is_empty(from) {
+            let mut counts: List[(Bytes, u64)] = option.unwrap_or(map.remove(mut out, from), [])
+            let mut known = false
+            for i in 0u64 .. list.len(counts) {
+                if counts[i].0 == into {
+                    counts[i].1 += 1
+                    known = true
+                }
+            }
+            if !known {
+                list.push(mut counts, (clone(into), 1u64))
+            }
+            map.insert(mut out, clone(from), take counts)
+            if list.is_empty(into) || last_name(from) != last_name(into) {
+                break
+            }
+            from = clone(parent_of(from))
+            into = clone(parent_of(into))
+        }
+    }
+    Ok(take out)
+}
+
+fn is_folder(mut repo: Repository, root: object.Id, name: Bytes) -> Result[bool, String] waits {
+    if let Some(entry) = lookup(mut repo, root, joined([], name)?)? {
+        return Ok(entry.mode == Directory)
+    }
+    Ok(false)
+}
+
+// Where each folder that this side renamed as a whole went. One split evenly is reported and
+// left out, so its files follow a renamed folder around it.
+fn folder_targets(
+    mut repo: Repository,
+    mut work: MergeWork,
+    base: object.Id,
+    mover: SideChanges,
+    other: SideChanges,
+) -> Result[Map[Bytes, Bytes], String] waits {
+    let mut out: Map[Bytes, Bytes] = map.new()
+    let mut seen: Map[Bytes, bool] = map.new()
+    let mut back: Map[Bytes, bool] = map.new()
+    for (dir, counts) in directory_moves(mover)? {
+        if !dropped_folder(mut repo, base, mover, dir)?
+            || !in_followed_folder(mut repo, mut seen, base, mover, other, dir)?
+                && !in_followed_folder(mut repo, mut back, base, other, mover, dir)? {
+            continue
+        }
+        let mut best = 0u64
+        for i in 1u64 .. list.len(counts) {
+            if counts[i].1 > counts[best].1 {
+                best = i
+            }
+        }
+        let mut rivals = 0u64
+        for (_, count) in counts {
+            if count == counts[best].1 {
+                rivals += 1
+            }
+        }
+        if rivals == 1 {
+            map.insert(mut out, clone(dir), clone(counts[best].0))
+            continue
+        }
+        let text = "CONFLICT (directory rename split): Unclear where to rename \(raw_text(dir)) to; it was renamed to multiple other directories, with no destination getting a majority of the files."
+        note(mut work, joined([], dir)?, [], "CONFLICT(directory rename unclear split)", text)
+        work.clean = false
+    }
+    Ok(take out)
+}
+
+// The nearest folder around `name` with an entry in `folders`, or none.
+fn nearest_in(folders: Map[Bytes, Bytes], name: Bytes) -> Bytes {
+    let mut dir = clone(parent_of(name))
+    while !list.is_empty(dir) && !map.contains(folders, dir) {
+        dir = clone(parent_of(dir))
+    }
+    take dir
+}
+
+type FolderTransfer {
+    source: Bytes,
+    target: Bytes,
+    rows: List[u64],
+}
+
+fn transfer_blocked(
+    mut repo: Repository,
+    base: object.Id,
+    adding: object.Id,
+    moving: object.Id,
+    place: object.Path,
+) -> Result[bool, String] waits {
+    if lookup(mut repo, adding, place)? != None || lookup(mut repo, base, place)? != None {
+        return Ok(true)
+    }
+    let mut parent = clone(parent_of(object.path_bytes(place)))
+    while !list.is_empty(parent) {
+        let path = joined([], parent)?
+        for root in [clone(adding), clone(moving)] {
+            if let Some(entry) = lookup(mut repo, root, path)? && entry.mode != Directory {
+                return Ok(true)
+            }
+        }
+        parent = clone(parent_of(parent))
+    }
+    Ok(false)
+}
+
+fn transfer_conflict(
+    mut work: MergeWork,
+    place: object.Path,
+    side: SideChanges,
+    rows: List[u64],
+    occupied: bool,
+) {
+    let mut paths: List[object.Path] = []
+    let mut names: List[String] = []
+    for i in rows {
+        list.push(mut paths, clone(side.changes[i].path))
+        list.push(mut names, shown_path(side.changes[i].path))
+    }
+    let mut sources = ""
+    string.join(mut sources, names, ", ")
+    if occupied {
+        let text = "CONFLICT (implicit dir rename): Existing file/dir at \(shown_path(place)) in the way of implicit directory rename(s) putting the following path(s) there: \(sources)."
+        note(mut work, place, paths, "CONFLICT (file in way of directory rename)", text)
+    } else {
+        let text = "CONFLICT (implicit dir rename): Cannot map more than one path to \(shown_path(place)); implicit directory renames tried to put these paths there: \(sources)"
+        note(mut work, place, paths, "CONFLICT(directory rename collision)", text)
+    }
+    work.clean = false
+}
+
+fn transfer_note(
+    mut work: MergeWork,
+    place: object.Path,
+    initial: object.Path,
+    previous: Option[object.Path],
+    added: Side,
+    moved: Side,
+) {
+    let origin = if let Some(old) = previous {
+        "\(shown_path(old)) renamed to \(shown_path(initial)) in \(side_label(work, added)),"
+    } else {
+        "\(shown_path(initial)) added in \(side_label(work, added))"
+    }
+    let detail = "\(origin) inside a directory that was renamed in \(side_label(work, moved))"
+    if work.rules.directories == Suggest {
+        let text = "CONFLICT (file location): \(detail), suggesting it should perhaps be moved to \(shown_path(place))."
+        note(mut work, place, [clone(initial)], "CONFLICT (directory rename suggested)", text)
+        work.clean = false
+    } else {
+        let text = "Path updated: \(detail); moving it to \(shown_path(place))."
+        note(mut work, place, [clone(initial)], "Path updated due to directory rename", text)
+    }
+}
+
+fn send_files(
+    mut repo: Repository,
+    mut work: MergeWork,
+    base: object.Id,
+    mover: SideChanges,
+    folders: Map[Bytes, Bytes],
+    mut side: SideChanges,
+    own: Map[Bytes, Bytes],
+) -> Result[(), String] waits {
+    if map.len(folders) == 0 {
+        return Ok(())
+    }
+    let mut pending: Map[object.Path, FolderTransfer] = map.new()
+    let mut destinations: List[object.Path] = []
+    let mut required: Map[Bytes, ()] = map.new()
+    for i in 0u64 .. list.len(side.changes) {
+        if side.changes[i].status != Added {
+            continue
+        }
+        let name = object.path_bytes(side.changes[i].path)
+        let dir = nearest_in(folders, name)
+        let Some(target) = map.get(folders, dir) else {
+            continue
+        }
+        let offset = list.len(dir)
+            + if list.is_empty(target) {
+                1
+            } else {
+                0
+            }
+        let place = joined(target, list.slice(name, offset, list.len(name)))?
+        if let Some(take group) = map.remove(mut pending, place) {
+            let mut more = take group
+            list.push(mut more.rows, i)
+            map.insert(mut pending, take place, take more)
+        } else {
+            let mut parent = clone(parent_of(object.path_bytes(place)))
+            while !list.is_empty(parent) {
+                map.insert(mut required, clone(parent), ())
+                parent = clone(parent_of(parent))
+            }
+            list.push(mut destinations, clone(place))
+            map.insert(
+                mut pending,
+                take place,
+                FolderTransfer(source: take dir, target: clone(target), rows: [i]),
+            )
+        }
+    }
+    let mut previous: Map[u64, object.Path] = map.new()
+    for (old, i) in side.moves {
+        map.insert(mut previous, i, clone(old))
+    }
+    let ours = left_root(mover, side)
+    for place in destinations {
+        let group = option.unwrap(map.get(pending, place))
+        let occupied = map.contains(required, object.path_bytes(place))
+            || transfer_blocked(mut repo, base, side.root, mover.root, place)?
+        if occupied || list.len(group.rows) > 1 {
+            transfer_conflict(mut work, place, side, group.rows, occupied)
+            continue
+        }
+        let i = group.rows[0]
+        let initial = clone(side.changes[i].path)
+        if map.contains(own, group.target) {
+            let text = "WARNING: Avoiding applying \(raw_text(group.source)) -> \(raw_text(group.target)) rename to \(shown_path(initial)), because \(raw_text(group.target)) itself was renamed."
+            note(
+                mut work,
+                joined([], group.source)?,
+                [clone(initial), joined([], group.target)?],
+                "Directory rename skipped since directory was renamed on both sides",
+                text,
+            )
+            continue
+        }
+        transfer_note(mut work, place, initial, map.remove(mut previous, i), side.side, mover.side)
+        let _ = drop_path(mut repo, mut work, ours, initial)?
+        map.insert(mut side.sent, i, take initial)
+        map.insert(mut side.landed, clone(place), i)
+        side.changes[i].path = clone(place)
+    }
+    Ok(())
+}
+
+// Puts the files `send_files` moved in their new place, except renamed ones, which wait for
+// their other version.
+fn land_files(
+    mut repo: Repository,
+    mut work: MergeWork,
+    base: object.Id,
+    side: SideChanges,
+    other: SideChanges,
+) -> Result[(), String] waits {
+    let mut renamed: Map[u64, ()] = map.new()
+    for (_, to) in side.moves {
+        map.insert(mut renamed, to, ())
+    }
+    for (place, i) in side.landed {
+        if map.contains(renamed, i) {
+            continue
+        }
+        let mut rival = rival_at(work, other, place)
+        if rival == None && !map.contains(other.at, place) {
+            rival = file_leaf(lookup(mut repo, base, place)?)
+        }
+        let mut triple = sided(side.side, as_leaf(side.changes[i].after), rival, None)
+        triple.moved = work.rules.directories == Suggest
+        triple.names = Some(names_at(place, side, other)?)
+        put_triple(mut work, place, take triple)
+    }
+    Ok(())
+}
+
+// The path each side had for the file it brings to `place`.
+fn names_at(
+    place: object.Path,
+    side: SideChanges,
+    other: SideChanges,
+) -> Result[SideLabels, String] {
+    let target = object.path_bytes(place)
+    let mut mine = clone(target)
+    if let Some(row) = map.get(side.landed, place) {
+        mine = first_name(side, row)?
+    }
+    let mut rival = clone(target)
+    if let Some(row) = map.get(other.landed, place) {
+        rival = first_name(other, row)?
+    }
+    Ok(
+        if side.side == Left {
+            SideLabels(base: clone(target), ours: take mine, theirs: take rival)
+        } else {
+            SideLabels(base: clone(target), ours: take rival, theirs: take mine)
+        },
+    )
+}
+
+// The path a row had on its own side.
+fn first_name(side: SideChanges, row: u64) -> Result[Bytes, String] {
+    if let Some(path) = map.get(side.sent, row) {
+        return Ok(clone(object.path_bytes(path)))
+    }
+    Ok(clone(object.path_bytes(side.changes[row].path)))
+}

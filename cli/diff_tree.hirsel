@@ -1,0 +1,719 @@
+const DIFF_TREE_USAGE: String =
+    "usage: git diff-tree [--stdin] [-m] [-s] [-v] [--no-commit-id] [--pretty]\n              [-t] [-r] [-c | --cc] [--combined-all-paths] [--root] [--merge-base]\n              [<common-diff-options>] <tree-ish> [<tree-ish>] [<path>...]\n\n  -r            go down into folders\n  -c            show a merge against all its parents at once\n  --cc          like -c, but only where every parent differs\n  --combined-all-paths\n                print the path in every parent\n  --root        show the first commit as all new files\n\n"
+
+const LINE_CHUNK: u64 = 65536
+
+type View {
+    o: cmd_diff.Options,
+    shape: cmd_log.Display,
+    out: Bytes,
+    // Whether the next commit starts with what stands between two commits.
+    apart: bool,
+    // Whether the last comparison found a difference.
+    differs: bool,
+    // The folder whose attributes a merge follows.
+    dir: Dir,
+    // Where output goes as soon as the input has no whole line left.
+    sink: Option[Stdout],
+}
+
+fn line_end(o: cmd_diff.Options) -> Bytes {
+    if o.nul {
+        b"\0"
+    } else {
+        b"\n"
+    }
+}
+
+fn heading(
+    mut repo: git.repository.Repository,
+    mut v: View,
+    id: git.object.Id,
+    parents: List[git.object.Id],
+    against: Option[git.object.Id],
+    excluded: bool,
+) -> Result[Bytes, String] waits {
+    let end = line_end(v.o)
+    if !v.o.verbose {
+        let mark = if excluded {
+            "^ "
+        } else {
+            ""
+        }
+        let name = support_pretty.commit_name(mut repo, v.shape.look, id)?
+        let mut line = string.into_bytes("\(mark)\(name)")
+        list.append(mut line, end)
+        return Ok(take line)
+    }
+    let obj = git.repository.read(mut repo, id)?
+    let (take body, take encoding) = support_pretty.recode(clone(obj.body), v.shape.output_encoding)
+    let mut shown = support_pretty
+        .shown(git.repository.walk_commit(clone(id), clone(parents), take body))
+    shown.real = clone(parents)
+    shown.encoding = take encoding
+    shown.against = clone(against)
+    shown.notes = support_pretty.notes_on(mut repo, mut v.shape.look, id)?
+    if excluded {
+        shown.mark = b'^'
+    }
+    let mut out: Bytes = []
+    support_pretty.render(mut repo, mut out, v.shape.look, shown)?
+    let own = match v.shape.look.style {
+        Oneline | Reference | User(_) => false,
+        _ => true,
+    }
+    if own {
+        if list.is_empty(out) || out[list.len(out) - 1] != b'\n' {
+            list.push(mut out, b'\n')
+        }
+    } else if !v.shape.look.separate {
+        list.append(mut out, end)
+    }
+    Ok(take out)
+}
+
+// What stands between the message of a commit and its changes.
+fn gap(v: View, combined: bool) -> Bytes {
+    let o = view v.o
+    if !o.verbose || o.silent || o.quiet {
+        return []
+    }
+    if combined {
+        return line_end(o)
+    }
+    match v.shape.look.style {
+        Oneline => [],
+        _ => if o.patch && o.stat {
+            b"---\n"
+        } else {
+            b"\n"
+        },
+    }
+}
+
+// Adds what a commit shows, after what parts it from the one before.
+fn add_entry(mut v: View, named: bool, entry: Bytes) {
+    if list.is_empty(entry) {
+        return
+    }
+    if named && v.o.verbose {
+        if v.apart && v.shape.look.separate {
+            list.append(mut v.out, cmd_diff.prefixed(v.o, line_end(v.o)))
+        }
+        v.apart = true
+    }
+    list.append(mut v.out, entry)
+}
+
+fn show_commit(
+    mut repo: git.repository.Repository,
+    mut v: View,
+    id: git.object.Id,
+    parents: List[git.object.Id],
+    excluded: bool,
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut trees: List[git.object.Id] = []
+    for parent in parents {
+        let kind = git.repository.object_kind(mut repo, parent)?
+        if kind == None {
+            if let Some(take tree) = support_select.charted_tree(mut repo, parent) {
+                list.push(mut trees, take tree)
+                continue
+            }
+        }
+        if kind != Some(Commit) {
+            return missing_commit(mut repo, parent, mut diagnostics)
+        }
+        list.push(mut trees, clone(git.repository.pinned(mut repo, parent)?.tree))
+    }
+    let tip = clone(git.repository.pinned(mut repo, id)?.tree)
+    let mut named = false
+    let merge = list.len(parents) > 1
+    if merge && v.o.combined != "" {
+        let mut entry: Bytes = []
+        if v.o.commit_id {
+            entry = heading(mut repo, mut v, id, parents, None, excluded)?
+            list.append(mut entry, gap(v, true))
+            entry = cmd_diff.prefixed(v.o, entry)
+            named = true
+        }
+        if !v.o.quiet && !v.o.silent {
+            // Git names a merge whether or not it differs from every parent, and reports no
+            // difference for one.
+            let mut o = clone(v.o)
+            o.exit_code = false
+            match support_combined.combined(mut repo, tip, trees, o, "", mut diagnostics) {
+                Ok(shown) => list.append(mut entry, shown),
+                Error(take why) => {
+                    add_entry(mut v, named, entry)
+                    list.append(mut v.out, diagnostics.output)
+                    diagnostics.output = []
+                    return Error(take why)
+                },
+            }
+        }
+        add_entry(mut v, named, entry)
+    } else if merge && v.o.parents == Remerged && list.len(parents) > 2 {
+        named = true
+        let mut entry = heading(mut repo, mut v, id, parents, None, excluded)?
+        entry = cmd_diff.prefixed(v.o, entry)
+        list.append(mut entry, string.as_bytes(cmd_log.OCTOPUS))
+        add_entry(mut v, true, entry)
+    } else {
+        if merge && v.o.parents == Remerged {
+            let again = cmd_log.remerged(mut repo, v.dir, parents)?
+            v.o.remarks = cmd_log.remarks(mut repo, v.o, v.o.roots, again.messages)?
+            v.o.by_source = git.repository.selects_everything(v.o.roots)
+            trees = [clone(again.root)]
+        } else {
+            v.o.remarks = map.new()
+            v.o.by_source = false
+        }
+        let wanted = if merge {
+            match v.o.parents {
+                Remerged => 1u64,
+                NoParent => 0u64,
+                FirstParent => 1u64,
+                EveryParent => list.len(parents),
+            }
+        } else if !list.is_empty(parents) || v.o.root {
+            1u64
+        } else {
+            0u64
+        }
+        for i in 0u64 .. wanted {
+            if v.o.quiet && v.differs {
+                // Git stops at once where an earlier comparison already found a difference, and
+                // then takes the next one up again.
+                v.differs = false
+                continue
+            }
+            let mut header: Bytes = []
+            if v.o.commit_id {
+                let against = if merge && v.o.parents == EveryParent {
+                    Some(clone(parents[i]))
+                } else {
+                    None
+                }
+                header = heading(mut repo, mut v, id, parents, against, excluded)?
+                list.append(mut header, gap(v, false))
+            }
+            let base = if list.is_empty(trees) {
+                None
+            } else {
+                Some(clone(trees[i]))
+            }
+            let entry = compare(
+                mut repo,
+                mut v,
+                base,
+                tip,
+                header,
+                mut modules,
+                get,
+                mut diagnostics,
+            )?
+            named = named || !list.is_empty(header) && !list.is_empty(entry)
+            add_entry(mut v, !list.is_empty(header), entry)
+        }
+    }
+    if v.o.always && !named {
+        let alone = heading(mut repo, mut v, id, parents, None, excluded)?
+        let entry = cmd_diff.prefixed(v.o, alone)
+        add_entry(mut v, true, entry)
+    }
+    Ok(())
+}
+
+fn missing_commit(
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let name = git.object.hex(id)
+    let why = if git.repository.object_kind(mut repo, id)? == None {
+        "Could not read \(name)"
+    } else {
+        "Object \(name) not a commit"
+    }
+    support_errors.stop(
+        mut diagnostics,
+        128, "error: \(why)\nfatal: unable to parse commit \(name)\n",
+    )
+}
+
+fn parents_of(
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+) -> Result[List[git.object.Id], String] waits {
+    let entries = git.repository.history(mut repo, git.object.hex(id), None, false, Some(1))?
+    Ok(clone(entries[0].parents))
+}
+
+// The object that whole hexadecimal digits name at a place in a line.
+fn id_at(format: git.object.Format, line: Bytes, at: u64) -> Option[git.object.Id] {
+    let end = at + 2 * git.object.width(format)
+    if end > list.len(line) {
+        return None
+    }
+    let mut text = clone(string.view_utf8(list.slice(line, at, end))?)
+    string.make_ascii_lower(mut text)
+    git.object.parse(format, text)
+}
+
+fn show_line(
+    mut repo: git.repository.Repository,
+    mut v: View,
+    line: Bytes,
+    ended: bool,
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let format = git.repository.format(repo)
+    let width = 2 * git.object.width(format)
+    let Some(id) = id_at(format, line, 0) else {
+        list.append(mut v.out, line)
+        if ended {
+            list.push(mut v.out, b'\n')
+        }
+        return Ok(())
+    }
+    // Git reads an ID only from a line with an end.
+    if !ended {
+        return Ok(())
+    }
+    let Some(kind) = git.repository.object_kind(mut repo, id)? else {
+        return Ok(())
+    }
+    if kind == Commit {
+        // Any one byte parts the commit from the parents to use in place of its own.
+        let mut given: List[git.object.Id] = []
+        let mut at = width + 1
+        while let Some(take parent) = id_at(format, line, at) {
+            list.push(mut given, take parent)
+            at += width + 1
+        }
+        if list.is_empty(given) {
+            given = parents_of(mut repo, id)?
+        }
+        return show_commit(mut repo, mut v, id, given, false, mut modules, get, mut diagnostics)
+    }
+    if kind != Tree {
+        string.push(
+            mut diagnostics
+                .stderr, "error: Object \(git.object.hex(id)) is a \(git.object.name(kind)), not a commit or tree\n",
+        )
+        return Ok(())
+    }
+    let other = if list.len(line) == 2 * width + 1 && line[width] == b' ' {
+        id_at(format, line, width + 1)
+    } else {
+        None
+    }
+    let Some(second) = other else {
+        string.push(mut diagnostics.stderr, "error: Need exactly two trees, separated by a space\n")
+        return Ok(())
+    }
+    let name = git.object.hex(second)
+    match git.repository.object_kind(mut repo, second)? {
+        Some(Tree) => {},
+        Some(_) => {
+            string.push(mut diagnostics.stderr, "error: Object \(name) not a tree\n")
+            return Ok(())
+        },
+        None => {
+            string.push(mut diagnostics.stderr, "error: Could not read \(name)\n")
+            return Ok(())
+        },
+    }
+    list.append(mut v.out, string.as_bytes("\(git.object.hex(id)) \(name)\n"))
+    let shown = compare(
+        mut repo,
+        mut v,
+        Some(clone(id)),
+        second,
+        [],
+        mut modules,
+        get,
+        mut diagnostics,
+    )?
+    list.append(mut v.out, shown)
+    Ok(())
+}
+
+fn send(mut v: View, mut diagnostics: support_errors.Diagnostics) -> Result[(), String] waits {
+    let Some(sink) = v.sink else {
+        return Ok(())
+    }
+    if list.is_empty(v.out) {
+        return Ok(())
+    }
+    let out = replace(mut v.out, [])
+    if let Error(why) = stdout.write_bytes(sink, out) {
+        if let Closed = why.error {
+            return support_errors.stop(mut diagnostics, 141, "")
+        }
+        return Error("write failure on standard output")
+    }
+    Ok(())
+}
+
+fn show_lines(
+    mut repo: git.repository.Repository,
+    mut v: View,
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut held = clone(input)
+    let mut at = 0u64
+    loop {
+        if let Some(end) = std.list.find_byte(held, at, list.len(held), b'\n') {
+            // For Git a NUL cuts a line short.
+            let stop = std.list.find_byte(held, at, end, 0u8)
+            let line = clone(list.slice(held, at, option.unwrap_or(stop, end)))
+            at = end + 1
+            let whole = option.is_none(stop)
+            show_line(mut repo, mut v, line, whole, mut modules, get, mut diagnostics)?
+            if list.len(v.out) >= LINE_CHUNK {
+                send(mut v, mut diagnostics)?
+            }
+            continue
+        }
+        let mut chunk: Bytes = list.with_capacity(LINE_CHUNK)
+        if let Some((source, _)) = streams {
+            send(mut v, mut diagnostics)?
+            let _ = stdin.read(source, mut chunk, Never) ?=> |_| "cannot read standard input"
+        }
+        if list.is_empty(chunk) {
+            let rest = clone(list.slice(held, at, list.len(held)))
+            if !list.is_empty(rest) {
+                show_line(mut repo, mut v, rest, false, mut modules, get, mut diagnostics)?
+            }
+            return Ok(())
+        }
+        let mut next: Bytes = list.with_capacity(list.len(held) - at + list.len(chunk))
+        list.append(mut next, list.slice(held, at, list.len(held)))
+        list.append(mut next, chunk)
+        held = take next
+        at = 0
+    }
+}
+
+fn asks_merge(words: List[String]) -> bool {
+    for word in words {
+        if word == "--" {
+            return false
+        }
+        if word == "--merge" {
+            return true
+        }
+    }
+    false
+}
+
+// The two trees to compare for `--merge-base`.
+fn from_merge_base(
+    mut repo: git.repository.Repository,
+    ends: List[support_ends.End],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[List[git.object.Id], String] waits {
+    if list.len(ends) != 2 {
+        return Error("--merge-base only works with two commits")
+    }
+    let mut names: List[String] = []
+    let mut trees: List[git.object.Id] = []
+    for end in ends {
+        if end.excluded {
+            return Error("--merge-base does not work with ranges")
+        }
+    }
+    for end in ends {
+        let Some(commit) = support_select.commit_under(mut repo, end.id)? else {
+            support_ends.not_commit(mut repo, end.id, mut diagnostics)?
+            return support_errors.stop(mut diagnostics, 128, "fatal: no merge base found\n")
+        }
+        list.push(mut names, git.object.hex(commit))
+        list.push(mut trees, clone(git.repository.pinned(mut repo, commit)?.tree))
+    }
+    let bases = git.repository.merge_bases(mut repo, names)?
+    if list.is_empty(bases) {
+        return Error("no merge base found")
+    }
+    if list.len(bases) > 1 {
+        return Error("multiple merge bases found")
+    }
+    trees[0] = clone(git.repository.pinned(mut repo, bases[0])?.tree)
+    Ok(take trees)
+}
+
+pkg fn diff_tree(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if asks_merge(words) {
+        let Ok(Some(_)) = git.repository.head(mut repo) else {
+            return Error("--merge without HEAD?")
+        }
+    }
+    let mut o = match cmd_diff.options(mut repo, d, words, mut diagnostics) {
+        Ok(take asked) => take asked,
+        Error(why) => return cmd_diff.refused(why, mut diagnostics),
+    }
+    cmd_diff.stat_settings(mut o, git.repository.repository_settings(repo), get)?
+    if o.cached {
+        return Error("expected diff-tree COMMIT or diff-tree TREE TREE")
+    }
+    if o.merge_base && o.stdin {
+        return Error("options '--stdin' and '--merge-base' cannot be used together")
+    }
+    if list.is_empty(o.ends) && !o.stdin && !o.merge_base {
+        return support_errors.stop(
+            mut diagnostics,
+            129, "\(DIFF_TREE_USAGE)\(cmd_diff.COMMON_USAGE)",
+        )
+    }
+    let mut shape = cmd_log.display(support_identity.here(get)?, o.high, false)
+    shape.settings = clone(git.repository.repository_settings(repo))
+    if o.verbose {
+        cmd_log.choose_style(mut shape, "medium")?
+    }
+    shape.chosen = true
+    shape.look.map_names = false
+    shape.look.label = ""
+    shape.look.encode = false
+    let mut at = 0u64
+    while at < list.len(o.display) {
+        let _ = cmd_log.display_word(mut shape, o.display, mut at, mut diagnostics)?
+    }
+    if o.full {
+        shape.look.digits = Some(64)
+    } else if option.is_some(o.digits) {
+        shape.look.digits = o.digits
+    }
+    if o.verbose {
+        cmd_log.encoding_setting(repo, mut shape)
+        cmd_log.load_notes(mut repo, mut shape, get, mut diagnostics)?
+    }
+    let sink = if let Some(
+        (_, out),
+    ) = streams && option.is_none(diagnostics.target) && option.is_none(diagnostics.page) {
+        Some(out)
+    } else {
+        None
+    }
+    let mut v = View(
+        o: take o,
+        shape: take shape,
+        out: [],
+        apart: false,
+        differs: false,
+        dir: d,
+        sink,
+    )
+    let done = show(mut repo, mut v, input, streams, mut modules, get, mut diagnostics)
+    let mut out = replace(mut v.out, [])
+    if let Error(why) = done {
+        list.append(mut out, diagnostics.output)
+        diagnostics.output = take out
+        return Error(clone(why))
+    }
+    diagnostics.difference = v.differs && (v.o.exit_code || v.o.quiet)
+    Ok(take out)
+}
+
+fn show(
+    mut repo: git.repository.Repository,
+    mut v: View,
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let ends = clone(v.o.ends)
+    if cmd_diff.runs_programs(v.o) {
+        v.o.clean = cmd_diff.clean_files(mut repo, v.dir, v.o.roots)
+    }
+    if v.o.merge_base || list.len(ends) == 2 {
+        let mut trees: List[git.object.Id] = []
+        if v.o.merge_base {
+            trees = from_merge_base(mut repo, ends, mut diagnostics)?
+        } else {
+            for end in ends {
+                let Some(take tree) = support_ends.tree_under(mut repo, end.id)? else {
+                    return Error("unable to read tree (\(git.object.hex(end.id)))")
+                }
+                list.push(mut trees, take tree)
+            }
+            if ends[1].excluded {
+                let older = list.remove(mut trees, 1)
+                list.insert(mut trees, 0, take older)
+            }
+        }
+        let shown = compare(
+            mut repo,
+            mut v,
+            Some(clone(trees[0])),
+            trees[1],
+            [],
+            mut modules,
+            get,
+            mut diagnostics,
+        )?
+        list.append(mut v.out, shown)
+    } else if list.len(ends) == 1 {
+        if let Some(commit) = support_select.commit_under(mut repo, ends[0].id)? {
+            let parents = parents_of(mut repo, commit)?
+            show_commit(
+                mut repo,
+                mut v,
+                commit,
+                parents,
+                ends[0].excluded,
+                mut modules,
+                get,
+                mut diagnostics,
+            )?
+        } else {
+            support_ends.not_commit(mut repo, ends[0].id, mut diagnostics)?
+        }
+    }
+    // Git compares two trees or shows one commit, and says nothing about more.
+    if v.o.stdin {
+        show_lines(mut repo, mut v, input, streams, mut modules, get, mut diagnostics)?
+    }
+    Ok(())
+}
+
+// Compares two trees and notes whether they differ. A difference comes after the header.
+fn compare(
+    mut repo: git.repository.Repository,
+    mut v: View,
+    base: Option[git.object.Id],
+    tip: git.object.Id,
+    header: Bytes,
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    diagnostics.difference = false
+    let found = changes_between(
+        mut repo,
+        clone(v.o),
+        base,
+        tip,
+        header,
+        mut modules,
+        get,
+        mut diagnostics,
+    )
+    if diagnostics.quiet {
+        diagnostics.quiet = false
+        v.differs = true
+        return Ok(cmd_diff.prefixed(v.o, header))
+    }
+    v.differs = diagnostics.difference
+    take found
+}
+
+fn changes_between(
+    mut repo: git.repository.Repository,
+    take o: cmd_diff.Options,
+    base: Option[git.object.Id],
+    tip: git.object.Id,
+    header: Bytes,
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut changes: List[git.repository.Change] = []
+    if option.is_some(o.search)
+        || o.check
+        || o.patch
+        || o.stat
+        || o.shortstat
+        || o.numstat
+        || o.details {
+        o.recursive = true
+    }
+    o.folders = o.folders || o.recursive && !list.is_empty(o.objects)
+    if !o.recursive {
+        changes = git.repository.directory_changes(mut repo, base, tip, o.roots)?
+    } else if o.folders {
+        changes = git.repository.changes_with_folders(mut repo, base, tip, o.roots)?
+    } else if let Some(id) = base {
+        changes = git.repository.tree_changes(mut repo, id, tip, o.roots)?
+    } else {
+        for row in support_patch.tree_entries(mut repo, None, tip)? {
+            if git.repository.change_selected_in(mut repo, row, o.roots)? {
+                list.push(mut changes, clone(row))
+            }
+        }
+    }
+    cmd_diff.forget_moves(mut o)
+    if o.harder {
+        if !o.recursive {
+            return Error("--find-copies-harder needs -r here")
+        }
+        if let Some(tree) = base {
+            o.held = git.repository.files_in(mut repo, tree, o.roots)?
+        }
+    }
+    // A search or a filter that leaves nothing leaves out the header too, and then nothing differs.
+    let filtered = !string.is_empty(o.filter) && !cmd_diff.seeks(o)
+    let sought = filtered || cmd_diff.seeks(o) && !list.is_empty(header)
+    let silent = o.silent || filtered && o.quiet
+    if filtered {
+        o.quiet = false
+        o.exit_code = false
+    }
+    if sought && silent {
+        o.silent = false
+        o.names = true
+    }
+    if sought {
+        o.found = clone(header)
+    }
+    let found = cmd_diff.finish(
+        mut repo,
+        clone(o),
+        take changes,
+        map.new(),
+        if sought {
+            []
+        } else {
+            clone(header)
+        },
+        mut modules,
+        get,
+        mut diagnostics,
+    )
+    if !sought {
+        return found
+    }
+    let body = found?
+    if list.is_empty(body) {
+        return Ok([])
+    }
+    if filtered {
+        diagnostics.difference = true
+    }
+    let mut out = cmd_diff.prefixed(o, header)
+    if !silent {
+        list.append(mut out, body)
+    }
+    Ok(take out)
+}

@@ -1,0 +1,540 @@
+pub type ArchiveFormat: key = Tar | TarGz | Zip
+
+/// A file that goes into an archive after the tree, as it is.
+pub type AddedFile {
+    name: Bytes,
+    body: Bytes,
+    executable: bool,
+}
+
+pub type Archiving {
+    format: ArchiveFormat,
+    level: std.flate.Level,
+    prefix: Bytes,
+    /// The folder whose content goes in, with a slash at its end. Empty for the whole tree.
+    base: Bytes,
+    paths: Pathspec,
+    now: u64,
+    /// The date of every entry, in place of the commit's.
+    stamp: Option[u64],
+    /// The permissions that a tar leaves out.
+    mask: u64,
+    /// Whether attributes come from the worktree and not from the tree.
+    worktree_rules: bool,
+    added: List[AddedFile],
+}
+
+type ArchiveEntry {
+    name: Bytes,
+    mode: tree.Mode,
+    id: object.Id,
+    content: Content,
+    size: u64,
+    // Past the size from which Git passes a blob on as it reads it, without converting it.
+    long: bool,
+    diff: DiffKind,
+}
+
+// An archive on its way out.
+type Packing {
+    format: ArchiveFormat,
+    level: std.flate.Level,
+    mask: u64,
+    stamp: u64,
+    date: u32,
+    coder: std.flate.Encoder,
+    // What has yet to go, and the size of what went before it.
+    out: Bytes,
+    sent: u64,
+    // The directory that ends a zip.
+    directory: Bytes,
+    // Reusable scratch buffer for small compressed zip entries.
+    compressed: Bytes,
+    // 512 zero bytes for tar headers and block padding.
+    zeros: Bytes,
+    count: u64,
+}
+
+fn send_archive(
+    mut a: Packing,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let n = list.len(a.out)
+    a.sent += n
+    if a.format != TarGz {
+        put(a.out)?
+        list.clear(mut a.out)
+        return Ok(())
+    }
+    let mut packed: Bytes = list.with_capacity(PART)
+    let mut at = 0u64
+    while at < n {
+        list.clear(mut packed)
+        at += std.flate.encode_step(mut a.coder, mut packed, a.out, at, n).consumed
+        if !list.is_empty(packed) {
+            put(packed)?
+        }
+    }
+    list.clear(mut a.out)
+    Ok(())
+}
+
+fn finish_gzip(
+    mut a: Packing,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut packed: Bytes = list.with_capacity(PART)
+    loop {
+        list.clear(mut packed)
+        let done = std.flate.finish_step(mut a.coder, mut packed).stop == Done
+        put(packed)?
+        if done {
+            return Ok(())
+        }
+    }
+}
+
+// Adds bytes to the archive and passes it on whenever enough has gathered.
+fn add_bytes(
+    mut a: Packing,
+    data: Bytes,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut at = 0u64
+    while at < list.len(data) {
+        let end = order.min(at + PART, list.len(data))
+        list.append(mut a.out, list.slice(data, at, end))
+        at = end
+        if list.len(a.out) >= SPAN {
+            send_archive(mut a, put)?
+        }
+    }
+    Ok(())
+}
+
+fn content_size(content: Content) -> u64 {
+    match content {
+        Held(obj) => list.len(obj.body),
+        Long(blob) => blob.size,
+    }
+}
+
+fn held_body(take content: Content) -> Result[Bytes, String] waits {
+    let Object(body: take body, ..) = match take content {
+        Held(take obj) => take obj,
+        Long(take blob) => whole_content(take blob)?,
+    }
+    Ok(take body)
+}
+
+fn export_body(
+    mut repo: Repository,
+    raw: Bytes,
+    commit: object.Id,
+    expand: scoped fn(mut Repository, object.Id, Bytes) -> Result[Bytes, String] waits,
+) -> Result[Bytes, String] waits {
+    let mut out: Bytes = []
+    let mut at = 0u64
+    while let Some(start) = list.find_slice(list.slice(raw, at, list.len(raw)), b"$Format:") {
+        let from = at + start + 8
+        let Some(end) = list.find_byte(raw, from, list.len(raw), b'$') else {
+            break
+        }
+        list.append(mut out, list.slice(raw, at, at + start))
+        list.append(mut out, expand(mut repo, commit, list.slice(raw, from, end))?)
+        at = end + 1
+    }
+    list.append(mut out, list.slice(raw, at, list.len(raw)))
+    Ok(take out)
+}
+
+/// Passes an archive of a tree on in parts. `told` hears `(false, name)` for each entry of the tree
+/// and `(true, line)` for warnings, and `expand` fills in what a file asks for between `$Format:`
+/// and `$`.
+pub fn archive(
+    mut repo: Repository,
+    revision: String,
+    how: Archiving,
+    told: scoped fn(bool, Bytes) waits,
+    expand: scoped fn(mut Repository, object.Id, Bytes) -> Result[Bytes, String] waits,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let named = if option.is_some(path_colon(string.as_bytes(revision))) {
+        match resolve_detailed(mut repo, revision) {
+            Ok(id) => Ok((object.hex(id), read_walked(mut repo, id)?)),
+            Error(take why) => Error(take why),
+        }
+    } else {
+        expression_object(mut repo, revision, Untagged)
+    }
+    let (hex, obj) = named
+        ?=> |why| match why {
+            InvalidName(_) => "not a valid object name: \(revision)",
+            _ => resolution_error(why),
+        }
+    let mut id = ""
+    let mut stamp = how.now
+    let root = match obj.kind {
+        Commit => {
+            id = clone(hex)
+            stamp = commit_date(obj)
+            read_tree(mut repo, hex)?
+        },
+        Tree => clone(obj),
+        _ => return Error("not a tree object: \(hex)"),
+    }
+    if let Some(chosen) = how.stamp {
+        stamp = chosen
+    }
+    let commit = object.parse(repo.format, id)
+    let paths = view how.paths
+    let prefix = view how.prefix
+    let mut walk = walk_tree(
+        repo,
+        root,
+        TreeSelection(recursive: true, show_trees: true, only_trees: false, roots: []),
+    )?
+    let mut all: List[(Bytes, tree.Entry)] = []
+    let mut used: List[bool] = []
+    let mut strays: List[bool] = []
+    let mut listed: Map[Bytes, Option[object.Id]] = map.new()
+    while let Some(take row) = next_tree(mut repo, mut walk)? {
+        let (path, take entry) = file_entry(take row)
+        let raw = object.path_bytes(path)
+        let folder = entry.mode == Directory
+        if list.ends_with(raw, b".gitattributes") {
+            map.insert(
+                mut listed,
+                clone(raw),
+                if regular_mode(entry.mode) {
+                    Some(clone(entry.id))
+                } else {
+                    None
+                },
+            )
+        }
+        mark_selected(paths, raw, folder || entry.mode == Submodule, mut used)
+        if !list.starts_with(raw, how.base) {
+            let mut with_slash = clone(raw)
+            list.push(mut with_slash, b'/')
+            if with_slash != how.base {
+                mark_selected(paths, raw, folder || entry.mode == Submodule, mut strays)
+            }
+            continue
+        }
+        if folder && may_select_below(paths, raw) || selected(path, entry.mode, paths) {
+            list.push(mut all, (clone(raw), take entry))
+        }
+    }
+    for i in 0u64 .. list.len(paths.items) {
+        let item = view paths.items[i]
+        if item.exclude {
+            continue
+        }
+        if i >= list.len(used) || !used[i] {
+            return Error("pathspec '\(item.shown)' did not match any files")
+        }
+        if i < list.len(strays) && strays[i] {
+            return Error("pathspec '\(item.shown)' matches files outside the current directory")
+        }
+    }
+    let top = object.identify(repo.format, Tree, root.body)
+    if how.worktree_rules {
+        let nothing = object.identify(repo.format, Tree, [])
+        attributes_as_checked_out(mut repo, nothing, map.new())
+    } else if repo.attributes.tree == None {
+        attributes_from_tree(mut repo, Some(clone(top)))
+        repo.attributes.listed = Some(take listed)
+    }
+    let most = big_file_threshold(repo)?
+    let mut a = start_archive(how.format, how.level, how.mask, id, stamp, repo.now)?
+    if list.ends_with(prefix, b"/") {
+        told(false, prefix)
+        let _ = pack_entry(mut a, folder_entry(clone(prefix), Directory, clone(top)), told, put)?
+    }
+    if option.is_some(repo.promised) {
+        let mut files: List[object.Id] = []
+        for (_, entry) in all {
+            add_content(mut files, Some((entry.mode, clone(entry.id))))
+        }
+        fetch_missing(mut repo, files)?
+    }
+    let export_attrs: List[String] = ["export-ignore", "export-subst"]
+    let mut skip: Bytes = []
+    let mut real = folders()
+    let mut waiting: List[(Bytes, object.Id)] = []
+    for (name, entry) in all {
+        if !list.is_empty(skip) && list.starts_with(name, skip) {
+            continue
+        }
+        while !list.is_empty(waiting) && !list.starts_with(name, waiting[list.len(waiting) - 1].0) {
+            let _ = list.pop(mut waiting)
+        }
+        if entry.mode != Directory {
+            for (above, tree) in replace(mut waiting, []) {
+                let shown = archived_name(how, above)
+                told(false, shown)
+                let _ = pack_entry(
+                    mut a,
+                    folder_entry(take shown, Directory, clone(tree)),
+                    told,
+                    put,
+                )?
+            }
+        }
+        let dir = entry.mode == Directory || entry.mode == Submodule
+        let mut dir_name: Bytes = []
+        if dir {
+            dir_name = clone(name)
+            list.push(mut dir_name, b'/')
+        }
+        let (ignored, filled) = {
+            let queried = if dir {
+                view dir_name
+            } else {
+                view name
+            }
+            if still_quiet(repo, queried, false) {
+                (false, false)
+            } else {
+                let given = path_attributes(mut repo, queried, export_attrs)?
+                (given[0] == Set, given[1] == Set)
+            }
+        }
+        if ignored {
+            if dir {
+                skip = take dir_name
+            }
+            continue
+        }
+        if entry.mode == Directory {
+            list.push(mut waiting, (take dir_name, clone(entry.id)))
+            continue
+        }
+        let shown = archived_name(
+            how,
+            if dir {
+                view dir_name
+            } else {
+                view name
+            },
+        )
+        told(false, shown)
+        if dir {
+            let _ = pack_entry(
+                mut a,
+                folder_entry(take shown, clone(entry.mode), clone(entry.id)),
+                told,
+                put,
+            )?
+            continue
+        }
+        let mut content = open_as(mut repo, entry.id, Unverified, false)?
+        if let Held(obj) = view content && obj.kind != Blob {
+            return Error("invalid archive blob")
+        }
+        let long = entry.mode != Link && !filled && content_size(content) > most
+        if entry.mode != Link && !long {
+            content = content_for_worktree(
+                mut repo,
+                mut real,
+                name,
+                take content,
+                Some(clone(entry.id)),
+                false,
+            )?
+            if let Some(of) = view commit && filled {
+                let body = export_body(mut repo, held_body(take content)?, of, expand)?
+                content = Held(Object(kind: Blob, body: take body))
+            }
+        }
+        let mut diff: DiffKind = Guessed
+        if how.format == Zip {
+            diff = diff_kind(mut repo, name)?
+        }
+        let size = content_size(content)
+        if let Some(
+            take spare,
+        ) = pack_entry(
+            mut a,
+            ArchiveEntry(
+                name: take shown,
+                mode: clone(entry.mode),
+                id: clone(entry.id),
+                content: take content,
+                size,
+                long,
+                diff: take diff,
+            ),
+            told,
+            put,
+        )? {
+            recycle_pack_buffer(mut repo, take spare)
+        }
+    }
+    add_files(mut a, how.added, repo.format, told, put)?
+    end_archive(mut a, id)
+    send_archive(mut a, put)?
+    if how.format == TarGz {
+        finish_gzip(mut a, put)?
+    }
+    Ok(())
+}
+
+/// Writes a ZIP of relative file names. The ZIP shows UTC for `stamp`, in seconds since
+/// 1970-01-01 UTC. The callback `put` receives the archive in order.
+pub fn zip_files(
+    files: List[AddedFile],
+    stamp: u64,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut seen: std.set.Set[String] = std.set.new()
+    for file in files {
+        let path = string.from_utf8(clone(file.name)) ?=> |_| "invalid ZIP path"
+        if !std.path.is_valid(path)
+            || string.contains(path, "..")
+            || string.contains(path, "\\")
+            || string.contains(path, ":")
+            || string.byte_len(path) > 65535 {
+            return Error("invalid ZIP path")
+        }
+        if !std.set.insert(mut seen, clone(path)) {
+            return Error("duplicate ZIP path")
+        }
+    }
+    let mut a = start_archive(
+        Zip,
+        option.unwrap(std.flate.checked_level(0)),
+        0,
+        "",
+        stamp,
+        dates.utc(0),
+    )?
+    add_files(mut a, files, Sha1, scoped fn(_: bool, _: Bytes) waits {}, put)?
+    end_archive(mut a, "")
+    send_archive(mut a, put)
+}
+
+fn add_files(
+    mut a: Packing,
+    files: List[AddedFile],
+    format: object.Format,
+    told: scoped fn(bool, Bytes) waits,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let digits = object.width(format) * 2
+    for i in 0u64 .. list.len(files) {
+        let file = view files[i]
+        // Git numbers the files that have no name of their own.
+        let mut number = std.hex.encode_u64_padded(i + 1, 16)
+        string.push_repeat(mut number, "0", digits - string.byte_len(number))
+        let _ = pack_entry(
+            mut a,
+            ArchiveEntry(
+                name: clone(file.name),
+                mode: if file.executable {
+                    Executable
+                } else {
+                    File
+                },
+                id: option.unwrap(object.parse(format, number)),
+                content: Held(Object(kind: Blob, body: clone(file.body))),
+                size: list.len(file.body),
+                long: false,
+                diff: Guessed,
+            ),
+            told,
+            put,
+        )?
+    }
+    Ok(())
+}
+
+fn archived_name(how: Archiving, name: Bytes) -> Bytes {
+    if list.is_empty(how.prefix) && list.is_empty(how.base) {
+        return clone(name)
+    }
+    let mut out = clone(how.prefix)
+    list.append(mut out, list.slice(name, list.len(how.base), list.len(name)))
+    take out
+}
+
+fn folder_entry(take name: Bytes, take mode: tree.Mode, take id: object.Id) -> ArchiveEntry {
+    ArchiveEntry(
+        name: take name,
+        mode: take mode,
+        id: take id,
+        content: Held(Object(kind: Blob, body: [])),
+        size: 0,
+        long: false,
+        diff: Guessed,
+    )
+}
+
+fn start_archive(
+    format: ArchiveFormat,
+    level: std.flate.Level,
+    mask: u64,
+    id: String,
+    stamp: u64,
+    here: dates.Here,
+) -> Result[Packing, String] {
+    let framing: std.flate.Format = if format == Zip {
+        Raw
+    } else {
+        Gzip
+    }
+    let date = if format == Zip {
+        if stamp > 4294967295 {
+            return Error("unsupported ZIP dimensions")
+        }
+        zip_date(stamp, here)?
+    } else {
+        0u32
+    }
+    let zeros: Bytes = if format == Zip {
+        []
+    } else {
+        list.filled(512, 0u8)
+    }
+    let mut a = Packing(
+        format: clone(format),
+        level: level,
+        mask: mask,
+        stamp,
+        date,
+        coder: std.flate.encoder(framing, level),
+        out: [],
+        sent: 0,
+        directory: [],
+        compressed: [],
+        zeros: take zeros,
+        count: 0,
+    )
+    if format != Zip {
+        start_tar(mut a.out, a.zeros, id, stamp)?
+    }
+    Ok(take a)
+}
+
+fn pack_entry(
+    mut a: Packing,
+    take entry: ArchiveEntry,
+    told: scoped fn(bool, Bytes) waits,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[Option[Bytes], String] waits {
+    a.count += 1
+    if a.format == Zip {
+        zip_entry(mut a, take entry, told, put)
+    } else {
+        tar_entry(mut a, take entry, put)
+    }
+}
+
+fn end_archive(mut a: Packing, id: String) {
+    if a.format == Zip {
+        end_zip(mut a, id)
+    } else {
+        end_tar(mut a)
+    }
+}

@@ -1,0 +1,672 @@
+pub type StashApplied {
+    /// What the merge said, in path order.
+    messages: List[MergeNote],
+    warnings: List[String],
+    /// The stash holds no change to a tracked file.
+    unchanged: bool,
+    /// Untracked files that were not restored because something is already there.
+    existing: List[String],
+    /// Warnings and errors from restoring what was staged.
+    staging: List[String],
+    /// Whether another process kept `ORIG_HEAD` from being written.
+    held: bool,
+    end: ApplyEnd,
+}
+
+/// `IndexConflict` means that staged changes do not fit the current index. `StagedInTheWay`
+/// names what was already staged, which stays in the files.
+pub type ApplyEnd =
+    Restored
+    | Conflicted
+    | Unresolved(List[String])
+    | InTheWay(List[Block])
+    | IndexConflict
+    | StagedInTheWay(List[String])
+
+/// What a stash changed, untracked files included or alone.
+pub fn stashed_changes(
+    mut repo: Repository,
+    entry: Stash,
+    tracked: bool,
+    untracked: bool,
+) -> Result[List[Change], String] waits {
+    let mut out: List[Change] = []
+    if tracked {
+        out = tree_changes(mut repo, entry.base.tree, entry.tree, whole_tree())?
+    }
+    if let Some(root) = entry.untracked && untracked {
+        for row in root_changes(mut repo, None, Some(clone(root)), whole_tree())? {
+            list.push(mut out, clone(row))
+        }
+        list.sort_stable(mut out, change_order)
+    }
+    Ok(take out)
+}
+
+/// Merges a stash into the worktree. New files stay staged and other changes do not, unless
+/// `with_index` restores what was staged. Nothing is dropped here.
+pub fn apply_stash(
+    mut repo: Repository,
+    worktree: Dir,
+    entry: Stash,
+    with_index: bool,
+    here: String,
+    committer: Signature,
+) -> Result[StashApplied, String] waits {
+    hold_worktree(
+        mut repo,
+        scoped fn(
+            mut repo: Repository,
+            mut index_file: Option[lockfile.Lock],
+        ) -> Result[StashApplied, String] waits {
+            apply_at(mut repo, worktree, mut index_file, entry, with_index, here, committer)
+        },
+    )
+}
+
+fn expose_stashed_work(
+    repo: Repository,
+    before: List[index.Entry],
+    mut next: List[index.Entry],
+    mut plan: WorkPlan,
+    replayed: bool,
+) {
+    if !option.is_some(repo.sparse) {
+        return
+    }
+    for i in 0 .. list.len(next) {
+        if next[i].mode == Submodule || !outside_sparse(repo, object.path_bytes(next[i].path)) {
+            continue
+        }
+        let Some(at) = find_row(plan.rows, object.path_bytes(next[i].path)) else {
+            next[i].skip_worktree = false
+            continue
+        }
+        let hidden = plan.rows[at].skip_worktree
+        let same = same_blob(plan.rows[at], next[i].mode, next[i].id)
+        let added = !replayed && find_row(before, object.path_bytes(next[i].path)) == None
+        let show = hidden && (!same || added)
+        if show {
+            list.push(
+                mut plan.edits,
+                WorkEdit(
+                    path: clone(object.path_bytes(next[i].path)),
+                    guard: Vacant,
+                    target: Some(at),
+                ),
+            )
+            plan.rows[at].skip_worktree = false
+        }
+        next[i].skip_worktree = hidden && !show
+    }
+}
+
+fn apply_at(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index_file: Option[lockfile.Lock],
+    entry: Stash,
+    with_index: bool,
+    here: String,
+    committer: Signature,
+) -> Result[StashApplied, String] waits {
+    logs_as(mut repo, committer, "reset", "")
+    let input = index_data(mut repo)?
+    let rows = rows_to_edit(repo, input)?
+    let mut result = StashApplied(
+        messages: [],
+        warnings: [],
+        unchanged: false,
+        existing: [],
+        staging: [],
+        held: false,
+        end: Restored,
+    )
+    let missing = unmerged_names(rows)?
+    if !list.is_empty(missing) {
+        result.end = Unresolved(take missing)
+        return Ok(take result)
+    }
+    let known = trees_for(repo, input, rows)
+    let current = write_rows(mut repo, clone(rows), None, false, known)?
+    let mut destination: Option[List[index.Entry]] = None
+    if with_index && entry.index != entry.base.tree && entry.index != current {
+        let Some(take replayed) = staged_rows(mut repo, rows, entry, mut result.staging)? else {
+            result.end = IndexConflict
+            return Ok(take result)
+        }
+        result.held = note_reset(mut repo, commit_line(committer)?)?
+        if let Some(tip) = head(mut repo)? && tip.tree != current {
+            let mut paths: List[String] = []
+            for change in tree_changes(mut repo, tip.tree, current, whole_tree())? {
+                list.push(mut paths, string.lossy_utf8(object.path_bytes(change.path)))
+            }
+            result.end = StagedInTheWay(take paths)
+            return Ok(take result)
+        }
+        destination = Some(take replayed)
+    }
+    let mut work = work_files(repo, worktree, here, rows)
+    result.unchanged = entry.base.tree == entry.tree
+    if result.unchanged {
+        if let Some(saved) = destination {
+            let raw = index.write_rows(repo.format, input, saved, false)?
+            finish_index(
+                mut repo,
+                option.unwrap(replace(mut index_file, None)),
+                Ok(Some(take raw)),
+            )?
+        }
+    } else {
+        let names = SideNames(
+            base: "Stash base",
+            ours: "Updated upstream",
+            theirs: "Stashed changes",
+        )
+        let rules = configured_merge(repo)?
+        let merged = merge_roots(mut repo, entry.base.tree, current, entry.tree, names, rules, 0)?
+        let mut plan = carry_plan(
+            mut work,
+            mut repo,
+            rows,
+            Some(clone(current)),
+            Some(clone(merged.root)),
+            true,
+            merged.conflicts,
+        )?
+        if !list.is_empty(plan.blocked) {
+            result.end = InTheWay(clone(plan.blocked))
+        } else {
+            let raw = if merged.clean {
+                let replayed = option.is_some(destination)
+                let mut next = match destination {
+                    Some(take saved) => take saved,
+                    None => with_new_files(rows, plan.rows)?,
+                }
+                if !replayed {
+                    restage_hidden(mut repo, mut next, plan.rows)
+                }
+                expose_stashed_work(repo, rows, mut next, mut plan, replayed)
+                index.write_rows(repo.format, input, next, false)?
+            } else {
+                result.end = Conflicted
+                index.write_contested(repo.format, input, plan.rows, merged.conflicts)?
+            }
+            write_hooked_ref(mut repo, "AUTO_MERGE", object.hex(merged.root))?
+            apply_work(mut work, mut repo, mut plan, None)?
+            finish_index(
+                mut repo,
+                option.unwrap(replace(mut index_file, None)),
+                Ok(Some(take raw)),
+            )?
+            result.messages = clone(merged.messages)
+            result.warnings = clone(merged.warnings)
+        }
+    }
+    if let Some(root) = entry.untracked {
+        result.existing = restore_untracked(mut work, mut repo, root)?
+    }
+    Ok(take result)
+}
+
+// Puts the staged changes of a stash on top of `rows` as a patch: each must find the lines
+// around it unchanged. None when one does not, and `notes` says why. Like Git, it leaves out
+// submodules that settings hide, and fails when nothing else was staged.
+fn staged_rows(
+    mut repo: Repository,
+    rows: List[index.Entry],
+    entry: Stash,
+    mut notes: List[String],
+) -> Result[Option[List[index.Entry]], String] waits {
+    let mut edits: Map[u64, Option[index.Entry]] = map.new()
+    let mut added: List[index.Entry] = []
+    let mut fits = true
+    let mut known: Option[Submodules] = None
+    let mut seen = false
+    for change in tree_changes(mut repo, entry.base.tree, entry.index, whole_tree())? {
+        let raw = object.path_bytes(change.path)
+        if module_change(change.before, change.after)
+            && own_ignore(mut repo, mut known, raw)? == Some(All) {
+            continue
+        }
+        seen = true
+        let name = string.lossy_utf8(raw)
+        let mut mode: Option[tree.Mode] = None
+        if let Some((old_mode, old)) = change.before {
+            let Some(at) = find_row(rows, raw) else {
+                list.push(mut notes, "error: \(name): does not exist in index")
+                fits = false
+                continue
+            }
+            let row = view rows[at]
+            if file_kind(row.mode) != file_kind(old_mode) {
+                list.push(mut notes, "error: \(name): wrong type")
+                fits = false
+                continue
+            }
+            if row.mode != old_mode {
+                list.push(
+                    mut notes, "warning: \(name) has type \(mode_text(row.mode)), expected \(mode_text(old_mode))",
+                )
+            }
+            mode = Some(clone(row.mode))
+            let target = match change.after {
+                Some((new_mode, id)) if file_kind(new_mode) == file_kind(old_mode) => {
+                    if new_mode != old_mode {
+                        mode = Some(clone(new_mode))
+                    }
+                    Some(clone(id))
+                },
+                _ => None,
+            }
+            let have = clone(row.id)
+            match patched(mut repo, raw, old_mode, old, target, have)? {
+                Ok(Some(take id)) => {
+                    let fresh = new_row(repo, change.path, option.unwrap(clone(mode)), id)?
+                    map.insert(mut edits, at, Some(take fresh))
+                    continue
+                },
+                Ok(None) => {
+                    map.insert(mut edits, at, None)
+                },
+                Error(why) => {
+                    list.push(mut notes, "error: \(why)")
+                    list.push(mut notes, "error: \(name): patch does not apply")
+                    fits = false
+                    continue
+                },
+            }
+        } else if option.is_some(find_row(rows, raw)) {
+            list.push(mut notes, "error: \(name): already exists in index")
+            fits = false
+            continue
+        }
+        if let Some((new_mode, id)) = change.after {
+            list.push(mut added, new_row(repo, change.path, new_mode, id)?)
+        }
+    }
+    if !seen {
+        list.push(mut notes, "error: No valid patches in input (allow with \"--allow-empty\")")
+        fits = false
+    }
+    if !fits {
+        return Ok(None)
+    }
+    let mut kept: List[index.Entry] = []
+    for i in 0u64 .. list.len(rows) {
+        match map.get(edits, i) {
+            Some(Some(row)) => list.push(mut kept, clone(row)),
+            Some(None) => (),
+            None => list.push(mut kept, clone(rows[i])),
+        }
+    }
+    for row in added {
+        let raw = object.path_bytes(row.path)
+        let mut folder = clone(raw)
+        list.push(mut folder, b'/')
+        let below = first_row(kept, folder)
+        let mut clash = below < list.len(kept)
+            && list.starts_with(object.path_bytes(kept[below].path), folder)
+        for i in 0u64 .. list.len(raw) {
+            clash = clash || raw[i] == b'/' && option.is_some(find_row(kept, list.slice(raw, 0, i)))
+        }
+        if clash {
+            let name = string.lossy_utf8(raw)
+            list.push(mut notes, "error: '\(name)' appears as both a file and as a directory")
+            list.push(mut notes, "error: unable to add cache entry for \(name)")
+            return Ok(None)
+        }
+    }
+    // Both lists are in path order.
+    let mut out: List[index.Entry] = []
+    let mut at = 0u64
+    for row in kept {
+        while at < list.len(added)
+            && list.compare_bytes(object.path_bytes(added[at].path), object.path_bytes(row.path))
+                == Less {
+            list.push(mut out, clone(added[at]))
+            at += 1
+        }
+        list.push(mut out, clone(row))
+    }
+    while at < list.len(added) {
+        list.push(mut out, clone(added[at]))
+        at += 1
+    }
+    Ok(Some(take out))
+}
+
+type FileKind: key = Regular | Symbolic | Nested
+
+fn file_kind(mode: tree.Mode) -> FileKind noalloc {
+    match mode {
+        Link => Symbolic,
+        Submodule => Nested,
+        _ => Regular,
+    }
+}
+
+// What the change from `old` to `target` makes of `have`: None when it deletes the file, and the
+// reason when it does not fit.
+fn patched(
+    mut repo: Repository,
+    path: Bytes,
+    mode: tree.Mode,
+    old: object.Id,
+    target: Option[object.Id],
+    have: object.Id,
+) -> Result[Result[Option[object.Id], String], String] waits {
+    if have == old {
+        return Ok(Ok(clone(target)))
+    }
+    if target == Some(clone(old)) {
+        return Ok(Ok(Some(clone(have))))
+    }
+    if mode == Submodule {
+        return Ok(Error("patch failed: \(string.lossy_utf8(path)):1"))
+    }
+    let before = blob(mut repo, old)?
+    let after = match target {
+        Some(id) => blob(mut repo, id)?,
+        None => [],
+    }
+    let name = string.lossy_utf8(path)
+    let binary = match diff_kind(mut repo, path)? {
+        Binary => true,
+        Text => false,
+        Guessed => is_binary(before) || is_binary(after),
+    }
+    if binary {
+        return Ok(Error(
+            "the patch applies to '\(name)' (\(object.hex(have))), which does not match the current contents.",
+        ))
+    }
+    let current = blob(mut repo, have)?
+    let mut said = patch_notes()
+    match place_fragments(text_fragments(before, after)?, current, EXACT, None, mut said)? {
+        Misplaced(line) => Ok(Error("patch failed: \(name):\(line)")),
+        Placed(take data) => {
+            if target == None {
+                if !list.is_empty(data) {
+                    return Ok(Error("removal patch leaves file contents"))
+                }
+                return Ok(Ok(None))
+            }
+            Ok(Ok(Some(write_cached(mut repo, Blob, data)?)))
+        },
+    }
+}
+
+// Git leaves a submodule staged when settings hide that it changed. The settings are those that
+// the merge leaves behind.
+fn restage_hidden(
+    mut repo: Repository,
+    mut rows: List[index.Entry],
+    merged: List[index.Entry],
+) waits {
+    let mut moved: List[(u64, u64)] = []
+    for from in 0 .. list.len(merged) {
+        if merged[from].mode != Submodule {
+            continue
+        }
+        if let Some(at) = find_row(rows, object.path_bytes(merged[from].path)) {
+            if rows[at].mode == Submodule && rows[at].id != merged[from].id {
+                list.push(mut moved, (at, from))
+            }
+        }
+    }
+    if list.is_empty(moved) {
+        return
+    }
+    let Ok(known) = merged_modules(mut repo, rows, merged) else {
+        return
+    }
+    for (at, from) in moved {
+        if hides_module(repo, known, object.path_bytes(merged[from].path)) == Ok(true) {
+            rows[at] = clone(merged[from])
+        }
+    }
+}
+
+// The old rows, with the files that only the merge has. An old file gives way to a new one that
+// needs its name as a directory, or that has the name of a directory above it.
+fn with_new_files(
+    rows: List[index.Entry],
+    merged: List[index.Entry],
+) -> Result[List[index.Entry], String] {
+    let mut out: List[index.Entry] = []
+    let mut added: Map[Bytes, ()] = map.new()
+    let mut above: Map[Bytes, ()] = map.new()
+    let mut i = 0u64
+    for row in merged {
+        while i < list.len(rows)
+            && list.compare_bytes(object.path_bytes(rows[i].path), object.path_bytes(row.path))
+                == Less {
+            list.push(mut out, clone(rows[i]))
+            i += 1
+        }
+        if i < list.len(rows) && rows[i].path == row.path {
+            list.push(
+                mut out,
+                if same_blob(rows[i], row.mode, row.id) {
+                    clone(row)
+                } else {
+                    clone(rows[i])
+                },
+            )
+            i += 1
+        } else {
+            let name = object.path_bytes(row.path)
+            map.insert(mut added, clone(name), ())
+            let mut at = 0u64
+            while let Some(end) = next_slash(name, at) {
+                map.insert(mut above, clone(list.slice(name, 0, end)), ())
+                at = end + 1
+            }
+            list.push(mut out, clone(row))
+        }
+    }
+    while i < list.len(rows) {
+        list.push(mut out, clone(rows[i]))
+        i += 1
+    }
+    if map.is_empty(added) {
+        return Ok(take out)
+    }
+    let mut kept: List[index.Entry] = []
+    for row in out {
+        let name = object.path_bytes(row.path)
+        let mut displaced = map.contains(above, name)
+        let mut at = 0u64
+        while let Some(end) = next_slash(name, at) {
+            displaced = displaced || map.contains(added, list.slice(name, 0, end))
+            at = end + 1
+        }
+        if !displaced {
+            list.push(mut kept, clone(row))
+        }
+    }
+    Ok(take kept)
+}
+
+// Writes the untracked files of a stash where nothing is, and returns those that were in use.
+fn restore_untracked(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    root: object.Id,
+) -> Result[List[String], String] waits {
+    let mut existing: List[String] = []
+    let mut found: List[index.Entry] = []
+    let mut names: List[Bytes] = []
+    for (path, entry) in root_files(mut repo, Some(clone(root)))? {
+        add_raw_path(mut names, object.path_bytes(path))
+        list.push(mut found, new_row(repo, path, entry.mode, entry.id)?)
+    }
+    check_folder_room(repo, work.dirs.real, names)?
+    for row in found {
+        check_new_hook(repo, object.path_bytes(row.path), row.mode, CHECKOUT_HOOKS)?
+    }
+    attributes_with(mut repo, found, true)
+    for row in found {
+        let name = object.path_bytes(row.path)
+        if row.mode == Submodule {
+            return Error("cannot restore the submodule '\(string.lossy_utf8(name))'")
+        }
+        let blocked = match above(work.root, mut work.dirs.real, name)? {
+            Linked | Occupied => true,
+            Missing => false,
+            Real => option.is_some(look(work.root, mut work.dirs.real, name)?),
+        }
+        if blocked {
+            list.push(mut existing, string.lossy_utf8(name))
+            continue
+        }
+        let content = blob_for(mut work, mut repo, row)?
+        check_checkout_mode(work.root, mut work.rights, row.mode)?
+        let body = match take content {
+            Held(Object(body: take held, ..)) => Some(take held),
+            Long(take blob) => {
+                stage_long(work.root, mut work.dirs.real, name, row.mode, take blob)?
+                None
+            },
+        }
+        ensure_parents(mut work, name, false)?
+        let _ = put_file(mut work, name, row.mode, body)?
+    }
+    Ok(take existing)
+}
+
+/// `Unsaved` says which file could not be converted or read.
+pub type AutostashStart = Unneeded | SetAside(object.Id) | Unsaved(String)
+
+pub type AutostashEnd = NoAutostash | Reapplied | KeptInList(object.Id)
+
+/// Sets local changes aside for a command that needs a clean worktree, recording them in
+/// `file` of the Git directory first.
+pub fn autostash(
+    mut repo: Repository,
+    worktree: Dir,
+    file: String,
+    here: String,
+    author: Signature,
+    committer: Signature,
+) -> Result[AutostashStart, String] waits {
+    if result.is_ok(host.stat(repo.head, file)) {
+        return Error("an earlier autostash is still recorded in \(file)")
+    }
+    let request = StashRequest(
+        spec: whole_tree(),
+        files: Tracked,
+        keep_index: false,
+        staged_only: false,
+        message: Some("autostash"),
+        place: InFile(clone(file)),
+        here: clone(here),
+    )
+    match save_stash(
+        mut repo,
+        worktree,
+        request,
+        author,
+        committer,
+        scoped fn(_: String, _: object.Id) -> Result[Option[ModuleState], String] waits {
+            Ok(None)
+        },
+    )? {
+        Saved(done) => {
+            if let Some(Stopped(why)) = done.failed {
+                return Error(clone(why))
+            }
+            Ok(SetAside(clone(done.id)))
+        },
+        NothingToSave | NothingButTimes | NothingStaged => Ok(Unneeded),
+        NoCommit => Error("You do not have the initial commit yet"),
+        Announced(name) => Error("Entry '\(name)' not uptodate. Cannot merge."),
+        InTheWay(
+            rows,
+        ) => Error("'\(string.lossy_utf8(rows[0].path))' holds untracked files that would be lost"),
+        Unresolved(names) => Error("\(names[0]): needs merge"),
+        Unmatched(_) => Error("Cannot autostash"),
+        Refused(why, _) => Ok(Unsaved(clone(why))),
+    }
+}
+
+/// Applies what `autostash` recorded in `file`. Changes that do not fit go to the stash list
+/// before the record is removed, so they are never lost.
+pub fn apply_autostash(
+    mut repo: Repository,
+    worktree: Dir,
+    file: String,
+    here: String,
+    committer: Signature,
+    // Whether AUTO_MERGE goes, which Git keeps unless a merge was made.
+    merged: bool,
+) -> Result[AutostashEnd, String] waits {
+    let end = restore_autostash(mut repo, worktree, file, here, committer)?
+    match end {
+        NoAutostash => (),
+        _ => {
+            if merged {
+                remove_merge_ref(mut repo, ["AUTO_MERGE"])?
+            }
+            host.remove(repo.head, file) ?=> |_| "cannot remove Git \(file)"
+        },
+    }
+    Ok(take end)
+}
+
+/// Moves what `autostash` recorded in `file` to the stash list, and says whether there was any.
+pub fn shelve_autostash(
+    mut repo: Repository,
+    file: String,
+    committer: Signature,
+) -> Result[bool, String] waits {
+    let Some(raw) = text(repo.head, file)? else {
+        return Ok(false)
+    }
+    let Some(take id) = object.parse(repo.format, raw) else {
+        return Error("invalid \(file)")
+    }
+    store_stash(mut repo, id, "autostash", committer)?
+    host.remove(repo.head, file) ?=> |_| "cannot remove Git \(file)"
+    Ok(true)
+}
+
+/// Whether changes set aside in `file` still wait there.
+pub fn autostash_waiting(repo: Repository, file: String) -> bool waits {
+    result.is_ok(host.stat(repo.head, file))
+}
+
+// Applies the changes as `apply_autostash` does, leaving the record for the caller to remove.
+fn restore_autostash(
+    mut repo: Repository,
+    worktree: Dir,
+    file: String,
+    here: String,
+    committer: Signature,
+) -> Result[AutostashEnd, String] waits {
+    let Some(raw) = text(repo.head, file)? else {
+        return Ok(NoAutostash)
+    }
+    let Some(take id) = object.parse(repo.format, raw) else {
+        return Error("invalid \(file)")
+    }
+    let Some(entry) = stash_at(mut repo, id, None)? else {
+        return Error("\(file) does not name a stash")
+    }
+    let kept = match apply_stash(mut repo, worktree, entry, false, here, committer) {
+        Ok(StashApplied(end: Restored, existing, ..)) => !list.is_empty(existing),
+        Ok(_) => true,
+        Error(_) => true,
+    }
+    if kept {
+        store_stash(mut repo, id, "autostash", committer)?
+    }
+    Ok(
+        if kept {
+            KeptInList(take id)
+        } else {
+            Reapplied
+        },
+    )
+}

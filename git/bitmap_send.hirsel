@@ -1,0 +1,717 @@
+// Sends a pack that a reachability bitmap chose. Records of the packs that the bitmap covers are
+// copied as they are, and only what they can't supply goes through the search for deltas.
+
+// The objects that a bitmap chose, and the packs that have them.
+type MappedPack {
+    reach: ReachMap,
+    set: ReachSet,
+    packs: List[MappedRun],
+    // How many objects were chosen.
+    count: u64,
+}
+
+// The bits of one pack.
+type MappedRun {
+    file: HostFile,
+    // Where to open the pack again, to pass on all of it.
+    home: Index,
+    // Its first bit.
+    first: u64,
+    // Where the record of each bit starts. These go up, and at the end is where the last one ends.
+    from: List[u64],
+    // Where each ends, if the pack has others in between that got no bit here.
+    to: List[u64],
+}
+
+// What a tip of a mapped choice is good for.
+type MapTips {
+    commits: List[object.Id],
+    others: List[(object.Id, object.Kind)],
+}
+
+// A part of an old pack that was copied without a change: where it starts and ends there, and
+// where it starts in the new pack.
+type CopiedPart: plain {
+    from: u64,
+    to: u64,
+    out: u64,
+}
+
+// The parts of a pack that were read last. Reading jumps ahead in small steps, and goes on in large
+// ones.
+type PackView {
+    wide: FileSpan,
+    near: FileSpan,
+    far: bool,
+}
+
+// The most bytes before the compressed part of a record: its size, and a distance or an ID.
+const RECORD_HEAD: u64 = 64
+
+// Up to so many commits, a walk chooses what a receiver with some history lacks. It takes no longer
+// than opening a bitmap and copying from the pack, and it finds deltas of what the receiver has,
+// which make the pack several times smaller. On curl's history both take the same time at about 400.
+const FEW_COMMITS: u64 = 256
+
+/// Whether a bitmap can tell what a filter keeps.
+pub fn maps_filter(filter: Filter) -> bool {
+    match filter {
+        All(parts) => list.all(parts, maps_filter),
+        NoBlobs | OnlyKind(_) | SmallBlobs(_) => true,
+        Shallower(depth) => depth == 0,
+        Patterns(_) => false,
+    }
+}
+
+// Whether the settings and the state of a repository let a bitmap choose what to send.
+fn may_map(repo: Repository) -> Result[bool, String] waits {
+    Ok(
+        config_switch(repo, "pack.usebitmaps")? != Some(false)
+            && config_switch(repo, "pack.usepathwalk")? != Some(true)
+            // With this off, no record may be copied unseen, and nothing here would be quicker.
+            && !reuse_is_off(repo)
+            && !is_partial(repo)
+            && map.is_empty(boundary(repo)?)
+            && option.is_none(text(repo.common, "info/grafts")?),
+    )
+}
+
+fn reuse_is_off(repo: Repository) -> bool {
+    let Some(value) = config_value(repo, "pack.allowpackreuse") else {
+        return false
+    }
+    config_flag(Some(take value)) == Some(false)
+}
+
+// Lets a bitmap choose the objects that `wants` reach and `holds` don't, with the tags among
+// `tags` that lead to one of them. None if a walk has to choose.
+fn map_choice(
+    mut repo: Repository,
+    wants: List[object.Id],
+    holds: List[object.Id],
+    filter: Option[Filter],
+    tags: List[object.Id],
+    mut problems: List[ReachProblem],
+) -> Option[MappedPack] waits {
+    // The walk tells what is wrong with the history.
+    let Ok(FoundReach(map: take map, problems: take found)) = find_reach_map(mut repo) else {
+        return None
+    }
+    problems = take found
+    let mut reach = take map?
+    // An incomplete pack is worse than a slow one, so nothing may be damaged here.
+    let body = list.len(reach.raw) - repo.width
+    if !check_bitmap_sum(repo.format, reach.raw, body) {
+        return None
+    }
+    let packs = result.ok(mapped_runs(mut repo, mut reach))?
+    let mut set = result.ok(reach_set(mut repo, reach))?
+    result.ok(map_sides(mut repo, mut reach, mut set, wants, holds))?
+    if let Some(filter) = view filter {
+        let mut named: List[(object.Id, object.Kind)] = []
+        for id in wants {
+            list.push(mut named, (clone(id), result.ok(kind_in_map(mut repo, mut reach, id))?))
+        }
+        result.ok(sift_reach(mut repo, mut reach, mut set, filter, named, false))?
+    } else {
+        result.ok(sift_reach(mut repo, mut reach, mut set, All([]), [], false))?
+    }
+    for id in tags {
+        result.ok(map_tag(mut repo, mut reach, mut set, id))?
+    }
+    let mut count = shared_bits(set.want, set.want)
+    for side in set.sides {
+        if side != 0 {
+            count += 1
+        }
+    }
+    Some(MappedPack(reach: take reach, set: take set, packs: take packs, count))
+}
+
+// Opens the packs of a bitmap and finds the record of each bit. An order that is not the one of
+// the records makes the bits stand for other objects, so it is an error.
+fn mapped_runs(
+    mut repo: Repository,
+    mut reach: ReachMap,
+) -> Result[List[MappedRun], LoadFault] waits {
+    let format = clone(repo.format)
+    let count = reach.space.count
+    order_bits(mut reach.space, format)?
+    let mut out: List[MappedRun] = []
+    if let Some(pack) = view reach.space.pack {
+        let home = again(pack)
+        let (starts, end) = starts_of(again(pack), repo.width)?
+        let mut from: List[u64] = list.with_capacity(count + 1)
+        let mut last = 0u64
+        for bit in 0u64 .. count {
+            let row = be32(reach.space.rows, 12 + bit * 4)
+            if row >= count || starts[row] <= last {
+                return Error(Invalid(UNSOUND_BITS))
+            }
+            last = starts[row]
+            list.push(mut from, last)
+        }
+        if end <= last {
+            return Error(Invalid(UNSOUND_BITS))
+        }
+        list.push(mut from, end)
+        let file = open_table_file(home.db, home.path)?
+        list.push(mut out, MappedRun(file, home: take home, first: 0, from: take from, to: []))
+        return Ok(take out)
+    }
+    // Bases are named from this index, so a wrong name in it would leave deltas without a base.
+    if !read_table(mut reach.space.table, mut reach.space.file) {
+        return Error(Invalid(UNSOUND_BITS))
+    }
+    let end = list.len(reach.space.table.pages[0]) - repo.width
+    if !check_bitmap_sum(format, reach.space.table.pages[0], end) {
+        return Error(Invalid(UNSOUND_BITS))
+    }
+    let mut known: List[bool] = list.filled(list.len(reach.space.packs), false)
+    let mut bit = 0u64
+    while bit < count {
+        let first = bit
+        let (pack, _) = many_place(mut reach.space, bit_row(reach.space, bit)?)?
+        if pack >= list.len(known) || known[pack] {
+            return Error(Invalid(UNSOUND_BITS))
+        }
+        known[pack] = true
+        let home = again(reach.space.packs[pack])
+        let ordered = opened_order(again(home), format)?
+        let mut from: List[u64] = []
+        let mut to: List[u64] = []
+        while bit < count {
+            let (next, at) = many_place(mut reach.space, bit_row(reach.space, bit)?)?
+            if next != pack {
+                break
+            }
+            if at >= ordered.end || bit > first && at <= from[bit - first - 1] {
+                return Error(Invalid(UNSOUND_BITS))
+            }
+            let step = step_at(ordered.walk, at)
+            if step == list.len(ordered.walk.steps) {
+                return Error(Invalid(UNSOUND_BITS))
+            }
+            list.push(mut from, at)
+            list.push(mut to, at + record_size(ordered, step))
+            bit += 1
+        }
+        list.push(mut from, ordered.end)
+        let file = open_table_file(home.db, home.path)?
+        list.push(mut out, MappedRun(file, home: take home, first, from: take from, to: take to))
+    }
+    Ok(take out)
+}
+
+// The kind of an object. The bitmap knows it for what it covers.
+fn kind_in_map(
+    mut repo: Repository,
+    mut reach: ReachMap,
+    id: object.Id,
+) -> Result[object.Kind, LoadFault] waits {
+    let raw = object.raw_bytes(id)
+    let name = list.slice(inline.as_list(raw), 0, object.size(id))
+    if let Some(row) = space_row(mut reach.space, name)? {
+        let bit = bit_of(mut reach.space, repo.format, row)?
+        for k in 0u64 .. 4 {
+            if has_bit(reach.kinds[k], bit) {
+                return Ok(listed_kind(k))
+            }
+        }
+    }
+    let Some(kind) = stored_kind(mut repo, id) ?=> |why| Invalid(clone(why)) else {
+        return Error(MissingObject(object.hex(id)))
+    }
+    Ok(kind)
+}
+
+fn map_tips(
+    mut repo: Repository,
+    mut reach: ReachMap,
+    ids: List[object.Id],
+) -> Result[MapTips, LoadFault] waits {
+    let mut tips = MapTips(commits: [], others: [])
+    for id in ids {
+        let mut at = clone(id)
+        let mut kind = kind_in_map(mut repo, mut reach, id)?
+        if kind != Commit {
+            list.push(mut tips.others, (clone(id), kind))
+        }
+        while kind == Tag {
+            let (below, next) = tag_below(mut repo, at)?
+            at = take below
+            kind = next
+        }
+        if kind == Commit {
+            list.push(mut tips.commits, take at)
+        }
+    }
+    Ok(take tips)
+}
+
+// Fills the two sides of a set, first the one that is left out.
+fn map_sides(
+    mut repo: Repository,
+    mut reach: ReachMap,
+    mut set: ReachSet,
+    wants: List[object.Id],
+    holds: List[object.Id],
+) -> Result[(), String] waits {
+    let limits = clone(set.limits)
+    for exclude in [true, false] {
+        let ids = if exclude {
+            view holds
+        } else {
+            view wants
+        }
+        let tips = map_tips(mut repo, mut reach, ids) ?=> |fault| load_error(fault)
+        reach_tips(mut repo, mut reach, mut set, tips.commits, exclude, limits)?
+        while let Some(row) = next_new_commit(mut repo, mut reach, mut set)? {
+            take_commit(mut repo, mut reach, mut set, row.id, true)?
+        }
+        reach_objects(mut repo, mut reach, mut set, tips.others)?
+    }
+    Ok(())
+}
+
+// Whether a sifted set has an object.
+fn in_map(
+    mut repo: Repository,
+    mut reach: ReachMap,
+    set: ReachSet,
+    id: object.Id,
+) -> Result[bool, LoadFault] waits {
+    let raw = object.raw_bytes(id)
+    let name = list.slice(inline.as_list(raw), 0, object.size(id))
+    if let Some(row) = space_row(mut reach.space, name)? {
+        return Ok(has_bit(set.want, bit_of(mut reach.space, repo.format, row)?))
+    }
+    Ok(
+        match find_name(set.others, name) {
+            Some(at) => set.sides[at] != 0,
+            None => false,
+        },
+    )
+}
+
+// Adds a tag, and the tags it leads through, if a sifted set has what the last one names.
+fn map_tag(
+    mut repo: Repository,
+    mut reach: ReachMap,
+    mut set: ReachSet,
+    id: object.Id,
+) -> Result[(), LoadFault] waits {
+    if in_map(mut repo, mut reach, set, id)? {
+        return Ok(())
+    }
+    let mut chain: List[object.Id] = []
+    let mut at = clone(id)
+    let mut kind = kind_in_map(mut repo, mut reach, id)?
+    while kind == Tag {
+        let (below, next) = tag_below(mut repo, at)?
+        list.push(mut chain, replace(mut at, take below))
+        kind = next
+    }
+    if list.is_empty(chain) || !in_map(mut repo, mut reach, set, at)? {
+        return Ok(())
+    }
+    for one in chain {
+        let raw = object.raw_bytes(one)
+        let name = list.slice(inline.as_list(raw), 0, object.size(one))
+        if let Some(row) = space_row(mut reach.space, name)? {
+            let bit = bit_of(mut reach.space, repo.format, row)?
+            if !has_bit(set.have, bit) {
+                set_bit(mut set.want, bit)
+            }
+            continue
+        }
+        let (row, added) = add_name(mut set.others, name)
+        if added {
+            list.push(mut set.kinds, kind_number(Tag))
+            list.push(mut set.sides, WANTED_SIDE)
+            list.push(mut set.hints, 0)
+        } else {
+            set.sides[row] = WANTED_SIDE
+        }
+    }
+    Ok(())
+}
+
+// Where `need` bytes from a position start in the part of a pack that is now in view.
+fn view_pack(
+    mut file: HostFile,
+    mut seen: PackView,
+    at: u64,
+    need: u64,
+) -> Result[u64, String] waits {
+    let last = if seen.far {
+        view seen.wide
+    } else {
+        view seen.near
+    }
+    let end = last.start + list.len(last.data)
+    if at < last.start || at + need > end {
+        seen.far = at >= last.start && at <= end + NEAR
+    }
+    if seen.far {
+        file_span(mut file, mut seen.wide, at, need)
+    } else {
+        file_span(mut file, mut seen.near, at, need)
+    }
+}
+
+// Copies bytes of a pack.
+fn copy_part(
+    mut file: HostFile,
+    mut seen: PackView,
+    start: u64,
+    end: u64,
+    mut out: PackOut,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut at = start
+    while at < end {
+        let from = view_pack(mut file, mut seen, at, 1)?
+        let data = if seen.far {
+            view seen.wide.data
+        } else {
+            view seen.near.data
+        }
+        let n = order.min(end - at, list.len(data) - from)
+        list.append(mut out.data, list.slice(data, from, from + n))
+        at += n
+        if list.len(out.data) >= SPAN {
+            send_out(mut out, put)?
+        }
+    }
+    Ok(())
+}
+
+// Where a record that was copied is in the new pack.
+fn copied_to(parts: List[CopiedPart], pos: u64) -> Option[u64] noalloc {
+    let mut low = 0u64
+    let mut high = list.len(parts)
+    while low < high {
+        let mid = (low + high) / 2
+        if parts[mid].from <= pos {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low == 0 || pos >= parts[low - 1].to {
+        return None
+    }
+    Some(parts[low - 1].out + (pos - parts[low - 1].from))
+}
+
+// How many records a run has.
+fn run_length(run: MappedRun) -> u64 noalloc {
+    list.len(run.from) - 1
+}
+
+fn run_end(run: MappedRun, place: u64) -> u64 noalloc {
+    if list.is_empty(run.to) {
+        run.from[place + 1]
+    } else {
+        run.to[place]
+    }
+}
+
+// The place of a record among those of a run, if one starts there.
+fn run_place(run: MappedRun, pos: u64) -> Option[u64] noalloc {
+    let mut low = 0u64
+    let mut high = run_length(run)
+    while low < high {
+        let mid = (low + high) / 2
+        if run.from[mid] < pos {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low < run_length(run) && run.from[low] == pos {
+        Some(low)
+    } else {
+        None
+    }
+}
+
+fn bit_name(
+    mut repo: Repository,
+    mut reach: ReachMap,
+    bit: u64,
+) -> Result[object.Id, String] waits {
+    let row = bit_row(reach.space, bit) ?=> |fault| load_error(fault)
+    Ok(space_name(mut reach.space, repo.format, row) ?=> |fault| load_error(fault))
+}
+
+// Copies the chosen records of one pack, one after the other. A record whose base the receiver
+// would not have by then is put off, and gets its mark in `late`.
+fn copy_run(
+    mut repo: Repository,
+    mut chosen: MappedPack,
+    which: u64,
+    thin: bool,
+    offsets: bool,
+    mut late: List[u64],
+    mut out: PackOut,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[u64, String] waits {
+    let width = repo.width
+    let mut seen = PackView(
+        wide: FileSpan(data: list.with_capacity(SPAN), start: 0),
+        near: FileSpan(data: list.with_capacity(NEAR), start: 0),
+        far: false,
+    )
+    let mut parts: List[CopiedPart] = []
+    // The bytes to copy next. More may follow them.
+    let mut due = 0u64
+    let mut end = 0u64
+    let mut copied = 0u64
+    let first = chosen.packs[which].first
+    let stop = first + run_length(chosen.packs[which])
+    let mut w = first / 64
+    while w * 64 < stop {
+        let mut left = chosen.set.want[w]
+        if w == first / 64 {
+            left &= ALL_ONES << (first & 63)
+        }
+        while left != 0 {
+            let bit = w * 64 + int.widen(int.trailing_zeros(left))
+            left &= left - 1
+            if bit >= stop {
+                break
+            }
+            let from = chosen.packs[which].from[bit - first]
+            let to = run_end(chosen.packs[which], bit - first)
+            let need = order.min(to - from, RECORD_HEAD)
+            let held = if seen.far {
+                view seen.wide
+            } else {
+                view seen.near
+            }
+            if from < held.start || from + need > held.start + list.len(held.data) {
+                // What is due may go out of view.
+                copy_part(mut chosen.packs[which].file, mut seen, due, end, mut out, put)?
+                due = end
+            }
+            let at = view_pack(mut chosen.packs[which].file, mut seen, from, need)?
+            let data = if seen.far {
+                view seen.wide.data
+            } else {
+                view seen.near.data
+            }
+            let code = (data[at] >> 4) & 7
+            let mut place = out.sent + list.len(out.data) + (end - due)
+            let mut same = code < 5
+            // A base to name by its distance or its ID, and where the compressed part starts.
+            let mut back = 0u64
+            let mut base: Option[object.Id] = None
+            let mut body = at
+            if !same {
+                while data[body] >= 128 && body < at + need {
+                    body += 1
+                }
+                body += 1
+                let mut known: Option[u64] = None
+                if code == 6 {
+                    let Some((distance, next)) = object.decode_offset(data, body, from) else {
+                        return Error("invalid Git back reference")
+                    }
+                    body = next
+                    let start = from - distance
+                    if let Some(sent) = copied_to(parts, start) {
+                        if offsets {
+                            back = place - sent
+                            same = back == distance
+                        } else {
+                            known = run_place(chosen.packs[which], start)
+                        }
+                    } else if thin {
+                        if let Some(near) = run_place(chosen.packs[which], start) {
+                            if has_bit(chosen.set.have, first + near) {
+                                known = Some(near)
+                            }
+                        }
+                    }
+                    if let Some(near) = known {
+                        base = Some(bit_name(mut repo, mut chosen.reach, first + near)?)
+                    }
+                } else if code == 7 && body + width <= at + need {
+                    // The base has to be sent already, or there is a risk of going in circles.
+                    let name = list.slice(data, body, body + width)
+                    let row = space_row(mut chosen.reach.space, name) ?=> |fault| load_error(fault)
+                    if let Some(row) = row {
+                        let other = bit_of(mut chosen.reach.space, repo.format, row)
+                            ?=> |fault| load_error(fault)
+                        same = other < bit
+                            && has_bit(chosen.set.want, other)
+                            && !has_bit(late, other)
+                            || thin && has_bit(chosen.set.have, other)
+                    }
+                } else {
+                    return Error("unsupported Git record type")
+                }
+                if !same && back == 0 && option.is_none(base) {
+                    set_bit(mut late, bit)
+                    continue
+                }
+            }
+            if from != end || !same {
+                copy_part(mut chosen.packs[which].file, mut seen, due, end, mut out, put)?
+                due = from
+                end = from
+            }
+            if !same {
+                // The view may have moved on, but the head of this record is read again then.
+                let at = view_pack(mut chosen.packs[which].file, mut seen, from, need)?
+                let data = if seen.far {
+                    view seen.wide.data
+                } else {
+                    view seen.near.data
+                }
+                place = out.sent + list.len(out.data)
+                let mut p = at
+                list.push(
+                    mut out.data,
+                    if back > 0 {
+                        (data[p] & 143) | 96
+                    } else {
+                        (data[p] & 143) | 112
+                    },
+                )
+                while data[p] >= 128 {
+                    p += 1
+                    list.push(mut out.data, data[p])
+                }
+                if back > 0 {
+                    put_distance(mut out.data, back)
+                } else if let Some(id) = view base {
+                    object.append_raw(mut out.data, id)
+                }
+                let Some((_, next)) = object.decode_offset(data, p + 1, from) else {
+                    return Error("invalid Git back reference")
+                }
+                due = from + (next - at)
+            }
+            let n = list.len(parts)
+            if same
+                && n > 0
+                && parts[n - 1].to == from
+                && parts[n - 1].out + (from - parts[n - 1].from) == place {
+                parts[n - 1].to = to
+            } else {
+                list.push(mut parts, CopiedPart(from, to, out: place))
+            }
+            end = to
+            copied += 1
+        }
+        w += 1
+    }
+    copy_part(mut chosen.packs[which].file, mut seen, due, end, mut out, put)?
+    Ok(copied)
+}
+
+// Where a bitmap file has a hint for the path of each object, by its row.
+fn map_hints(reach: ReachMap, width: u64) -> Option[u64] {
+    let flags: u16 = list.word_be(reach.raw, 6)
+    if flags & 4 == 0 {
+        return None
+    }
+    Some(list.len(reach.raw) - width - reach.space.count * 4)
+}
+
+// The objects of a choice that no record was copied for.
+fn uncopied(
+    mut repo: Repository,
+    mut chosen: MappedPack,
+    late: List[u64],
+) -> Result[PackSet, String] waits {
+    let mut set = new_set(repo.width)
+    set.named = true
+    for i in 0u64 .. list.len(chosen.set.sides) {
+        if chosen.set.sides[i] != 0 {
+            let (row, _) = add_entry(mut set, name_at(chosen.set.others, i))?
+            let mut e = entry(set, row)
+            e.hint = chosen.set.hints[i]
+            put_entry(mut set, row, e)
+        }
+    }
+    let hints = map_hints(chosen.reach, repo.width)
+    for w in 0u64 .. list.len(late) {
+        let mut left = late[w]
+        while left != 0 {
+            let bit = w * 64 + int.widen(int.trailing_zeros(left))
+            left &= left - 1
+            let at = bit_row(chosen.reach.space, bit) ?=> |fault| load_error(fault)
+            let id = space_name(mut chosen.reach.space, repo.format, at)
+                ?=> |fault| load_error(fault)
+            let raw = object.raw_bytes(id)
+            let (row, _) = add_entry(mut set, list.slice(inline.as_list(raw), 0, object.size(id)))?
+            if let Some(start) = hints {
+                let mut e = entry(set, row)
+                e.hint = list.word_be(chosen.reach.raw, start + at * 4)
+                put_entry(mut set, row, e)
+            }
+        }
+    }
+    Ok(take set)
+}
+
+// Whether a choice is all of one pack, which can then be passed on without a change.
+fn is_whole(chosen: MappedPack, offsets: bool) -> bool {
+    offsets
+        && list.len(chosen.packs) == 1
+        && chosen.count == chosen.reach.space.count
+        && all_bits_set(chosen.set.want, chosen.count)
+}
+
+// Writes a pack of what a bitmap chose and tells how many records were copied, from how many packs.
+fn send_mapped(
+    mut repo: Repository,
+    take choice: MappedPack,
+    rules: PackRules,
+    thin: bool,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+    tick: scoped fn() -> Result[(), String] waits,
+) -> Result[SentPack, String] waits {
+    let mut chosen = take choice
+    if is_whole(chosen, rules.offsets) {
+        let home = view chosen.packs[0].home
+        stream_upload(home.db, home.path, put)?
+        return Ok(SentPack(
+            count: chosen.count,
+            deltas: 0,
+            reused: 0,
+            kept: 0,
+            copied: chosen.count,
+            packs: 1,
+        ))
+    }
+    let count = chosen.count
+    let mut out = begin_pack(repo.format, count)
+    let mut late: List[u64] = list.filled(list.len(chosen.set.want), 0)
+    let mut copied = 0u64
+    let mut packs = 0u64
+    for which in 0u64 .. list.len(chosen.packs) {
+        let n = copy_run(mut repo, mut chosen, which, thin, rules.offsets, mut late, mut out, put)?
+        if n > 0 {
+            copied += n
+            packs += 1
+        }
+        tick()?
+    }
+    let mut set = uncopied(mut repo, mut chosen, late)?
+    drop(take chosen)
+    if copied + list.len(set.entries) != count {
+        return Error(UNSOUND_BITS)
+    }
+    let mut w = start_writing(mut repo, mut set, rules, tick)?
+    w.begun = Some(take out)
+    let _ = emit_next(mut repo, mut set, mut w, rules, 0, false, false, put)?
+    let mut sent = sent_records(set, count)
+    sent.copied = copied
+    sent.packs = packs
+    Ok(sent)
+}

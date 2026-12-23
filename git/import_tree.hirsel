@@ -1,0 +1,516 @@
+type ImportEntry {
+    name: Bytes,
+    mode: tree.Mode,
+    id: object.Id,
+    child: u64,
+    removed: bool,
+}
+
+type ImportFolder {
+    base: Option[object.Id],
+    prior: Option[object.Id],
+    loaded: bool,
+    raw: Bytes,
+    rows: List[ImportEntry],
+    by_name: Map[Bytes, u64],
+}
+
+fn import_folder(take base: Option[object.Id]) -> ImportFolder {
+    ImportFolder(
+        prior: clone(base),
+        base: take base,
+        loaded: false,
+        raw: [],
+        rows: [],
+        by_name: map.new(),
+    )
+}
+
+fn import_put(mut folder: ImportFolder, name: Bytes, mode: tree.Mode, id: object.Id, child: u64) {
+    let entry = ImportEntry(
+        name: clone(name),
+        mode: mode,
+        id: clone(id),
+        child: child,
+        removed: false,
+    )
+    if let Some(i) = map.get(folder.by_name, name) {
+        folder.rows[i] = take entry
+    } else {
+        map.insert(mut folder.by_name, clone(name), list.len(folder.rows))
+        list.push(mut folder.rows, take entry)
+    }
+}
+
+fn import_open(
+    mut repo: Repository,
+    mut state: ImportState,
+    mut folder: ImportFolder,
+) -> Result[(), String] waits {
+    if folder.loaded {
+        return Ok(())
+    }
+    folder.loaded = true
+    if let Some(id) = folder.base {
+        let obj = import_object(mut repo, mut state, id)?
+        if obj.kind != Tree {
+            return Error("expected tree")
+        }
+        state.tree_bytes += list.len(obj.body)
+        if state.tree_bytes > IMPORT_DATA {
+            return Error("too much tree data in commit")
+        }
+        folder.raw = clone(obj.body)
+    }
+    Ok(())
+}
+
+fn import_find(
+    repo: Repository,
+    mut folder: ImportFolder,
+    name: Bytes,
+) -> Result[Option[u64], String] {
+    if let Some(i) = map.get(folder.by_name, name) {
+        return Ok(Some(i))
+    }
+    let mut at = 0u64
+    while at < list.len(folder.raw) {
+        let Some(row) = tree.row_at(folder.raw, at, repo.width) else {
+            return Error("invalid tree")
+        }
+        if tree.row_name(folder.raw, row) == name {
+            let (mode, id) = tree.row_version(repo.format, folder.raw, row) ?=> |_| "invalid tree"
+            let index = list.len(folder.rows)
+            import_put(mut folder, name, mode, id, 0)
+            return Ok(Some(index))
+        }
+        at = tree.row_end(row)
+    }
+    Ok(None)
+}
+
+// Merge the edited entries with the unchanged ranges in their original Git tree order.
+fn import_merge_rows(
+    folder: ImportFolder,
+    width: u64,
+    take changes: Bytes,
+) -> Result[Bytes, String] {
+    if list.is_empty(folder.raw) {
+        return Ok(take changes)
+    }
+    let mut merged: Bytes = list.with_capacity(list.len(folder.raw) + list.len(changes))
+    let mut at = 0u64
+    let mut add = 0u64
+    let mut start = 0u64
+    while at < list.len(folder.raw) {
+        let Some(row) = tree.row_at(folder.raw, at, width) else {
+            return Error("invalid tree")
+        }
+        let name = tree.row_name(folder.raw, row)
+        if !object.is_index_path(name) {
+            return Error("invalid tree path")
+        }
+        if map.contains(folder.by_name, name) {
+            list.append(mut merged, list.slice(folder.raw, start, at))
+            start = tree.row_end(row)
+        } else {
+            while add < list.len(changes) {
+                let Some(next) = tree.row_at(changes, add, width) else {
+                    return Error("invalid tree change")
+                }
+                if tree.row_order(folder.raw, row, changes, next) != Greater {
+                    break
+                }
+                list.append(mut merged, list.slice(folder.raw, start, at))
+                start = at
+                list.append(mut merged, list.slice(changes, add, tree.row_end(next)))
+                add = tree.row_end(next)
+            }
+        }
+        at = tree.row_end(row)
+    }
+    list.append(mut merged, list.slice(folder.raw, start, at))
+    list.append(mut merged, list.slice(changes, add, list.len(changes)))
+    Ok(take merged)
+}
+
+fn import_freeze(
+    mut repo: Repository,
+    mut state: ImportState,
+    mut dirs: List[ImportFolder],
+    at: u64,
+) -> Result[object.Id, String] waits {
+    if let Some(id) = dirs[at].base {
+        return Ok(clone(id))
+    }
+    let mut entries: List[tree.Entry] = []
+    let empty = object.identify(repo.format, Tree, [])
+    for i in 0u64 .. list.len(dirs[at].rows) {
+        if dirs[at].rows[i].removed {
+            continue
+        }
+        let child = dirs[at].rows[i].child
+        if child != 0 {
+            let id = import_freeze(mut repo, mut state, mut dirs, child)?
+            if id == empty {
+                continue
+            }
+            dirs[at].rows[i].id = take id
+        }
+        let row = view dirs[at].rows[i]
+        list.push(mut entries, tree.Entry(name: clone(row.name), mode: row.mode, id: clone(row.id)))
+    }
+    let changes = tree.encode(repo.format, entries) ?=> |_| "invalid tree"
+    let body = import_merge_rows(dirs[at], repo.width, take changes)?
+    state.prior_tree = clone(dirs[at].prior)
+    let id = import_save(mut repo, mut state, Tree, take body)?
+    dirs[at].prior = Some(clone(id))
+    dirs[at].base = Some(clone(id))
+    Ok(take id)
+}
+
+fn import_path(text: String, root: bool) -> Result[Bytes, String] {
+    let path = tree.decode_name(raw_bytes(text), false)?
+    if root && list.is_empty(path) {
+        return Ok([])
+    }
+    if list.len(path) > 4096 || !object.is_index_path(path) || is_dot_git(path) {
+        return Error("invalid path '\(text)'")
+    }
+    let mut depth = 1u64
+    for b in path {
+        if b == b'/' {
+            depth += 1
+        }
+    }
+    if depth > 128 {
+        return Error("Git tree nesting limit")
+    }
+    Ok(take path)
+}
+
+type ImportEdit = Lookup | Remove | Put(tree.Mode, object.Id)
+
+fn import_edit(
+    mut repo: Repository,
+    mut state: ImportState,
+    mut dirs: List[ImportFolder],
+    path: Bytes,
+    edit: ImportEdit,
+) -> Result[Option[(tree.Mode, object.Id)], String] waits {
+    if list.is_empty(path) {
+        match edit {
+            Lookup => return Ok(Some((
+                Directory,
+                import_freeze(mut repo, mut state, mut dirs, 0)?,
+            ))),
+            Remove => {
+                dirs = [import_folder(None)]
+            },
+            Put(Directory, id) => {
+                dirs = [import_folder(Some(clone(id)))]
+            },
+            Put(_, _) => return Error("invalid empty path"),
+        }
+        return Ok(None)
+    }
+    state.tree_bytes += list.len(path) * 2 + 128
+    if state.tree_bytes > IMPORT_DATA {
+        return Error("too many file changes in commit")
+    }
+    let mut at = 0u64
+    let mut start = 0u64
+    let mut parents: List[u64] = []
+    while let Some(end) = next_slash(path, start) {
+        import_open(mut repo, mut state, mut dirs[at])?
+        let name = list.slice(path, start, end)
+        let mut next = 0u64
+        let mut base: Option[object.Id] = None
+        if let Some(i) = import_find(repo, mut dirs[at], name)? {
+            let row = view dirs[at].rows[i]
+            if !row.removed && row.mode == Directory {
+                next = row.child
+                base = Some(clone(row.id))
+            }
+        }
+        if next == 0 {
+            if base == None {
+                match edit {
+                    Put(_, _) => (),
+                    _ => return Ok(None)
+                }
+            }
+            next = list.len(dirs)
+            if next >= 262144 {
+                return Error("too many directories in commit")
+            }
+            let id = option.unwrap_or(clone(base), object.zero(repo.format))
+            import_put(mut dirs[at], name, Directory, id, next)
+            list.push(mut dirs, import_folder(take base))
+        }
+        list.push(mut parents, at)
+        at = next
+        start = end + 1
+    }
+    import_open(mut repo, mut state, mut dirs[at])?
+    let leaf = list.slice(path, start, list.len(path))
+    match edit {
+        Lookup => {
+            let Some(i) = import_find(repo, mut dirs[at], leaf)? else {
+                return Ok(None)
+            }
+            if dirs[at].rows[i].removed {
+                return Ok(None)
+            }
+            let child = dirs[at].rows[i].child
+            if child != 0 {
+                let id = import_freeze(mut repo, mut state, mut dirs, child)?
+                if id == object.identify(repo.format, Tree, []) {
+                    return Ok(None)
+                }
+                return Ok(Some((Directory, take id)))
+            }
+            return Ok(Some((dirs[at].rows[i].mode, clone(dirs[at].rows[i].id))))
+        },
+        Put(mode, id) => import_put(mut dirs[at], leaf, mode, id, 0),
+        Remove => {
+            let Some(i) = import_find(repo, mut dirs[at], leaf)? else {
+                return Ok(None)
+            }
+            dirs[at].rows[i].removed = true
+        },
+    }
+    dirs[at].base = None
+    for i in parents {
+        dirs[i].base = None
+    }
+    Ok(None)
+}
+
+fn import_ls(
+    mut repo: Repository,
+    mut state: ImportState,
+    mut dirs: List[ImportFolder],
+    spec: String,
+) -> Result[Bytes, String] waits {
+    let mut other: List[ImportFolder] = []
+    let path = if string.starts_with(spec, "\"") && !list.is_empty(dirs) {
+        import_path(spec, true)?
+    } else {
+        let Some((source, name)) = string.split_once(spec, " ") else {
+            return Error("Invalid ls command")
+        }
+        let id = import_id(mut repo, state, source)?
+        let root = import_peel(mut repo, mut state, id, Tree)?
+        list.push(mut other, import_folder(Some(take root)))
+        import_path(name, true)?
+    }
+    let item = if list.is_empty(other) {
+        import_edit(mut repo, mut state, mut dirs, path, Lookup)?
+    } else {
+        import_edit(mut repo, mut state, mut other, path, Lookup)?
+    }
+    let mut out = match item {
+        None => b"missing ",
+        Some((mode, id)) => {
+            let code = if mode == Directory {
+                "040000"
+            } else {
+                mode_text(mode)
+            }
+            string.into_bytes("\(code) \(object.name(tree.kind(mode))) \(object.hex(id))\t")
+        },
+    }
+    tree.quote_name(mut out, path, false, true)
+    list.push(mut out, b'\n')
+    Ok(take out)
+}
+
+fn import_pair(spec: String) -> Result[(Bytes, Bytes), String] {
+    if string.starts_with(spec, "\"") {
+        let raw = raw_bytes(spec)
+        let Some((_, end)) = rules.unquote(raw, 0) else {
+            return Error("invalid quoted path")
+        }
+        if end >= list.len(raw) || raw[end] != b' ' {
+            return Error("missing destination")
+        }
+        return Ok((
+            import_path(raw_text(list.slice(raw, 0, end)), true)?,
+            import_path(raw_text(list.slice(raw, end + 1, list.len(raw))), true)?,
+        ))
+    }
+    let Some((from, to)) = string.split_once(spec, " ") else {
+        return Error("missing destination")
+    }
+    Ok((import_path(from, true)?, import_path(to, true)?))
+}
+
+fn import_modify(
+    mut repo: Repository,
+    mut state: ImportState,
+    mut dirs: List[ImportFolder],
+    line: String,
+    read_next: scoped fn(bool) -> Result[Option[Bytes], String] waits,
+) -> Result[(), String] waits {
+    if line == "deleteall" {
+        dirs = [import_folder(None)]
+        return Ok(())
+    }
+    let Some((verb, spec)) = string.split_once(line, " ") else {
+        return Error("invalid file command")
+    }
+    if verb == "D" {
+        let _ = import_edit(mut repo, mut state, mut dirs, import_path(spec, true)?, Remove)?
+        return Ok(())
+    }
+    if verb == "R" || verb == "C" {
+        let (from, to) = import_pair(spec)?
+        let Some((mode, id)) = import_edit(mut repo, mut state, mut dirs, from, Lookup)? else {
+            return Error("source not found: \(raw_text(from))")
+        }
+        if verb == "R" {
+            let _ = import_edit(mut repo, mut state, mut dirs, from, Remove)?
+        }
+        let _ = import_edit(mut repo, mut state, mut dirs, to, Put(mode, clone(id)))?
+        return Ok(())
+    }
+    let (mode, rest) = if verb == "N" {
+        (tree.File, clone(spec))
+    } else {
+        let Some((code, data)) = string.split_once(spec, " ") else {
+            return Error("missing mode")
+        }
+        let value: tree.Mode = match code {
+            "644" => File,
+            "755" => Executable,
+            _ => tree.parse_mode(string.as_bytes(code)) ?=> |_| "invalid mode \(code)",
+        }
+        (value, clone(data))
+    }
+    let Some((source, name)) = string.split_once(rest, " ") else {
+        return Error("missing path")
+    }
+    let path = if verb == "N" {
+        let target = import_id(mut repo, state, name)?
+        let key = string.into_bytes(object.hex(import_peel(mut repo, mut state, target, Commit)?))
+        let mut found = clone(key)
+        for depth in 1u64 .. repo.width {
+            let prefix = import_note_name(list.slice(key, 0, depth * 2), depth - 1)
+            let Some(
+                (Directory, _),
+            ) = import_edit(mut repo, mut state, mut dirs, prefix, Lookup)? else {
+                break
+            }
+            let nested = import_note_name(key, depth)
+            if option.is_some(import_edit(mut repo, mut state, mut dirs, nested, Lookup)?) {
+                found = take nested
+                break
+            }
+        }
+        take found
+    } else {
+        import_path(name, mode == Directory)?
+    }
+    let id = if mode == Submodule
+        && !map.is_empty(state.gitlinks)
+        && !string.starts_with(source, ":") {
+        let first = import_link_id(source)?
+        if let Some(mapped) = map.get(state.gitlinks, first) {
+            clone(mapped)
+        } else {
+            import_id(mut repo, state, source)?
+        }
+    } else if source == "inline" {
+        if mode == Directory || mode == Submodule {
+            return Error("invalid inline mode")
+        }
+        let body = option.unwrap(read_next(true)?)
+        import_save(mut repo, mut state, Blob, take body)?
+    } else {
+        import_id(mut repo, state, source)?
+    }
+    let edit: ImportEdit = if mode == Directory && id == object.identify(repo.format, Tree, []) {
+        Remove
+    } else if verb == "N" && object.is_zero(id) {
+        Remove
+    } else {
+        if object.is_zero(id)
+            || mode != Submodule && import_kind(mut repo, state, id)? != tree.kind(mode) {
+            return Error("invalid object for file mode")
+        }
+        Put(mode, take id)
+    }
+    let _ = import_edit(mut repo, mut state, mut dirs, path, edit)?
+    Ok(())
+}
+
+fn import_note_name(name: Bytes, levels: u64) -> Bytes {
+    let mut path: Bytes = []
+    for i in 0u64 .. levels {
+        list.append(mut path, list.slice(name, i * 2, i * 2 + 2))
+        list.push(mut path, b'/')
+    }
+    list.append(mut path, list.slice(name, levels * 2, list.len(name)))
+    take path
+}
+
+fn import_note_rows(
+    mut repo: Repository,
+    mut state: ImportState,
+    id: object.Id,
+    prefix: Bytes,
+    mut rows: List[(Bytes, object.Id, u64)],
+) -> Result[(), String] waits {
+    let obj = import_object(mut repo, mut state, id)?
+    if obj.kind != Tree {
+        return Error("invalid notes tree")
+    }
+    state.tree_bytes += list.len(obj.body)
+    if state.tree_bytes > IMPORT_DATA {
+        return Error("too much notes data in commit")
+    }
+    let entries = tree.decode(repo.format, obj.body) ?=> |_| "invalid notes tree"
+    for entry in entries {
+        let mut key = clone(prefix)
+        list.append(mut key, entry.name)
+        if entry.mode == Directory && list.len(entry.name) == 2 && list.len(key) < repo.width * 2 {
+            import_note_rows(mut repo, mut state, entry.id, key, mut rows)?
+        } else if entry.mode == tree.File && option.is_some(object.parse_digits(repo.format, key)) {
+            if list.len(rows) >= 1048576 {
+                return Error("too many notes")
+            }
+            list.push(mut rows, (take key, clone(entry.id), list.len(prefix) / 2))
+        }
+    }
+    Ok(())
+}
+
+fn import_balance_notes(
+    mut repo: Repository,
+    mut state: ImportState,
+    mut dirs: List[ImportFolder],
+) -> Result[(), String] waits {
+    let id = import_freeze(mut repo, mut state, mut dirs, 0)?
+    let mut rows: List[(Bytes, object.Id, u64)] = []
+    import_note_rows(mut repo, mut state, id, [], mut rows)?
+    let mut count = list.len(rows)
+    let mut depth = 0u64
+    while count >= 256 {
+        count = count / 256
+        depth += 1
+    }
+    for (name, blob, old) in rows {
+        if old != depth {
+            let _ = import_edit(mut repo, mut state, mut dirs, import_note_name(name, old), Remove)?
+            let _ = import_edit(
+                mut repo,
+                mut state,
+                mut dirs,
+                import_note_name(name, depth),
+                Put(tree.File, clone(blob)),
+            )?
+        }
+    }
+    Ok(())
+}

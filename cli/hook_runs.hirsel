@@ -1,0 +1,508 @@
+/// What starting hooks needs. `run` answers beside the command that waits for them.
+pkg type Errand: send {
+    host: HostExec,
+    clock: Clock,
+    out: Stdout,
+    err: Stderr,
+    tasks: Tasks,
+    interval: Option[u64],
+    wanted: Receiver[git.repository.HookRun],
+}
+
+/// The right to start programs with the code that uses it. Only a program that may start some names
+/// that code, so one without the right builds where starting programs is not possible.
+pkg type Starter: send {
+    host: HostExec,
+    clock: Clock,
+    out: Stdout,
+    run: fn(take Errand) waits,
+}
+
+/// The memory that a task for `run` may use.
+const PROC_BYTES: u64 = 4 * PROC_REPLY_BYTES
+
+pkg fn budget(errand: Errand) -> u64 {
+    if option.is_some(errand.interval) {
+        return PROC_BYTES + 1048576
+    }
+    1048576
+}
+
+pkg fn keep_alive(repo: git.repository.Repository) -> Result[u64, String] {
+    let Some(value) = git.repository.config_value(repo, "receive.keepalive") else {
+        return Ok(5)
+    }
+    let n = int.parse::[u64](value) ?=> |_| "invalid receive.keepAlive"
+    if n > 2147483647 {
+        return Error("invalid receive.keepAlive")
+    }
+    Ok(n)
+}
+
+pkg fn shell_quoted(mut out: String, word: String) {
+    string.push(mut out, "'")
+    let mut at = 0u64
+    let mut first = true
+    while let Some((part, next)) = string.next_split(word, at, "'") {
+        at = next
+        if !first {
+            string.push(mut out, "'\\''")
+        }
+        first = false
+        let mut from = 0u64
+        let mut plain = true
+        while let Some((piece, after)) = string.next_split(part, from, "!") {
+            from = after
+            if !plain {
+                string.push(mut out, "'\\!'")
+            }
+            plain = false
+            string.push(mut out, piece)
+        }
+    }
+    string.push(mut out, "'")
+}
+
+// The settings that `-c` gave, after those the environment had, as Git hands them on.
+pkg fn handed_on(
+    overrides: List[(String, Option[String])],
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[Option[String], String] {
+    let given = list.len(support_config.environment_rows(get)?)
+    if list.len(overrides) <= given {
+        return Ok(None)
+    }
+    let mut out = result.unwrap_or(get("GIT_CONFIG_PARAMETERS"), "")
+    for i in given .. list.len(overrides) {
+        let (key, value) = view overrides[i]
+        if !string.is_empty(out) {
+            string.push(mut out, " ")
+        }
+        shell_quoted(mut out, key)
+        string.push(mut out, "=")
+        if let Some(text) = value {
+            shell_quoted(mut out, text)
+        }
+    }
+    Ok(Some(take out))
+}
+
+/// Says how the hooks of the repository at `root` are started.
+pkg fn place(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    root: String,
+    prefix: String,
+    optional_locks: bool,
+    overrides: List[(String, Option[String])],
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] waits {
+    let mut set: List[(String, String)] = []
+    let mut git_dir = ".git"
+    if let Some(at) = support_site.of(get, root) {
+        git_dir = clone(at.name)
+        // A command started outside the worktree names the directory from there.
+        if let (Some(tree), Ok(given)) = (view at.tree, get("GIT_DIR")) {
+            if (string.is_empty(prefix) || prefix == ".") && !std.host_path.is_absolute(given) {
+                let above = "\(support_location.top(tree))/"
+                if let Some(rest) = string.strip_prefix(at.name, above) {
+                    git_dir = clone(rest)
+                }
+            }
+        }
+        list.push(mut set, ("GIT_DIR", clone(git_dir)))
+        if result.is_ok(get("GIT_WORK_TREE")) {
+            list.push(mut set, ("GIT_WORK_TREE", "."))
+        }
+    } else if let Ok(Stat(kind: File, ..)) = host.stat(d, ".git") {
+        let from = support_config.sources(grant, d, root, root, get)?
+        git_dir = support_location.top(option.unwrap_or(clone(from.git_dir), ".git"))
+        list.push(mut set, ("GIT_DIR", clone(git_dir)))
+    }
+    for name in [
+        "GIT_ADVICE",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_ATTR_SOURCE",
+    ] {
+        if let Ok(value) = get(name) {
+            list.push(mut set, (clone(name), clone(value)))
+        }
+    }
+    if !optional_locks {
+        list.push(mut set, ("GIT_OPTIONAL_LOCKS", "0"))
+    }
+    if let Some(take text) = handed_on(overrides, get)? {
+        list.push(mut set, ("GIT_CONFIG_PARAMETERS", take text))
+    }
+    let cwd = support_location.top(root)
+    let whole = if std.host_path.is_absolute(git_dir) {
+        clone(git_dir)
+    } else {
+        support_config.joined(cwd, git_dir)
+    }
+    let (take index, take whole_index) = match get("GIT_INDEX_FILE") {
+        Ok(name) => (
+            clone(name),
+            if std.host_path.is_absolute(name) {
+                clone(name)
+            } else {
+                support_config.joined(cwd, name)
+            },
+        ),
+        Error(_) => ("\(git_dir)/index", "\(whole)/index"),
+    }
+    git.repository.set_hook_site(
+        mut repo,
+        git.repository.HookSite(
+            cwd: take cwd,
+            git_dir: take git_dir,
+            whole_git_dir: take whole,
+            receiving: false,
+            index: take index,
+            whole_index: take whole_index,
+            set: take set,
+        ),
+    )
+    Ok(())
+}
+
+/// Lets `repo` start hooks, if there may be one to start. The caller starts a task that answers
+/// with the starter's `run`.
+pkg fn attach(
+    mut repo: git.repository.Repository,
+    starter: Starter,
+    err: Stderr,
+    tasks: Tasks,
+) -> Option[Errand] waits {
+    if !git.repository.wants_runner(repo) {
+        return None
+    }
+    let (ask, wanted) = channel.new::[git.repository.HookRun](1)
+    git.repository.use_runner(mut repo, ask, git.repository.ask_to_run)
+    let interval = if option.is_some(git.repository.config_value(repo, "receive.procreceiverefs")) {
+        Some(result.unwrap_or(keep_alive(repo), 0) * 1000000000)
+    } else {
+        None
+    }
+    Some(Errand(
+        host: starter.host,
+        clock: starter.clock,
+        out: starter.out,
+        interval,
+        err,
+        tasks,
+        wanted: take wanted,
+    ))
+}
+
+// The program that the first line of a script names. Empty where there is none.
+fn interpreter(dir: Dir, file: String) -> Bytes waits {
+    let Ok(take opened) = host.open(dir, file, Read) else {
+        return []
+    }
+    let mut script = take opened
+    let mut line: Bytes = list.with_capacity(256)
+    let read = host.read(mut script, mut line)
+    let n = list.len(line)
+    if result.is_err(read) || n < 2 || line[0] != b'#' || line[1] != b'!' {
+        return []
+    }
+    let mut from = 2u64
+    while from < n && (line[from] == b' ' || line[from] == b'\t') {
+        from += 1
+    }
+    let mut end = from
+    while end < n && line[end] != b' ' && line[end] != b'\t' && line[end] != b'\n' {
+        end += 1
+    }
+    clone(list.slice(line, from, end))
+}
+
+// The shell sends the hook's output where Git does, to the standard error output, and runs a file
+// without an interpreter itself. Its own words about a file it can't start are not Git's.
+const START: String =
+    "if test -d \"$0\"; then set -- 'Permission denied'; elif test -n \"$1\" && ! test -e \"$1\"; then set -- 'No such file or directory'; elif test -n \"$1\" && ! test -x \"$1\"; then set -- 'Permission denied'; else shift; exec \"$0\" \"$@\" >&2; fi\necho \"fatal: cannot exec '$0': $1\" >&2; exit 1"
+
+const START_KEEP_OUT: String =
+    "if test -d \"$0\"; then set -- 'Permission denied'; elif test -n \"$1\" && ! test -e \"$1\"; then set -- 'No such file or directory'; elif test -n \"$1\" && ! test -x \"$1\"; then set -- 'Permission denied'; else shift; exec \"$0\" \"$@\"; fi\necho \"fatal: cannot exec '$0': $1\" >&2; exit 1"
+
+const START_REMOTE: String =
+    "if test -d \"$0\"; then set -- 'Permission denied'; elif test -n \"$1\" && ! test -e \"$1\"; then set -- 'No such file or directory'; elif test -n \"$1\" && ! test -x \"$1\"; then set -- 'Permission denied'; else shift; exec \"$0\" \"$@\" 2>&1; fi\necho \"fatal: cannot exec '$0': $1\" 2>&1; exit 1"
+
+// Git marks what a receiving hook says as the server's, except where the hook updates the worktree.
+fn shown_as_remote(run: git.repository.HookRun) -> bool {
+    run.call.in_git_dir && run.call.name != "push-to-checkout"
+}
+
+fn start(
+    host: HostExec,
+    run: git.repository.HookRun,
+    front: bool,
+) -> Result[Spawned, ExecError] waits {
+    let mut words: List[Bytes] = [clone(string.as_bytes(run.shown)), interpreter(run.dir, run.file)]
+    for word in run.call.args {
+        list.push(mut words, clone(string.as_bytes(word)))
+    }
+    let mut set: List[(String, Bytes)] = []
+    for (name, value) in run.call.set {
+        list.push(mut set, (clone(name), clone(string.as_bytes(value))))
+    }
+    let script = if let Ask = view run.job {
+        "test -x \"$0\""
+    } else if let ProcReceive(_) = view run.job {
+        START_KEEP_OUT
+    } else if shown_as_remote(run) {
+        START_REMOTE
+    } else if run.call.name == "pre-push" {
+        START_KEEP_OUT
+    } else {
+        START
+    }
+    let remove: List[String] = if run.call.name == "push-to-checkout" {
+        ["GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS"]
+    } else if run.call.in_git_dir {
+        ["GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS"]
+    } else {
+        []
+    }
+    support_programs.start(
+        host,
+        script,
+        HostCommand(
+            args: take words,
+            inherit_env: true,
+            set: take set,
+            remove: take remove,
+            cwd: clone(run.cwd),
+            stdin: if list.is_empty(run.call.input) {
+                Null
+            } else {
+                Pipe
+            },
+            stdout: if shown_as_remote(run) {
+                Pipe
+            } else {
+                Inherited
+            },
+            stderr: if let ProcReceive(_) = view run.job {
+                Pipe
+            } else {
+                Inherited
+            },
+            foreground: if run.call.in_git_dir {
+                false
+            } else {
+                front
+            },
+        ),
+        Script,
+    )
+}
+
+fn feed_stdin(take given: (WriteHalf, Bytes)) waits {
+    let (take writer, take data) = given
+    let mut w = writer
+    let _ = std.net.send_all(mut w, [], data, Never)
+}
+
+fn hook_diagnostics(take input: (ReadHalf, Stderr)) waits {
+    let (take stream, err) = input
+    let mut reader = take stream
+    forward_remote(mut reader, err)
+}
+
+fn forward_remote(mut reader: ReadHalf, err: Stderr) waits {
+    let mut buf: Bytes = list.with_capacity(4096)
+    let mut held: Bytes = []
+    loop {
+        list.clear(mut buf)
+        match host.recv_bounded(mut reader, mut buf, 4096, Never) {
+            Ok(0) | Error(_) => break,
+            Ok(_) => {
+                let mut out: Bytes = []
+                support_errors.remote_lines(mut held, buf, mut out)
+                let _ = stderr.write_bytes(err, out)
+            },
+        }
+    }
+    let _ = stderr.write_bytes(err, support_errors.remote_rest(held))
+}
+
+fn told(why: ExecError) -> String {
+    match why {
+        Denied => "Permission denied",
+        TimedOut => "timed out",
+        Aborted => "aborted",
+        Other(2) => "No such file or directory",
+        Other(7) => "Argument list too long",
+        Other(n) => "error \(n)",
+    }
+}
+
+pkg fn report_signal(n: u8) -> bool {
+    n != 2 && n != 3 && n != 13
+}
+
+type Outcome: key = Passed | Failed
+
+const NO_TERMINAL: u32 = 25
+
+fn outcome(
+    commands: HostExec,
+    err: Stderr,
+    tasks: Tasks,
+    run: git.repository.HookRun,
+) -> Outcome waits {
+    let front = !run.call.in_git_dir
+        && match view run.job {
+            Run => true,
+            _ => false
+        }
+    let mut started = start(commands, run, front)
+    if front {
+        if let Error(Other(n)) = started && n == NO_TERMINAL {
+            started = start(commands, run, false)
+        }
+    }
+    let (mut hook, take stdin_pipe, take stdout_pipe, take stderr_pipe) = match take started {
+        Ok(
+            Spawned(take one, take sin, take sout, take serr),
+        ) => (take one, take sin, take sout, take serr),
+        Error(why) => {
+            let _ = stderr.write_line(err, "fatal: cannot exec '\(run.shown)': \(told(why))")
+            return Failed
+        },
+    }
+    if let ProcReceive(request) = view run.job {
+        let messages = task.spawn(
+            tasks,
+            bytes 65536,
+            (option.unwrap(take stderr_pipe), err),
+            hook_diagnostics,
+        )
+        let reply = match proc_exchange(
+            option.unwrap(take stdin_pipe),
+            option.unwrap(take stdout_pipe),
+            run.call.input,
+            request,
+        ) {
+            Error(ReplyFull) => {
+                let _ = channel.send(
+                    request.reply,
+                    Error(
+                        "proc-receive reply exceeds 256 MiB budget (including 128 bytes per packet)",
+                    ),
+                )
+                let _ = task.cancel_join(take messages)
+                return Failed
+            },
+            Error(ExchangeError(take why)) => Error(take why),
+            Ok(take lines) => Ok(take lines),
+        }
+        let failed = result.is_err(reply)
+        let status = exec.wait(mut hook, Never)
+        let _ = channel.send(request.reply, take reply)
+        let _ = task.join(take messages)
+        if let Ok(Signalled(n)) = status && report_signal(n) {
+            let _ = stderr.write_line(err, "error: \(run.shown) died of signal \(n)")
+        }
+        if let Ok(Exited(0)) = status && !failed {
+            return Passed
+        }
+        return Failed
+    }
+    let mut feeder: Option[Task[()]] = None
+    if let Some(take w) = stdin_pipe {
+        feeder = Some(task.spawn(tasks, bytes 65536, (take w, clone(run.call.input)), feed_stdin))
+    }
+    if let Some(take r) = stdout_pipe {
+        let mut reader = take r
+        forward_remote(mut reader, err)
+    }
+    let res = match exec.wait(mut hook, Never) {
+        Ok(Exited(0)) => Passed,
+        Ok(Exited(_)) => Failed,
+        Ok(Signalled(n)) if !report_signal(n) => Failed,
+        Ok(Signalled(n)) => {
+            let _ = stderr.write_line(err, "error: \(run.shown) died of signal \(n)")
+            Failed
+        },
+        // The command itself was stopped.
+        Error(Aborted) => Failed,
+        Error(why) => {
+            let _ = stderr.write_line(err, "error: waiting for \(run.shown): \(told(why))")
+            Failed
+        },
+    }
+    if let Some(take job) = feeder {
+        let mut f = take job
+        task.cancel(mut f)
+        let _ = task.join(take f)
+    }
+    res
+}
+
+fn monitored(
+    commands: HostExec,
+    err: Stderr,
+    tasks: Tasks,
+    take wanted: git.repository.HookRun,
+    take done: Sender[bool],
+) waits {
+    let how = outcome(commands, err, tasks, wanted)
+    let _ = channel.send(done, how == Passed)
+}
+
+fn run_one(errand: Errand, take wanted: git.repository.HookRun) -> bool waits {
+    let interval = keep_alive_interval(errand, wanted)
+    if interval == 0 {
+        return outcome(errand.host, errand.err, errand.tasks, wanted) == Passed
+    }
+    let (done, answer) = channel.new::[bool](1)
+    let job = task.spawn(
+        errand.tasks,
+        bytes PROC_BYTES,
+        errand.host,
+        errand.err,
+        errand.tasks,
+        take wanted,
+        take done,
+        monitored,
+    )
+    loop {
+        let next = At(errand.clock, host.mono_ns(errand.clock) + interval)
+        match channel.receive_until(answer, next) {
+            Ok(passed) => {
+                let _ = task.join(take job)
+                return passed
+            },
+            Error(Empty) => {
+                if result.is_err(stdout.write_bytes(errand.out, b"0005\x01")) {
+                    break
+                }
+            },
+            Error(_) => break,
+        }
+    }
+    let _ = task.cancel_join(take job)
+    false
+}
+
+fn keep_alive_interval(errand: Errand, wanted: git.repository.HookRun) -> u64 {
+    if let ProcReceive(request) = view wanted.job && request.sideband {
+        return option.unwrap_or(errand.interval, 0)
+    }
+    0
+}
+
+/// Starts the hooks that are asked for until the command ends.
+pkg fn run(take errand: Errand) waits {
+    while let Ok(take wanted) = channel.receive(errand.wanted) {
+        let answer = channel.sender(wanted.passed)
+        let passed = run_one(errand, take wanted)
+        let _ = channel.send(answer, passed)
+    }
+}

@@ -1,0 +1,686 @@
+/// Where the environment puts a repository's own objects, and what else it is to read.
+pkg type Stores {
+    own: Option[String],
+    more: List[String],
+    // The directory that relative names count from.
+    at: String,
+    // Where the repository is, unless the folders around the command say it.
+    site: Option[support_site.Site],
+    // The full path of the grant, or empty if unknown.
+    root: String,
+    // The Git directory that is open already, by its path in the grant.
+    known: Option[(String, Dir)],
+}
+
+/// The stores of a repository that the environment says nothing about, such as a peer's.
+pkg fn usual_stores(root: String) -> Stores {
+    Stores(own: None, more: [], at: ".", site: None, root: clone(root), known: None)
+}
+
+/// The stores for the repository at `root`, when the command runs in `prefix` below it.
+pkg fn stores(
+    get: scoped fn(name: String) -> Result[String, String],
+    d: Dir,
+    root: String,
+    prefix: String,
+) -> Result[Stores, String] waits {
+    let more = option.unwrap_or(result.ok(get("GIT_ALTERNATE_OBJECT_DIRECTORIES")), "")
+    let site = support_site.of(get, root)
+    Ok(Stores(
+        own: result.ok(get("GIT_OBJECT_DIRECTORY")),
+        more: git.repository.store_names(more, ":"),
+        // Git moves to the top of a worktree first, but stays inside a Git directory.
+        at: if option.is_none(site) && missing(d, ".git") {
+            support_location.granted(root, prefix)?
+        } else {
+            clone(root)
+        },
+        site: take site,
+        root: support_location.INSTALL_ROOT,
+        known: None,
+    ))
+}
+
+// The folder at `path` of the grant, if it is the one that is open already.
+fn known(stores: Stores, path: String) -> Option[Dir] {
+    let (place, dir) = stores.known?
+    if place == path {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+// The usable `.git` folder of `d`, which is at `cwd` of the grant. The one that is open already
+// was checked when it was found.
+fn dot_git(d: Dir, cwd: String, stores: Stores) -> Option[Dir] waits {
+    if option.is_some(known(stores, cwd)) {
+        // A Git directory can hold a `.git` of its own, which is another repository.
+        return None
+    }
+    if let Some(dir) = known(stores, support_config.beside(cwd, ".git")) {
+        return Some(dir)
+    }
+    let found = support_location.dot_git(d)?
+    Some(found.dir)
+}
+
+fn chosen(stores: Stores) -> bool {
+    stores.own != None || !list.is_empty(stores.more)
+}
+
+/// Whether the object directory that the environment names is there, as seen from `cwd`.
+pkg fn has_store(
+    grant: Dir,
+    root: String,
+    cwd: String,
+    name: String,
+) -> Result[bool, String] waits {
+    if string.is_empty(name) {
+        return Ok(false)
+    }
+    Ok(
+        match lender(grant, root, cwd, "", name)? {
+            Lends(_, _) => true,
+            _ => false,
+        },
+    )
+}
+
+fn attach(
+    grant: Dir,
+    cwd: String,
+    mut repo: git.repository.Repository,
+    objects: String,
+    stores: Stores,
+) -> Result[(), String] waits {
+    if !chosen(stores) {
+        return borrow(grant, stores.root, cwd, mut repo, objects)
+    }
+    let found = if let Some(name) = view stores.own {
+        lender(grant, stores.root, stores.at, "", name)?
+    } else {
+        lender(grant, stores.root, cwd, "", objects)?
+    }
+    let Lends(dir, place) = found else {
+        return Error("cannot open Git object database")
+    }
+    git.repository.choose_stores(
+        mut repo,
+        dir,
+        place,
+        stores.own,
+        stores.more,
+        scoped fn(from: String, path: String) -> Result[git.repository.Lender, String] waits {
+            lender(grant, stores.root, stores.at, from, path)
+        },
+    )
+}
+
+// The usual object directory of the repository that the `.git` file in `d` leads to.
+fn linked_objects(grant: Dir, d: Dir, cwd: String) -> Result[String, String] waits {
+    let mut raw_in: Bytes = []
+    std.file.read_bounded(d, mut raw_in, ".git", 8192) ?=> |_| "cannot read .git"
+    let raw = git.repository.raw_text(raw_in)
+    let Some(head) = string.strip_prefix(string.trim_ascii(raw), "gitdir: ") else {
+        return Error("invalid Git directory pointer")
+    }
+    let mut shared = string.new()
+    if result
+        .is_err(std.file.read_string_bounded(
+        follow(grant, cwd, head)?,
+        mut shared,
+        "commondir",
+        8192,
+    )) {
+        return Ok("\(head)/objects")
+    }
+    let name = string.trim_ascii(shared)
+    Ok(
+        if std.host_path.is_absolute(name) {
+            "\(name)/objects"
+        } else {
+            "\(head)/\(name)/objects"
+        },
+    )
+}
+
+/// Where the references are that put objects in place of others, unless the environment or a
+/// setting says to read every object as it was stored.
+pkg fn replacement_base(
+    from: git.settings.Settings,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[Option[String], String] {
+    let on = git.settings.flag(from, "core.usereplacerefs", true) ?=> |f| clone(f.why)
+    if !on || result.is_ok(get("GIT_NO_REPLACE_OBJECTS")) {
+        return Ok(None)
+    }
+    Ok(Some(result.unwrap_or(get("GIT_REPLACE_REF_BASE"), "refs/replace/")))
+}
+
+pkg fn replace_objects(
+    mut repo: git.repository.Repository,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[(), String] {
+    let base = replacement_base(git.repository.repository_settings(repo), get)?
+    if let Some(name) = base {
+        git.repository.use_replacements(mut repo, name)
+    }
+    Ok(())
+}
+
+/// Opens the repository that `found` was read for, without reading its settings again.
+pkg fn open_found(
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    trust: git.repository.Trust,
+    take found: git.settings.Settings,
+    stores: Stores,
+) -> Result[git.repository.Repository, String] waits {
+    if let Some(site) = stores.site {
+        let mut repo = open_site(grant, site, trust, stores)?
+        git.repository.configure(mut repo, take found)?
+        return Ok(take repo)
+    }
+    if let Some(local) = dot_git(d, cwd, stores) {
+        let mut repo = git.repository.open_with(local, local, trust, take found)?
+        attach(grant, cwd, mut repo, ".git/objects", stores)?
+        return Ok(take repo)
+    }
+    // A `commondir` beside the objects would mean that `found` came from another folder.
+    if holds_objects(d)
+        && missing(d, "commondir")
+        && (option.is_some(known(stores, cwd)) || git.repository.valid_head(d)) {
+        let mut repo = git.repository.open_with(d, d, trust, take found)?
+        attach(grant, cwd, mut repo, "objects", stores)?
+        return Ok(take repo)
+    }
+    let mut repo = open_at(grant, d, cwd, trust, stores)?
+    git.repository.configure(mut repo, take found)?
+    Ok(take repo)
+}
+
+fn open_site(
+    grant: Dir,
+    site: support_site.Site,
+    trust: git.repository.Trust,
+    stores: Stores,
+) -> Result[git.repository.Repository, String] waits {
+    let head = follow_known(grant, ".", site.git_dir, stores)?
+    let common = if site.common == site.git_dir {
+        head
+    } else {
+        follow_known(grant, ".", site.common, stores)?
+    }
+    let mut repo = git.repository.open(head, common, trust)?
+    git.repository.use_home(
+        mut repo,
+        git.repository.Home(name: clone(site.name), worktree: site.tree != None),
+    )
+    attach(grant, ".", mut repo, support_config.beside(site.common, "objects"), stores)?
+    Ok(take repo)
+}
+
+/// Opens a directory named by a path that a repository's own files hold.
+fn follow(grant: Dir, cwd: String, path: String) -> Result[Dir, String] waits {
+    let relative = support_location.physical(grant, cwd, path)
+        ?=> |_| "Git directory \(path) is outside the grant"
+    folder_at(grant, relative, path)
+}
+
+fn follow_known(
+    grant: Dir,
+    cwd: String,
+    path: String,
+    stores: Stores,
+) -> Result[Dir, String] waits {
+    let relative = support_location.physical(grant, cwd, path)
+        ?=> |_| "Git directory \(path) is outside the grant"
+    if let Some(dir) = known(stores, relative) {
+        return Ok(dir)
+    }
+    folder_at(grant, relative, path)
+}
+
+fn folder_at(grant: Dir, relative: String, path: String) -> Result[Dir, String] waits {
+    if relative == "." {
+        return Ok(grant)
+    }
+    if !std.path.is_valid(relative) {
+        return Error("Git directory \(path) is outside the grant")
+    }
+    Ok(
+        git.repository.open_raw_dir(grant, git.repository.raw_bytes(relative))
+            ?=> |_| "cannot open Git directory \(path)",
+    )
+}
+
+/// Lets `repo` read what its object directory, at `objects`, borrows from.
+pkg fn borrow(
+    grant: Dir,
+    root: String,
+    cwd: String,
+    mut repo: git.repository.Repository,
+    objects: String,
+) -> Result[(), String] waits {
+    git.repository.borrow_objects(
+        mut repo,
+        objects,
+        scoped fn(from: String, path: String) -> Result[git.repository.Lender, String] waits {
+            lender(grant, root, cwd, from, path)
+        },
+    )
+}
+
+// Finds the object directory that the one at `from` names. "" stands for the current directory.
+pkg fn lender(
+    grant: Dir,
+    root: String,
+    cwd: String,
+    from: String,
+    path: String,
+) -> Result[git.repository.Lender, String] waits {
+    let outside = "Git directory \(path) is outside the grant"
+    let full = if string.is_empty(from) || std.host_path.is_absolute(path) {
+        clone(path)
+    } else {
+        "\(from)/\(path)"
+    }
+    let mut todo: List[String] = []
+    let mut top = "."
+    support_location.push_parts(root, mut top, mut todo, full) ?=> |_| clone(outside)
+    if !std.host_path.is_absolute(full) && string.is_empty(from) {
+        support_location.push_parts(root, mut top, mut todo, cwd) ?=> |_| clone(outside)
+    }
+    let mut place: List[String] = []
+    let mut links = 0u64
+    while let Some(take part) = list.pop(mut todo) {
+        if part == ".." {
+            if list.pop(mut place) == None && root != "/" {
+                return Error(take outside)
+            }
+            continue
+        }
+        list.push(mut place, take part)
+        let mut at = string.new()
+        string.join(mut at, place, "/")
+        let mut open = git.repository.raw_folders()
+        let kind = match git.repository.raw_stat(grant, mut open, git.repository.raw_bytes(at)) {
+            Ok(info) => info.kind,
+            Error(NotFound) if list.is_empty(todo) => return Ok(Absent(shown(root, place), "")),
+            Error(NotFound) => return Ok(Lost(take full, "")),
+            Error(_) => return Error("cannot open Git directory \(path)"),
+        }
+        match kind {
+            Directory => (),
+            Symlink => {
+                links += 1
+                if links > 40 {
+                    return Ok(Lost(take full, "Too many levels of symbolic links"))
+                }
+                let leaf = option.unwrap(list.pop(mut place))
+                let dir = if list.is_empty(place) {
+                    grant
+                } else {
+                    let mut above = string.new()
+                    string.join(mut above, place, "/")
+                    host.open_dir(grant, above) ?=> |_| "cannot open Git directory \(path)"
+                }
+                let name = host.component(clone(string.as_bytes(leaf)))
+                    ?=> |_| "invalid path '\(path)'"
+                let mut target: Bytes = list.with_capacity(4096)
+                host.read_link(dir, name, mut target) ?=> |_| "cannot open Git directory \(path)"
+                let Some(next) = string.view_utf8(target) else {
+                    return Error("unsupported link '\(path)'")
+                }
+                support_location.push_parts(root, mut top, mut todo, next) ?=> |_| clone(outside)
+                if std.host_path.is_absolute(next) {
+                    list.clear(mut place)
+                }
+            },
+            _ if list.is_empty(todo) => return Ok(Absent(shown(root, place), "Not a directory")),
+            _ => return Ok(Lost(take full, "Not a directory")),
+        }
+    }
+    let name = shown(root, place)
+    if list.is_empty(place) {
+        return Ok(
+            if root != "/" {
+                Lends(grant, take name)
+            } else {
+                Absent("", "")
+            },
+        )
+    }
+    let mut at = string.new()
+    string.join(mut at, place, "/")
+    Ok(Lends(
+        git.repository.open_raw_dir(grant, git.repository.raw_bytes(at))
+            ?=> |_| "cannot open Git directory \(path)",
+        take name,
+    ))
+}
+
+fn shown(root: String, place: List[String]) -> String {
+    let mut out = clone(root)
+    if !list.is_empty(place) && !string.is_empty(out) && out != "/" {
+        string.push(mut out, "/")
+    }
+    string.join(mut out, place, "/")
+    take out
+}
+
+pkg fn open_at(
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    trust: git.repository.Trust,
+    stores: Stores,
+) -> Result[git.repository.Repository, String] waits {
+    if let Some(site) = stores.site {
+        return open_site(grant, site, trust, stores)
+    }
+    if let Some(local) = dot_git(d, cwd, stores) {
+        let mut repo = git.repository.open(local, local, trust)?
+        attach(grant, cwd, mut repo, ".git/objects", stores)?
+        return Ok(take repo)
+    }
+    if holds_objects(d) || stores.own != None && missing(d, "commondir") {
+        if git.repository.valid_head(d) {
+            let mut repo = git.repository.open(d, d, trust)?
+            attach(grant, cwd, mut repo, "objects", stores)?
+            return Ok(take repo)
+        }
+    }
+    if let Some(shared) = shared_dir(grant, d, cwd) {
+        let mut repo = git.repository.open(d, follow_known(grant, cwd, shared, stores)?, trust)?
+        attach(grant, cwd, mut repo, "\(shared)/objects", stores)?
+        return Ok(take repo)
+    }
+    let (
+        take found,
+        _,
+    ) = git.repository.find(
+        d,
+        ".",
+        trust,
+        scoped fn(path: String) -> Result[Dir, String] waits {
+            follow_known(grant, cwd, path, stores)
+        },
+        scoped fn(from: String, path: String) -> Result[git.repository.Lender, String] waits {
+            lender(grant, stores.root, cwd, from, path)
+        },
+        scoped fn() -> Result[String, String] waits {
+            Error("not a git repository")
+        },
+    )?
+    let mut repo = take found
+    if chosen(stores) {
+        attach(grant, cwd, mut repo, linked_objects(grant, d, cwd)?, stores)?
+    }
+    Ok(take repo)
+}
+
+fn holds_objects(d: Dir) -> bool waits {
+    match host.stat(d, "objects") {
+        Ok(Stat(kind: Directory | Symlink, ..)) => true,
+        _ => false,
+    }
+}
+
+/// Whether `d`, at `at` below the grant, is itself a Git directory: a repository's own or the one
+/// it keeps for a linked worktree.
+pkg fn is_git_dir(grant: Dir, d: Dir, at: String) -> bool waits {
+    option.is_some(git_dir_head(grant, d, at))
+}
+
+/// What HEAD says in a Git directory, or none where `is_git_dir` is false.
+pkg fn git_dir_head(grant: Dir, d: Dir, at: String) -> Option[String] waits {
+    let head = git.repository.read_head(d, "HEAD")?
+    if missing(d, "objects") && shared_dir(grant, d, at) == None {
+        return None
+    }
+    Some(take head)
+}
+
+/// The common directory that a linked worktree's Git directory names. As in Git, a directory whose
+/// HEAD or common directory is unusable is an ordinary one. A common directory outside the grant
+/// still counts, so that opening it reports that instead of finding another repository.
+pkg fn shared_dir(grant: Dir, d: Dir, at: String) -> Option[String] waits {
+    let mut shared = string.new()
+    if result.is_err(std.file.read_string_bounded(d, mut shared, "commondir", 8192)) {
+        return None
+    }
+    if !git.repository.valid_head(d) {
+        return None
+    }
+    let name = string.trim_ascii(shared)
+    if let Ok(path) = support_config.inside(at, name) {
+        if missing(grant, support_config.beside(path, "objects")) {
+            return None
+        }
+    }
+    Some(clone(name))
+}
+
+pkg fn missing(d: Dir, path: String) -> bool waits {
+    let mut open = git.repository.raw_folders()
+    match git.repository.raw_stat(d, mut open, git.repository.raw_bytes(path)) {
+        Error(NotFound) => true,
+        _ => false,
+    }
+}
+
+/// A Git directory that somebody else asked for by a path.
+pkg type Served {
+    dir: Dir,
+    // Where it is below the grant.
+    at: String,
+    // Where the folder is that the path leads to: `at` itself or the one that holds its `.git`.
+    named: String,
+    // What its HEAD says.
+    head: String,
+}
+
+/// How to look for a repository at a path.
+pkg type Search: key =
+// As a server does: the repository that `.git` there holds or names, the path itself, or the
+// same with `.git` after the path.
+    Usual
+    |
+    // Only a Git directory or a file that names one.
+    Strict
+    |
+    // As `Usual`, but passing over a `.git` that names nothing.
+    Cloning
+    |
+    // As `Usual`, but without the names that end in `.git`.
+    Borrowing
+
+/// Finds the repository that somebody else asked for by `path`. None where there is none, and an
+/// error for a file that points nowhere.
+pkg fn served(
+    grant: Dir,
+    cwd: String,
+    path: String,
+    how: Search,
+) -> Result[Option[Served], String] waits {
+    if string.is_empty(path) {
+        return Ok(None)
+    }
+    if how == Strict {
+        let Ok(at) = support_location.physical(grant, cwd, path) else {
+            return Ok(None)
+        }
+        return git_dir_at(grant, cwd, at, path, how)
+    }
+    let mut end = string.byte_len(path)
+    while end > 1 && string.as_bytes(path)[end - 1] == b'/' {
+        end -= 1
+    }
+    let plain = string.slice(path, 0, end)
+    for name in [clone(plain), "\(plain).git"] {
+        let Ok(at) = support_location.physical(grant, cwd, name) else {
+            continue
+        }
+        if let Ok(d) = git.repository.open_raw_dir(grant, git.repository.raw_bytes(at)) {
+            if result.is_ok(host.stat(d, ".git")) {
+                if let Ok(below) = support_location.physical(grant, at, ".git") {
+                    if let Some(
+                        take mut found,
+                    ) = git_dir_at(grant, cwd, below, support_config.joined(name, ".git"), how)? {
+                        found.named = clone(at)
+                        return Ok(Some(take found))
+                    }
+                }
+            }
+        }
+        if let Some(take found) = git_dir_at(grant, cwd, at, name, how)? {
+            return Ok(Some(take found))
+        }
+        if how == Borrowing {
+            break
+        }
+    }
+    Ok(None)
+}
+
+// The Git directory at `at`, or the one that a file there names. `name` is how messages call it.
+fn git_dir_at(
+    grant: Dir,
+    cwd: String,
+    at: String,
+    name: String,
+    how: Search,
+) -> Result[Option[Served], String] waits {
+    if let Some(take found) = served_folder(grant, at) {
+        return Ok(Some(take found))
+    }
+    let mut open = git.repository.raw_folders()
+    let kind = git.repository.raw_stat(grant, mut open, git.repository.raw_bytes(at))
+    let Ok(Stat(kind: File, ..)) = kind else {
+        return Ok(None)
+    }
+    if string.ends_with(name, "/") {
+        return Ok(None)
+    }
+    let mut raw: Bytes = []
+    if let Error(why) = std.file.read_bounded(grant, mut raw, at, 8192) {
+        return match why {
+            _ if how == Cloning => Ok(None),
+            ReadError(Io(Denied)) => Error("error opening '\(name)': Permission denied"),
+            _ => Error("error reading \(name)"),
+        }
+    }
+    while !list.is_empty(raw)
+        && (raw[list.len(raw) - 1] == b'\n' || raw[list.len(raw) - 1] == b'\r') {
+        let _ = list.pop(mut raw)
+    }
+    let text = git.repository.raw_text(raw)
+    let Some(target) = string.strip_prefix(text, "gitdir: ") else {
+        return if how == Cloning {
+            Ok(None)
+        } else {
+            Error("invalid gitfile format: \(name)")
+        }
+    }
+    if string.is_empty(target) {
+        return Error("no path in gitfile: \(name)")
+    }
+    let shown = match string.rsplit_once(name, "/") {
+        Some((folder, _)) if !std.host_path.is_absolute(target) => "\(folder)/\(target)",
+        _ => clone(target),
+    }
+    if let Ok(leads) = support_location.physical(grant, cwd, shown) {
+        if let Some(take found) = served_folder(grant, leads) {
+            return Ok(Some(take found))
+        }
+    }
+    Error("not a git repository: \(shown)")
+}
+
+/// The stores of a repository that `served` found.
+pkg fn stores_of(site: Served, root: String) -> Stores {
+    let mut stores = usual_stores(root)
+    stores.known = Some((clone(site.at), site.dir))
+    take stores
+}
+
+pkg fn served_folder(grant: Dir, at: String) -> Option[Served] waits {
+    let dir = result.ok(git.repository.open_raw_dir(grant, git.repository.raw_bytes(at)))?
+    let head = git_dir_head(grant, dir, at)?
+    Some(Served(dir, at: clone(at), named: clone(at), head: take head))
+}
+
+/// The local peer at `path`. One that only serves objects can be `Structural`, which skips
+/// hashing its indexes: the receiver verifies what arrives. One that is written to is `Appending`.
+pkg fn peer_at(
+    grant: Dir,
+    root: String,
+    cwd: String,
+    path: String,
+    trust: git.repository.Trust,
+) -> Result[git.repository.Repository, String] waits {
+    if string.starts_with(path, "https://") {
+        return Error("HTTPS requires an installation with a matching host grant")
+    }
+    // As in Git, a colon before any slash names a server.
+    let first = option.unwrap_or(string.find(path, 0, "/"), string.byte_len(path))
+    if string.is_empty(path)
+        || string.starts_with(path, "-")
+        || string.contains(string.slice(path, 0, first), ":") {
+        return Error("expected a local Git peer directory")
+    }
+    let Some(found) = served(grant, cwd, path, Usual)? else {
+        return Error("'\(path)' does not appear to be a git repository")
+    }
+    let mut repo = open_at(grant, found.dir, found.at, trust, stores_of(found, root))?
+    peer_worktree(mut repo, grant, found.at)?
+    Ok(take repo)
+}
+
+/// Where the worktree is that belongs to the Git directory at `git_dir`.
+pkg fn worktree_of(
+    repo: git.repository.Repository,
+    grant: Dir,
+    git_dir: String,
+) -> Result[Option[String], String] waits {
+    // A linked worktree's directory says where its `.git` is, and needs no worktree beside it.
+    let mut said = string.new()
+    let from = support_config.beside(git_dir, "gitdir")
+    let own = if result.is_ok(std.file.read_string_bounded(grant, mut said, from, 8192)) {
+        support_config.inside(git_dir, string.trim_ascii(said))?
+    } else if git.repository.config_switch(repo, "core.bare")? == Some(true) {
+        return Ok(None)
+    } else {
+        clone(git_dir)
+    }
+    Ok(
+        match string.rsplit_once(own, "/") {
+            Some((left, ".git")) => Some(clone(left)),
+            None if own == ".git" => Some("."),
+            _ => None,
+        },
+    )
+}
+
+/// Gives a repository opened by its Git directory, at `git_dir`, the worktree that belongs to it.
+pkg fn peer_worktree(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    git_dir: String,
+) -> Result[(), String] waits {
+    let Some(at) = worktree_of(repo, grant, git_dir)? else {
+        return Ok(())
+    }
+    let place = if at == "." {
+        Ok(grant)
+    } else {
+        host.open_dir(grant, at)
+    }
+    if let Ok(wt) = place {
+        git.repository.use_worktree(mut repo, wt)?
+    }
+    Ok(())
+}

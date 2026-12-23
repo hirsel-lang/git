@@ -1,0 +1,699 @@
+const POST_BUFFER: u64 = 1048576
+
+const REDIRECTS: u64 = 20
+
+pkg type Credential: send =
+    Anonymous
+    | WorkspaceBearer(String, Secret[Bytes])
+    | WorkspaceBasic(String, Secret[Bytes])
+
+/// Which redirects to follow: none, the one of the first request, or also those of later ones.
+pkg type Follow: key = Never | First | Always
+
+pkg opaque type Https {
+    pools: proxy.Pools,
+    url: String,
+    auth: Credential,
+    clock: Clock,
+    pending: Bytes,
+    upload: Option[std.http_client.Upload],
+    reply: Option[std.http_client.Response],
+    // The address a redirect led to, until it is reported.
+    moved: Option[String],
+    keys: support_credentials.Keys,
+    login: support_credentials.Login,
+    // The address the login was looked up for. A login never goes to another server.
+    asked: String,
+    // A user name from the URL, which is tried once with an empty password.
+    nameless: Option[support_credentials.Login],
+    stage: Stage,
+    // What became of the last request, as `Step.Refused` reports it.
+    refused: u64,
+    // Whether the reply being read is the greeting.
+    greeting: bool,
+    // What to tell the user about a request that was turned down, until it is shown.
+    notice: Option[String],
+    // Headers from the user's settings, and the server they were first meant for. One without
+    // a value is left out of every request.
+    extra: List[(String, Option[Bytes])],
+    first: client.Endpoint,
+    // What the `Git-Protocol` header asks of the server.
+    version: Option[String],
+    // Whether to report POST requests on stderr.
+    verbose: bool,
+    // Whether a redirect may be followed. It never leaves HTTPS.
+    onward: bool,
+    follow: Follow,
+    // Where the last request with a body ended up. The next one starts at `url` again.
+    target: String,
+    // Whether that is still the server at `url`. No other one gets the user's headers or login.
+    near: bool,
+}
+
+// How far this link has come with a login. `Given` means the caller chose it.
+type Stage: key = Unasked | Sent | Settled | Given
+
+fn field(name: String, value: Bytes) -> std.http_client.Header {
+    std.http_client.Header(name: clone(name), value: Public(clone(value)))
+}
+
+fn origin(url: String) -> Result[client.Endpoint, String] {
+    Ok(client.endpoint(url) ?=> |_| "expected an HTTPS Git repository URL")
+}
+
+pkg fn https(
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+    take trust: Trust,
+    url: String,
+    take auth: Credential,
+    take keys: support_credentials.Keys,
+    take version: Option[String],
+    verbose: bool,
+    take bypass: Option[proxy.Bypass],
+    follow: Follow,
+    onward: bool,
+) -> Result[Link, String] waits {
+    let (take plain, take login) = support_credentials.address(url)?
+    support_credentials.check_address(keys, plain, login)?
+    let first = origin(plain)?
+    let stage: Stage = match auth {
+        Anonymous => Unasked,
+        _ => Given,
+    }
+    match auth {
+        Anonymous => (),
+        WorkspaceBearer(scope, _) | WorkspaceBasic(scope, _) => {
+            if scope != url {
+                return Error("credential does not belong to this Git repository")
+            }
+        },
+    }
+    let nameless = if login.who.username != None && !support_credentials.complete(login) {
+        Some(support_credentials.Login(who: clone(login.who), typed: None))
+    } else {
+        None
+    }
+    let pools = proxy.pools(network, clock, tasks, take trust, take bypass)?
+    Ok(Web(Https(
+        pools: take pools,
+        extra: support_credentials.extra_headers(keys, plain)?,
+        asked: clone(plain),
+        url: take plain,
+        auth: take auth,
+        clock,
+        pending: [],
+        upload: None,
+        reply: None,
+        moved: None,
+        keys: take keys,
+        login: take login,
+        nameless: take nameless,
+        stage,
+        refused: 0,
+        greeting: true,
+        notice: None,
+        first: take first,
+        version: take version,
+        verbose,
+        onward,
+        follow,
+        target: "",
+        near: true,
+    )))
+}
+
+fn authorization(l: Https) -> Result[Option[std.http_client.Header], String] {
+    let (scope, key, prefix) = match l.auth {
+        Anonymous => return Ok(None),
+        WorkspaceBearer(scope, key) => (clone(scope), secret.share(key), b"Bearer "),
+        WorkspaceBasic(scope, key) => (clone(scope), secret.share(key), b"Basic "),
+    }
+    if origin(scope)? != origin(l.url)? {
+        return Ok(None)
+    }
+    Ok(Some(std.http_client.Header(
+        name: "Authorization",
+        value: Protected(clone(prefix), take key),
+    )))
+}
+
+fn policy(l: Https) -> Result[String, String] {
+    Ok("tls_send(\(origin(l.url)?.name))")
+}
+
+// Extra headers from the user's settings, kept on the server they were first meant for.
+// Returns whether an Authorization header replaced any login.
+fn extra_for(
+    first: client.Endpoint,
+    url: String,
+    extra: List[(String, Option[Bytes])],
+    mut headers: List[std.http_client.Header],
+) -> Result[bool, String] {
+    let mut replaced = false
+    let here = origin(url)?
+    if here != first {
+        return Ok(false)
+    }
+    let scope = "tls_send(\(here.name))"
+    for (name, value) in extra {
+        let login = std.string.eq_ignore_ascii_case(name, "authorization")
+        if !login && !std.string.eq_ignore_ascii_case(name, "cookie") {
+            if let Some(raw) = value {
+                list.push(mut headers, field(name, raw))
+            }
+            continue
+        }
+        if login {
+            replaced = true
+        }
+        let Some(raw) = value else {
+            continue
+        }
+        if list.is_empty(raw) {
+            list.push(mut headers, field(name, raw))
+        } else {
+            let key = secret.seal(clone(raw), clone(scope))
+                ?=> |_| "cannot prepare http.extraHeader"
+            list.push(
+                mut headers,
+                std.http_client.Header(name: clone(name), value: Protected([], take key)),
+            )
+        }
+    }
+    Ok(replaced)
+}
+
+// The user's own headers and login. Extra headers stay with the server the user named, and a
+// login header replaces the login there.
+fn personal(l: Https, mut headers: List[std.http_client.Header]) -> Result[(), String] {
+    let replaced = extra_for(l.first, l.url, l.extra, mut headers)?
+    if !replaced {
+        if let Some(take secret) = authorization(l)? {
+            list.push(mut headers, take secret)
+        }
+    }
+    Ok(())
+}
+
+fn offers_basic(reply: std.http_client.Response) -> bool {
+    let h = std.http_client.fetch_head(reply)
+    for i in 0u64 .. std.http_client.field_count(h) {
+        let (key, value) = option.unwrap(std.http_client.field_at(h, i))
+        if !std.http1.equal_ascii(key, b"www-authenticate") {
+            continue
+        }
+        let mut at = 0u64
+        while at < list.len(value) {
+            let end = option.unwrap_or(
+                std.list.find_byte(value, at, list.len(value), b','),
+                list.len(value),
+            )
+            while at < end && (value[at] == b' ' || value[at] == b'\t') {
+                at += 1
+            }
+            if at + 5 <= end
+                && std.http1.equal_ascii(list.slice(value, at, at + 5), b"basic")
+                && (at + 5 == end || value[at + 5] == b' ') {
+                return true
+            }
+            at = end + 1
+        }
+    }
+    false
+}
+
+// Whether there is a login to try. A server may only ask for it after some requests went
+// through without.
+fn untried(l: Https) -> bool {
+    let bare = match l.auth {
+        Anonymous => true,
+        _ => false,
+    }
+    l.stage == Unasked || l.stage == Settled && bare && support_credentials.complete(l.login)
+}
+
+// Handles a 401. True means the request is worth repeating with the login just found. A login
+// the server refused is given up, and so is one it offers no way to send.
+fn ask(mut l: Https, reply: std.http_client.Response) -> Result[bool, String] waits {
+    let fresh = untried(l)
+    if l.stage == Given || l.stage == Settled && !fresh {
+        return Ok(false)
+    }
+    if offers_basic(reply) && origin(l.url)? == l.first {
+        if let Some(bare) = replace(mut l.nameless, None) {
+            l.auth = WorkspaceBasic(clone(l.url), support_credentials.basic(bare, policy(l)?)?)
+            return Ok(true)
+        }
+    }
+    let known = support_credentials.complete(l.login)
+    let ours = !known || origin(l.asked)? == origin(l.url)?
+    if fresh && ours {
+        let uses = policy(l)?
+        support_credentials.fill(l.keys, mut l.login, uses)?
+        l.stage = Sent
+        if !known {
+            l.asked = clone(l.url)
+        }
+        if offers_basic(reply) {
+            l.auth = WorkspaceBasic(clone(l.url), support_credentials.basic(l.login, uses)?)
+            return Ok(true)
+        }
+        // Git asks once more, without the login, when it had to look one up.
+        if !known {
+            return Ok(true)
+        }
+    }
+    give_up(mut l)?
+    Ok(false)
+}
+
+// Forgets a login a server refused, and tells the helpers once.
+fn give_up(mut l: Https) -> Result[(), String] waits {
+    if l.stage != Given && support_credentials.complete(l.login) {
+        support_credentials.reject(l.keys, mut l.login)?
+        l.login.who.password = None
+        l.login.typed = None
+        l.stage = Settled
+    }
+    Ok(())
+}
+
+// A server that took a request also took the login, even one it never asked for.
+fn welcome(mut l: Https) -> Result[(), String] waits {
+    if l.stage == Sent || l.stage == Unasked && support_credentials.complete(l.login) {
+        support_credentials.approve(l.keys, mut l.login)?
+        l.stage = Settled
+    }
+    Ok(())
+}
+
+// A full login stays the one for the first server, even when the redirect leads to another.
+fn follow(mut l: Https, url: String) -> Result[(), String] {
+    let (take plain, take login) = support_credentials.address(url)?
+    if l.stage != Given {
+        if !support_credentials.complete(l.login) {
+            l.login = take login
+            l.auth = Anonymous
+            l.stage = Unasked
+            l.asked = clone(plain)
+        }
+    }
+    l.url = take plain
+    Ok(())
+}
+
+fn failure(l: Https, why: std.http_client.FetchError) -> String {
+    "unable to access '\(l.url)/': \(reason(l, why))"
+}
+
+// Says what broke off a request that sends data. The reply to a push is told apart by its notice.
+fn broken(mut l: Https, service: Service, why: std.http_client.FetchError) -> String {
+    if service == ReceivePack {
+        l.notice = Some("error: RPC failed; \(reason(l, why))")
+    }
+    failure(l, why)
+}
+
+fn reason(l: Https, why: std.http_client.FetchError) -> String {
+    let Ok(site) = client.endpoint(l.url) else {
+        return "invalid Git URL"
+    }
+    if let Some(take message) = proxy.failure(l.pools, site.name, why) {
+        return take message
+    }
+    match why {
+        Resolve(_) | NoAddress => "Could not resolve host: \(site.name)",
+        Http(Connect(Denied)) => "\(site.name) is outside this program's network grant",
+        Http(Connect(Tls(Certificate(fault)))) => match fault {
+            UnknownIssuer => "SSL certificate problem: unable to get local issuer certificate",
+            NameMismatch => "SSL: no alternative certificate subject name matches target host name '\(site.name)'",
+            Expired => "SSL certificate problem: certificate has expired",
+            NotYetValid => "SSL certificate problem: certificate is not yet valid",
+            _ => "SSL certificate problem: the certificate is invalid",
+        },
+        Http(Connect(_)) => "Could not connect to server",
+        Http(Deadline) => "Operation timed out",
+        Proxy(AuthRequired) => "CONNECT tunnel failed, response 407",
+        Proxy(Refused(status)) => "CONNECT tunnel failed, response \(status)",
+        Proxy(TunnelClosed) => "Proxy CONNECT aborted",
+        Proxy(_) => "Invalid proxy CONNECT response",
+        _ => "the connection failed",
+    }
+}
+
+fn service_name(service: Service) -> String {
+    match service {
+        UploadPack => "git-upload-pack",
+        ReceivePack => "git-receive-pack",
+        UploadArchive => "git-upload-archive",
+    }
+}
+
+fn header(h: std.http_client.ResponseHead, name: Bytes) -> Result[Option[String], String] {
+    let mut found: Option[String] = None
+    for i in 0u64 .. std.http_client.field_count(h) {
+        let (key, value) = option.unwrap(std.http_client.field_at(h, i))
+        if std.http1.equal_ascii(key, name) {
+            let Some(text) = string.view_utf8(value) else {
+                return Error("invalid Git HTTPS response header")
+            }
+            if found != None {
+                return Error("repeated Git HTTPS response header")
+            }
+            found = Some(clone(text))
+        }
+    }
+    Ok(take found)
+}
+
+fn accept(l: Https, reply: std.http_client.Response, content: String) -> Result[(), String] {
+    let h = std.http_client.fetch_head(reply)
+    let status = std.http_client.status(h)
+    if status == 401 {
+        return Error("Authentication failed for '\(l.asked)/'")
+    }
+    if status == 404 {
+        return Error("repository '\(l.url)/' not found")
+    }
+    if status != 200 {
+        return Error("unable to access '\(l.url)/': The requested URL returned error: \(status)")
+    }
+    if header(h, b"content-encoding")? != None {
+        return Error("unsupported Git content encoding")
+    }
+    let Some(kind) = header(h, b"content-type")? else {
+        return Error("missing Git content type")
+    }
+    if !std.http1.equal_ascii(string.as_bytes(kind), string.as_bytes(content)) {
+        return Error("'\(l.url)/' is not a smart Git HTTPS repository")
+    }
+    Ok(())
+}
+
+const UNUSABLE: String = "the server sent an unusable redirect"
+
+// Where `location` leads from `url`. Only an HTTPS address will do.
+fn resolved(url: String, location: String) -> Result[String, String] {
+    let base = std.uri.parse(url) ?=> |_| UNUSABLE
+    let next = std.uri.parse(location) ?=> |_| UNUSABLE
+    let mut target = string.new()
+    let _ = std.uri.resolve(url, base, location, next, mut target) ?=> |_| UNUSABLE
+    // A fragment never goes to a server.
+    let whole = before(target, "#")
+    let _ = client.endpoint(before(whole, "?")) ?=> |_| UNUSABLE
+    Ok(whole)
+}
+
+fn before(text: String, mark: String) -> String {
+    if let Some((start, _)) = string.split_once(text, mark) {
+        return clone(start)
+    }
+    clone(text)
+}
+
+fn moved(url: String, location: String, suffix: String) -> Result[String, String] {
+    let target = resolved(url, location)?
+    let Some(root) = string.strip_suffix(target, suffix) else {
+        return Error(UNUSABLE)
+    }
+    let _ = client.endpoint(root) ?=> |_| UNUSABLE
+    Ok(clone(root))
+}
+
+fn greet(mut l: Https, service: Service) -> Result[(), String] waits {
+    let name = service_name(service)
+    let suffix = "/info/refs?service=\(name)"
+    l.pending = []
+    l.upload = None
+    l.reply = None
+    l.greeting = true
+    let mut hops = 0u64
+    loop {
+        task.check_cancel()
+        let mut headers: List[std.http_client.Header] = [field("Accept-Encoding", b"identity")]
+        if let Some(version) = l.version {
+            list.push(mut headers, field("Git-Protocol", string.as_bytes(version)))
+        }
+        personal(l, mut headers)?
+        let url = "\(l.url)\(suffix)"
+        let req = std.http_client.Fetch(
+            method: "GET",
+            url: clone(url),
+            headers: take headers,
+            body: [],
+        )
+        let reply = match std.http_client.fetch(
+            proxy.handle(mut l.pools, l.keys, l.url)?,
+            req,
+            0xffffffffffffffff,
+        ) {
+            Ok(take reply) => take reply,
+            Error(take why) => return Error(failure(l, why)),
+        }
+        let status = std.http_client.status(std.http_client.fetch_head(reply))
+        if status == 401 && ask(mut l, reply)? {
+            continue
+        }
+        if l.follow == Never || !redirects(status) {
+            accept(l, reply, "application/x-\(name)-advertisement")?
+            welcome(mut l)?
+            l.reply = Some(take reply)
+            return Ok(())
+        }
+        let Some(location) = header(std.http_client.fetch_head(reply), b"location")? else {
+            return Error(UNUSABLE)
+        }
+        let next = moved(url, location, suffix)?
+        if !l.onward {
+            return Error("unable to access '\(l.url)/': Protocol \"https\" disabled (in redirect)")
+        }
+        if hops == REDIRECTS {
+            return Error("unable to access '\(l.url)/': Maximum (\(REDIRECTS)) redirects followed")
+        }
+        hops += 1
+        follow(mut l, next)?
+        l.moved = Some(clone(l.url))
+    }
+}
+
+fn redirects(status: u16) -> bool {
+    list.contains([301u16, 302, 303, 307, 308], status)
+}
+
+fn post_headers(l: Https, service: Service) -> Result[List[std.http_client.Header], String] {
+    let name = service_name(service)
+    let mut headers: List[
+        std.http_client.Header,
+    ] = [
+        field("Accept-Encoding", b"identity"),
+        field("Content-Type", string.as_bytes("application/x-\(name)-request")),
+        field("Accept", string.as_bytes("application/x-\(name)-result")),
+    ]
+    if let Some(version) = l.version {
+        list.push(mut headers, field("Git-Protocol", string.as_bytes(version)))
+    }
+    if l.near {
+        personal(l, mut headers)?
+    }
+    Ok(take headers)
+}
+
+fn post(mut l: Https, service: Service, data: Bytes) -> Result[(), String] waits {
+    l.reply = None
+    if option.is_none(l.upload) && list.len(l.pending) + list.len(data) <= POST_BUFFER {
+        list.append(mut l.pending, data)
+        return Ok(())
+    }
+    if option.is_none(l.upload) {
+        probe(mut l, service)?
+        if l.verbose {
+            support_credentials.tell(l.keys, "POST \(service_name(service)) (chunked)")
+        }
+        let headers = post_headers(l, service)?
+        let started = std.http_client.upload(
+            proxy.handle(mut l.pools, l.keys, l.target)?,
+            "POST",
+            l.target,
+            headers,
+            None,
+            0xffffffffffffffff,
+        )
+        match started {
+            Ok(take upload) => {
+                l.upload = Some(take upload)
+            },
+            Error(take why) => return Error(failure(l, why)),
+        }
+        let first = replace(mut l.pending, [])
+        push_body(mut l, service, first)?
+    }
+    push_body(mut l, service, data)
+}
+
+// Settles the login with an empty request, since a long one cannot be repeated.
+fn probe(mut l: Https, service: Service) -> Result[(), String] waits {
+    let reply = post_whole(mut l, service, b"0000")?
+    judge(mut l, reply, service)
+}
+
+// Sends a request that fits in memory, again for each login there is to try and each redirect to
+// follow.
+fn post_whole(
+    mut l: Https,
+    service: Service,
+    body: Bytes,
+) -> Result[std.http_client.Response, String] waits {
+    let start = "\(l.url)/\(service_name(service))"
+    let mut hops = 0u64
+    l.target = clone(start)
+    l.near = true
+    loop {
+        match small_post(mut l, service, clone(body))? {
+            Ok(take reply) => {
+                let status = std.http_client.status(std.http_client.fetch_head(reply))
+                if l.follow == Always && redirects(status) {
+                    if hops == REDIRECTS {
+                        return Error(failed(
+                            mut l,
+                            status, "47 Maximum (\(REDIRECTS)) redirects followed",
+                        ))
+                    }
+                    if !l.onward {
+                        return Error(failed(
+                            mut l,
+                            status,
+                            "1 Protocol \"https\" disabled (in redirect)",
+                        ))
+                    }
+                    let Some(
+                        location,
+                    ) = header(std.http_client.fetch_head(reply), b"location")? else {
+                        return Error(UNUSABLE)
+                    }
+                    hops += 1
+                    l.target = resolved(l.target, location)?
+                    // Once a redirect leaves the server, no later one brings the login back.
+                    l.near = l.near && origin(l.target)? == origin(l.url)?
+                    continue
+                }
+                if status == 401 && l.near {
+                    let again = ask(mut l, reply)
+                    if let Error(why) = again {
+                        l.refused = 2
+                        l.notice = Some("fatal: \(why)")
+                        return Error(clone(why))
+                    }
+                    if again == Ok(true) {
+                        l.target = clone(start)
+                        hops = 0
+                        continue
+                    }
+                }
+                return Ok(take reply)
+            },
+            Error(why) => return Error(broken(mut l, service, why)),
+        }
+    }
+}
+
+// Notes why a request with a body came to nothing. `why` starts with curl's number for it.
+fn failed(mut l: Https, status: u16, why: String) -> String {
+    let line = "RPC failed; HTTP \(status) curl \(why)"
+    l.refused = 1
+    l.notice = Some("error: \(line)")
+    take line
+}
+
+// Whether the server took a request. A push it failed to finish may still have been applied.
+fn judge(
+    mut l: Https,
+    reply: std.http_client.Response,
+    service: Service,
+) -> Result[(), String] waits {
+    let status = std.http_client.status(std.http_client.fetch_head(reply))
+    if status == 401 && l.near {
+        give_up(mut l)?
+    }
+    if status >= 300 && (status < 500 || service == UploadPack) {
+        return Error(failed(mut l, status, "22 The requested URL returned error: \(status)"))
+    }
+    accept(l, reply, "application/x-\(service_name(service))-result")
+}
+
+fn push_body(mut l: Https, service: Service, data: Bytes) -> Result[(), String] waits {
+    let mut outcome: Result[(), std.http_client.FetchError] = Ok(())
+    if let Some(mut upload) = l.upload {
+        outcome = std.http_client.upload_write(mut upload, data)
+    }
+    if let Error(why) = outcome {
+        return Error(broken(mut l, service, why))
+    }
+    Ok(())
+}
+
+fn small_post(
+    mut l: Https,
+    service: Service,
+    take body: Bytes,
+) -> Result[Result[std.http_client.Response, std.http_client.FetchError], String] waits {
+    let request = std.http_client.Fetch(
+        method: "POST",
+        url: clone(l.target),
+        headers: post_headers(l, service)?,
+        body: [Plain(take body)],
+    )
+    Ok(std.http_client.fetch(
+        proxy.handle(mut l.pools, l.keys, l.target)?,
+        request,
+        0xffffffffffffffff,
+    ))
+}
+
+fn conclude(mut l: Https, service: Service) -> Result[(), String] waits {
+    l.greeting = false
+    let reply = if let Some(take upload) = replace(mut l.upload, None) {
+        match std.http_client.upload_finish(take upload) {
+            Ok(take reply) => take reply,
+            Error(why) => return Error(broken(mut l, service, why)),
+        }
+    } else {
+        let body = replace(mut l.pending, [])
+        if l.verbose {
+            support_credentials.tell(
+                l.keys, "POST \(service_name(service)) (\(list.len(body)) bytes)",
+            )
+        }
+        post_whole(mut l, service, body)?
+    }
+    judge(mut l, reply, service)?
+    welcome(mut l)?
+    l.reply = Some(take reply)
+    Ok(())
+}
+
+fn collect(mut l: Https, service: Service, mut into: Bytes) -> Result[u64, String] waits {
+    if option.is_none(l.reply) {
+        conclude(mut l, service)?
+    }
+    let mut outcome: Result[u64, std.http_client.FetchError] = Ok(0)
+    if let Some(mut reply) = l.reply {
+        outcome = std.http_client.fetch_read(mut reply, mut into)
+    }
+    match outcome {
+        Ok(n) => Ok(n),
+        Error(why) if l.greeting => Error(failure(l, why)),
+        Error(why) => {
+            if service == UploadPack {
+                support_credentials.tell(
+                    l.keys,
+                    "error: RPC failed; the connection ended before the whole response arrived",
+                )
+            } else if l.refused == 0 {
+                l.notice = Some("error: RPC failed; \(reason(l, why))")
+            }
+            Error("the remote end hung up unexpectedly")
+        },
+    }
+}

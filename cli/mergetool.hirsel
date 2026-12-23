@@ -1,0 +1,593 @@
+type Conflict {
+    path: git.object.Path,
+    name: String,
+    rows: List[git.index.Entry],
+}
+
+fn conflicts(
+    mut repo: git.repository.Repository,
+    paths: List[String],
+) -> Result[List[Conflict], String] waits {
+    let spec = if list.is_empty(paths) {
+        git.repository.whole_tree()
+    } else {
+        support_pathspec.pathspecs_with_attributes(repo, paths, 0)?
+    }
+    let mut out: List[Conflict] = []
+    for row in git.repository.unmerged_rows(repo)? {
+        let path = git.object.path_bytes(row.path)
+        if !git.repository.path_matches(mut repo, spec, path, false)? {
+            continue
+        }
+        let Some(name) = string.view_utf8(path) else {
+            return Error("mergetool requires UTF-8 paths")
+        }
+        if list.is_empty(out) || out[list.len(out) - 1].path != row.path {
+            list.push(mut out, Conflict(path: clone(row.path), name: clone(name), rows: []))
+        }
+        let i = list.len(out) - 1
+        list.push(mut out[i].rows, clone(row))
+    }
+    Ok(take out)
+}
+
+fn stage(c: Conflict, n: u16) -> Option[git.index.Entry] {
+    for row in c.rows {
+        if row.stage == n {
+            return Some(clone(row))
+        }
+    }
+    None
+}
+
+fn content(
+    mut repo: git.repository.Repository,
+    c: Conflict,
+    n: u16,
+) -> Result[Bytes, String] waits {
+    let Some(row) = stage(c, n) else {
+        return Ok([])
+    }
+    if row.mode == Submodule {
+        return Ok(string.into_bytes(git.object.hex(row.id)))
+    }
+    let git.repository.Object(body: take data, ..) = git.repository.read(mut repo, row.id)?
+    if row.mode == Link {
+        return Ok(take data)
+    }
+    git.repository.filtered_blob(mut repo, git.object.path_bytes(c.path), row.id, take data)
+}
+
+fn kind(c: Conflict) -> String {
+    for row in c.rows {
+        if row.stage != 1 && row.mode == Submodule {
+            return "Submodule"
+        }
+    }
+    if option.is_none(stage(c, 2)) || option.is_none(stage(c, 3)) {
+        return "Deleted"
+    }
+    for row in c.rows {
+        if row.stage != 1 && row.mode == Link {
+            return "Symbolic link"
+        }
+    }
+    "Normal"
+}
+
+fn description(c: Conflict, n: u16, data: Bytes) -> String {
+    let Some(row) = stage(c, n) else {
+        return "deleted"
+    }
+    if row.mode == Link {
+        return "a symbolic link -> '\(string.lossy_utf8(data))'"
+    }
+    if row.mode == Submodule {
+        return "submodule commit \(git.object.hex(row.id))"
+    }
+    if option.is_some(stage(c, 1)) {
+        "modified file"
+    } else {
+        "created file"
+    }
+}
+
+type Resolution =
+    Prepared(Option[git.index.Entry])
+    | Chosen(u16, Bytes)
+    | Delete(bool)
+    | Restore(String)
+
+fn unchanged(rows: List[git.index.Entry], c: Conflict) -> Result[(), String] {
+    let mut i = 0u64
+    for row in rows {
+        if c.path != row.path {
+            continue
+        }
+        if i >= list.len(c.rows)
+            || c.rows[i].stage != row.stage
+            || c.rows[i].id != row.id
+            || c.rows[i].mode != row.mode
+            || c.rows[i].assume_valid != row.assume_valid
+            || c.rows[i].skip_worktree != row.skip_worktree
+            || c.rows[i].intent_to_add != row.intent_to_add {
+            return Error("index changed while merging '\(c.name)'; left unresolved")
+        }
+        i += 1
+    }
+    if i != list.len(c.rows) {
+        return Error("index changed while merging '\(c.name)'; left unresolved")
+    }
+    Ok(())
+}
+
+fn install(
+    d: Dir,
+    c: Conflict,
+    n: u16,
+    selected: git.index.Entry,
+    body: Bytes,
+) -> Result[(), String] waits {
+    let parent = git.repository.open_raw_dir(d, string.as_bytes(support_location.parent(c.name)))
+        ?=> |_| "cannot open parent of '\(c.name)'"
+    let temp = "\(c.name).mergetool-\(n)"
+    if selected.mode == Link {
+        let link = host.component(clone(string.as_bytes(std.path.name(temp))))
+            ?=> |_| "invalid path"
+        host.create_link(parent, link, body) ?=> |_| "cannot create link for '\(c.name)'"
+    } else {
+        save(d, temp, body)?
+    }
+    host.rename(d, temp, c.name) ?=> |_| "cannot restore '\(c.name)'"
+    Ok(())
+}
+
+fn record(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    c: Conflict,
+    resolution: Resolution,
+) -> Result[(), String] waits {
+    git.repository.edit_locked_index(
+        mut repo,
+        d,
+        scoped fn(
+            mut opened: git.repository.Repository,
+            mut draft: git.repository.IndexDraft,
+        ) -> Result[(), String] waits {
+            unchanged(git.repository.draft_rows(draft, git.object.path_bytes(c.path)), c)?
+            let rights = git.repository.EditRights(add: false, replace: false)
+            match resolution {
+                Prepared(Some(row)) => {
+                    if option.is_some(git.repository.draft_put(mut draft, clone(row), rights)) {
+                        return Error("cannot stage '\(c.name)'")
+                    }
+                },
+                Prepared(None) => git.repository.draft_drop(mut draft, c.path),
+                Delete(remove) => {
+                    if remove {
+                        drop_file(d, c.name)?
+                    }
+                    git.repository.draft_drop(mut draft, c.path)
+                },
+                Restore(backup) => {
+                    host.rename(d, backup, c.name) ?=> |_| "cannot restore '\(c.name)'"
+                },
+                Chosen(n, body) => {
+                    let source = option.unwrap(stage(c, n))
+                    let row = git.index.staged(
+                        git.repository.format(opened),
+                        c.path,
+                        source.mode,
+                        source.id,
+                        0,
+                    )?
+                    if option.is_some(git.repository.draft_put(mut draft, take row, rights)) {
+                        return Error("cannot stage '\(c.name)'")
+                    }
+                    if source.mode != Submodule {
+                        install(d, c, n, source, body)?
+                    }
+                },
+            }
+            Ok(())
+        },
+    )
+}
+
+fn drop_file(d: Dir, path: String) -> Result[(), String] waits {
+    match host.remove(d, path) {
+        Ok(()) | Error(NotFound) => Ok(()),
+        Error(_) => Error("cannot remove '\(path)'"),
+    }
+}
+
+fn save(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
+    git.repository.raw_write_file(d, string.as_bytes(path), data) ?=> |_| "cannot create '\(path)'"
+    Ok(())
+}
+
+fn backup_file(d: Dir, name: String, backup: String, body: Bytes) -> Result[(), String] waits {
+    let mut source = host.open(d, name, Read) ?=> |_| "cannot open '\(name)'"
+    let runs = host.classify_executable(mut source) ?=> |_| "cannot inspect '\(name)'"
+    if !runs {
+        return save(d, backup, body)
+    }
+    let dir = git.repository.open_raw_dir(d, string.as_bytes(support_location.parent(backup)))
+        ?=> |_| "cannot open parent of '\(backup)'"
+    let leaf = host.component(clone(string.as_bytes(std.path.name(backup))))
+        ?=> |_| "invalid backup name"
+    let mut file = host.create_executable(dir, leaf) ?=> |_| "cannot create '\(backup)'"
+    host.write(mut file, body) ?=> |_| "cannot write '\(backup)'"
+    host.close(take file) ?=> |_| "cannot close '\(backup)'"
+    Ok(())
+}
+
+fn decide(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    c: Conflict,
+    what: String,
+    local: Bytes,
+    remote: Bytes,
+    keep: bool,
+    mut talk: support_hunks.Talk,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    let deleted = what == "Deleted"
+    let n = loop {
+        support_tools.say(
+            mut diagnostics,
+            if deleted {
+                "Use (m)odified or (d)eleted file, or (a)bort? "
+            } else {
+                "Use (l)ocal or (r)emote, or (a)bort? "
+            },
+        )
+        let line = support_tools.answer(mut talk)?
+        if string.is_empty(line) || string.starts_with(line, "a") {
+            return Ok(false)
+        }
+        if deleted {
+            if string.starts_with(line, "d") {
+                break 0u16
+            }
+            if string.starts_with(line, "m") {
+                break if option.is_some(stage(c, 2)) {
+                    2u16
+                } else {
+                    3u16
+                }
+            }
+        } else {
+            if string.starts_with(line, "l") {
+                break 2u16
+            }
+            if string.starts_with(line, "r") {
+                break 3u16
+            }
+        }
+    }
+    let Some(selected) = stage(c, n) else {
+        record(mut repo, d, c, Delete(what != "Submodule"))?
+        return Ok(true)
+    }
+    if deleted && selected.mode != Link {
+        if keep {
+            let mut original: Bytes = []
+            std.file.read(d, mut original, c.name) ?=> |_| "cannot back up '\(c.name)'"
+            std.file.write(d, "\(c.name).orig", original)
+                ?=> |_| "cannot save backup of '\(c.name)'"
+        }
+        let row = git.repository.prepare_resolution(mut repo, d, selected)?
+        record(mut repo, d, c, Prepared(take row))?
+        return Ok(true)
+    }
+    let body = if n == 2 {
+        clone(local)
+    } else {
+        clone(remote)
+    }
+    record(mut repo, d, c, Chosen(n, take body))?
+    Ok(true)
+}
+
+fn filename(name: String, label: String, pid: String) -> String {
+    if let Some((stem, ext)) = string.rsplit_once(name, ".") {
+        return "\(stem)_\(label)_\(pid).\(ext)"
+    }
+    "\(name)_\(label)_\(pid)"
+}
+
+fn hidden(base: Bytes, a: Bytes, b: Bytes, ours: bool) -> Result[Bytes, String] {
+    let mut rules = git.repository.text_rules()
+    rules.favor = if ours {
+        Ours
+    } else {
+        Theirs
+    }
+    let names = git.repository.SideNames(base: "", ours: "", theirs: "")
+    let (take data, _) = git.repository.merge_text(base, a, b, names, rules)?
+    Ok(take data)
+}
+
+fn confirm(
+    c: Conflict,
+    mut talk: support_hunks.Talk,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    support_tools.say(mut diagnostics, "\(c.name) seems unchanged.\n")
+    loop {
+        support_tools.say(mut diagnostics, "Was the merge successful [y/n]? ")
+        let line = support_tools.answer(mut talk)?
+        if string.starts_with(line, "y") {
+            return Ok(true)
+        }
+        if string.starts_with(line, "n") || string.is_empty(line) {
+            return Ok(false)
+        }
+    }
+}
+
+type Inputs {
+    dir: Dir,
+    folder: Option[support_tools.Scratch],
+    files: support_tools.Files,
+    backup: String,
+}
+
+fn prepare(
+    repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    c: Conflict,
+    base: Bytes,
+    local: Bytes,
+    remote: Bytes,
+    get: scoped fn(name: String) -> Result[String, String],
+    programs: Option[support_programs.Host],
+) -> Result[Inputs, String] waits {
+    let temp = option.unwrap_or(git.repository.config_switch(repo, "mergetool.writetotemp")?, false)
+    let folder = if temp {
+        Some(support_tools.temporary(grant, cwd, "git-mergetool-", get)?)
+    } else {
+        None
+    }
+    let place = support_location.parent(c.name)
+    let (dir, at) = if let Some(one) = view folder {
+        (one.d, clone(one.path))
+    } else {
+        let parent = git.repository.open_raw_dir(d, string.as_bytes(place))
+            ?=> |_| "cannot open '\(place)'"
+        (
+            parent,
+            if place == "." {
+                "."
+            } else {
+                "./\(place)"
+            },
+        )
+    }
+    let pid = if let Some(run) = support_runs.this_run(grant, programs, cwd) {
+        clone(run.pid)
+    } else {
+        "tmp"
+    }
+    let leaf = std.path.name(c.name)
+    let ancestor = filename(leaf, "BASE", pid)
+    let ours = filename(leaf, "LOCAL", pid)
+    let theirs = filename(leaf, "REMOTE", pid)
+    let backup = filename(leaf, "BACKUP", pid)
+    let path = if place == "." {
+        clone(backup)
+    } else {
+        "\(place)/\(backup)"
+    }
+    save(dir, ancestor, base)?
+    save(dir, ours, local)?
+    save(dir, theirs, remote)?
+    let f = support_tools.Files(
+        base: "\(at)/\(ancestor)",
+        local: "\(at)/\(ours)",
+        remote: "\(at)/\(theirs)",
+        merged: clone(c.name),
+    )
+    Ok(Inputs(dir, folder: take folder, files: take f, backup: take path))
+}
+
+fn clear(inputs: Inputs) -> Result[(), String] waits {
+    if let Some(one) = view inputs.folder {
+        return support_tools.remove(one)
+    }
+    for file in [clone(inputs.files.base), clone(inputs.files.local), clone(inputs.files.remote)] {
+        drop_file(inputs.dir, std.path.name(file))?
+    }
+    Ok(())
+}
+
+fn normal(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    prefix: String,
+    c: Conflict,
+    o: support_tools.Options,
+    keep: bool,
+    base: Bytes,
+    a: Bytes,
+    b: Bytes,
+    mut talk: support_hunks.Talk,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    let retain = option.unwrap_or(
+        git.repository.config_switch(repo, "mergetool.keeptemporaries")?,
+        false,
+    )
+    let hide = option.unwrap_or(
+        git.repository.config_switch(repo, "mergetool.\(o.name).hideresolved")?,
+        option.unwrap_or(git.repository.config_switch(repo, "mergetool.hideresolved")?, false),
+    )
+    let local = if hide {
+        hidden(base, a, b, true)?
+    } else {
+        clone(a)
+    }
+    let remote = if hide {
+        hidden(base, a, b, false)?
+    } else {
+        clone(b)
+    }
+    let mut original: Bytes = []
+    std.file.read(d, mut original, c.name) ?=> |_| "cannot read '\(c.name)'"
+    let before = host.stat(d, c.name) ?=> |_| "cannot stat '\(c.name)'"
+    let inputs = prepare(repo, grant, d, cwd, c, base, local, remote, get, diagnostics.programs)?
+    let backup = view inputs.backup
+    backup_file(d, c.name, backup, original)?
+    if o.prompt {
+        support_tools.say(
+            mut diagnostics, "Hit return to start merge resolution tool (\(o.name)): ",
+        )
+        let _ = support_hunks.read_line(mut talk)?
+    }
+    unchanged(git.repository.unmerged_rows(repo)?, c)?
+    let status = support_tools.run(
+        o,
+        inputs.files,
+        true,
+        option.is_some(stage(c, 1)),
+        0,
+        0,
+        cwd,
+        prefix,
+        mut diagnostics,
+    )?
+    let mut accepted = status == 0
+    if !o.trust && status < 126 {
+        accepted = if let Ok(
+            after,
+        ) = host.stat(d, c.name) && after.modified_ns > before.modified_ns {
+            true
+        } else {
+            confirm(c, mut talk, mut diagnostics)?
+        }
+    }
+    if accepted {
+        let row = git.repository.prepare_resolution(mut repo, d, option.unwrap(stage(c, 2)))?
+        record(mut repo, d, c, Prepared(take row))?
+        if keep {
+            host.rename(d, backup, "\(c.name).orig") ?=> |_| "cannot keep backup of '\(c.name)'"
+        } else {
+            drop_file(d, backup)?
+        }
+    } else {
+        record(mut repo, d, c, Restore(clone(backup)))?
+        support_errors.show(mut diagnostics, "merge of \(c.name) failed\n")
+    }
+    if accepted || !retain {
+        clear(inputs)?
+    }
+    Ok(accepted)
+}
+
+pkg fn mergetool(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    prefix: String,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let o = support_tools.options(repo, words)?
+    // Git lists the files with a `diff` of its own, and takes one that stops for an empty list.
+    let settings = clone(git.repository.repository_settings(repo))
+    let mut readable = support_default_rules.recheck_diffs(settings, Every, mut diagnostics)
+    if let Some(row) = git.settings.last(settings, "color.ui") && result.is_ok(readable) {
+        if let Error(why) = support_color.choice(row) {
+            readable = Error(why)
+        }
+    }
+    let rows = if let Error(why) = readable {
+        string.push(mut diagnostics.stderr, "\(support_errors.fatal(why))\n")
+        []
+    } else {
+        conflicts(mut repo, o.args)?
+    }
+    if list.is_empty(rows) {
+        return Ok(b"No files need merging\n")
+    }
+    let mut talk = support_hunks.plain_talk(repo, input, streams)?
+    let keep = option.unwrap_or(git.repository.config_switch(repo, "mergetool.keepbackup")?, true)
+    support_tools.say(mut diagnostics, "Merging:\n")
+    for c in rows {
+        support_tools.say(mut diagnostics, "\(c.name)\n")
+    }
+    support_tools.say(mut diagnostics, "\n")
+    if !support_tools.known(o, true) {
+        return support_errors.stop(
+            mut diagnostics,
+            1, "error: mergetool.\(o.name).cmd not set for tool '\(o.name)'\n",
+        )
+    }
+    let mut failed = false
+    let mut any_failure = false
+    for c in rows {
+        if failed {
+            any_failure = true
+            support_tools.say(mut diagnostics, "Continue merging other unresolved paths [y/n]? ")
+            if !string.starts_with(support_tools.answer(mut talk)?, "y") {
+                break
+            }
+        }
+        let what = kind(c)
+        let a = content(mut repo, c, 2)?
+        let b = content(mut repo, c, 3)?
+        let local = description(c, 2, a)
+        let remote = description(c, 3, b)
+        support_tools.say(
+            mut diagnostics, "\(what) merge conflict for '\(c.name)':\n  {local}: \(local)\n  {remote}: \(remote)\n",
+        )
+        if what == "Normal" {
+            let base = content(mut repo, c, 1)?
+            failed = !normal(
+                mut repo,
+                grant,
+                d,
+                cwd,
+                prefix,
+                c,
+                o,
+                keep,
+                base,
+                a,
+                b,
+                mut talk,
+                get,
+                mut diagnostics,
+            )?
+        } else {
+            let links = if what == "Symbolic link" {
+                let base = content(mut repo, c, 1)?
+                Some(prepare(repo, grant, d, cwd, c, base, a, b, get, diagnostics.programs)?)
+            } else {
+                None
+            }
+            failed = !decide(mut repo, d, c, what, a, b, keep, mut talk, mut diagnostics)?
+            if !failed {
+                if let Some(inputs) = view links {
+                    clear(inputs)?
+                }
+            }
+        }
+    }
+    if failed || any_failure {
+        return support_errors.stop(mut diagnostics, 1, "")
+    }
+    Ok([])
+}

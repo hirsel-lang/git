@@ -1,0 +1,249 @@
+type PackPlace: send {
+    dir: Dir,
+    base: String,
+    // Pack files in the folder that are symbolic links to elsewhere.
+    links: Map[String, (Dir, String)],
+}
+
+fn is_link(dir: Dir, path: String) -> bool waits {
+    match host.stat(dir, path) {
+        Ok(Stat(kind: Symlink, ..)) => true,
+        _ => false,
+    }
+}
+
+fn resolve_link(
+    dir: Dir,
+    base: String,
+    from: String,
+    name: String,
+    find: scoped fn(from: String, path: String) -> Result[Lender, String] waits,
+) -> Result[Option[(Dir, String, String)], String] waits {
+    let mut cur_dir = dir
+    let mut cur_base = clone(base)
+    let mut cur_from = clone(from)
+    let mut cur_name = clone(name)
+    for _ in 0u64 .. 40 {
+        let leaf = if string.is_empty(cur_base) {
+            clone(cur_name)
+        } else {
+            "\(cur_base)\(cur_name)"
+        }
+        if !is_link(cur_dir, leaf) {
+            return Ok(Some((cur_dir, leaf, cur_from)))
+        }
+        let parent = if string.is_empty(cur_base) {
+            cur_dir
+        } else {
+            let Ok(
+                d,
+            ) = host.open_dir(
+                cur_dir,
+                string.slice(cur_base, 0, string.byte_len(cur_base) - 1),
+            ) else {
+                return Ok(None)
+            }
+            d
+        }
+        let Ok(comp) = host.component(clone(string.as_bytes(cur_name))) else {
+            return Ok(None)
+        }
+        let mut raw: Bytes = list.with_capacity(4096)
+        if result.is_err(host.read_link(parent, comp, mut raw)) {
+            return Ok(None)
+        }
+        while list.len(raw) > 1 && raw[list.len(raw) - 1] == b'/' {
+            let _ = list.pop(mut raw)
+        }
+        let Some(target) = string.view_utf8(raw) else {
+            return Ok(None)
+        }
+        let (dir_part, file_part) = match string.rsplit_once(target, "/") {
+            Some((left, right)) => (
+                if string.is_empty(left) {
+                    "/"
+                } else {
+                    clone(left)
+                },
+                clone(right),
+            ),
+            None => (".", clone(target)),
+        }
+        if string.is_empty(file_part) {
+            return Ok(None)
+        }
+        match find(cur_from, dir_part)? {
+            Lends(next_dir, next_from) => {
+                cur_dir = next_dir
+                cur_base = ""
+                cur_from = take next_from
+                cur_name = take file_part
+            },
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+fn scan_pack_links(
+    dir: Dir,
+    base: String,
+    from: String,
+    path: String,
+    find: scoped fn(from: String, path: String) -> Result[Lender, String] waits,
+) -> Result[Map[String, (Dir, String)], String] waits {
+    let mut links: Map[String, (Dir, String)] = map.new()
+    let mut names: List[String] = []
+    let listed = visit_as_found(
+        dir,
+        own_root(base),
+        fn(name, kind) {
+            if let Symlink = kind {
+                list.push(mut names, clone(name))
+            }
+            Ok(())
+        },
+    )
+    if result.is_err(listed) || list.is_empty(names) {
+        return Ok(take links)
+    }
+    list.sort_ordered(mut names)
+    let here = if string.is_empty(path) {
+        clone(from)
+    } else {
+        match find(from, path)? {
+            Lends(_, place) => take place,
+            _ => lender_path(from, path),
+        }
+    }
+    for name in names {
+        if let Some((to, leaf, _)) = resolve_link(dir, base, here, name, find)? {
+            map.insert(mut links, clone(name), (to, clone(leaf)))
+        }
+    }
+    Ok(take links)
+}
+
+// Where an object directory has its packs, or none if a link to them leads nowhere. `base` is its
+// own path in `dir`, and `path` names the pack directory as seen from `from`.
+fn pack_place(
+    mut repo: Repository,
+    dir: Dir,
+    base: String,
+    from: String,
+    path: String,
+    find: scoped fn(from: String, path: String) -> Result[Lender, String] waits,
+) -> Result[Option[PackPlace], String] waits {
+    if !is_link(dir, "\(base)pack") {
+        let pack_base = "\(base)pack/"
+        let links = scan_pack_links(dir, pack_base, from, path, find)?
+        return Ok(Some(PackPlace(dir, base: take pack_base, links: take links)))
+    }
+    match find(from, path)? {
+        Lends(target, place) => {
+            let links = scan_pack_links(target, "", place, "", find)?
+            return Ok(Some(PackPlace(dir: target, base: "", links: take links)))
+        },
+        Absent(_, why) | Lost(_, why) => {
+            if !string.is_empty(why) {
+                let shown = lender_path(from, path)
+                list.push(
+                    mut repo
+                        .unlent, "error: unable to open object pack directory: \(shown): \(why)",
+                )
+            }
+        },
+        Known => (),
+    }
+    Ok(None)
+}
+
+// Where the content of a file in a pack folder is.
+fn placed(place: PackPlace, name: String) -> (Dir, String) {
+    match map.get(place.links, name) {
+        Some(linked) => clone(linked),
+        None => (place.dir, "\(place.base)\(name)"),
+    }
+}
+
+// Whether a pack folder's file is a link to a file that is not there. Such a pack counts as absent.
+fn leads_nowhere(place: PackPlace, name: String) -> bool waits {
+    let Some((dir, at)) = map.get(place.links, name) else {
+        return false
+    }
+    match host.stat(dir, at) {
+        Error(NotFound) => true,
+        _ => false,
+    }
+}
+
+// Where the content of a file in the repository's own store is, given its path there if nothing
+// were a link. Only for reading: what a link leads to belongs to someone else.
+fn own_place(repo: Repository, path: String) -> (Dir, String) {
+    if let Some(place) = view repo.pack_places[0] {
+        if let Some(name) = string.strip_prefix(path, "\(repo.base)pack/") {
+            return placed(place, name)
+        }
+    }
+    (repo.store, clone(path))
+}
+
+// The file's name itself, which may be a link. Removing or replacing it leaves the target alone.
+fn own_entry(repo: Repository, path: String) -> (Dir, String) {
+    if let Some(place) = view repo.pack_places[0] {
+        if let Some(name) = string.strip_prefix(path, "\(repo.base)pack/") {
+            return (place.dir, "\(place.base)\(name)")
+        }
+    }
+    (repo.store, clone(path))
+}
+
+fn own_index(repo: Repository, stem: String) -> Index {
+    if let Some(place) = view repo.pack_places[0] {
+        if let Some(name) = string.strip_prefix(stem, "\(repo.base)pack/") {
+            return placed_index(place, name)
+        }
+    }
+    new_index(repo.store, stem)
+}
+
+fn own_exists(repo: Repository, path: String) -> bool waits {
+    if option.is_none(repo.pack_places[0]) && string.starts_with(path, "\(repo.base)pack/") {
+        return false
+    }
+    let (dir, at) = own_place(repo, path)
+    match host.stat(dir, at) {
+        Error(NotFound) => false,
+        _ => true,
+    }
+}
+
+fn list_own(
+    repo: Repository,
+    path: String,
+    mut entries: List[std.dir.Entry],
+) -> Result[(), std.file.Error] waits {
+    if path != "\(repo.base)pack" {
+        return std.dir.list(
+            repo.store,
+            mut entries,
+            if string.is_empty(path) {
+                None
+            } else {
+                Some(clone(path))
+            },
+        )
+    }
+    let Some(place) = view repo.pack_places[0] else {
+        return Ok(())
+    }
+    std.dir.list(place.dir, mut entries, own_root(place.base))
+}
+
+// The directory for new packs, made if there is none yet.
+fn new_pack_dir(mut repo: Repository) -> Result[Dir, String] waits {
+    let Some(place) = clone(repo.pack_places[0]) else {
+        return Error("cannot open Git directory pack")
+    }
+    write_parent(place.dir, "\(place.base)pack", mut repo.write_dirs)
+}

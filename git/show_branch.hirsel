@@ -1,0 +1,587 @@
+pub type ShowBranchTip {
+    name: String,
+    id: object.Id,
+    is_head: bool,
+    header: String,
+}
+
+pub type ShowBranchRow {
+    id: object.Id,
+    mask: u64,
+    is_merge: bool,
+    name: String,
+    subject: String,
+}
+
+pub type ShowBranchOptions {
+    more: i64,
+    topo_order: bool,
+    date_order: bool,
+    topics: bool,
+    sparse: bool,
+}
+
+fn popcount(x: u64) -> u64 noalloc {
+    let mut cur = x
+    let mut c = 0u64
+    while cur != 0 {
+        c += cur & 1
+        cur = cur >> 1
+    }
+    c
+}
+
+fn sb_subject_from_body(body: Bytes) -> String {
+    let n = list.len(body)
+    let mut i = 0u64
+    let mut msg_start = n
+    while i < n {
+        let Some(nl) = std.list.find_byte(body, i, n, b'\n') else {
+            break
+        }
+        if nl + 1 < n && body[nl + 1] == b'\n' {
+            msg_start = nl + 2
+            break
+        }
+        i = nl + 1
+    }
+    if msg_start >= n {
+        return ""
+    }
+    let mut end = if let Some(nl) = std.list.find_byte(body, msg_start, n, b'\n') {
+        nl
+    } else {
+        n
+    }
+    if end > msg_start && body[end - 1] == b'\r' {
+        end -= 1
+    }
+    string.lossy_utf8(list.slice(body, msg_start, end))
+}
+
+fn sb_subject(
+    mut repo: Repository,
+    mut walk: CommitWalk,
+    node: u64,
+    id: object.Id,
+    mut scratch: Bytes,
+) -> Result[String, String] waits {
+    let body_id = walk.nodes[node].state >> BODY_SHIFT
+    if body_id != 0 {
+        set_node_body(mut walk, node, 0)
+        if take_body_into(mut walk.bodies, body_id, mut scratch) {
+            return Ok(sb_subject_from_body(scratch))
+        }
+    }
+    let _ = read_walked_into(mut repo, id, mut scratch)?
+    Ok(sb_subject_from_body(scratch))
+}
+
+fn sb_is_head_branch(mut repo: Repository) -> Result[Option[String], String] waits {
+    let Some(raw) = any_text(repo.head, "HEAD")? else {
+        return Ok(None)
+    }
+    let trimmed = string.trim_ascii(raw)
+    if let Some(r) = string.strip_prefix(trimmed, "ref: ") {
+        return Ok(Some(clone(r)))
+    }
+    Ok(None)
+}
+
+/// Returns the current branch full ref name if HEAD is symbolic, else None.
+pub fn head_ref_name(mut repo: Repository) -> Result[Option[String], String] waits {
+    sb_is_head_branch(mut repo)
+}
+
+/// Computes `git show-branch --independent` (tips not reachable from any other tip).
+pub fn show_branch_independent(
+    mut repo: Repository,
+    ids: List[object.Id],
+) -> Result[List[object.Id], String] waits {
+    independent(mut repo, ids)
+}
+
+fn sb_heap_higher(a: PendingCommit, b: PendingCommit) -> bool noalloc {
+    a.date > b.date || (a.date == b.date && a.turn > b.turn)
+}
+
+fn sb_heap_push(mut heap: List[PendingCommit], item: PendingCommit) {
+    let mut i = list.len(heap)
+    list.push(mut heap, item)
+    while i > 0 {
+        let p = (i - 1) / 2
+        if sb_heap_higher(heap[i], heap[p]) {
+            let tmp = heap[p]
+            heap[p] = heap[i]
+            heap[i] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+fn sb_heap_pop(mut heap: List[PendingCommit]) -> Option[PendingCommit] {
+    let n = list.len(heap)
+    if n == 0 {
+        return None
+    }
+    let top = heap[0]
+    let last = option.unwrap(list.pop(mut heap))
+    if !list.is_empty(heap) {
+        heap[0] = last
+        let len = list.len(heap)
+        let mut i = 0u64
+        loop {
+            let l = 2 * i + 1
+            let r = l + 1
+            let mut s = i
+            if l < len && sb_heap_higher(heap[l], heap[s]) {
+                s = l
+            }
+            if r < len && sb_heap_higher(heap[r], heap[s]) {
+                s = r
+            }
+            if s == i {
+                break
+            }
+            let tmp = heap[i]
+            heap[i] = heap[s]
+            heap[s] = tmp
+            i = s
+        }
+    }
+    Some(top)
+}
+
+type BranchLayout {
+    walk: CommitWalk,
+    tips: List[u64],
+    masks: List[u64],
+    order: List[u64],
+    visible: List[bool],
+}
+
+fn branch_layout(
+    mut repo: Repository,
+    tips: List[ShowBranchTip],
+    options: ShowBranchOptions,
+) -> Result[BranchLayout, String] waits {
+    let ntips = list.len(tips)
+    let mut walk = walk_commits(
+        mut repo,
+        [],
+        WalkOptions(
+            order: Newest,
+            first: false,
+            roots: whole_tree(),
+            rewrite: false,
+            bodies: true,
+            parents: true,
+            oldest: None,
+            whole: false,
+            simplify: plain_history(),
+        ),
+    )?
+
+    let mut masks: List[u64] = []
+    let mut tip_flag: List[bool] = []
+    let mut in_queue: List[bool] = []
+    let mut discovered_flag: List[bool] = []
+    let mut common_counted: List[bool] = []
+    let mut discovered: List[u64] = []
+    let mut queue: List[PendingCommit] = []
+
+    let ensure = scoped fn(
+        mut m: List[u64],
+        mut tf: List[bool],
+        mut iq: List[bool],
+        mut df: List[bool],
+        mut cc: List[bool],
+        node: u64,
+    ) {
+        while list.len(m) <= node {
+            list.push(mut m, 0)
+            list.push(mut tf, false)
+            list.push(mut iq, false)
+            list.push(mut df, false)
+            list.push(mut cc, false)
+        }
+    }
+
+    let mut all_mask = 0u64
+    for i in 0u64 .. ntips {
+        all_mask |= 1u64 << i
+    }
+
+    let mut turn = 0u64
+    let mut non_common_in_queue = 0u64
+    let mut tip_nodes: List[u64] = []
+    for i in 0u64 .. ntips {
+        let bit = 1u64 << i
+        let node = walk_node(mut walk, tips[i].id)?
+        list.push(mut tip_nodes, node)
+        visit_node(mut repo, mut walk, node)?
+        ensure(mut masks, mut tip_flag, mut in_queue, mut discovered_flag, mut common_counted, node)
+        let prev_mask = masks[node]
+        masks[node] |= bit
+        tip_flag[node] = true
+        if !in_queue[node] {
+            in_queue[node] = true
+            sb_heap_push(mut queue, PendingCommit(date: walk.nodes[node].date, turn, node))
+            turn += 1
+            if masks[node] != all_mask {
+                non_common_in_queue += 1
+            }
+        } else if prev_mask != all_mask && masks[node] == all_mask && non_common_in_queue > 0 {
+            non_common_in_queue -= 1
+        }
+    }
+
+    // Phase 1: propagate reachability masks in date order until all non-common commits
+    // are drained and we have seen `1 + more` common commits.
+    let mut common_seen = 0i64
+    let max_common = 1 + options.more
+    while non_common_in_queue > 0 || common_seen < max_common {
+        let Some(item) = sb_heap_pop(mut queue) else {
+            break
+        }
+        let node = item.node
+        in_queue[node] = false
+        let mask = masks[node]
+        if mask != all_mask && non_common_in_queue > 0 {
+            non_common_in_queue -= 1
+        }
+
+        if mask == all_mask {
+            if !common_counted[node] && common_seen < max_common {
+                common_counted[node] = true
+                common_seen += 1
+                if !discovered_flag[node] {
+                    discovered_flag[node] = true
+                    list.push(mut discovered, node)
+                }
+            }
+        } else if !discovered_flag[node] {
+            discovered_flag[node] = true
+            list.push(mut discovered, node)
+        }
+
+        // Still propagate `all_mask` while non-common commits remain so ancestors of common
+        // commits reached via another path get marked common instead of partial.
+        if mask == all_mask && non_common_in_queue == 0 && common_seen >= max_common {
+            continue
+        }
+
+        visit_node(mut repo, mut walk, node)?
+        let pcount = followed(walk, node)
+        for pi in 0u64 .. pcount {
+            let pnode = parent_node(walk, node, pi)
+            visit_node(mut repo, mut walk, pnode)?
+            ensure(
+                mut masks,
+                mut tip_flag,
+                mut in_queue,
+                mut discovered_flag,
+                mut common_counted,
+                pnode,
+            )
+            let prev = masks[pnode]
+            let next_mask = prev | mask
+            if next_mask != prev {
+                masks[pnode] = next_mask
+                if !in_queue[pnode] {
+                    in_queue[pnode] = true
+                    sb_heap_push(
+                        mut queue,
+                        PendingCommit(date: walk.nodes[pnode].date, turn, node: pnode),
+                    )
+                    turn += 1
+                    if next_mask != all_mask {
+                        non_common_in_queue += 1
+                    }
+                } else if prev != all_mask && next_mask == all_mask && non_common_in_queue > 0 {
+                    non_common_in_queue -= 1
+                }
+            }
+        }
+    }
+
+    // Phase 2: topological (default) or date order over the discovered subgraph.
+    let node_count = list.len(masks)
+    let mut in_deg: List[u64] = list.filled(node_count, 0u64)
+    for node in discovered {
+        let pcount = followed(walk, node)
+        for pi in 0u64 .. pcount {
+            let pnode = parent_node(walk, node, pi)
+            if pnode < node_count && discovered_flag[pnode] {
+                in_deg[pnode] += 1
+            }
+        }
+    }
+
+    let mut pushed_init: List[bool] = list.filled(node_count, false)
+    let mut init_ready: List[PendingCommit] = []
+    let mut ready_turn = 1u64
+    for i in 0u64 .. ntips {
+        let node = tip_nodes[i]
+        if node < node_count && discovered_flag[node] && in_deg[node] == 0 && !pushed_init[node] {
+            pushed_init[node] = true
+            list.push(
+                mut init_ready,
+                PendingCommit(date: walk.nodes[node].date, turn: ready_turn, node),
+            )
+            ready_turn += 1
+        }
+    }
+    for node in discovered {
+        if in_deg[node] == 0 && !pushed_init[node] {
+            pushed_init[node] = true
+            list.push(
+                mut init_ready,
+                PendingCommit(date: walk.nodes[node].date, turn: ready_turn, node),
+            )
+            ready_turn += 1
+        }
+    }
+
+    let use_date_order = options.date_order
+    let mut ready_heap: List[PendingCommit] = []
+    let mut ready_stack: List[u64] = []
+    if use_date_order {
+        for item in init_ready {
+            sb_heap_push(mut ready_heap, item)
+        }
+    } else {
+        // Sort initial ready nodes ascending by (date, -turn) so newest tip is on top of LIFO stack.
+        let m = list.len(init_ready)
+        for i in 1u64 .. m {
+            let key = init_ready[i]
+            let mut j = i
+            while j > 0
+                && (
+                    init_ready[j - 1].date > key.date
+                        || (init_ready[j - 1].date == key.date && init_ready[j - 1].turn > key.turn)
+                ) {
+                init_ready[j] = init_ready[j - 1]
+                j -= 1
+            }
+            init_ready[j] = key
+        }
+        for item in init_ready {
+            list.push(mut ready_stack, item.node)
+        }
+    }
+
+    let mut order: List[u64] = []
+    let mut show_flags: List[bool] = []
+    let mut extra_left = options.more
+    let mut saw_common = false
+
+    loop {
+        let node = if use_date_order {
+            let Some(item) = sb_heap_pop(mut ready_heap) else {
+                break
+            }
+            item.node
+        } else {
+            let Some(n) = list.pop(mut ready_stack) else {
+                break
+            }
+            n
+        }
+
+        let mask = masks[node]
+        let pcount = followed(walk, node)
+        let is_merge = pcount >= 2
+        let is_common = mask == all_mask
+
+        let show_it = if options.topics && (mask & 1) != 0 && mask != all_mask {
+            false
+        } else if is_merge && !options.sparse && !tip_flag[node] && popcount(mask) <= 1 {
+            false
+        } else {
+            true
+        }
+
+        list.push(mut order, node)
+        list.push(mut show_flags, show_it)
+
+        if show_it && (is_common || saw_common) {
+            saw_common = true
+            if extra_left <= 0 {
+                break
+            }
+            extra_left -= 1
+        }
+
+        if use_date_order {
+            for pi in 0u64 .. pcount {
+                let pnode = parent_node(walk, node, pi)
+                if pnode < node_count && discovered_flag[pnode] && in_deg[pnode] > 0 {
+                    in_deg[pnode] -= 1
+                    if in_deg[pnode] == 0 {
+                        sb_heap_push(
+                            mut ready_heap,
+                            PendingCommit(
+                                date: walk.nodes[pnode].date,
+                                turn: ready_turn,
+                                node: pnode,
+                            ),
+                        )
+                        ready_turn += 1
+                    }
+                }
+            }
+        } else {
+            for pi in 0u64 .. pcount {
+                let pnode = parent_node(walk, node, pi)
+                if pnode < node_count && discovered_flag[pnode] && in_deg[pnode] > 0 {
+                    in_deg[pnode] -= 1
+                    if in_deg[pnode] == 0 {
+                        list.push(mut ready_stack, pnode)
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(BranchLayout(
+        walk: take walk,
+        tips: take tip_nodes,
+        masks: take masks,
+        order: take order,
+        visible: take show_flags,
+    ))
+}
+
+type BranchPath: key {
+    base: u64,
+    distance: u64,
+}
+
+fn branch_path_text(bases: List[String], path: BranchPath) -> String {
+    let base = bases[path.base]
+    if path.distance == 0 {
+        clone(base)
+    } else if path.distance == 1 {
+        "\(base)^"
+    } else {
+        "\(base)~\(path.distance)"
+    }
+}
+
+fn claim_branch_line(layout: BranchLayout, mut paths: List[Option[BranchPath]], start: u64) {
+    let mut node = start
+    while followed(layout.walk, node) > 0 {
+        let parent = parent_node(layout.walk, node, 0)
+        if parent >= list.len(paths) || paths[parent] != None {
+            break
+        }
+        let path = match paths[node] {
+            Some(p) => p,
+            None => break,
+        }
+        paths[parent] = Some(BranchPath(base: path.base, distance: path.distance + 1))
+        node = parent
+    }
+}
+
+fn branch_paths(
+    layout: BranchLayout,
+    tips: List[ShowBranchTip],
+    mut bases: List[String],
+) -> List[Option[BranchPath]] {
+    let mut paths: List[Option[BranchPath]] = list.filled(list.len(layout.masks), None)
+    for i in 0u64 .. list.len(tips) {
+        let node = layout.tips[i]
+        if paths[node] == None {
+            paths[node] = Some(BranchPath(base: list.len(bases), distance: 0))
+            list.push(mut bases, clone(tips[i].name))
+        }
+    }
+
+    // Hidden tips still compete for common ancestors before any merge side does.
+    for node in layout.order {
+        match paths[node] {
+            Some(path) => {
+                if path.distance == 0 {
+                    claim_branch_line(layout, mut paths, node)
+                }
+            },
+            None => (),
+        }
+    }
+    for node in layout.order {
+        let count = followed(layout.walk, node)
+        if count < 2 {
+            continue
+        }
+        let path = match paths[node] {
+            Some(p) => p,
+            None => continue,
+        }
+        for i in 1u64 .. count {
+            let parent = parent_node(layout.walk, node, i)
+            if parent < list.len(paths) && paths[parent] == None {
+                let prefix = branch_path_text(bases, path)
+                paths[parent] = Some(BranchPath(base: list.len(bases), distance: 0))
+                list.push(mut bases, "\(prefix)^\(i + 1)")
+                claim_branch_line(layout, mut paths, parent)
+            }
+        }
+    }
+    take paths
+}
+
+pub fn show_branch_rows(
+    mut repo: Repository,
+    tips: List[ShowBranchTip],
+    options: ShowBranchOptions,
+) -> Result[List[ShowBranchRow], String] waits {
+    if list.len(tips) == 0 || options.more < 0 {
+        return Ok([])
+    }
+    if list.len(tips) == 1 && options.more == 0 {
+        let details = commit_details(mut repo, object.hex(tips[0].id))?
+        return Ok([
+            ShowBranchRow(
+                id: clone(tips[0].id),
+                mask: 1,
+                is_merge: list.len(details.parents) > 1,
+                name: clone(tips[0].name),
+                subject: first_line_subject(details.message),
+            ),
+        ])
+    }
+    let mut layout = branch_layout(mut repo, tips, options)?
+    let mut bases: List[String] = []
+    let paths = branch_paths(layout, tips, mut bases)
+    let mut rows: List[ShowBranchRow] = []
+    let mut scratch: Bytes = []
+    for i in 0u64 .. list.len(layout.order) {
+        if !layout.visible[i] {
+            continue
+        }
+        let node = layout.order[i]
+        let path = match paths[node] {
+            Some(p) => p,
+            None => return Error("unreachable branch row"),
+        }
+        let id = node_id(mut layout.walk, node)?
+        let subject = sb_subject(mut repo, mut layout.walk, node, id, mut scratch)?
+        let name = branch_path_text(bases, path)
+        let merge = followed(layout.walk, node) > 1
+        list.push(
+            mut rows,
+            ShowBranchRow(
+                id: take id,
+                mask: layout.masks[node],
+                is_merge: merge,
+                name: take name,
+                subject: take subject,
+            ),
+        )
+    }
+    Ok(take rows)
+}

@@ -1,0 +1,1660 @@
+/// What stood at a worktree path when it was last looked at.
+type Seen: key + send {
+    mode: tree.Mode,
+    size: u64,
+    modified_ns: i64,
+    inode: u64,
+}
+
+type RowState = Gone | Same(Seen) | Differs(Status, Seen)
+
+/// Worktree access for one command. Paths resolve below `root` without following links.
+type WorkFiles {
+    root: Dir,
+    filemode: bool,
+    times: FileTimes,
+    ignores: Ignores,
+    dirs: VisitedDirs,
+    rights: CheckoutRights,
+    /// Holds one short file at a time while it is compared.
+    body: Bytes,
+    here: Bytes,
+    /// Folders to leave even when they become empty.
+    kept: Map[Bytes, ()],
+    /// Whether a file whose recorded times are out of date counts as changed whatever it holds.
+    exact: bool,
+    /// When a bad size for big files in the settings is still to stop the command.
+    sizes: SizeCheck,
+}
+
+/// `Reading` is at the first file read, `Unchanged` at the first one that holds what it did.
+type SizeCheck: key = Unchecked | Reading | Unchanged
+
+// `here` is the directory the command runs in, which is never removed. `rows` is the index.
+fn work_files(repo: Repository, root: Dir, here: String, rows: List[index.Entry]) -> WorkFiles {
+    WorkFiles(
+        root,
+        filemode: repo.trust_filemode,
+        times: repo.file_times,
+        ignores: ignores(repo, rows),
+        dirs: visited_dirs(),
+        rights: CheckoutRights(executable: false, link: false),
+        body: [],
+        here: clone(string.as_bytes(here)),
+        kept: map.new(),
+        exact: false,
+        sizes: Unchecked,
+    )
+}
+
+// Folders below one root that were seen to be real, and the few of them held open. The program
+// holds an open folder until it ends, so paths are opened by their whole name where they can be.
+pub type Folders {
+    known: Map[Bytes, ()],
+    // The one of `known` that the last path was in.
+    last: Bytes,
+    open: Map[Bytes, Dir],
+    // Paths a walk found to be neither files, links nor folders. Opening a FIFO would wake a
+    // program that waits to write to it.
+    special: Map[Bytes, ()],
+    // Where `stage_long` left the file that is to be moved into place.
+    partial: String,
+    // What links in the way of references stand for, and whether that holds for the references of
+    // one worktree too.
+    away: List[Away],
+    main: bool,
+}
+
+fn folders() -> Folders {
+    Folders(
+        known: map.new(),
+        last: [],
+        open: map.new(),
+        special: map.new(),
+        partial: "",
+        away: [],
+        main: false,
+    )
+}
+
+// A folder of references or logs, or the packed references, that is a link: `from` in the directory
+// all worktrees share is `path` in `dir`, whose own path is `place`.
+type Away: send {
+    from: String,
+    dir: Dir,
+    path: String,
+    place: String,
+}
+
+// Where the links on the way to `path` lead, if there are any. Later links lie below earlier ones.
+fn led_by(away: List[Away], path: String) -> Option[(Dir, String)] {
+    let mut out: Option[(Dir, String)] = None
+    for one in away {
+        if at_or_below(one.from, path) {
+            let rest = string.slice(path, string.byte_len(one.from), string.byte_len(path))
+            out = Some((one.dir, "\(one.path)\(rest)"))
+        }
+    }
+    take out
+}
+
+// Whether each worktree has a reference or a folder of them for itself.
+fn private_place(path: String) -> bool {
+    private_ref(path)
+        || path == "refs/bisect"
+        || path == "refs/rewritten"
+        || path == "refs/worktree"
+}
+
+fn led(real: Folders, path: String) -> Option[(Dir, String)] {
+    if list.is_empty(real.away) {
+        return None
+    }
+    if !real.main {
+        if private_place(path) {
+            return None
+        }
+        if let Some(name) = string.strip_prefix(path, "logs/") {
+            if private_place(name) || name != "refs" && !string.starts_with(name, "refs/") {
+                return None
+            }
+        }
+    }
+    led_by(real.away, path)
+}
+
+// Folders for paths of references and logs in `repo.common`, or of its own in `repo.head`.
+fn ref_places(repo: Repository) -> Folders {
+    let mut out = folders()
+    if !list.is_empty(repo.away) {
+        out.away = clone(repo.away)
+        out.main = repo.main
+    }
+    take out
+}
+
+// As `ref_places`, for a checkout whose own files lie below `at` in `repo.common`, or right in it.
+fn checkout_places(repo: Repository, at: String) -> Folders {
+    if !string.is_empty(at) {
+        return folders()
+    }
+    let mut out = ref_places(repo)
+    out.main = true
+    take out
+}
+
+// The same places with no folder held open.
+fn folders_like(real: Folders) -> Folders {
+    let mut out = folders()
+    out.away = clone(real.away)
+    out.main = real.main
+    take out
+}
+
+// Where a path of references or logs in `repo.common` is.
+fn ref_spot(repo: Repository, path: String) -> (Dir, String) {
+    if list.is_empty(repo.away) {
+        return (repo.common, clone(path))
+    }
+    option.unwrap_or(led_by(repo.away, path), (repo.common, clone(path)))
+}
+
+const OPEN_FOLDERS: u64 = 64
+
+// Why a walk of the worktree stopped, naming the file if its name is the reason.
+pub fn unlisted(root: Dir, found: std.dir.WalkError, otherwise: String) -> String waits {
+    if let NotUtf8 = found.error {
+        if let Some(raw) = first_not_text(root, found.path) {
+            return tree.not_text("file name", raw)
+        }
+    }
+    clone(otherwise)
+}
+
+/// What Git warns when it passes over a folder that a walk could not list, without `warning: `.
+/// None where the walk cannot go on.
+pub fn passed_over(found: std.dir.WalkError) -> Option[String] {
+    match view found.error {
+        Io(why) if found.path != "" => Some(unlisted_folder(found.path, why)),
+        _ => None,
+    }
+}
+
+fn unlisted_folder(path: String, why: IoError) -> String {
+    "could not open directory '\(path)/': \(io_reason(why))"
+}
+
+fn first_not_text(root: Dir, dir: String) -> Option[Bytes] waits {
+    let at = if dir == "" {
+        None
+    } else {
+        Some(clone(dir))
+    }
+    let Ok(mut scan) = host.entries(root, at) else {
+        return None
+    }
+    let mut raw: Bytes = list.with_capacity(4096)
+    let mut first: Option[Bytes] = None
+    while let Ok(count) = host.next_entries(mut scan, mut raw) {
+        if count == 0 {
+            break
+        }
+        let mut start = 0u64
+        for _ in 0u64 .. count {
+            let size: u16 = list.word_le(raw, start + 1)
+            let end = start + 3 + int.widen(size)
+            let name = list.slice(raw, start + 3, end)
+            start = end
+            if string.view_utf8(name) != None {
+                continue
+            }
+            if let Some(least) = view first && list.compare_bytes(least, name) == Less {
+                continue
+            }
+            first = Some(clone(name))
+        }
+        list.clear(mut raw)
+    }
+    let mut out = clone(string.as_bytes(dir))
+    if dir != "" {
+        list.push(mut out, b'/')
+    }
+    list.append(mut out, first?)
+    Some(take out)
+}
+
+type Above = Real | Linked | Occupied | Missing
+
+// The path that could not be looked at.
+type Unseen {
+    at: Bytes,
+    why: IoError,
+}
+
+fn uninspected(found: Unseen) -> String {
+    "cannot inspect '\(string.lossy_utf8(found.at))'"
+}
+
+// What the directories above a path are. `real` holds those already seen to be directories, so
+// a command looks at each once. The host follows links inside the worktree, so every access to
+// a worktree path has to pass here first.
+fn above(root: Dir, mut real: Folders, name: Bytes) -> Result[Above, String] waits {
+    let found = find_above(root, mut real, name) ?=> |why| uninspected(why)
+    Ok(found)
+}
+
+fn find_above(root: Dir, mut real: Folders, name: Bytes) -> Result[Above, Unseen] waits {
+    if directly_in(real.last, name) {
+        return Ok(Real)
+    }
+    let parent = parent_of(name)
+    if map.contains(real.known, parent) {
+        real.last = clone(parent)
+        return Ok(Real)
+    }
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        let dir = list.slice(name, 0, end)
+        start = end + 1
+        if map.contains(real.known, dir) {
+            continue
+        }
+        match stat_path(root, mut real, dir) {
+            Ok(Stat(kind: Directory, ..)) => {
+                map.insert(mut real.known, clone(dir), ())
+            },
+            Ok(Stat(kind: Symlink, ..)) => return Ok(Linked),
+            Ok(_) => return Ok(Occupied),
+            Error(NotFound) => return Ok(Missing),
+            Error(why) => return Error(Unseen(at: clone(dir), why)),
+        }
+    }
+    if !list.is_empty(parent) {
+        real.last = clone(parent)
+    }
+    Ok(Real)
+}
+
+// None when nothing is there, including when a parent is a file or a link.
+fn look(root: Dir, mut real: Folders, name: Bytes) -> Result[Option[Stat], String] waits {
+    let found = look_at(root, mut real, name) ?=> |why| uninspected(why)
+    Ok(found)
+}
+
+fn look_at(root: Dir, mut real: Folders, name: Bytes) -> Result[Option[Stat], Unseen] waits {
+    let Real = find_above(root, mut real, name)? else {
+        return Ok(None)
+    }
+    match stat_path(root, mut real, name) {
+        Ok(found) => Ok(Some(found)),
+        Error(NotFound) => Ok(None),
+        Error(why) => Error(Unseen(at: clone(name), why)),
+    }
+}
+
+// What Git would lose at a missing row: a link or file above it and a directory in its place
+// count as local changes. A row being removed gives way only to a directory without other files.
+fn displaced(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    name: Bytes,
+    removing: bool,
+) -> Result[Option[Loss], String] waits {
+    match above(work.root, mut work.dirs.real, name)? {
+        Linked | Occupied => return Ok(Some(LocalChange)),
+        Missing => return Ok(None),
+        Real => (),
+    }
+    let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+        return Ok(None)
+    }
+    if !is_directory(stat.kind) {
+        return Ok(None)
+    }
+    if removing && holds_untracked(mut work, mut repo, rows, name, false)? {
+        return Ok(Some(UntrackedDirectory))
+    }
+    Ok(Some(LocalChange))
+}
+
+fn open_folder(root: Dir, mut real: Folders, path: Bytes) -> Result[Dir, String] waits {
+    match folder_handle(root, mut real, path) {
+        Ok(dir) => Ok(dir),
+        Error(_) => Error("cannot open directory '\(string.lossy_utf8(path))'"),
+    }
+}
+
+fn parent_handle(root: Dir, mut real: Folders, name: Bytes) -> Result[Dir, String] waits {
+    let parent = parent_of(name)
+    if list.is_empty(parent) {
+        return Ok(root)
+    }
+    open_folder(root, mut real, parent)
+}
+
+// Creates a link or an executable, which the host takes only by a name in an open folder. Past
+// OPEN_FOLDERS it is made in the worktree root via a temporary file and moved into place so
+// directory handles do not accumulate.
+fn create_special(
+    root: Dir,
+    mut real: Folders,
+    name: Bytes,
+    mode: tree.Mode,
+    body: Bytes,
+) -> Result[(), String] waits {
+    let parent = parent_of(name)
+    let held = list.is_empty(parent)
+        || string.view_utf8(name) == None
+        || map.contains(real.open, parent)
+        || map.len(real.open) < OPEN_FOLDERS
+    if held {
+        let dir = parent_handle(root, mut real, name)?
+        return write_special(dir, name, name, mode, body)
+    }
+    real.partial = free_partial(root)?
+    let partial = clone(string.as_bytes(real.partial))
+    let dir = parent_handle(root, mut real, partial)?
+    write_special(dir, partial, name, mode, body)?
+    place_partial(root, mut real, name)
+}
+
+fn write_special(
+    dir: Dir,
+    leaf: Bytes,
+    name: Bytes,
+    mode: tree.Mode,
+    body: Bytes,
+) -> Result[(), String] waits {
+    if mode == Link {
+        host.create_link(dir, filename(leaf)?, body)
+            ?=> |_| "cannot create link '\(string.lossy_utf8(name))'"
+        return Ok(())
+    }
+    let mut file = host.create_executable(dir, filename(leaf)?)
+        ?=> |_| "cannot create file '\(string.lossy_utf8(name))'"
+    let written = result.is_ok(host.write(mut file, body))
+    if result.is_err(host.close(take file)) || !written {
+        host.remove_component(dir, filename(leaf)?)
+            ?=> |_| "cannot write '\(string.lossy_utf8(name))', or remove what was written"
+        return Error("cannot write '\(string.lossy_utf8(name))'")
+    }
+    Ok(())
+}
+
+fn filename(name: Bytes) -> Result[host.Component, String] {
+    let leaf = list.slice(name, rules.name_start(name), list.len(name))
+    Ok(host.component(clone(leaf)) ?=> |_| "invalid worktree filename")
+}
+
+fn seen_as(stat: Stat, mode: tree.Mode) -> Seen {
+    Seen(mode, size: stat.size, modified_ns: stat.modified_ns, inode: stat.inode)
+}
+
+// The regular file or link at the path. Directories and special files report as absent rows do.
+fn observe(
+    mut work: WorkFiles,
+    name: Bytes,
+    recorded: tree.Mode,
+) -> Result[Option[Seen], String] waits {
+    match observe_open(mut work, name, recorded)? {
+        Some((seen, _)) => Ok(Some(seen)),
+        None => Ok(None),
+    }
+}
+
+// As `observe`, with the file if its mode took opening it. The host opens regular files only and
+// follows no link in the last place, so a file that opens needs no look at its path first.
+fn observe_open(
+    mut work: WorkFiles,
+    name: Bytes,
+    recorded: tree.Mode,
+) -> Result[Option[(Seen, Option[HostFile])], String] waits {
+    if !map.is_empty(work.dirs.real.special) && map.contains(work.dirs.real.special, name) {
+        return Ok(None)
+    }
+    let direct = work.filemode && recorded != Link
+    if direct {
+        let Real = above(work.root, mut work.dirs.real, name)? else {
+            return Ok(None)
+        }
+        match read_path_file(work.root, mut work.dirs.real, name) {
+            Ok(take file) => {
+                let mut held = take file
+                let stat = host.stat_file(mut held)
+                    ?=> |_| "cannot inspect '\(string.lossy_utf8(name))'"
+                let mode = file_mode(mut held, name)?
+                return Ok(Some((seen_as(stat, mode), Some(take held))))
+            },
+            Error(NotFound) => return Ok(None),
+            Error(_) => (),
+        }
+    }
+    let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+        return Ok(None)
+    }
+    match stat.kind {
+        Symlink => return Ok(Some((seen_as(stat, Link), None))),
+        File => (),
+        Directory | Other => return Ok(None),
+    }
+    if !work.filemode {
+        let mode: tree.Mode = if recorded == Executable {
+            Executable
+        } else {
+            File
+        }
+        return Ok(Some((seen_as(stat, mode), None)))
+    }
+    if direct {
+        return Ok(Some((seen_as(stat, File), None)))
+    }
+    let mut file = match read_path_file(work.root, mut work.dirs.real, name) {
+        Ok(take file) => take file,
+        Error(_) => return Ok(Some((seen_as(stat, File), None))),
+    }
+    let mode = file_mode(mut file, name)?
+    Ok(Some((seen_as(stat, mode), Some(take file))))
+}
+
+// The host reports no mode with a file's metadata, so ask through an open file.
+fn file_mode(mut file: HostFile, name: Bytes) -> Result[tree.Mode, String] waits {
+    let run = host.classify_executable(mut file)
+        ?=> |_| "cannot inspect the mode of '\(string.lossy_utf8(name))'"
+    Ok(
+        if run {
+            Executable
+        } else {
+            File
+        },
+    )
+}
+
+fn unchanged_since(mut work: WorkFiles, name: Bytes, seen: Seen) -> Result[bool, String] waits {
+    let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+        return Ok(false)
+    }
+    let kind = match stat.kind {
+        Symlink => seen.mode == Link,
+        File => seen.mode != Link,
+        _ => false,
+    }
+    Ok(
+        kind
+            && stat.inode == seen.inode
+            && stat.modified_ns == seen.modified_ns
+            && stat.size == seen.size,
+    )
+}
+
+// Names what the path holds once it is in Git. `old` is the path's blob in the index. `steady`
+// refuses a file that changed meanwhile: without it, what was seen before the read is older than
+// the edit, so the next look finds the edit.
+fn read_work(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    name: Bytes,
+    seen: Seen,
+    take opened: Option[HostFile],
+    old: Option[object.Id],
+    steady: bool,
+    care: Care,
+) -> Result[Staged, String] waits {
+    if seen.mode == Link {
+        let dir = parent_handle(work.root, mut work.dirs.real, name)?
+        let mut target: Bytes = list.with_capacity(4096)
+        let _ = host.read_link(dir, filename(name)?, mut target)
+            ?=> |_| "cannot read link '\(string.lossy_utf8(name))'"
+        let id = object.identify(repo.format, Blob, target)
+        return Ok(Staged(
+            mode: Link,
+            id: take id,
+            size: list.len(target),
+            body: Some(take target),
+            converted: false,
+        ))
+    }
+    let mut file = match take opened {
+        Some(take file) => take file,
+        None => read_path_file(work.root, mut work.dirs.real, name)
+            ?=> |_| "cannot open '\(string.lossy_utf8(name))'",
+    }
+    let named = name_file(mut repo, mut work.dirs.real, mut file, seen.size, name, old, care)
+    if !steady {
+        host.close(take file) ?=> |_| "cannot read '\(string.lossy_utf8(name))'"
+        return take named
+    }
+    let after = host.stat_file(mut file) ?=> |_| "cannot inspect '\(string.lossy_utf8(name))'"
+    host.close(take file) ?=> |_| "cannot read '\(string.lossy_utf8(name))'"
+    let mut found = take named?
+    if after.inode != seen.inode
+        || after.modified_ns != seen.modified_ns
+        || after.size != seen.size {
+        return Error("file '\(string.lossy_utf8(name))' changed while it was read")
+    }
+    found.mode = seen.mode
+    Ok(take found)
+}
+
+// Whether the row's recorded times prove the file is what was recorded. `host.Stat` has no
+// change time, without which an edit that puts the modification time back looks untouched.
+fn proves(times: FileTimes, stat: index.Stat, seen: Seen) -> bool noalloc {
+    times != Changed && !index.unproven(stat) && seen.size != 0 && recorded_as(times, stat, seen)
+}
+
+fn recorded_as(times: FileTimes, stat: index.Stat, seen: Seen) -> bool noalloc {
+    let ns = seen.modified_ns
+    ns >= 0
+        && stat.size == int.narrow::[u64, u32](seen.size & 0xffffffff)
+        && stat.mtime == int.narrow::[i64, u32](ns / 1000000000 & 0xffffffff)
+        && (
+            times == Seconds
+                || stat.mtime_ns == int.narrow::[i64, u32](ns % 1000000000)
+                    && stat.inode == int.narrow::[u64, u32](seen.inode & 0xffffffff)
+        )
+}
+
+// Whether Git, which compares whole seconds, takes the file for one written since.
+fn retimed(times: FileTimes, stat: index.Stat, seen: Seen) -> bool noalloc {
+    !recorded_as(Seconds, stat, seen)
+        || times != Seconds && stat.inode != int.narrow::[u64, u32](seen.inode & 0xffffffff)
+}
+
+fn record_stat(stat: index.Stat, seen: Seen) -> index.Stat {
+    let ns = seen.modified_ns
+    let mtime: u32 = int.narrow(ns / 1000000000 & 0xffffffff)
+    let mtime_ns: u32 = int.narrow(ns % 1000000000)
+    let mut ctime = stat.ctime
+    let mut ctime_ns = index.trusted(stat).ctime_ns
+    // The host reports no change time. A write moves both times at once, and stock `diff-files`
+    // calls a file modified if its change time is not the recorded one.
+    if ctime != 0 && (stat.mtime != mtime || stat.mtime_ns != mtime_ns) {
+        ctime = mtime
+        ctime_ns = mtime_ns
+    }
+    index.Stat(
+        ctime,
+        ctime_ns,
+        mtime,
+        mtime_ns,
+        device: stat.device,
+        inode: int.narrow::[u64, u32](seen.inode & 0xffffffff),
+        uid: stat.uid,
+        gid: stat.gid,
+        size: int.narrow::[u64, u32](seen.size & 0xffffffff),
+    )
+}
+
+fn record(mut row: index.Entry, seen: Seen) {
+    row.stat = record_stat(row.stat, seen)
+}
+
+// Compares a tracked row with the worktree, reading the file only when nothing else decides.
+fn row_state(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    at: u64,
+) -> Result[RowState, String] waits {
+    entry_state(mut work, mut repo, rows[at])
+}
+
+// Why Git cannot look at a tracked file at all: its folder is shut, or is a link that leads back to
+// itself. Git then leaves the row alone and says why. Ask only where no file was found.
+fn barred(root: Dir, mut real: Folders, name: Bytes) -> Option[String] waits {
+    match find_above(root, mut real, name) {
+        Ok(Linked) => match follow_worktree(root, mut real, parent_of(name)) {
+            Ok(Loop) => Some("Too many levels of symbolic links"),
+            _ => None,
+        },
+        Ok(Real) => match stat_path(root, mut real, name) {
+            Error(Denied) => Some("Permission denied"),
+            _ => None,
+        },
+        Error(Unseen(why: Denied, ..)) => Some("Permission denied"),
+        _ => None,
+    }
+}
+
+// As `barred`, for a row whose state is known.
+fn row_barred(
+    mut work: WorkFiles,
+    name: Bytes,
+    state: Result[RowState, String],
+) -> Option[String] waits {
+    match state {
+        Ok(Same(_) | Differs(_, _)) => None,
+        _ => barred(work.root, mut work.dirs.real, name),
+    }
+}
+
+// What stands where a submodule's folder should be.
+fn seen_in_place(stat: Stat) -> Seen {
+    seen_as(
+        stat,
+        if let Symlink = stat.kind {
+            Link
+        } else {
+            File
+        },
+    )
+}
+
+fn scan_entry_state(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    name: Bytes,
+    mode: tree.Mode,
+    stat: index.Stat,
+    from: index.Scan,
+    data: Bytes,
+) -> Result[RowState, String] waits {
+    if mode == Submodule {
+        let Some(found) = look(work.root, mut work.dirs.real, name)? else {
+            return Ok(Gone)
+        }
+        if is_directory(found.kind) {
+            return Ok(Same(seen_as(found, Submodule)))
+        }
+        return Ok(Differs(TypeChanged, seen_in_place(found)))
+    }
+    let Some((seen, take opened)) = observe_open(mut work, name, mode)? else {
+        return Ok(Gone)
+    }
+    if regular_mode(seen.mode) != regular_mode(mode) {
+        return Ok(Differs(TypeChanged, seen))
+    }
+    if seen.mode != mode {
+        return Ok(Differs(Modified, seen))
+    }
+    if proves(work.times, stat, seen) {
+        return Ok(Same(seen))
+    }
+    let id = index.scan_id(from, data)
+    finish_entry_state(mut work, mut repo, name, 0, stat, id, seen, take opened)
+}
+
+fn entry_state(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    row: index.Entry,
+) -> Result[RowState, String] waits {
+    inspect_entry(mut work, mut repo, row, false)
+}
+
+fn inspect_entry(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    row: index.Entry,
+    staging: bool,
+) -> Result[RowState, String] waits {
+    let name = object.path_bytes(row.path)
+    if row.mode == Submodule {
+        let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+            return Ok(Gone)
+        }
+        if is_directory(stat.kind) {
+            return Ok(Same(seen_as(stat, Submodule)))
+        }
+        return Ok(Differs(TypeChanged, seen_in_place(stat)))
+    }
+    let Some((seen, take opened)) = observe_open(mut work, name, row.mode)? else {
+        return Ok(Gone)
+    }
+    if regular_mode(seen.mode) != regular_mode(row.mode) {
+        return Ok(Differs(TypeChanged, seen))
+    }
+    if seen.mode != row.mode {
+        return Ok(Differs(Modified, seen))
+    }
+    if row.stage == 0 && proves(work.times, row.stat, seen) {
+        return Ok(Same(seen))
+    }
+    // A stateful clean filter must see the file only once, when staging reads it. Git asks for no
+    // attributes of a file with its recorded times, so nothing is told about them here either.
+    if staging
+        && seen.mode != Link
+        && !(row.stage == 0 && !index.unproven(row.stat) && recorded_as(Modified, row.stat, seen))
+        && option.is_some(conversion_in(mut repo, mut work.dirs.real, name, false)?.filter) {
+        return Ok(Differs(Modified, seen))
+    }
+    finish_entry_state(mut work, mut repo, name, row.stage, row.stat, row.id, seen, take opened)
+}
+
+fn finish_entry_state(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    name: Bytes,
+    stage: u16,
+    stat: index.Stat,
+    id: object.Id,
+    seen: Seen,
+    take opened: Option[HostFile],
+) -> Result[RowState, String] waits {
+    let times: FileTimes = if work.times == Seconds {
+        Seconds
+    } else {
+        Modified
+    }
+    let settled = stage == 0 && !index.unproven(stat) && recorded_as(times, stat, seen)
+    if seen.size == 0
+        && seen.mode != Link
+        && option.is_none(conversion_in(mut repo, mut work.dirs.real, name, false)?.filter) {
+        let same = id == object.identify(repo.format, Blob, [])
+        if !settled && (stage != 0 || stat.size == 0) {
+            check_sizes(mut work, repo, same)?
+        }
+        return Ok(
+            if same {
+                Same(seen)
+            } else {
+                Differs(Modified, seen)
+            },
+        )
+    }
+    if stage == 0 && stat.size != 0 && stat.size != int.narrow::[u64, u32](seen.size & 0xffffffff) {
+        return Ok(Differs(Modified, seen))
+    }
+    if !settled {
+        check_sizes(mut work, repo, false)?
+    }
+    let mut held = take opened
+    if option.is_none(held) && seen.mode != Link {
+        // Git takes a file that it cannot open for a changed one.
+        let Ok(take file) = read_path_file(work.root, mut work.dirs.real, name) else {
+            return Ok(Differs(Modified, seen))
+        }
+        held = Some(take file)
+    }
+    let warn = warner(repo)
+    if settled {
+        repo.warn = None
+    }
+    let same = if settled && seen.mode != Link {
+        settled_same(mut work, mut repo, name, seen, option.unwrap(take held), id)
+    } else {
+        match read_work(mut work, mut repo, name, seen, take held, Some(clone(id)), false, Quiet) {
+            Error(take why) => Error(take why),
+            Ok(found) => Ok(found.id == id),
+        }
+    }
+    repo.warn = take warn
+    if same? {
+        if !settled {
+            check_sizes(mut work, repo, true)?
+        }
+        Ok(Same(seen))
+    } else {
+        Ok(Differs(Modified, seen))
+    }
+}
+
+// A command that sets `sizes` stops here at a bad value, as Git does.
+fn check_sizes(mut work: WorkFiles, repo: Repository, same: bool) -> Result[(), String] {
+    if work.sizes == Reading || same && work.sizes == Unchanged {
+        let _ = big_file_threshold(repo)?
+        work.sizes = Unchecked
+    }
+    Ok(())
+}
+
+// Whether a file with its recorded times holds its blob. Git does not read such a file, so the
+// blob's own bytes settle it without asking which conversions apply.
+fn settled_same(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    name: Bytes,
+    seen: Seen,
+    take opened: HostFile,
+    id: object.Id,
+) -> Result[bool, String] waits {
+    let mut file = take opened
+    if seen.size > SHORT {
+        let old = Some(clone(id))
+        let held = Some(take file)
+        let found = read_work(mut work, mut repo, name, seen, take held, old, false, Quiet)?
+        return if found.id == id {
+            Ok(true)
+        } else {
+            converted_before(mut work, mut repo, name, seen, id)
+        }
+    }
+    read_into(mut file, seen.size, mut work.body)?
+    host.close(take file) ?=> |_| "cannot read '\(string.lossy_utf8(name))'"
+    if object.matches(id, Blob, work.body) {
+        return Ok(true)
+    }
+    let rule = conversion_in(mut repo, mut work.dirs.real, name, false)?
+    if converts(rule) {
+        let now = into_git(mut repo, rule, name, clone(work.body), Some(clone(id)), Quiet)?
+        if object.matches(id, Blob, now) {
+            return Ok(true)
+        }
+    }
+    converted_before(mut work, mut repo, name, seen, id)
+}
+
+// Whether a file with its recorded times differs from its blob by no more than a conversion.
+// The attributes changed after it was written, which Git does not notice in such a file.
+fn converted_before(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    name: Bytes,
+    seen: Seen,
+    id: object.Id,
+) -> Result[bool, String] waits {
+    let Object(kind: Blob, body: take blob) = read(mut repo, id)? else {
+        return Ok(false)
+    }
+    let mut raw: Bytes = []
+    read_file_at(work.root, mut work.dirs.real, mut raw, name, NO_LIMIT)
+        ?=> |why| read_error(why, string.lossy_utf8(name))
+    let blob = unconverted(take blob)
+    for set in encoding.working_tree_candidates() {
+        if let Some(take text) = encoding.decode(set, raw) {
+            if unconverted(take text) == blob {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(unconverted(take raw) == blob)
+}
+
+// The state of a row about to be replaced or removed. A flagged file whose recorded times are out
+// of date counts as changed whatever it holds, as in Git, since no status would have shown it. `work.exact` asks
+// the same of every file whose row has times. `add` here records none, and then the content decides.
+fn replaced_state(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    at: u64,
+) -> Result[RowState, String] waits {
+    replaced_entry_state(mut work, mut repo, rows[at])
+}
+
+fn replaced_entry_state(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    row: index.Entry,
+) -> Result[RowState, String] waits {
+    let state = entry_state(mut work, mut repo, row)?
+    let stat = view row.stat
+    let vouched = stat.mtime != 0 || stat.ctime != 0
+    if let Same(
+        seen,
+    ) = state && (unwatched(row) || work.exact && vouched) && row.mode != Submodule {
+        let mut recorded = clone(stat)
+        if recorded.size == 0 {
+            recorded.size = int.narrow::[u64, u32](seen.size & 0xffffffff)
+        }
+        let changed = if work.exact && !unwatched(row) {
+            retimed(work.times, recorded, seen)
+        } else {
+            !recorded_as(work.times, recorded, seen)
+        }
+        if changed {
+            return Ok(Differs(Modified, seen))
+        }
+    }
+    Ok(state)
+}
+
+// The state of a row for a command that says nothing about converting the file.
+fn silent_state(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    at: u64,
+) -> Result[RowState, String] waits {
+    let warn = warner(repo)
+    repo.warn = None
+    let state = row_state(mut work, mut repo, rows, at)
+    repo.warn = take warn
+    state
+}
+
+// Whether a forced checkout writes a clean file again. Git does so for every file whose times are
+// not the recorded ones, which matters where the content would now be converted differently.
+// Our own rows can lack times that Git would have recorded, and say nothing about it.
+fn outdated(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    row: index.Entry,
+    seen: Seen,
+) -> Result[bool, String] waits {
+    let times: FileTimes = if work.times == Seconds {
+        Seconds
+    } else {
+        Modified
+    }
+    if row.mode == Submodule
+        || row.mode == Link
+        || row.stat.inode == 0
+        || recorded_as(times, row.stat, seen) {
+        return Ok(false)
+    }
+    Ok(converts(conversion_in(mut repo, mut work.dirs.real, object.path_bytes(row.path), false)?))
+}
+
+fn row_name(row: index.Entry) -> Result[View[String] in row, String] {
+    let name = tree.name_text(object.path_bytes(row.path))?
+    Ok(name)
+}
+
+// Removes a file or link. With `force` a directory goes with everything in it.
+fn take_away(mut work: WorkFiles, name: Bytes, force: bool) -> Result[(), String] waits {
+    let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+        return Ok(())
+    }
+    if is_directory(stat.kind) && force {
+        remove_path_tree(work.root, mut work.dirs.real, name)
+            ?=> |_| "cannot remove '\(string.lossy_utf8(name))'"
+        forget_directory(mut work)
+        return Ok(())
+    }
+    remove_path(work.root, mut work.dirs.real, name)
+        ?=> |_| "cannot remove '\(string.lossy_utf8(name))'"
+    Ok(())
+}
+
+fn forget_directory(mut work: WorkFiles) {
+    map.clear(mut work.dirs.real.known)
+    work.dirs.real.last = []
+    map.clear(mut work.dirs.real.open)
+}
+
+fn ensure_parents(mut work: WorkFiles, name: Bytes, force: bool) -> Result[(), String] waits {
+    let mut start = 0u64
+    if map.contains(work.dirs.real.known, parent_of(name)) {
+        return Ok(())
+    }
+    while let Some(end) = next_slash(name, start) {
+        let dir = list.slice(name, 0, end)
+        start = end + 1
+        if map.contains(work.dirs.real.known, dir) {
+            continue
+        }
+        let found = look(work.root, mut work.dirs.real, dir)?
+        let mut exists = false
+        if let Some(stat) = found {
+            exists = is_directory(stat.kind)
+            if !exists {
+                if !force {
+                    return Error("'\(string.lossy_utf8(dir))' appeared while the command ran")
+                }
+                remove_path(work.root, mut work.dirs.real, dir)
+                    ?=> |_| "cannot remove '\(string.lossy_utf8(dir))'"
+            }
+        }
+        if !exists {
+            match make_path_folder(work.root, mut work.dirs.real, dir) {
+                Ok(()) | Error(Exists) => (),
+                Error(_) => return Error("cannot create directory '\(string.lossy_utf8(dir))'"),
+            }
+        }
+        map.insert(mut work.dirs.real.known, clone(dir), ())
+    }
+    Ok(())
+}
+
+// Creates the file only if nothing is there, from the staged long blob without a body, and reports what to record for it.
+fn put_file(
+    mut work: WorkFiles,
+    name: Bytes,
+    mode: tree.Mode,
+    content: Option[Bytes],
+) -> Result[Seen, String] waits {
+    let Some(body) = content else {
+        place_partial(work.root, mut work.dirs.real, name)?
+        let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+            return Error("file '\(string.lossy_utf8(name))' disappeared")
+        }
+        return Ok(seen_as(stat, mode))
+    }
+    if mode == Link || mode == Executable {
+        create_special(work.root, mut work.dirs.real, name, mode, body)?
+        let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+            return Error("'\(string.lossy_utf8(name))' disappeared")
+        }
+        return Ok(seen_as(stat, mode))
+    }
+    match create_file(work.root, mut work.dirs.real, name, mode, body)? {
+        Some(seen) => Ok(seen),
+        None => Error("cannot create file '\(string.lossy_utf8(name))'"),
+    }
+}
+
+// None when something already stands at the path, which stays as it is.
+fn create_file(
+    root: Dir,
+    mut real: Folders,
+    name: Bytes,
+    mode: tree.Mode,
+    body: Bytes,
+) -> Result[Option[Seen], String] waits {
+    let mut file = match create_path_file(root, mut real, name) {
+        Ok(take opened) => take opened,
+        Error(Exists) => return Ok(None),
+        Error(_) => return Error("cannot create file '\(string.lossy_utf8(name))'"),
+    }
+    let written = host.write(mut file, body)
+    let stat = host.stat_file(mut file)
+    let closed = host.close(take file)
+    if result.is_err(written) || result.is_err(closed) {
+        remove_path(root, mut real, name)
+            ?=> |_| "cannot write '\(string.lossy_utf8(name))', or remove what was written"
+        return Error("cannot write '\(string.lossy_utf8(name))'")
+    }
+    Ok(Some(seen_as(stat ?=> |_| "cannot inspect '\(string.lossy_utf8(name))'", mode)))
+}
+
+fn has_no_entries(root: Dir, name: String) -> bool waits {
+    has_no_names(host.entries(root, Some(clone(name))))
+}
+
+fn has_no_names(take listed: Result[HostEntries, IoError]) -> bool waits {
+    let mut raw: Bytes = list.with_capacity(host.ENTRY_RECORD_BYTES)
+    let Ok(mut scan) = take listed else {
+        return false
+    }
+    match host.next_entries(mut scan, mut raw) {
+        Ok(0) => true,
+        _ => false,
+    }
+}
+
+// Removes the directories a removal emptied, deepest first, but not the one the command runs in.
+fn prune_parents(mut work: WorkFiles, names: List[Bytes]) waits {
+    let mut found: Map[Bytes, ()] = map.new()
+    let mut dirs: List[Bytes] = []
+    for removed in names {
+        let mut name = clone(removed)
+        loop {
+            let parent = clone(parent_of(name))
+            if list.is_empty(parent) || map.contains(found, parent) {
+                break
+            }
+            map.insert(mut found, clone(parent), ())
+            list.push(mut dirs, clone(parent))
+            name = take parent
+        }
+    }
+    list.sort_stable(
+        mut dirs,
+        fn(a: Bytes, b: Bytes) -> Order {
+            list.compare_bytes(a, b)
+        },
+    )
+    let mut left = list.len(dirs)
+    while left > 0 {
+        left -= 1
+        let dir = view dirs[left]
+        if map.contains(work.kept, dir) || dir == work.here || below(work.here, dir) {
+            continue
+        }
+        let Ok(Some(Stat(kind: Directory, ..))) = look(work.root, mut work.dirs.real, dir) else {
+            continue
+        }
+        if remove_empty(work.root, mut work.dirs.real, dir) {
+            let _ = map.remove(mut work.dirs.real.known, dir)
+            work.dirs.real.last = []
+            let _ = map.remove(mut work.dirs.real.open, dir)
+        }
+    }
+}
+
+fn is_directory(kind: Kind) -> bool noalloc {
+    match kind {
+        Directory => true,
+        _ => false,
+    }
+}
+
+type Precheck: key + send = Unchecked | Clean(Seen) | Absent | Changed(Status, Seen)
+
+type PrecheckSlice: cross {
+    worktree: Dir,
+    sha256: bool,
+    filemode: bool,
+    times: u8,
+    contents: bool,
+    packed: Bytes,
+}
+
+fn mode_code(mode: tree.Mode) -> u8 noalloc {
+    match mode {
+        File => 0u8,
+        Executable => 1u8,
+        GroupWritable => 2u8,
+        Link => 3u8,
+        Directory => 4u8,
+        Submodule => 5u8,
+    }
+}
+
+fn code_mode(code: u8) -> tree.Mode noalloc {
+    match code {
+        1u8 => Executable,
+        2u8 => GroupWritable,
+        3u8 => Link,
+        4u8 => Directory,
+        5u8 => Submodule,
+        _ => File,
+    }
+}
+
+fn times_code(times: FileTimes) -> u8 noalloc {
+    match times {
+        Changed => 0u8,
+        Modified => 1u8,
+        Seconds => 2u8,
+    }
+}
+
+fn code_times(code: u8) -> FileTimes noalloc {
+    match code {
+        1u8 => Modified,
+        2u8 => Seconds,
+        _ => Changed,
+    }
+}
+
+fn precheck_workers(repo: Repository, count: u64) -> Option[(Tasks, u64)] {
+    if !repo.preload_index || count < 8000 {
+        return None
+    }
+    let Some(tasks) = repo.tasks else {
+        return None
+    }
+    let limit = if repo.index_threads == 0 {
+        6
+    } else {
+        repo.index_threads
+    }
+    let workers = order.min(repo.cpus, limit)
+    if workers < 2 {
+        None
+    } else {
+        Some((clone(tasks), workers))
+    }
+}
+
+fn precheck_rows(
+    repo: Repository,
+    worktree: Dir,
+    rows: List[index.Entry],
+    wanted: List[bool],
+    contents: bool,
+) -> List[Precheck] waits {
+    let Some((tasks, workers)) = precheck_workers(repo, list.len(rows)) else {
+        return []
+    }
+    let mut picked: List[u64] = list.with_capacity(list.len(rows))
+    for at in 0u64 .. list.len(rows) {
+        if !wanted[at] {
+            continue
+        }
+        let row = view rows[at]
+        if row.skip_worktree {
+            continue
+        }
+        if contents
+            && (row.stage != 0 || row.mode == Submodule || row.assume_valid || row.intent_to_add) {
+            continue
+        }
+        if string.view_utf8(object.path_bytes(row.path)) == None {
+            continue
+        }
+        list.push(mut picked, at)
+    }
+    let total = list.len(picked)
+    if total < 2000 {
+        return []
+    }
+    let parts = order.min(workers, total / 1000)
+    if parts <= 1 {
+        return []
+    }
+    let sha256 = repo.format == Sha256
+    let times = times_code(repo.file_times)
+    let mut work: List[task.Work[PrecheckSlice]] = list.with_capacity(parts)
+    for part in 0u64 .. parts {
+        let (start, end) = task.part_range(total, parts, part)
+        let mut packed: Bytes = list.with_capacity((end - start) * 96)
+        for i in start .. end {
+            let at = picked[i]
+            let row = view rows[at]
+            let name = object.path_bytes(row.path)
+            list.put_word_le(mut packed, at)
+            list.put_word_le(mut packed, row.stat.mtime)
+            list.put_word_le(mut packed, row.stat.mtime_ns)
+            list.put_word_le(mut packed, row.stat.inode)
+            list.put_word_le(mut packed, row.stat.size)
+            list.put_word_le(mut packed, int.narrow::[u64, u32](list.len(name)))
+            list.push(mut packed, mode_code(row.mode))
+            list.push(
+                mut packed,
+                if index.unproven(row.stat) {
+                    1u8
+                } else {
+                    0u8
+                },
+            )
+            object.append_raw(mut packed, row.id)
+            list.append(mut packed, name)
+        }
+        list.push(
+            mut work,
+            task.Work(
+                budget: 8388608,
+                input: PrecheckSlice(
+                    worktree,
+                    sha256,
+                    filemode: repo.trust_filemode,
+                    times,
+                    contents,
+                    packed: take packed,
+                ),
+            ),
+        )
+    }
+    let Ok(take groups) = task.map_ordered(tasks, parts, take work, precheck_slice) else {
+        return []
+    }
+    let mut out: List[Precheck] = list.with_capacity(list.len(rows))
+    for _ in 0u64 .. list.len(rows) {
+        list.push(mut out, Unchecked)
+    }
+    for group in groups {
+        let mut pos = 0u64
+        while pos + 34 <= list.len(group) {
+            let at: u64 = list.word_le(group, pos)
+            let size: u64 = list.word_le(group, pos + 8)
+            let mod_u: u64 = list.word_le(group, pos + 16)
+            let inode: u64 = list.word_le(group, pos + 24)
+            let tag = group[pos + 32]
+            let mode = group[pos + 33]
+            pos += 34
+            let seen = Seen(
+                mode: code_mode(mode),
+                size,
+                modified_ns: int.narrow::[u64, i64](mod_u),
+                inode,
+            )
+            out[at] = match tag {
+                1u8 => Clean(seen),
+                2u8 => Absent,
+                3u8 => Changed(Modified, seen),
+                4u8 => Changed(TypeChanged, seen),
+                _ => Unchecked,
+            }
+        }
+    }
+    take out
+}
+
+fn precheck_data(
+    repo: Repository,
+    worktree: Dir,
+    data: Bytes,
+    written_ns: i64,
+    count: u64,
+    live: u64,
+    roots: Pathspec,
+    file_times: FileTimes,
+) -> List[Precheck] waits {
+    let Some((tasks, workers)) = precheck_workers(repo, live) else {
+        return []
+    }
+    let parts = order.min(workers, live / 1000)
+    if parts <= 1 {
+        return []
+    }
+    let Ok(mut from) = index.scan_inspect(repo.format, data, written_ns) else {
+        return []
+    }
+    let all_paths = selects_everything(roots)
+    let per = (live + parts - 1) / parts
+    let mut buffers: List[Bytes] = list.with_capacity(parts)
+    for _ in 0u64 .. parts {
+        list.push(mut buffers, list.with_capacity(per * 96))
+    }
+    let mut total = 0u64
+    let mut row_idx = 0u64
+    loop {
+        match index.scan_step(mut from, data) {
+            Ok(true) => (),
+            _ => break,
+        }
+        if index.scan_stage(from) == 0
+            && !index.scan_skip_worktree(from)
+            && !index.scan_assume_valid(from)
+            && !index.scan_intent_to_add(from) {
+            let mode = index.scan_mode(from)
+            if mode != Submodule {
+                let name = index.scan_name(from, data)
+                if (all_paths || path_selected(roots, name, mode == Directory))
+                    && string.view_utf8(name) != None {
+                    let part = order.min(total / per, parts - 1)
+                    let stat = index.scan_raw_stat(from, data)
+                    let raw_id = index.scan_raw_id(from, data)
+                    let racy = index.scan_racy(from, data)
+                    list.put_word_le(mut buffers[part], row_idx)
+                    list.put_word_le(mut buffers[part], stat.mtime)
+                    list.put_word_le(mut buffers[part], stat.mtime_ns)
+                    list.put_word_le(mut buffers[part], stat.inode)
+                    list.put_word_le(mut buffers[part], stat.size)
+                    list.put_word_le(mut buffers[part], int.narrow::[u64, u32](list.len(name)))
+                    list.push(mut buffers[part], mode_code(mode))
+                    list.push(
+                        mut buffers[part],
+                        if racy {
+                            1u8
+                        } else {
+                            0u8
+                        },
+                    )
+                    list.append(mut buffers[part], raw_id)
+                    list.append(mut buffers[part], name)
+                    total += 1
+                }
+            }
+        }
+        row_idx += 1
+    }
+    if total < 2000 {
+        return []
+    }
+    let sha256 = repo.format == Sha256
+    let times = times_code(file_times)
+    let mut work: List[task.Work[PrecheckSlice]] = list.with_capacity(parts)
+    for take packed in take buffers {
+        if list.is_empty(packed) {
+            continue
+        }
+        list.push(
+            mut work,
+            task.Work(
+                budget: 8388608,
+                input: PrecheckSlice(
+                    worktree,
+                    sha256,
+                    filemode: repo.trust_filemode,
+                    times,
+                    contents: true,
+                    packed: take packed,
+                ),
+            ),
+        )
+    }
+    let active = list.len(work)
+    if active <= 1 {
+        return []
+    }
+    let Ok(take groups) = task.map_ordered(tasks, active, take work, precheck_slice) else {
+        return []
+    }
+    let mut out: List[Precheck] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        list.push(mut out, Unchecked)
+    }
+    for group in groups {
+        let mut pos = 0u64
+        while pos + 34 <= list.len(group) {
+            let at: u64 = list.word_le(group, pos)
+            let size: u64 = list.word_le(group, pos + 8)
+            let mod_u: u64 = list.word_le(group, pos + 16)
+            let inode: u64 = list.word_le(group, pos + 24)
+            let tag = group[pos + 32]
+            let mode = group[pos + 33]
+            pos += 34
+            let seen = Seen(
+                mode: code_mode(mode),
+                size,
+                modified_ns: int.narrow::[u64, i64](mod_u),
+                inode,
+            )
+            out[at] = match tag {
+                1u8 => Clean(seen),
+                2u8 => Absent,
+                3u8 => Changed(Modified, seen),
+                4u8 => Changed(TypeChanged, seen),
+                _ => Unchecked,
+            }
+        }
+    }
+    take out
+}
+
+fn close_opened(take opened: Option[HostFile]) waits {
+    if let Some(take file) = take opened {
+        let _ = host.close(take file)
+    }
+}
+
+fn push_precheck(mut out: Bytes, at: u64, tag: u8, seen: Seen) {
+    if seen.modified_ns < 0 {
+        return
+    }
+    list.put_word_le(mut out, at)
+    list.put_word_le(mut out, seen.size)
+    list.put_word_le(mut out, int.narrow::[i64, u64](seen.modified_ns))
+    list.put_word_le(mut out, seen.inode)
+    list.push(mut out, tag)
+    list.push(mut out, mode_code(seen.mode))
+}
+
+fn push_absent(mut out: Bytes, at: u64) {
+    list.put_word_le(mut out, at)
+    list.put_word_le(mut out, 0u64)
+    list.put_word_le(mut out, 0u64)
+    list.put_word_le(mut out, 0u64)
+    list.push(mut out, 2u8)
+    list.push(mut out, 0u8)
+}
+
+fn precheck_slice(take slice: PrecheckSlice) -> Bytes waits {
+    let mut real = folders()
+    let mut body: Bytes = []
+    let format: object.Format = if slice.sha256 {
+        Sha256
+    } else {
+        Sha1
+    }
+    let id_w = object.width(format)
+    let times = code_times(slice.times)
+    let empty_blob = object.identify(format, Blob, [])
+    let settled_times: FileTimes = if times == Seconds {
+        Seconds
+    } else {
+        Modified
+    }
+    let mut out: Bytes = list.with_capacity(list.len(slice.packed) / 2)
+    let mut pos = 0u64
+    let end = list.len(slice.packed)
+    while pos + 30 + id_w <= end {
+        let at: u64 = list.word_le(slice.packed, pos)
+        let mtime: u32 = list.word_le(slice.packed, pos + 8)
+        let mtime_ns: u32 = list.word_le(slice.packed, pos + 12)
+        let inode: u32 = list.word_le(slice.packed, pos + 16)
+        let size: u32 = list.word_le(slice.packed, pos + 20)
+        let name_len: u64 = int.widen(list.word_le::[u32](slice.packed, pos + 24))
+        let row_mode = code_mode(slice.packed[pos + 28])
+        let unproven = slice.packed[pos + 29] != 0u8
+        let id_start = pos + 30
+        let name_start = id_start + id_w
+        let next = name_start + name_len
+        if next > end {
+            break
+        }
+        pos = next
+        let name = list.slice(slice.packed, name_start, next)
+        if !slice.contents {
+            match look_at(slice.worktree, mut real, name) {
+                Ok(Some(stat)) => push_precheck(mut out, at, 1u8, seen_as(stat, row_mode)),
+                Ok(None) => push_absent(mut out, at),
+                Error(_) => (),
+            }
+            continue
+        }
+        let mut seen_opt: Option[Seen] = None
+        let mut opened: Option[HostFile] = None
+        let direct = slice.filemode && row_mode != Link
+        let mut abort = false
+        if direct {
+            match find_above(slice.worktree, mut real, name) {
+                Ok(Real) => match read_path_file(slice.worktree, mut real, name) {
+                    Ok(take file) => {
+                        let mut held = take file
+                        match host.stat_file(mut held) {
+                            Ok(stat) => match file_mode(mut held, name) {
+                                Ok(mode) => {
+                                    seen_opt = Some(seen_as(stat, mode))
+                                    opened = Some(take held)
+                                },
+                                Error(_) => {
+                                    let _ = host.close(take held)
+                                    abort = true
+                                },
+                            },
+                            Error(_) => {
+                                let _ = host.close(take held)
+                                abort = true
+                            },
+                        }
+                    },
+                    Error(NotFound) => {
+                        abort = true
+                    },
+                    Error(_) => (),
+                },
+                _ => {
+                    abort = true
+                },
+            }
+        }
+        if abort {
+            continue
+        }
+        if option.is_none(seen_opt) {
+            let Ok(Some(stat)) = look_at(slice.worktree, mut real, name) else {
+                continue
+            }
+            match stat.kind {
+                Symlink => {
+                    seen_opt = Some(seen_as(stat, Link))
+                },
+                File => if !slice.filemode {
+                    let mode: tree.Mode = if row_mode == Executable {
+                        Executable
+                    } else {
+                        File
+                    }
+                    seen_opt = Some(seen_as(stat, mode))
+                } else if direct {
+                    seen_opt = Some(seen_as(stat, File))
+                } else {
+                    match read_path_file(slice.worktree, mut real, name) {
+                        Ok(take file) => {
+                            let mut held = take file
+                            match file_mode(mut held, name) {
+                                Ok(mode) => {
+                                    seen_opt = Some(seen_as(stat, mode))
+                                    opened = Some(take held)
+                                },
+                                Error(_) => {
+                                    let _ = host.close(take held)
+                                    continue
+                                },
+                            }
+                        },
+                        Error(_) => {
+                            seen_opt = Some(seen_as(stat, File))
+                        },
+                    }
+                },
+                Directory | Other => continue,
+            }
+        }
+        let Some(seen) = seen_opt else {
+            close_opened(take opened)
+            continue
+        }
+        if regular_mode(seen.mode) != regular_mode(row_mode) {
+            close_opened(take opened)
+            push_precheck(mut out, at, 4u8, seen)
+            continue
+        }
+        if seen.mode != row_mode {
+            close_opened(take opened)
+            push_precheck(mut out, at, 3u8, seen)
+            continue
+        }
+        let stat = index.Stat(
+            ctime: 0,
+            ctime_ns: if unproven {
+                1
+            } else {
+                0
+            },
+            mtime,
+            mtime_ns,
+            device: 0,
+            inode,
+            uid: 0,
+            gid: 0,
+            size,
+        )
+        if times != Changed && !unproven && seen.size != 0 && recorded_as(times, stat, seen) {
+            close_opened(take opened)
+            push_precheck(mut out, at, 1u8, seen)
+            continue
+        }
+        let settled = !unproven && recorded_as(settled_times, stat, seen)
+        if seen.size == 0 && seen.mode != Link {
+            close_opened(take opened)
+            if settled && size == 0 {
+                let id = option
+                    .unwrap(object.from_bytes(
+                    format,
+                    list.slice(slice.packed, id_start, name_start),
+                ))
+                if id == empty_blob {
+                    push_precheck(mut out, at, 1u8, seen)
+                }
+            }
+            continue
+        }
+        if size != 0 && size != int.narrow::[u64, u32](seen.size & 0xffffffff) {
+            close_opened(take opened)
+            push_precheck(mut out, at, 3u8, seen)
+            continue
+        }
+        if !settled || seen.mode == Link || seen.size > SHORT {
+            close_opened(take opened)
+            continue
+        }
+        let mut held = take opened
+        if option.is_none(held) {
+            let Ok(take file) = read_path_file(slice.worktree, mut real, name) else {
+                push_precheck(mut out, at, 3u8, seen)
+                continue
+            }
+            held = Some(take file)
+        }
+        let mut file = option.unwrap(take held)
+        if result.is_err(read_into(mut file, seen.size, mut body)) {
+            let _ = host.close(take file)
+            continue
+        }
+        if result.is_err(host.close(take file)) {
+            continue
+        }
+        let id = option
+            .unwrap(object.from_bytes(format, list.slice(slice.packed, id_start, name_start)))
+        if object.matches(id, Blob, body) {
+            push_precheck(mut out, at, 1u8, seen)
+        }
+    }
+    take out
+}

@@ -1,0 +1,765 @@
+/// The reference that stopped a change to a remote, and why.
+pub type RemoteFault {
+    name: String,
+    why: RefFault,
+}
+
+/// A reference as it is stored.
+pub type RawRef {
+    name: String,
+    // An object id, or the `ref: ` line of a symbolic reference.
+    value: String,
+}
+
+// References below `root` as they are stored. Symbolic ones need not lead anywhere. The names whose
+// file holds no reference go to `broken`.
+fn raw_refs(
+    repo: Repository,
+    root: String,
+    mut broken: List[String],
+) -> Result[List[RawRef], String] waits {
+    let mut names: Map[String, String] = map.new()
+    let rows = packed_refs(repo)?
+    let prefix = "\(root)/"
+    for i in packed_start(rows, prefix) .. list.len(rows.entries) {
+        let name = packed_name(rows, i)
+        if !string.starts_with(name, prefix) {
+            break
+        }
+        map.insert(mut names, clone(name), clone(packed_hex(rows, repo.width, i)))
+    }
+    let mut real = ref_places(repo)
+    for name in ref_files(repo.common, root, mut real)? {
+        if private_ref(name) {
+            continue
+        }
+        let mut none = Searched(0)
+        match value_at(repo, repo.head, "", name, mut real, mut none) {
+            Ok(Some(take value)) => {
+                map.insert(mut names, clone(name), take value)
+            },
+            Ok(None) => (),
+            Error(_) => {
+                map.remove(mut names, name)
+                list.push(mut broken, clone(name))
+            },
+        }
+    }
+    let mut out: List[RawRef] = []
+    for (name, value) in names {
+        list.push(mut out, RawRef(name: clone(name), value: clone(value)))
+    }
+    list.sort_stable(
+        mut out,
+        fn(a: RawRef, b: RawRef) -> Order {
+            compare_raw(a.name, b.name)
+        },
+    )
+    Ok(take out)
+}
+
+fn refuse_broken(names: List[String]) -> Result[(), String] {
+    let Some(name) = list.first(names) else {
+        return Ok(())
+    }
+    Error("cannot lock ref '\(name)': unable to resolve reference '\(name)': reference broken")
+}
+
+// The references that a change holds, by name.
+type RefLocks {
+    locks: Map[String, lockfile.Held],
+    real: Folders,
+}
+
+fn ref_locks(repo: Repository) -> RefLocks {
+    RefLocks(locks: map.new(), real: ref_places(repo))
+}
+
+// Locks a reference and prepares its next value.
+fn hold_ref(
+    mut repo: Repository,
+    name: String,
+    value: Option[String],
+    mut held: RefLocks,
+) -> Result[bool, String] waits {
+    ref_folders(repo.common, mut held.real, name)?
+    let lockfile.Lock(
+        held: take guard,
+        file: take taken,
+    ) = match ref_lock(repo.common, mut held.real, name) {
+        Ok(take lock) => take lock,
+        Error(Exists) => return Ok(false),
+        Error(_) => return Error("cannot lock ref '\(name)'"),
+    }
+    let mut file = take taken
+    let written = if let Some(text) = value {
+        write_ref_line(repo, mut file, text)
+    } else {
+        Ok(())
+    }
+    let closed = host.close(take file)
+    if result.is_err(written) || result.is_err(closed) {
+        return Error("cannot write Git reference lock")
+    }
+    let _ = map.insert(mut held.locks, clone(name), take guard)
+    Ok(true)
+}
+
+fn release_refs(repo: Repository, take held: RefLocks) waits {
+    let RefLocks(locks: take locks, real: take folders_open) = take held
+    let mut real = take folders_open
+    for take (name, take guard) in locks {
+        drop(take guard)
+        let _ = prune_ref_parents(repo.common, mut real, name)
+    }
+}
+
+// Removes the empty directories that led to a log.
+fn prune_log_parents(root: Dir, mut real: Folders, name: String) waits {
+    let mut path = clone(name)
+    loop {
+        let next = match std.path.parent(path) {
+            Some(above) => {
+                if list.contains(["logs/refs/heads", "logs/refs/remotes", "logs/refs/tags"], above)
+                    || !drop_ref_folder(root, mut real, above) {
+                    break
+                }
+                clone(above)
+            },
+            None => break,
+        }
+        path = next
+    }
+}
+
+// Runs `work` while no other process can rewrite packed-refs, or returns false if one does.
+fn with_packed_lock(
+    mut repo: Repository,
+    work: scoped fn(mut repo: Repository) -> Result[(), String] waits,
+) -> Result[bool, String] waits {
+    let guard = match hold_packed(repo) {
+        Ok(take lock) => take lock,
+        Error(Exists) => return Ok(false),
+        Error(_) => return Error("cannot acquire Git packed reference lock"),
+    }
+    let done = work(mut repo)
+    release_guard(take guard)?
+    repo.packed = Searched(0)
+    done?
+    Ok(true)
+}
+
+fn unchanged(
+    repo: Repository,
+    mut real: Folders,
+    ref: RawRef,
+    mut packed: PackedNames,
+) -> bool waits {
+    if let Ok(Some(now)) = value_at(repo, repo.head, "", ref.name, mut real, mut packed) {
+        now == ref.value
+    } else {
+        false
+    }
+}
+
+fn drop_one(mut repo: Repository, name: String, mut held: RefLocks) -> Result[(), String] waits {
+    drop_ref(mut repo, name, mut held)?
+    prune_ref_parents(repo.common, mut held.real, name)?
+    prune_log_parents(log_dir(repo, name), mut held.real, "logs/\(name)")
+    Ok(())
+}
+
+// Leaves the directories that led to the reference, even if they are empty now.
+fn drop_ref(mut repo: Repository, name: String, mut held: RefLocks) -> Result[(), String] waits {
+    match ref_remove(repo.common, mut held.real, name) {
+        Ok(()) | Error(NotFound) => (),
+        Error(_) => match ref_stat(repo.common, mut held.real, name) {
+            // Longer names, or none, below a packed reference.
+            Ok(Stat(kind: Directory, ..)) => (),
+            _ => return Error("cannot delete Git reference \(name)"),
+        },
+    }
+    if let Some(take given) = map.remove(mut held.locks, name) {
+        let mut guard = take given
+        lockfile.release(mut guard) ?=> |_| "cannot remove Git reference lock"
+    }
+    let _ = ref_remove(log_dir(repo, name), mut held.real, "logs/\(name)")
+    Ok(())
+}
+
+// Deletes locked references, symbolic ones before those they may name. The packed value goes
+// before the loose one, so that a crash cannot bring back an old one.
+fn drop_held(
+    mut repo: Repository,
+    refs: List[RawRef],
+    mut held: RefLocks,
+) -> Result[(), String] waits {
+    let mut links: List[String] = []
+    let mut names: List[String] = []
+    for ref in refs {
+        if symbolic(ref) {
+            list.push(mut links, clone(ref.name))
+        } else {
+            list.push(mut names, clone(ref.name))
+        }
+    }
+    if !list.is_empty(links) {
+        drop_packed(repo, packed_refs(repo)?, links)?
+    }
+    for name in links {
+        drop_ref(mut repo, name, mut held)?
+    }
+    drop_packed(repo, packed_refs(repo)?, names)?
+    for i in 0 .. list.len(refs) {
+        if !symbolic(refs[i]) {
+            drop_ref(mut repo, refs[i].name, mut held)?
+        }
+    }
+    let mut seen: Map[String, ()] = map.new()
+    for ref in refs {
+        let Some(above) = std.path.parent(ref.name) else {
+            continue
+        }
+        if map.contains(seen, above) {
+            continue
+        }
+        map.insert(mut seen, clone(above), ())
+        prune_ref_parents(repo.common, mut held.real, ref.name)?
+        prune_log_parents(log_dir(repo, ref.name), mut held.real, "logs/\(ref.name)")
+    }
+    Ok(())
+}
+
+fn symbolic(ref: RawRef) -> bool {
+    string.starts_with(ref.value, "ref: ")
+}
+
+// Deletes references all together or not at all. `ready` runs once nothing can stop it.
+fn drop_raw(
+    mut repo: Repository,
+    refs: List[RawRef],
+    ready: scoped fn(mut repo: Repository) -> Result[(), String] waits,
+) -> Result[Result[(), RemoteFault], String] waits {
+    check_writable(repo)?
+    if list.is_empty(refs) {
+        ready(mut repo)?
+        return Ok(Ok(()))
+    }
+    check_or_start(repo, "update Git references", ["reference-transaction"])?
+    let mut names: List[String] = []
+    for ref in refs {
+        list.push(mut names, clone(ref.name))
+    }
+    check_ref_room(repo, folders(), names)?
+    let mut fault: Option[RemoteFault] = None
+    let free = with_packed_lock(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            let mut held = ref_locks(repo)
+            let mut packed = Rows(packed_refs(repo)?)
+            let mut outcome: Result[(), String] = Ok(())
+            for ref in refs {
+                match hold_ref(mut repo, ref.name, None, mut held) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        fault = Some(RemoteFault(name: clone(ref.name), why: Locked))
+                    },
+                    Error(take why) => {
+                        outcome = Error(take why)
+                    },
+                }
+                if option.is_none(fault)
+                    && result.is_ok(outcome)
+                    && !unchanged(repo, mut held.real, ref, mut packed) {
+                    fault = Some(RemoteFault(name: clone(ref.name), why: Moved))
+                }
+                if option.is_some(fault) || result.is_err(outcome) {
+                    break
+                }
+            }
+            if option.is_none(fault) && result.is_ok(outcome) {
+                outcome = ready(mut repo)
+                if result.is_ok(outcome) {
+                    let mut moves: List[HookMove] = []
+                    for row in refs {
+                        list.push(mut moves, HookMove(name: clone(row.name), old: None, new: None))
+                    }
+                    let lines = transaction_lines(repo, moves)?
+                    transaction_hook(mut repo, Aborted, lines)?
+                    transaction_hook(mut repo, Prepared, lines)?
+                    let result_of = drop_held(mut repo, refs, mut held)
+                    return settled_ref(mut repo, lines, take result_of)
+                }
+            }
+            release_refs(repo, take held)
+            take outcome
+        },
+    )?
+    if !free {
+        return Ok(Error(RemoteFault(name: "packed-refs", why: Locked)))
+    }
+    if let Some(take found) = fault {
+        return Ok(Error(take found))
+    }
+    Ok(Ok(()))
+}
+
+fn moved_name(name: String, from: String, to: String) -> String {
+    if let Some(tail) = string.strip_prefix(name, from) {
+        "\(to)\(tail)"
+    } else {
+        clone(name)
+    }
+}
+
+fn moved_value(value: String, from: String, to: String) -> String {
+    if let Some(target) = string.strip_prefix(value, "ref: ") {
+        let next = moved_name(target, from, to)
+        "ref: \(next)"
+    } else {
+        clone(value)
+    }
+}
+
+// Copies the log of a reference to its new name, with a line about the move.
+fn move_log(
+    mut repo: Repository,
+    mut real: Folders,
+    ref: RawRef,
+    name: String,
+    who: String,
+    note: String,
+) -> Result[(), String] waits {
+    let mut old: Bytes = []
+    let from = "logs/\(ref.name)"
+    match read_ref_file(log_dir(repo, ref.name), mut real, mut old, from, NO_LIMIT) {
+        Ok(()) => (),
+        Error(Missing) => return Ok(()),
+        Error(why) => return Error(read_error(why, "logs/\(ref.name)")),
+    }
+    let id = if symbolic(ref) {
+        zero_id(repo)
+    } else {
+        clone(ref.value)
+    }
+    let line = log_line(id, id, who, note)
+    list.append(mut old, raw_bytes(line))
+    let path = "logs/\(name)"
+    let _ = vacate(log_dir(repo, name), mut real, path)
+    let root = log_dir(repo, name)
+    ref_folders(root, mut real, path)?
+    // The caller holds the reference, so an old lock on its log was left by a crash.
+    let _ = ref_remove(root, mut real, "\(path).lock")
+    let lockfile.Lock(
+        held: take guard,
+        file: take taken,
+    ) = ref_lock(root, mut real, path) ?=> |_| "cannot write Git reflog"
+    let mut held = take guard
+    let mut file = take taken
+    let written = host.write(mut file, old)
+    let closed = host.close(take file)
+    if result.is_err(written)
+        || result.is_err(closed)
+        || result.is_err(ref_publish(mut held, root, mut real, path)) {
+        return Error("cannot write Git reflog")
+    }
+    Ok(())
+}
+
+// Gives a locked reference the value its lock holds.
+fn publish_held(repo: Repository, name: String, mut held: RefLocks) -> Result[(), String] waits {
+    let Some(take given) = map.remove(mut held.locks, name) else {
+        return Error("cannot rename Git reference")
+    }
+    let mut guard = take given
+    if result.is_err(ref_publish(mut guard, repo.common, mut held.real, name)) {
+        // An empty directory may stand where a packed reference gets its loose value.
+        let _ = vacate(repo.common, mut held.real, name)
+        ref_publish(mut guard, repo.common, mut held.real, name)
+            ?=> |_| "cannot rename Git reference"
+    }
+    Ok(())
+}
+
+// Moves references whose old and new names are locked.
+fn move_held(
+    mut repo: Repository,
+    refs: List[RawRef],
+    names: List[String],
+    who: String,
+    mut held: RefLocks,
+) -> Result[(), String] waits {
+    let n = list.len(refs)
+    for last in [false, true] {
+        for i in 0 .. n {
+            if symbolic(refs[i]) != last {
+                continue
+            }
+            let note = "remote: renamed \(refs[i].name) to \(names[n + i])"
+            move_log(mut repo, mut held.real, refs[i], names[n + i], who, note)?
+            publish_held(repo, names[n + i], mut held)?
+        }
+    }
+    // Both names exist until here, so a crash loses no value.
+    drop_held(mut repo, refs, mut held)
+}
+
+fn move_raw(
+    mut repo: Repository,
+    refs: List[RawRef],
+    from: String,
+    to: String,
+    who: String,
+    ready: scoped fn(mut repo: Repository) -> Result[(), String] waits,
+) -> Result[Result[(), RemoteFault], String] waits {
+    let mut real = ref_places(repo)
+    if list.is_empty(refs) {
+        ready(mut repo)?
+        return Ok(Ok(()))
+    }
+    check_or_start(repo, "update Git references", ["reference-transaction"])?
+    let mut fault: Option[RemoteFault] = None
+    let free = with_packed_lock(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            let rows = packed_refs(repo)?
+            let mut names: List[String] = []
+            for ref in refs {
+                list.push(mut names, clone(ref.name))
+            }
+            for ref in refs {
+                let name = moved_name(ref.name, from, to)
+                let mut packed = Rows(packed_refs(repo)?)
+                if option.is_some(value_at(repo, repo.head, "", name, mut real, mut packed)?) {
+                    fault = Some(RemoteFault(name: clone(name), why: Blocked(clone(name))))
+                    return Ok(())
+                }
+                if let Some(take other) = ref_in_way(repo, mut real, rows, name) {
+                    fault = Some(RemoteFault(name: clone(name), why: Blocked(take other)))
+                    return Ok(())
+                }
+                list.push(mut names, take name)
+            }
+            let n = list.len(refs)
+            check_ref_room(repo, real, names)?
+            let mut held = ref_locks(repo)
+            let mut outcome: Result[(), String] = Ok(())
+            for i in 0 .. 2 * n {
+                let value = if i < n {
+                    None
+                } else {
+                    Some(moved_value(refs[i - n].value, from, to))
+                }
+                match hold_ref(mut repo, names[i], value, mut held) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        fault = Some(RemoteFault(name: clone(names[i]), why: Locked))
+                        break
+                    },
+                    Error(take why) => {
+                        outcome = Error(take why)
+                        break
+                    },
+                }
+            }
+            let mut packed = Rows(packed_refs(repo)?)
+            if option.is_none(fault) && result.is_ok(outcome) {
+                for i in 0 .. 2 * n {
+                    let kept = if i < n {
+                        unchanged(repo, mut held.real, refs[i], mut packed)
+                    } else {
+                        value_at(repo, repo.head, "", names[i], mut held.real, mut packed)
+                            == Ok(None)
+                    }
+                    if !kept {
+                        fault = Some(RemoteFault(name: clone(names[i]), why: Moved))
+                        break
+                    }
+                }
+            }
+            if option.is_none(fault) && result.is_ok(outcome) {
+                outcome = ready(mut repo)
+                if result.is_ok(outcome) {
+                    let mut lines: Bytes = []
+                    for ref in refs {
+                        let name = moved_name(ref.name, from, to)
+                        list.append(mut lines, ref_line(repo, ref.name, zero_id(repo))?)
+                        list.append(
+                            mut lines,
+                            ref_line(repo, name, moved_value(ref.value, from, to))?,
+                        )
+                    }
+                    transaction_hook(mut repo, Prepared, lines)?
+                    let result_of = move_held(mut repo, refs, names, who, mut held)
+                    return settled_ref(mut repo, lines, take result_of)
+                }
+            }
+            release_refs(repo, take held)
+            take outcome
+        },
+    )?
+    if !free {
+        return Ok(Error(RemoteFault(name: "packed-refs", why: Locked)))
+    }
+    if let Some(take found) = fault {
+        return Ok(Error(take found))
+    }
+    Ok(Ok(()))
+}
+
+fn own_values(raw: Bytes, key: String) -> List[String] {
+    let mut out: List[String] = []
+    for entry in config_file.parse(raw).entries {
+        if entry.key == key {
+            list.push(
+                mut out,
+                match entry.raw {
+                    Some((_, value)) => raw_text(value),
+                    None => option.unwrap_or(clone(entry.value), ""),
+                },
+            )
+        }
+    }
+    take out
+}
+
+// The branch settings whose name ends like this and that name this remote.
+fn naming(raw: Bytes, tail: String, remote: String) -> List[String] {
+    let mut out: List[String] = []
+    for entry in config_file.parse(raw).entries {
+        if string.starts_with(entry.key, "branch.")
+            && string.ends_with(entry.key, tail)
+            && entry.value == Some(clone(remote)) {
+            list.push(mut out, clone(entry.key))
+        }
+    }
+    take out
+}
+
+/// What a rename left for the user to do, or what stopped it.
+pub type Renamed = Kept(List[String]) | Stopped(RemoteFault)
+
+/// Renames a remote with its settings, tracking references and their logs. Nothing changes
+/// unless every reference can move.
+pub fn rename_remote(
+    mut repo: Repository,
+    old: String,
+    new: String,
+    committer: Signature,
+) -> Result[Renamed, String] waits {
+    check_writable(repo)?
+    let who = signature_line(committer)?
+    let Some(
+        take renamed,
+    ) = config_file.change_section(repo.config, "remote.\(old)", Some("remote.\(new)")) else {
+        return Error("Could not rename config section 'remote.\(old)' to 'remote.\(new)'")
+    }
+    let mut raw = take renamed
+    let from = "refs/remotes/\(old)/"
+    let to = "refs/remotes/\(new)/"
+    let key = "remote.\(new).fetch"
+    let mut kept: List[String] = []
+    let mut moves = false
+    let specs = own_values(raw, key)
+    if !list.is_empty(specs) {
+        raw = config_drop(raw, key)
+    }
+    for spec in specs {
+        let next = if let Some((left, right)) = string.split_once(spec, ":\(from)") {
+            moves = true
+            "\(left):\(to)\(right)"
+        } else {
+            list.push(mut kept, clone(spec))
+            clone(spec)
+        }
+        raw = config_set(raw, key, next, true)?
+    }
+    for tail in [".remote", ".pushremote"] {
+        for name in naming(raw, tail, old) {
+            let shown = if tail == ".pushremote" {
+                "\(option.unwrap(string.strip_suffix(name, tail))).pushRemote"
+            } else {
+                clone(name)
+            }
+            raw = config_set(raw, shown, new, false)?
+        }
+    }
+    if list.contains(own_values(raw, "remote.pushdefault"), old) {
+        raw = config_set(raw, "remote.pushDefault", new, false)?
+    }
+    let mut broken: List[String] = []
+    let refs: List[RawRef] = if moves {
+        raw_refs(repo, "refs/remotes/\(old)", mut broken)?
+    } else {
+        []
+    }
+    refuse_broken(broken)?
+    let done = move_raw(
+        mut repo,
+        refs,
+        from,
+        to,
+        who,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            write_config(mut repo, raw)
+        },
+    )?
+    match done {
+        Ok(()) => Ok(Kept(take kept)),
+        Error(take fault) => Ok(Stopped(take fault)),
+    }
+}
+
+/// Removes a remote with its settings and the references only it tracks. Returns the branches
+/// it also wrote, which stay.
+pub fn remove_remote(mut repo: Repository, name: String) -> Result[Renamed, String] waits {
+    check_writable(repo)?
+    let Some(found) = remote(repo, name)? else {
+        return Error("No such remote: '\(name)'")
+    }
+    let specs = remote_specs(found.fetch)?
+    let mut others: List[refspec.Spec] = []
+    for other in remotes(repo) {
+        if other != name {
+            for spec in remote_specs(option.unwrap(remote(repo, other)?).fetch)? {
+                list.push(mut others, clone(spec))
+            }
+        }
+    }
+    let mut refs: List[RawRef] = []
+    let mut left: List[String] = []
+    if !list.is_empty(specs) {
+        let mut broken: List[String] = []
+        let found = raw_refs(repo, "refs", mut broken)?
+        let mut ours: List[String] = []
+        for name in broken {
+            if string.starts_with(name, "refs/remotes/")
+                && writes(specs, name)
+                && !writes(others, name) {
+                list.push(mut ours, clone(name))
+            }
+        }
+        refuse_broken(ours)?
+        for ref in found {
+            if !writes(specs, ref.name) || writes(others, ref.name) {
+                continue
+            }
+            if string.starts_with(ref.name, "refs/remotes/") {
+                list.push(mut refs, clone(ref))
+            } else if let Some(branch) = string.strip_prefix(ref.name, "refs/heads/") {
+                list.push(mut left, clone(branch))
+            }
+        }
+    }
+    let mut raw = clone(repo.config)
+    for key in naming(raw, ".remote", name) {
+        let at = option.unwrap(string.strip_suffix(key, ".remote"))
+        raw = config_drop(raw, key)
+        raw = config_drop(raw, "\(at).merge")
+    }
+    for key in naming(raw, ".pushremote", name) {
+        raw = config_drop(raw, key)
+    }
+    if list.contains(own_values(raw, "remote.pushdefault"), name) {
+        raw = config_drop(raw, "remote.pushdefault")
+    }
+    let Some(take rest) = config_file.change_section(raw, "remote.\(name)", None) else {
+        return Error("Could not remove config section 'remote.\(name)'")
+    }
+    let done = drop_raw(
+        mut repo,
+        refs,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            write_config(mut repo, rest)
+        },
+    )?
+    match done {
+        Ok(()) => Ok(Kept(take left)),
+        Error(take fault) => Ok(Stopped(take fault)),
+    }
+}
+
+/// Whether a fetch with these refspecs may write `name`.
+fn writes(specs: List[refspec.Spec], name: String) -> bool {
+    for spec in specs {
+        if option.is_some(refspec.origin(spec, name)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Points the reference that stands for a remote's main branch, or with no target removes it.
+/// `note` goes to its reflog.
+pub fn set_remote_head(
+    mut repo: Repository,
+    remote: String,
+    target: Option[String],
+    committer: Signature,
+    note: String,
+) -> Result[Result[(), RemoteFault], String] waits {
+    let mut real = ref_places(repo)
+    let name = "refs/remotes/\(remote)/HEAD"
+    let mut packed = Rows(packed_refs(repo)?)
+    let old = ref_value(repo, name, mut packed)?
+    let Some(to) = target else {
+        let refs: List[RawRef] = if let Some(take value) = old {
+            [RawRef(name: take name, value: take value)]
+        } else {
+            []
+        }
+        return drop_raw(
+            mut repo,
+            refs,
+            scoped fn(mut repo: Repository) -> Result[(), String] waits {
+                Ok(())
+            },
+        )
+    }
+    check_writable(repo)?
+    check_or_start(repo, "update Git references", ["reference-transaction"])?
+    if !valid_ref(to) {
+        return Error("invalid Git reference \(to)")
+    }
+    let who = signature_line(committer)?
+    let was = if option.is_some(old) {
+        ref_id(repo, name, mut packed)?
+    } else {
+        None
+    }
+    let now = ref_id(repo, to, mut packed)?
+    if old == None {
+        if let Rows(rows) = view packed {
+            if let Some(take other) = ref_in_way(repo, mut real, rows, name) {
+                return Ok(Error(RemoteFault(name: take name, why: Blocked(take other))))
+            }
+        }
+    }
+    let mut held = ref_locks(repo)
+    if !hold_ref(mut repo, name, Some("ref: \(to)"), mut held)? {
+        return Ok(Error(RemoteFault(name: take name, why: Locked)))
+    }
+    let lines = ref_line(repo, name, "ref: \(to)")?
+    transaction_hook(mut repo, Prepared, lines)?
+    let mut noted: Result[(), String] = Ok(())
+    let logs = keeps_log(repo, mut real, log_rule(repo), name)
+    if let Some(hex) = now && logs {
+        let before = if let Some(text) = was {
+            object.parse(repo.format, text)
+        } else {
+            None
+        }
+        let id = option.unwrap(object.parse(repo.format, hex))
+        noted = add_log(mut repo, mut real, name, before, Some(id), who, note)
+    }
+    if result.is_ok(noted) {
+        noted = publish_held(repo, name, mut held)
+    }
+    settled_ref(mut repo, lines, take noted)?
+    Ok(Ok(()))
+}
+
+pub fn has_ref(mut repo: Repository, name: String) -> Result[bool, String] waits {
+    let mut packed = Rows(packed_refs(repo)?)
+    Ok(option.is_some(ref_id(repo, name, mut packed)?))
+}

@@ -1,0 +1,1052 @@
+/// Why this side does not send a ref.
+pub type Decline: key =
+    NonFastForward
+    | AlreadyExists
+    | FetchFirst
+    | NeedsForce
+    | StaleInfo
+    | SinceCheckout
+    | NoDeletes
+    | WithOthers
+
+/// What became of one ref. `Refused` holds the receiver's reason.
+pub type PushState: key = Pending | UpToDate | Declined(Decline) | Refused(String) | Unreported
+
+/// What a push says to a receiver that names its objects by another hash.
+pub const OTHER_HASH: String = "the receiving end does not support this repository's hash algorithm"
+
+// A receiver may name its objects by another hash, and then none of them is here.
+fn ours(repo: Repository, id: object.Id) -> bool {
+    object.format(id) == repo.format
+}
+
+/// One ref a push sets at the receiver, or deletes when `new` is missing.
+pub type PushRow {
+    // The full local name, or what the user wrote for an object without one.
+    source: String,
+    name: String,
+    old: Option[object.Id],
+    new: Option[object.Id],
+    // The user asked for this one by force.
+    force: bool,
+    // It replaces something it does not follow from.
+    forced: bool,
+    state: PushState,
+}
+
+/// What a ref must hold at the receiver. No `expect` takes the value of the tracking ref, and an
+/// empty one means that the ref does not exist.
+pub type Lease {
+    name: String,
+    expect: Option[Option[object.Id]],
+}
+
+pub type PushAsk {
+    remote: String,
+    // The first `typed` of these come from the command line.
+    specs: List[refspec.Spec],
+    typed: u64,
+    // Refspecs that say where a branch written without a destination goes.
+    configured: List[refspec.Spec],
+    // A branch written without a destination goes to its upstream.
+    to_upstream: bool,
+    force: bool,
+    mirror: bool,
+    prune: bool,
+    follow_tags: bool,
+    leases: List[Lease],
+    lease_all: bool,
+    // A lease on a tracking ref also needs its commit in the local branch's history.
+    includes: bool,
+    deletes: bool,
+}
+
+type Named: key = Nothing | One(String) | Many
+
+fn unique_push_ref(names: List[String], exists: scoped fn(name: String) -> bool) -> Named {
+    let mut found: Named = Nothing
+    for name in names {
+        if exists(name) {
+            if found != Nothing {
+                return Many
+            }
+            found = One(clone(name))
+        }
+    }
+    take found
+}
+
+fn push_name(text: String, exists: scoped fn(name: String) -> bool) -> Named {
+    let names: List[
+        String,
+    ] = [clone(text), "refs/\(text)", "refs/heads/\(text)", "refs/tags/\(text)"]
+    match unique_push_ref(names, exists) {
+        Nothing => unique_push_ref(["refs/remotes/\(text)", "refs/remotes/\(text)/HEAD"], exists),
+        take found => take found,
+    }
+}
+
+// The full name a source stands for once symbolic refs are followed.
+fn source_branch(mut repo: Repository, source: String) -> Result[String, String] waits {
+    let bad = "\(source) cannot be resolved to branch"
+    if source != "HEAD" && !string.starts_with(source, "refs/") {
+        return Error(take bad)
+    }
+    match symbolic_target(mut repo, source, true) {
+        Ok(Some(target)) if target != source => {
+            if !string.starts_with(target, "refs/heads/") {
+                return Error(take bad)
+            }
+            Ok(clone(target))
+        },
+        _ => Ok(clone(source)),
+    }
+}
+
+fn unplaced(
+    mut repo: Repository,
+    source: String,
+    name: String,
+    id: object.Id,
+) -> Result[String, String] waits {
+    let mut out = "error: The destination you provided is not a full refname (i.e.,\nstarting with \"refs/\"), and it could not be completed:\n\n- the other side has no ref that matches '\(name)'\n- the <src>, '\(source)', is not itself below refs/heads/ or refs/tags/\n\nWrite the destination as a full refname.\n"
+    if config_switch(repo, "advice.pushunqualifiedrefname")? == Some(false) {
+        return Ok(take out)
+    }
+    if config_switch(repo, "core.warnambiguousrefs")? != Some(false)
+        && list.len(ref_names(mut repo, source)?) > 1 {
+        string.push(mut out, "warning: refname '\(source)' is ambiguous.\n")
+    }
+    let kind = option.unwrap_or(object_kind(mut repo, id)?, Blob)
+    let (deed, root) = match kind {
+        Commit => ("create a new branch", "heads"),
+        Tag => ("create a new tag", "tags"),
+        Tree => ("tag a new tree", "tags"),
+        Blob => ("tag a new blob", "tags"),
+    }
+    string.push(
+        mut out, "hint: The <src> part is a \(object.name(kind)) object.\nhint: To \(deed), push to\nhint: '\(source):refs/\(root)/\(name)'?\n",
+    )
+    Ok(take out)
+}
+
+fn exact_spec(spec: refspec.Spec) -> bool {
+    !spec.negative && !spec.pattern && !matching_spec(spec)
+}
+
+fn matching_spec(spec: refspec.Spec) -> bool {
+    string.is_empty(spec.src) && spec.dst == Some("")
+}
+
+type Planning {
+    ours: List[NamedRef],
+    our_ids: Map[String, object.Id],
+    // Our references that cannot be read. What the receiver has in their places stays.
+    broken: List[String],
+    their_names: List[String],
+    their_ids: Map[String, object.Id],
+    rows: List[PushRow],
+    given: Map[String, ()],
+}
+
+fn id_of(ids: Map[String, object.Id], name: String) -> Option[object.Id] {
+    if let Some(id) = map.get(ids, name) {
+        return Some(clone(id))
+    }
+    None
+}
+
+fn add_row(mut p: Planning, source: String, name: String, new: Option[object.Id], force: bool) {
+    map.insert(mut p.given, clone(name), ())
+    list.push(
+        mut p.rows,
+        PushRow(
+            source: clone(source),
+            name: clone(name),
+            old: id_of(p.their_ids, name),
+            new: clone(new),
+            force,
+            forced: false,
+            state: Pending,
+        ),
+    )
+}
+
+// Where a branch goes that the user named without a destination.
+fn mapped_place(repo: Repository, ask: PushAsk, source: String) -> Option[String] {
+    if !list.is_empty(ask.configured) {
+        for spec in ask.configured {
+            if let Some(take name) = refspec.destination(spec, source) {
+                return Some(take name)
+            }
+        }
+        return None
+    }
+    if let Some(branch) = string.strip_prefix(source, "refs/heads/") && ask.to_upstream {
+        let merges = merged_names(repo, branch)
+        if list.len(merges) == 1 {
+            return Some(clone(merges[0]))
+        }
+    }
+    None
+}
+
+/// Every value a setting has, oldest first.
+pub fn config_values(repo: Repository, key: String) -> List[String] {
+    let mut out: List[String] = []
+    for row in repo.settings.rows {
+        if row.key == key {
+            list.push(mut out, option.unwrap_or(clone(row.value), ""))
+        }
+    }
+    take out
+}
+
+type SelectedSource {
+    name: String,
+    id: Option[object.Id],
+}
+
+pub opaque type PushSources {
+    local: Planning,
+    specs: List[refspec.Spec],
+    selected: List[SelectedSource],
+    valid: bool,
+}
+
+fn select_source(
+    mut repo: Repository,
+    p: Planning,
+    spec: refspec.Spec,
+    mut errors: String,
+) -> Result[Option[SelectedSource], String] waits {
+    let mut source = clone(spec.src)
+    let mut new: Option[object.Id] = None
+    if !string.is_empty(source) {
+        match push_name(
+            source,
+            scoped fn(name: String) -> bool {
+                map.contains(p.our_ids, name)
+            },
+        ) {
+            One(name) => {
+                new = id_of(p.our_ids, name)
+                source = clone(name)
+            },
+            Many => {
+                string.push(mut errors, "error: src refspec \(source) matches more than one\n")
+                return Ok(None)
+            },
+            Nothing => if let One(name) = push_name(
+                source,
+                scoped fn(full: String) -> bool {
+                    list.contains(p.broken, full)
+                },
+            ) {
+                return Error("\(name) cannot be resolved to branch")
+            } else {
+                match resolve_detailed(mut repo, source) {
+                    Ok(take id) => {
+                        new = Some(take id)
+                    },
+                    Error(Fatal(take why)) => return Error(take why),
+                    Error(why) => {
+                        if let TypeMismatch(shown, want, found) = why {
+                            // A commit stands for its tree when neither is wanted.
+                            let kind = if found == Commit {
+                                "tree"
+                            } else {
+                                object.name(found)
+                            }
+                            string.push(
+                                mut errors, "error: \(shown): expected \(object.name(want)) type, but the object dereferences to \(kind) type\n",
+                            )
+                        }
+                        string.push(mut errors, "error: src refspec \(source) does not match any\n")
+                        return Ok(None)
+                    },
+                }
+            },
+        }
+    }
+    Ok(Some(SelectedSource(name: take source, id: take new)))
+}
+
+fn plan_one(
+    mut repo: Repository,
+    mut p: Planning,
+    ask: PushAsk,
+    spec: refspec.Spec,
+    typed: bool,
+    take selected: SelectedSource,
+    mut errors: String,
+) -> Result[(), String] waits {
+    let SelectedSource(name: take source, id: take new) = take selected
+    let mut wanted = clone(spec.dst)
+    if wanted == None && typed {
+        wanted = mapped_place(repo, ask, source)
+    }
+    let mut guess = ""
+    if !string.is_empty(source) {
+        if wanted == None {
+            wanted = Some(source_branch(mut repo, source)?)
+        } else if let Ok(take full) = source_branch(mut repo, source) {
+            for head in ["refs/heads/", "refs/tags/"] {
+                if string.starts_with(full, head) {
+                    guess = clone(head)
+                }
+            }
+        }
+    }
+    let asked = option.unwrap(take wanted)
+    let mut name = clone(asked)
+    match push_name(
+        asked,
+        scoped fn(name: String) -> bool {
+            map.contains(p.their_ids, name)
+        },
+    ) {
+        One(full) => {
+            name = clone(full)
+        },
+        Many => {
+            string.push(mut errors, "error: dst refspec \(asked) matches more than one\n")
+            return Ok(())
+        },
+        Nothing if string.starts_with(asked, "refs/") => (),
+        Nothing => {
+            let Some(id) = view new else {
+                string.push(
+                    mut errors, "error: unable to delete '\(asked)': remote ref does not exist\n",
+                )
+                return Ok(())
+            }
+            if string.is_empty(guess) {
+                string.push(mut errors, unplaced(mut repo, source, asked, id)?)
+                return Ok(())
+            }
+            name = "\(guess)\(asked)"
+        },
+    }
+    if map.contains(p.given, name) {
+        string.push(mut errors, "error: dst ref \(name) receives from more than one src\n")
+        return Ok(())
+    }
+    add_row(mut p, source, name, new, spec.force)
+    Ok(())
+}
+
+fn plan_many(mut p: Planning, specs: List[refspec.Spec]) {
+    let mut many = false
+    for spec in specs {
+        many = many || !spec.negative && (spec.pattern || matching_spec(spec))
+    }
+    if !many {
+        return ()
+    }
+    for i in 0 .. list.len(p.ours) {
+        let source = clone(p.ours[i].name)
+        let mut place: Option[String] = None
+        let mut force = false
+        for spec in specs {
+            if spec.pattern && !spec.negative && place == None {
+                place = refspec.destination(spec, source)
+                if place == None && spec.dst == None && refspec.covers(spec, source) {
+                    place = Some(clone(source))
+                }
+                force = spec.force
+            }
+        }
+        if place == None && string.starts_with(source, "refs/heads/") {
+            force = false
+            for spec in specs {
+                if matching_spec(spec) && map.contains(p.their_ids, source) {
+                    place = Some(clone(source))
+                    force = force || spec.force
+                }
+            }
+        }
+        if let Some(name) = place && !map.contains(p.given, name) {
+            let id = clone(p.ours[i].id)
+            add_row(mut p, source, name, Some(take id), force)
+        }
+    }
+}
+
+// Which of these the tips lead to. Tags count as the commits they name.
+fn led_from(
+    mut repo: Repository,
+    tips: List[object.Id],
+    targets: List[object.Id],
+) -> Result[List[bool], String] waits {
+    let mut history = open_history(mut repo)?
+    let mut places: List[Option[u64]] = []
+    let mut floor = ABOVE
+    for id in targets {
+        let pos = history_ref(mut repo, mut history, id)?
+        if let Some(at) = pos {
+            floor = order.min(floor, history_level(mut history, at)?)
+        }
+        list.push(mut places, pos)
+    }
+    let mut marked: Bytes = []
+    let mut todo: List[u64] = []
+    for id in tips {
+        if ours(repo, id) && has_now(mut repo, id)? {
+            if let Ok(Some(pos)) = history_ref(mut repo, mut history, id) {
+                cover(mut marked, history)
+                marked[pos] = 1
+                list.push(mut todo, pos)
+            }
+        }
+    }
+    let mut parents: List[u64] = []
+    while let Some(pos) = list.pop(mut todo) {
+        if pos < history.graph.count && history_level(mut history, pos)? <= floor {
+            continue
+        }
+        history_links(mut repo, mut history, pos, mut parents)?
+        cover(mut marked, history)
+        for parent in parents {
+            if marked[parent] == 0 && history_level(mut history, parent)? >= floor {
+                marked[parent] = 1
+                list.push(mut todo, parent)
+            }
+        }
+    }
+    cover(mut marked, history)
+    let mut out: List[bool] = []
+    for place in places {
+        list.push(
+            mut out,
+            if let Some(pos) = place {
+                marked[pos] == 1
+            } else {
+                false
+            },
+        )
+    }
+    Ok(take out)
+}
+
+// Adds the annotated tags the receiver lacks that lead to history it has or is about to get.
+fn plan_tags(mut repo: Repository, mut p: Planning) -> Result[(), String] waits {
+    let mut names: List[String] = []
+    let mut ids: List[object.Id] = []
+    for i in 0 .. list.len(p.ours) {
+        let name = clone(p.ours[i].name)
+        let id = clone(p.ours[i].id)
+        if string.starts_with(name, "refs/tags/")
+            && !map.contains(p.their_ids, name)
+            && !map.contains(p.given, name)
+            && object_kind(mut repo, id)? == Some(Tag) {
+            list.push(mut names, take name)
+            list.push(mut ids, take id)
+        }
+    }
+    if list.is_empty(names) {
+        return Ok(())
+    }
+    let mut tips: List[object.Id] = []
+    for row in p.rows {
+        if let Some(id) = row.new {
+            list.push(mut tips, clone(id))
+        }
+    }
+    for (_, id) in p.their_ids {
+        list.push(mut tips, clone(id))
+    }
+    let reached = led_from(mut repo, tips, ids)?
+    for i in 0 .. list.len(names) {
+        if reached[i] {
+            add_row(mut p, names[i], names[i], Some(clone(ids[i])), false)
+        }
+    }
+    Ok(())
+}
+
+// Deletes what the receiver has at places the refspecs fill but no local ref fills now.
+fn plan_removals(mut p: Planning, specs: List[refspec.Spec]) {
+    let names = clone(p.their_names)
+    for name in names {
+        if map.contains(p.given, name) {
+            continue
+        }
+        for spec in specs {
+            let mut from: Option[String] = None
+            if matching_spec(spec) && string.starts_with(name, "refs/heads/") {
+                from = Some(clone(name))
+            } else if spec.pattern && !spec.negative {
+                from = if spec.dst == None && refspec.covers(spec, name) {
+                    Some(clone(name))
+                } else {
+                    refspec.origin(spec, name)
+                }
+            }
+            if let Some(source) = from {
+                if !map.contains(p.our_ids, source) && !list.contains(p.broken, source) {
+                    add_row(mut p, "", name, None, spec.force)
+                }
+                break
+            }
+        }
+    }
+}
+
+/// Resolves exact sources and snapshots the local refs used by pattern pushes before discovery.
+pub fn check_push_sources(
+    mut repo: Repository,
+    specs: List[refspec.Spec],
+    mut errors: String,
+) -> Result[PushSources, String] waits {
+    let listed = readable_refs(mut repo, AllRefs, None, "", false, [])?
+    // As in Git, a name right below refs/ is not offered.
+    let mut offered: List[NamedRef] = []
+    for entry in listed.entries {
+        let mut single = false
+        if let Some(rest) = string.strip_prefix(entry.name, "refs/") {
+            single = !string.contains(rest, "/")
+        }
+        if !single {
+            list.push(mut offered, clone(entry))
+        }
+    }
+    let mut p = Planning(
+        ours: take offered,
+        our_ids: map.new(),
+        broken: clone(listed.broken),
+        their_names: [],
+        their_ids: map.new(),
+        rows: [],
+        given: map.new(),
+    )
+    for i in 0 .. list.len(p.ours) {
+        map.insert(mut p.our_ids, clone(p.ours[i].name), clone(p.ours[i].id))
+    }
+    let mut selected: List[SelectedSource] = []
+    let mut valid = true
+    for spec in specs {
+        if exact_spec(spec) {
+            if let Some(take source) = select_source(mut repo, p, spec, mut errors)? {
+                list.push(mut selected, take source)
+            } else {
+                valid = false
+            }
+        }
+    }
+    Ok(PushSources(local: take p, specs: clone(specs), selected: take selected, valid))
+}
+
+/// Resolves both ends of a push when the remote has already advertised its refs.
+pub fn plan_push(
+    mut repo: Repository,
+    refs: List[protocol.Ref],
+    ask: PushAsk,
+    mut errors: String,
+) -> Result[List[PushRow], String] waits {
+    let sources = check_push_sources(mut repo, ask.specs, mut errors)?
+    plan_checked_push(mut repo, refs, ask, take sources, mut errors)
+}
+
+/// Completes a push using precisely the local names and IDs checked before discovery.
+pub fn plan_checked_push(
+    mut repo: Repository,
+    refs: List[protocol.Ref],
+    ask: PushAsk,
+    take sources: PushSources,
+    mut errors: String,
+) -> Result[List[PushRow], String] waits {
+    let PushSources(
+        local: take local,
+        specs: take specs,
+        selected: take resolved,
+        valid,
+    ) = take sources
+    if !valid {
+        return Ok([])
+    }
+    if list.len(specs) != list.len(ask.specs) {
+        return Error("push refspecs changed after source selection")
+    }
+    let mut p = take local
+    let mut selected = take resolved
+    list.reverse(mut selected)
+    for entry in refs {
+        if string.starts_with(entry.name, "refs/") {
+            list.push(mut p.their_names, clone(entry.name))
+            map.insert(mut p.their_ids, clone(entry.name), clone(entry.id))
+        }
+    }
+    for i in 0 .. list.len(ask.specs) {
+        if specs[i] != ask.specs[i] {
+            return Error("push refspecs changed after source selection")
+        }
+        if exact_spec(ask.specs[i]) {
+            let item = option.unwrap(list.pop(mut selected))
+            plan_one(mut repo, mut p, ask, ask.specs[i], i < ask.typed, take item, mut errors)?
+        }
+    }
+    plan_many(mut p, ask.specs)
+    if ask.follow_tags {
+        plan_tags(mut repo, mut p)?
+    }
+    if ask.prune || ask.mirror {
+        plan_removals(mut p, ask.specs)
+    }
+    // Negative refspecs of a push are about names at the receiver.
+    let mut kept: List[PushRow] = []
+    for row in p.rows {
+        if !refspec.omitted(ask.specs, row.name) {
+            list.push(mut kept, clone(row))
+        }
+    }
+    p.rows = take kept
+    judge_all(mut repo, mut p.rows, ask)?
+    let mut out: List[PushRow] = []
+    // The receiver's own order comes first, and then what is new to it.
+    let mut places: Map[String, u64] = map.new()
+    for i in 0 .. list.len(p.rows) {
+        map.insert(mut places, clone(p.rows[i].name), i)
+    }
+    for name in p.their_names {
+        if let Some(at) = map.get(places, name) {
+            list.push(mut out, clone(p.rows[at]))
+        }
+    }
+    for row in p.rows {
+        if !map.contains(p.their_ids, row.name) {
+            list.push(mut out, clone(row))
+        }
+    }
+    Ok(take out)
+}
+
+type Held: key = Free | Kept | Broken(Decline)
+
+// Whether a branch or any place its log says it was at has this commit in its history.
+fn included(mut repo: Repository, branch: String, id: object.Id) -> Result[bool, String] waits {
+    if !ours(repo, id) || !has_now(mut repo, id)? {
+        return Ok(false)
+    }
+    let mut tips: List[object.Id] = []
+    if let Some(take tip) = direct(repo, branch)? {
+        list.push(mut tips, take tip)
+    }
+    if let Some(log) = reflog(mut repo, branch)? {
+        for at in 0 .. log_size(log) {
+            list.push(mut tips, log_after(log, at))
+            list.push(mut tips, log_before(log, at))
+        }
+    }
+    Ok(led_from(mut repo, tips, [clone(id)])?[0])
+}
+
+fn lease_on(mut repo: Repository, row: PushRow, ask: PushAsk) -> Result[Held, String] waits {
+    let mut lease: Option[Option[Option[object.Id]]] = None
+    for item in ask.leases {
+        if lease == None
+            && push_name(
+                item.name,
+                scoped fn(name: String) -> bool {
+                    name == row.name
+                },
+            )
+                != Nothing {
+            lease = Some(clone(item.expect))
+        }
+    }
+    if lease == None && ask.lease_all {
+        lease = Some(None)
+    }
+    let Some(expect) = lease else {
+        return Ok(Free)
+    }
+    if let Some(value) = expect {
+        return Ok(
+            if value == row.old {
+                Kept
+            } else {
+                Broken(StaleInfo)
+            },
+        )
+    }
+    let mut now: Option[object.Id] = None
+    if let Some(tracking) = tracked(repo, ask.remote, row.name)? {
+        let name = followed_name(mut repo, tracking)?
+        now = direct(repo, name)?
+    }
+    if now != row.old {
+        return Ok(Broken(StaleInfo))
+    }
+    if let Some(
+        id,
+    ) = view row.old && ask.includes && string.starts_with(row.source, "refs/heads/") {
+        if !included(mut repo, row.source, id)? {
+            return Ok(Broken(SinceCheckout))
+        }
+    }
+    Ok(Kept)
+}
+
+fn objection(mut repo: Repository, row: PushRow) -> Result[Option[Decline], String] waits {
+    let (Some(old), Some(new)) = (view row.old, view row.new) else {
+        return Ok(None)
+    }
+    if string.starts_with(row.name, "refs/tags/") {
+        return Ok(Some(AlreadyExists))
+    }
+    if !ours(repo, old) || !has(mut repo, old)? {
+        return Ok(Some(FetchFirst))
+    }
+    if !leads_to_commit(mut repo, old) || !leads_to_commit(mut repo, new) {
+        return Ok(Some(NeedsForce))
+    }
+    if !is_ancestor(mut repo, object.hex(old), object.hex(new))? {
+        return Ok(Some(NonFastForward))
+    }
+    Ok(None)
+}
+
+fn judge_all(
+    mut repo: Repository,
+    mut rows: List[PushRow],
+    ask: PushAsk,
+) -> Result[(), String] waits {
+    for i in 0 .. list.len(rows) {
+        if option.is_none(rows[i].new) {
+            if !ask.deletes {
+                rows[i].state = Declined(NoDeletes)
+                continue
+            }
+        } else if rows[i].old == rows[i].new {
+            rows[i].state = UpToDate
+            continue
+        }
+        let mut force = rows[i].force || ask.force
+        let why = match lease_on(mut repo, rows[i], ask)? {
+            Broken(why) => Some(clone(why)),
+            Kept => {
+                force = true
+                objection(mut repo, rows[i])?
+            },
+            Free => objection(mut repo, rows[i])?,
+        }
+        if let Some(reason) = why {
+            if force {
+                rows[i].forced = true
+            } else {
+                rows[i].state = Declined(clone(reason))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stops the whole push when one ref is declined, and names that ref.
+pub fn hold_back(mut rows: List[PushRow]) -> Option[(String, Decline)] {
+    let mut first: Option[(String, Decline)] = None
+    for row in rows {
+        if let Declined(why) = row.state && first == None {
+            first = Some((clone(row.name), clone(why)))
+        }
+    }
+    if first == None {
+        return None
+    }
+    for i in 0 .. list.len(rows) {
+        if rows[i].state == Pending {
+            rows[i].state = Declined(WithOthers)
+        }
+    }
+    take first
+}
+
+/// The changes to ask the receiver for.
+pub fn push_commands(rows: List[PushRow]) -> List[protocol.Command] {
+    let mut out: List[protocol.Command] = []
+    for row in rows {
+        if row.state == Pending {
+            list.push(
+                mut out,
+                protocol.Command(name: clone(row.name), old: clone(row.old), new: clone(row.new)),
+            )
+        }
+    }
+    take out
+}
+
+fn new_ids(commands: List[protocol.Command]) -> List[object.Id] {
+    let mut out: List[object.Id] = []
+    let mut seen: Map[object.Id, ()] = map.new()
+    for command in commands {
+        if let Some(id) = command.new && !map.contains(seen, id) {
+            map.insert(mut seen, clone(id), ())
+            list.push(mut out, clone(id))
+        }
+    }
+    take out
+}
+
+/// The objects the receiver lacks for these changes, in the order to send them. Thin asks for
+/// what it has in their place too.
+pub fn missing_objects(
+    mut repo: Repository,
+    s: protocol.Session,
+    commands: List[protocol.Command],
+    thin: bool,
+) -> Result[Selection, String] waits {
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[Selection, String] waits {
+            let wants = new_ids(commands)
+            if list.is_empty(wants) {
+                return Ok(Selection(
+                    ids: [],
+                    hints: [],
+                    held: [],
+                    trees: 0,
+                    outside: nothing_outside(),
+                    lost: [],
+                    lost_files: [],
+                ))
+            }
+            let mut holds: List[object.Id] = []
+            for entry in protocol.refs(s) {
+                list.push(mut holds, clone(entry.id))
+            }
+            for id in protocol.extra_haves(s) {
+                list.push(mut holds, clone(id))
+            }
+            let mut old: Map[object.Id, ()] = map.new()
+            for id in protocol.roots(s) {
+                map.insert(mut old, clone(id), ())
+            }
+            let edge = boundary(repo)?
+            let partial = is_partial(repo)
+            let Selection(
+                take ids,
+                take hints,
+                take held,
+                trees,
+                ..,
+            ) = select_objects(
+                mut repo,
+                Span(
+                    wants: take wants,
+                    holds: take holds,
+                    old: take old,
+                    new: take edge,
+                    partial,
+                    listed: true,
+                    thin: thin && !protocol.supports(s, "no-thin"),
+                ),
+            )?
+            let mut order: List[object.Id] = list.with_capacity(list.len(ids))
+            let mut paths: List[u32] = list.with_capacity(list.len(ids))
+            for i in 0 .. list.len(ids) {
+                list.push(mut order, clone(ids[list.len(ids) - 1 - i]))
+                list.push(mut paths, hints[list.len(ids) - 1 - i])
+            }
+            Ok(Selection(
+                ids: take order,
+                hints: take paths,
+                held: take held,
+                trees,
+                outside: nothing_outside(),
+                lost: [],
+                lost_files: [],
+            ))
+        },
+    )
+}
+
+fn followed_name(mut repo: Repository, name: String) -> Result[String, String] waits {
+    if let Some(take target) = symbolic_target(mut repo, name, true)? {
+        return Ok(take target)
+    }
+    Ok(clone(name))
+}
+
+/// A tracking ref a push moved, or what kept it from moving.
+pub type TrackedPush {
+    name: String,
+    fault: Option[RemoteFault],
+}
+
+// Removals come first, since they can make room for new names.
+fn flush_tracking(
+    mut repo: Repository,
+    committer: Signature,
+    mut waiting: List[(u64, RefChange)],
+    mut out: List[TrackedPush],
+) -> Result[(), String] waits {
+    for removal in [true, false] {
+        let mut rows: List[u64] = []
+        let mut part: List[RefChange] = []
+        for (row, change) in waiting {
+            if removal == (change.next == None) {
+                list.push(mut rows, row)
+                list.push(mut part, clone(change))
+            }
+        }
+        if list.is_empty(part) {
+            continue
+        }
+        let faults = change_refs(mut repo, part, committer, false)?
+        for i in 0 .. list.len(faults) {
+            if let Some(why) = faults[i] {
+                out[rows[i]].fault = Some(RemoteFault(name: clone(part[i].name), why: clone(why)))
+            }
+        }
+    }
+    waiting = []
+    Ok(())
+}
+
+/// Moves the tracking refs of what the receiver now has. A symbolic one logs every push, and what
+/// it leads to only a change.
+pub fn track_pushed(
+    mut repo: Repository,
+    rows: List[PushRow],
+    remote_name: String,
+    committer: Signature,
+) -> Result[List[TrackedPush], String] waits {
+    let mut out: List[TrackedPush] = []
+    let mut waiting: List[(u64, RefChange)] = []
+    let mut taken: Map[String, ()] = map.new()
+    let mut specs: Option[List[refspec.Spec]] = None
+    let mut packed = cached_refs(mut repo)
+    for row in rows {
+        if row.state != Pending && row.state != UpToDate {
+            continue
+        }
+        if specs == None {
+            let Some(found) = remote(repo, remote_name)? else {
+                repo.packed = take packed
+                return Ok(take out)
+            }
+            specs = Some(remote_specs(found.fetch)?)
+        }
+        let Some(ref_specs) = view specs else {
+            continue
+        }
+        let Some(take shown) = tracked_with(ref_specs, row.name) else {
+            continue
+        }
+        let at = list.len(out)
+        list.push(mut out, TrackedPush(name: clone(shown), fault: None))
+        let (take name, take raw) = match follow_ref(repo, repo.head, shown, true, mut packed) {
+            Ok(take value) => take value,
+            Error(_) => {
+                // One that cannot be read keeps its file, and the others move.
+                out[at].fault = Some(RemoteFault(name: clone(shown), why: Blocked(clone(shown))))
+                continue
+            },
+        }
+        let linked = name != shown
+        let old = if linked || map.contains(taken, name) {
+            repo.packed = take packed
+            flush_tracking(mut repo, committer, mut waiting, mut out)?
+            taken = map.new()
+            packed = cached_refs(mut repo)
+            match direct_from(repo, name, mut packed) {
+                Ok(take value) => take value,
+                Error(take why) => {
+                    repo.packed = take packed
+                    return Error(take why)
+                },
+            }
+        } else {
+            match raw {
+                Some(text) => match object.parse(repo.format, text) {
+                    Some(take id) => Some(take id),
+                    None => {
+                        repo.packed = take packed
+                        return Error("symbolic Git reference \(name)")
+                    },
+                },
+                None => None,
+            }
+        }
+        if !linked && old == row.new && !starts_hooks(repo, "push", ["reference-transaction"])? {
+            continue
+        }
+        let change = RefChange(
+            name: clone(name),
+            old: take old,
+            next: clone(row.new),
+            note: if row.new == None {
+                ""
+            } else {
+                "update by push"
+            },
+            log: false,
+        )
+        if linked {
+            repo.packed = take packed
+            out[at].fault = change_through(mut repo, shown, change, committer)?
+            packed = cached_refs(mut repo)
+        } else {
+            map.insert(mut taken, take name, ())
+            list.push(mut waiting, (at, take change))
+        }
+    }
+    repo.packed = take packed
+    flush_tracking(mut repo, committer, mut waiting, mut out)?
+    Ok(take out)
+}
+
+/// Refuses a push that would run a hook of this repository. `writes` says it may move references.
+/// Returns Git's hint about a `pre-push` hook that is no program.
+pub fn check_push_hooks(
+    repo: Repository,
+    verify: bool,
+    writes: bool,
+) -> Result[Option[String], String] waits {
+    let mut idle: List[String] = []
+    if verify && !starts_hooks(repo, "push", ["pre-push"])? {
+        idle = idle_hooks(repo, "push", ["pre-push"])?
+    }
+    if writes {
+        check_or_start(repo, "update Git references", ["reference-transaction"])?
+    }
+    Ok(list.pop(mut idle))
+}
+
+pub type PushDefault: key = Nowhere | Matching | Simple | Upstream | Current
+
+/// Reads `push.default`. An error holds every line to show.
+pub fn push_default(repo: Repository) -> Result[Option[PushDefault], String] {
+    let mut found: Option[PushDefault] = None
+    for row in repo.settings.rows {
+        if row.key != "push.default" {
+            continue
+        }
+        let text = option.unwrap_or(clone(row.value), "")
+        found = Some(
+            match text {
+                "nothing" => Nowhere,
+                "matching" => Matching,
+                "simple" => Simple,
+                "upstream" | "tracking" => Upstream,
+                "current" => Current,
+                _ => {
+                    let source = settings.origin(repo.settings, row)
+                    let mut file = clone(source)
+                    if let Some(path) = string.strip_prefix(source, "file:") {
+                        file = clone(path)
+                    }
+                    let place = if row.scope == Command {
+                        "unable to parse 'push.default' from command-line config"
+                    } else {
+                        "bad config variable 'push.default' in file '\(file)' at line \(row.line)"
+                    }
+                    return Error(
+                        "error: malformed value for push.default: \(text)\nerror: must be one of nothing, matching, simple, upstream or current\nfatal: \(place)\n",
+                    )
+                },
+            },
+        )
+    }
+    Ok(take found)
+}

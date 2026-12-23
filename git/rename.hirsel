@@ -1,0 +1,1108 @@
+pub type Similarity: key {
+    source: u64,
+    score: u64,
+    is_copy: bool,
+}
+
+pub type MoveSearch: key {
+    copies: bool,
+    exhaustive: bool,
+    threshold: u64,
+    limit: Option[u64],
+}
+
+pub fn was_compared(repo: Repository, id: object.Id) -> bool {
+    map.contains(repo.compared, id)
+}
+
+pub fn unpaired(repo: Repository) -> u64 noalloc {
+    repo.unpaired
+}
+
+pub fn narrowed(repo: Repository) -> bool noalloc {
+    repo.narrowed
+}
+
+pub fn is_unchanged(row: Change) -> bool noalloc {
+    row.status == Modified && row.before == row.after
+}
+
+pub fn limit_of(n: i64) -> Option[u64] noalloc {
+    if n > 0 {
+        return Some(int.narrow::[i64, u64](n))
+    }
+    None
+}
+
+pub fn move_limit(repo: Repository, keys: List[String]) -> Result[Option[u64], String] {
+    for key in keys {
+        if let Some(row) = settings.last(repo.settings, key) {
+            let value = option.unwrap_or(clone(row.value), "")
+            match settings.number(value) {
+                Ok(n) => return Ok(limit_of(n)),
+                Error(
+                    why,
+                ) => return Error(clone(
+                    settings.number_problem(value, key, settings.origin(repo.settings, row), why)
+                        .why,
+                )),
+            }
+        }
+    }
+    Ok(Some(1000))
+}
+
+pub fn files_in(
+    mut repo: Repository,
+    tree: object.Id,
+    roots: Pathspec,
+) -> Result[List[(object.Path, tree.Mode, object.Id)], String] waits {
+    let root = read_unverified(mut repo, tree)?
+    let mut walk = walk_tree(repo, root, all_files())?
+    let mut files: List[(object.Path, tree.Mode, object.Id)] = []
+    while let Some(
+        TreeRow(path: take path, mode, id: take id, ..),
+    ) = next_tree(mut repo, mut walk)? {
+        if selected_in(mut repo, path, mode, roots)? {
+            list.push(mut files, (take path, mode, take id))
+        }
+    }
+    Ok(take files)
+}
+
+pub fn files_staged(
+    mut repo: Repository,
+    roots: Pathspec,
+) -> Result[List[(object.Path, tree.Mode, object.Id)], String] waits {
+    let mut files: List[(object.Path, tree.Mode, object.Id)] = []
+    for row in staged(mut repo)? {
+        if row.stage == 0
+            && !row.intent_to_add
+            && selected_in(mut repo, row.path, row.mode, roots)? {
+            list.push(mut files, (clone(row.path), row.mode, row.id))
+        }
+    }
+    Ok(take files)
+}
+
+pub fn with_unchanged(
+    take changes: List[Change],
+    take held: List[(object.Path, tree.Mode, object.Id)],
+) -> List[Change] {
+    let mut present: Map[object.Path, ()] = map.new()
+    for row in changes {
+        map.insert(mut present, clone(row.path), ())
+    }
+    for (path, mode, id) in held {
+        if !map.contains(present, path) {
+            list.push(
+                mut changes,
+                Change(
+                    path: clone(path),
+                    status: Modified,
+                    before: Some((mode, id)),
+                    after: Some((mode, id)),
+                ),
+            )
+        }
+    }
+    list.sort_stable(mut changes, change_order)
+    take changes
+}
+
+fn comparable_mode(mode: tree.Mode) -> bool noalloc {
+    mode == File || mode == Executable || mode == GroupWritable
+}
+
+fn min_common(size: u64, percent: u64) -> u64 noalloc {
+    let p = order.min(100u64, percent)
+    (size / 100) * p + (size % 100 * p + 99) / 100
+}
+
+pub fn possible_moves(
+    mut repo: Repository,
+    changes: List[Change],
+    over: Map[object.Path, Outline],
+    percent: u64,
+) -> Result[List[object.Path], String] waits {
+    let mut paths: List[object.Path] = []
+    if map.len(over) == 0 || percent >= 100 {
+        return Ok([])
+    }
+    let mut sizes: List[u64] = []
+    for row in changes {
+        if let Some((mode, id)) = row.before && row.status == Deleted && comparable_mode(mode) {
+            let (_, size) = unverified_header(mut repo, id)?
+            list.push(mut sizes, size)
+        }
+    }
+    list.sort_ordered(mut sizes)
+    for (path, outline) in over {
+        let least = min_common(outline.size, percent)
+        let mut i = 0u64
+        let mut end = list.len(sizes)
+        while i < end {
+            let mid = i + (end - i) / 2
+            if sizes[mid] < least {
+                i = mid + 1
+            } else {
+                end = mid
+            }
+        }
+        if i < list.len(sizes) && min_common(sizes[i], percent) <= outline.size {
+            list.push(mut paths, clone(path))
+        }
+    }
+    Ok(take paths)
+}
+
+type Pieces {
+    normalized: u64,
+    binary: bool,
+    size: u64,
+    totals: List[(u64, u64)],
+}
+
+// Keys are complete pieces. An index is local to one search and never substitutes
+// for byte equality when a new piece enters the dictionary.
+type PieceKey {
+    hash: u64,
+    start: u64,
+    link: u64,
+}
+
+type PieceBook {
+    heads: List[u64],
+    keys: List[PieceKey],
+    bytes: Bytes,
+    // A piece needs a slot while counting, then a row and weight while comparing.
+    amounts: List[(u64, u64)],
+    target: Option[u64],
+    saved: Map[(u64, object.Id), Pieces],
+}
+
+fn empty_book() -> PieceBook {
+    PieceBook(heads: [], keys: [], bytes: [], amounts: [], target: None, saved: map.new())
+}
+
+fn piece_hash(key: Bytes) -> u64 noalloc {
+    let n = list.len(key)
+    let mut h = n
+    let mut i = 0u64
+    while n - i >= 8 {
+        h = int.wrapping_mul(h ^ list.word_le(key, i), 0x9e3779b97f4a7c15u64)
+        i += 8
+    }
+    if i < n {
+        if n >= 8 {
+            h = h ^ list.word_le(key, n - 8)
+        } else {
+            for j in i .. n {
+                h = h << 8 | int.widen(key[j])
+            }
+        }
+    }
+    let v = int.wrapping_mul(h ^ (h >> 32), 0x9e3779b97f4a7c15u64)
+    v ^ (v >> 32)
+}
+
+fn grow_book(mut book: PieceBook) {
+    let n = order.max(128u64, list.len(book.heads) * 2)
+    book.heads = list.filled(n, 0u64)
+    for i in 0u64 .. list.len(book.keys) {
+        let slot = book.keys[i].hash & (n - 1)
+        book.keys[i].link = book.heads[slot]
+        book.heads[slot] = i + 1
+    }
+}
+
+fn release_keys(mut book: PieceBook, keep: u64) {
+    while list.len(book.keys) > keep {
+        let Some(k) = list.pop(mut book.keys) else {
+            break
+        }
+        book.heads[k.hash & (list.len(book.heads) - 1)] = k.link
+        list.truncate(mut book.bytes, k.start)
+    }
+    list.truncate(mut book.amounts, keep)
+}
+
+fn piece_id(mut book: PieceBook, key: Bytes) -> u64 {
+    if list.len(book.keys) == list.len(book.heads) {
+        grow_book(mut book)
+    }
+    let hash = piece_hash(key)
+    let slot = hash & (list.len(book.heads) - 1)
+    let mut link = book.heads[slot]
+    while link != 0 {
+        let k = view book.keys[link - 1]
+        if k.hash == hash {
+            let end = if link == list.len(book.keys) {
+                list.len(book.bytes)
+            } else {
+                book.keys[link].start
+            }
+            if list.slice(book.bytes, k.start, end) == key {
+                return link - 1
+            }
+        }
+        link = k.link
+    }
+    let id = list.len(book.keys)
+    let start = list.len(book.bytes)
+    list.append(mut book.bytes, key)
+    list.push(mut book.keys, PieceKey(hash, start, link: book.heads[slot]))
+    list.push(mut book.amounts, (0, 0))
+    book.heads[slot] = id + 1
+    id
+}
+
+fn count_piece(mut book: PieceBook, mut out: Pieces, key: Bytes, times: u64) {
+    let n = list.len(out.totals)
+    let id = piece_id(mut book, key)
+    let (_, at) = book.amounts[id]
+    let weight = list.len(key) * times
+    out.normalized += weight
+    if at < n {
+        let (other, was) = out.totals[at]
+        if other == id {
+            out.totals[at] = (id, was + weight)
+            return
+        }
+    }
+    book.amounts[id] = (0, n)
+    list.push(mut out.totals, (id, weight))
+}
+
+fn measure_bytes(mut book: PieceBook, data: Bytes, binary: bool) -> Pieces {
+    let mut out = Pieces(size: list.len(data), normalized: 0, binary, totals: [])
+    book.target = None
+    scan_pieces(data, binary, mut book, mut out, count_piece)
+    take out
+}
+
+fn scan_pieces[A, B](
+    data: Bytes,
+    binary: bool,
+    mut state: A,
+    mut totals: B,
+    visit: scoped fn(mut A, mut B, Bytes, u64),
+) {
+    let size = list.len(data)
+    let mut start = 0u64
+    while start < size {
+        let tip = order.min(start + 64, size)
+        let mut end = tip
+        if let Some(at) = std.list.find_byte(data, start, tip, b'\n') {
+            end = at + 1
+        } else if !binary && tip < size && data[tip - 1] == b'\r' && data[tip] == b'\n' {
+            end += 1
+        }
+        let piece = list.slice(data, start, end)
+        let width = end - start
+        let mut next = end
+        let mut step = width
+        while step <= size - next
+            && list.slice(data, start, start + step) == list.slice(data, next, next + step) {
+            next += step
+            step += step
+        }
+        while step > width {
+            step /= 2
+            if step <= size - next
+                && list.slice(data, start, start + step) == list.slice(data, next, next + step) {
+                next += step
+            }
+        }
+        if !binary && next > end && next < size && data[next - 1] == b'\r' && data[next] == b'\n' {
+            next -= width
+        }
+        let times = (next - start) / width
+        if !binary && list.ends_with(piece, b"\r\n") {
+            let mut line = clone(list.slice(piece, 0, width - 2))
+            list.push(mut line, b'\n')
+            visit(mut state, mut totals, line, times)
+        } else {
+            visit(mut state, mut totals, piece, times)
+        }
+        start = next
+    }
+}
+
+fn shared_bytes(mut book: PieceBook, a: Pieces, b: Pieces, target: u64) -> u64 {
+    if book.target != Some(target) {
+        for (id, weight) in b.totals {
+            book.amounts[id] = (target + 1, weight)
+        }
+        book.target = Some(target)
+    }
+    let mut common = 0u64
+    for (id, weight) in a.totals {
+        let (row, amount) = book.amounts[id]
+        if row == target + 1 {
+            common += order.min(amount, weight)
+        }
+    }
+    common
+}
+
+type MoveSide {
+    row: u64,
+    mode: tree.Mode,
+    id: object.Id,
+    name: Bytes,
+    size: Option[u64],
+    parts: Option[Pieces],
+    used: bool,
+}
+
+fn move_side(i: u64, path: object.Path, mode: tree.Mode, id: object.Id, kept: bool) -> MoveSide {
+    let raw = object.path_bytes(path)
+    MoveSide(
+        row: i,
+        mode,
+        id: clone(id),
+        name: clone(list.slice(raw, rules.name_start(raw), list.len(raw))),
+        size: None,
+        parts: None,
+        used: kept,
+    )
+}
+
+fn exact_moves(
+    mut old: List[MoveSide],
+    new: List[MoveSide],
+    copies: bool,
+    mut found: Map[u64, Similarity],
+) {
+    let mut heads: Map[object.Id, u64] = map.new()
+    let mut next = list.filled(list.len(old), list.len(old))
+    let mut i = list.len(old)
+    while i > 0 {
+        i -= 1
+        if let Some(j) = map.get(heads, old[i].id) {
+            next[i] = j
+        }
+        map.insert(mut heads, clone(old[i].id), i)
+    }
+    for dest in new {
+        let first = if let Some(index) = map.get(heads, dest.id) {
+            clone(index)
+        } else {
+            continue
+        }
+        let mut rank = 0u64
+        let mut best = first
+        let mut at = first
+        let mut seen = 0u64
+        while at < list.len(old) && seen < 100 {
+            let item = view old[at]
+            if (!item.used || copies)
+                && (
+                    item.mode == dest.mode
+                        || comparable_mode(item.mode) && comparable_mode(dest.mode)
+                ) {
+                let mut value = 1u64
+                if !item.used {
+                    value += 1
+                }
+                if item.name == dest.name {
+                    value += 1
+                }
+                if value > rank {
+                    best = at
+                    rank = value
+                    if rank == 3 {
+                        break
+                    }
+                }
+                seen += 1
+            }
+            at = next[at]
+        }
+        if rank > 0 {
+            old[best].used = true
+            if !copies && best == first {
+                map.insert(mut heads, clone(dest.id), next[best])
+            }
+            map.insert(
+                mut found,
+                dest.row,
+                Similarity(source: old[best].row, score: 100, is_copy: false),
+            )
+        }
+    }
+}
+
+fn working_body(
+    row: Change,
+    id: object.Id,
+    bodies: Map[object.Path, Bytes],
+) -> Option[View[Bytes]] in bodies {
+    let data = map.get(bodies, row.path)?
+    if row.status == Added
+        || row.status == Deleted
+        || object.is_zero(id)
+        || object.matches(id, Blob, data) {
+        return Some(view data)
+    }
+    None
+}
+
+fn move_size(
+    book: PieceBook,
+    mut repo: Repository,
+    changes: List[Change],
+    bodies: Map[object.Path, Bytes],
+    mut side: MoveSide,
+) -> Result[u64, String] waits {
+    if let Some(size) = side.size {
+        return Ok(size)
+    }
+    let size = if let Some(parts) = map.get(book.saved, (side.row, side.id)) {
+        parts.size
+    } else if let Some(data) = working_body(changes[side.row], side.id, bodies) {
+        list.len(data)
+    } else {
+        recent_size(mut repo, side.id)?
+    }
+    side.size = Some(size)
+    Ok(size)
+}
+
+fn load_pieces(
+    mut book: PieceBook,
+    mut repo: Repository,
+    changes: List[Change],
+    bodies: Map[object.Path, Bytes],
+    mut side: MoveSide,
+    check: Check,
+) -> Result[(), String] waits {
+    if option.is_some(side.parts) {
+        return Ok(())
+    }
+    if let Some(take parts) = map.remove(mut book.saved, (side.row, side.id)) {
+        if !parts.binary && parts.size > big_file_threshold(repo)? {
+            map.insert(mut repo.compared, clone(side.id), ())
+        }
+        side.parts = Some(take parts)
+        return Ok(())
+    }
+    let path = view changes[side.row].path
+    let driver = diff_driver(mut repo, object.path_bytes(path))?
+    let mut owned: Bytes = []
+    let data = if let Some(raw) = working_body(changes[side.row], side.id, bodies) {
+        view raw
+    } else {
+        let Object(kind, body: take body) = load_as(mut repo, side.id, check)?
+        if kind != Blob {
+            return Error("expected a Git blob")
+        }
+        owned = take body
+        view owned
+    }
+    let binary = driver.kind == Binary || driver.kind == Guessed && is_binary(data)
+    if !binary && list.len(data) > big_file_threshold(repo)? {
+        map.insert(mut repo.compared, clone(side.id), ())
+    }
+    side.parts = Some(measure_bytes(mut book, data, binary))
+    Ok(())
+}
+
+const STEPS_PER_PERCENT: u64 = 600
+
+fn match_score(
+    mut book: PieceBook,
+    mut repo: Repository,
+    changes: List[Change],
+    bodies: Map[object.Path, Bytes],
+    mut src: MoveSide,
+    mut dest: MoveSide,
+    check: Check,
+    percent: u64,
+) -> Result[u64, String] waits {
+    if !comparable_mode(src.mode) || !comparable_mode(dest.mode) {
+        return Ok(0)
+    }
+    if let Some(left) = view src.parts {
+        if let Some(right) = view dest.parts {
+            let larger = order.max(left.size, right.size)
+            if larger == 0 || order.min(left.size, right.size) < min_common(larger, percent) {
+                return Ok(0)
+            }
+            return Ok(
+                shared_bytes(mut book, left, right, dest.row) * (100 * STEPS_PER_PERCENT) / larger,
+            )
+        }
+    }
+    let a = move_size(book, mut repo, changes, bodies, mut src)?
+    let b = move_size(book, mut repo, changes, bodies, mut dest)?
+    if order.min(a, b) < min_common(order.max(a, b), percent) || a == 0 || b == 0 {
+        return Ok(0)
+    }
+    load_pieces(mut book, mut repo, changes, bodies, mut src, check)?
+    load_pieces(mut book, mut repo, changes, bodies, mut dest, check)?
+    let Some(left) = view src.parts else {
+        return Ok(0)
+    }
+    let Some(right) = view dest.parts else {
+        return Ok(0)
+    }
+    let larger = order.max(left.size, right.size)
+    if larger == 0 {
+        return Ok(0)
+    }
+    Ok(shared_bytes(mut book, left, right, dest.row) * (100 * STEPS_PER_PERCENT) / larger)
+}
+
+fn unique_names(sides: List[MoveSide], found: Map[u64, Similarity]) -> Map[Bytes, u64] {
+    let mut slots: Map[Bytes, u64] = map.new()
+    for i in 0u64 .. list.len(sides) {
+        let side = view sides[i]
+        if side.used || map.contains(found, side.row) {
+            continue
+        }
+        let slot = if map.contains(slots, side.name) {
+            list.len(sides)
+        } else {
+            i
+        }
+        map.insert(mut slots, clone(side.name), slot)
+    }
+    take slots
+}
+
+type Choice: key {
+    from: u64,
+    to: u64,
+    points: u64,
+    named: bool,
+}
+
+fn prefer_move(a: Choice, b: Choice) -> Order {
+    if a.points != b.points {
+        return if a.points > b.points {
+            Less
+        } else {
+            Greater
+        }
+    }
+    if a.named == b.named {
+        return Equal
+    }
+    if a.named {
+        Less
+    } else {
+        Greater
+    }
+}
+
+fn keep_move(mut best: List[Choice], choice: Choice) {
+    if list.len(best) < 4 {
+        list.push(mut best, clone(choice))
+        return
+    }
+    let mut low = 0u64
+    for i in 1u64 .. 4u64 {
+        if prefer_move(best[low], best[i]) == Less {
+            low = i
+        }
+    }
+    if prefer_move(choice, best[low]) == Less {
+        best[low] = clone(choice)
+    }
+}
+
+fn fits_search(limit: Option[u64], sources: u64, targets: u64) -> bool noalloc {
+    let Some(n) = limit else {
+        return true
+    }
+    if n == 0 || n >= order.max(sources, targets) || sources == 0 {
+        return true
+    }
+    if n > 18446744073709551615u64 / n {
+        return true
+    }
+    targets <= n * n / sources
+}
+
+fn edited_moves(
+    mut repo: Repository,
+    changes: List[Change],
+    bodies: Map[object.Path, Bytes],
+    search: MoveSearch,
+    check: Check,
+    mut old: List[MoveSide],
+    mut new: List[MoveSide],
+    mut found: Map[u64, Similarity],
+    breaking: bool,
+    take prepared: PieceBook,
+) -> Result[(), String] waits {
+    let mut book = take prepared
+    if !search.copies && !breaking {
+        let sources = unique_names(old, found)
+        let targets = unique_names(new, found)
+        let early = (100 + search.threshold) * STEPS_PER_PERCENT / 2
+        for (name, i) in sources {
+            if i == list.len(old) {
+                continue
+            }
+            let Some(j) = map.get(targets, name) else {
+                continue
+            }
+            if j == list.len(new) {
+                continue
+            }
+            let points = match_score(
+                mut book,
+                mut repo,
+                changes,
+                bodies,
+                mut old[i],
+                mut new[j],
+                check,
+                search.threshold,
+            )?
+            if points >= early {
+                old[i].used = true
+                map.insert(
+                    mut found,
+                    new[j].row,
+                    Similarity(
+                        source: old[i].row,
+                        score: points / STEPS_PER_PERCENT,
+                        is_copy: false,
+                    ),
+                )
+            }
+        }
+    }
+    let left = list.len(new) - map.len(found)
+    if left == 0 {
+        return Ok(())
+    }
+    let mut sources: List[u64] = []
+    let mut changed: List[u64] = []
+    for i in 0u64 .. list.len(old) {
+        if !old[i].used || search.copies {
+            list.push(mut sources, i)
+            if !is_unchanged(changes[old[i].row]) {
+                list.push(mut changed, i)
+            }
+        }
+    }
+    if !fits_search(search.limit, list.len(sources), left) {
+        let needed = order.max(list.len(sources), left)
+        let reduced = search.exhaustive && fits_search(search.limit, list.len(changed), left)
+        repo.unpaired = order.max(repo.unpaired, needed)
+        repo.narrowed = reduced
+        if !reduced {
+            return Ok(())
+        }
+        sources = take changed
+    }
+    let mut candidates: List[Choice] = []
+    for j in 0u64 .. list.len(new) {
+        if map.contains(found, new[j].row) {
+            continue
+        }
+        let mut best: List[Choice] = []
+        for i in sources {
+            let points = match_score(
+                mut book,
+                mut repo,
+                changes,
+                bodies,
+                mut old[i],
+                mut new[j],
+                check,
+                search.threshold,
+            )?
+            keep_move(mut best, Choice(from: i, to: j, points, named: old[i].name == new[j].name))
+        }
+        // Even a rejected choice can decide which slot wins a later tie.
+        for hit in best {
+            if hit.points > 0 && hit.points >= search.threshold * STEPS_PER_PERCENT {
+                list.push(mut candidates, clone(hit))
+            }
+        }
+    }
+    list.sort_stable(mut candidates, prefer_move)
+    for reuse in [false, true] {
+        if reuse && !search.copies {
+            break
+        }
+        for choice in candidates {
+            let i = choice.from
+            let at = new[choice.to].row
+            if !map.contains(found, at) && (reuse || !old[i].used) {
+                old[i].used = true
+                map.insert(
+                    mut found,
+                    at,
+                    Similarity(
+                        source: old[i].row,
+                        score: choice.points / STEPS_PER_PERCENT,
+                        is_copy: false,
+                    ),
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The original bytes removed and the new bytes introduced, ignoring piece order.
+pub type ChangedBytes: key {
+    lost: u64,
+    added: u64,
+}
+
+pub fn changed_bytes(old: Bytes, next: Bytes, old_binary: bool, next_binary: bool) -> ChangedBytes {
+    let mut counts = originals(old, old_binary)
+    consume_originals(mut counts, list.len(old), next, next_binary)
+}
+
+fn originals(data: Bytes, binary: bool) -> Map[Bytes, u64] {
+    let mut counts: Map[Bytes, u64] = map.new()
+    let mut unused = 0u64
+    scan_pieces(data, binary, mut counts, mut unused, record_original)
+    take counts
+}
+
+fn record_original(mut counts: Map[Bytes, u64], mut _unused: u64, key: Bytes, times: u64) {
+    let n = list.len(key) * times
+    if map.update(
+        mut counts,
+        key,
+        fn(mut amount: u64) {
+            amount += n
+        },
+    )
+        == None {
+        map.insert(mut counts, clone(key), n)
+    }
+}
+
+fn consume_originals(
+    mut counts: Map[Bytes, u64],
+    size: u64,
+    next: Bytes,
+    binary: bool,
+) -> ChangedBytes {
+    let mut edit = ChangedBytes(lost: size, added: 0)
+    scan_pieces(next, binary, mut counts, mut edit, match_original)
+    edit
+}
+
+fn match_original(mut counts: Map[Bytes, u64], mut edit: ChangedBytes, key: Bytes, times: u64) {
+    let n = list.len(key) * times
+    let used = map.update(
+        mut counts,
+        key,
+        fn(mut amount: u64) -> u64 {
+            let matched = order.min(n, amount)
+            amount -= matched
+            matched
+        },
+    )
+    let common = if let Some(value) = used {
+        value
+    } else {
+        0
+    }
+    edit.lost -= common
+    edit.added += n - common
+}
+
+/// Minimum total change relative to the larger file, then minimum loss relative to
+/// the original. Each unit is 1/600 of a percentage point.
+pub type RewriteThresholds: key {
+    change: u64,
+    loss: u64,
+}
+
+/// Both maps use the destination row in the caller's list. A rewrite that receives
+/// a different source appears only in moves. A zero score records a destination
+/// considered for a move whose change is too small to display as a rewrite.
+pub type Rewrites {
+    moves: Map[u64, Similarity],
+    dissimilar: Map[u64, u64],
+}
+
+fn rewrite_parts(
+    mut repo: Repository,
+    mut book: PieceBook,
+    id: object.Id,
+    live: Option[View[Bytes]],
+    binary: Option[bool],
+) -> Result[Pieces, String] waits {
+    let mut owned: Bytes = []
+    let data = if let Some(raw) = live {
+        view raw
+    } else {
+        let Object(kind, body: take body) = load_as(mut repo, id, Unverified)?
+        if kind != Blob {
+            return Error("expected a Git blob")
+        }
+        owned = take body
+        view owned
+    }
+    let raw = if let Some(value) = binary {
+        value
+    } else {
+        is_binary(data)
+    }
+    Ok(measure_bytes(mut book, data, raw))
+}
+
+fn rewrite_score(
+    mut repo: Repository,
+    row: Change,
+    bodies: Map[object.Path, Bytes],
+    thresholds: RewriteThresholds,
+    i: u64,
+    mut book: PieceBook,
+    retain: bool,
+) -> Result[Option[u64], String] waits {
+    let (Some((a, first)), Some((b, last))) = (view row.before, view row.after) else {
+        return Ok(None)
+    }
+    if row.status == TypeChanged {
+        return Ok(Some(100))
+    }
+    if !comparable_mode(a) || !comparable_mode(b) || first == last {
+        return Ok(None)
+    }
+    let live = map.get(bodies, row.path)
+    let before = if let Some(data) = live {
+        object.is_zero(first) || !object.is_zero(last) && object.matches(first, Blob, data)
+    } else {
+        false
+    }
+    let kind = diff_driver(mut repo, object.path_bytes(row.path))?.kind
+    let binary = if kind == Guessed {
+        None
+    } else {
+        Some(kind == Binary)
+    }
+    let left = rewrite_parts(
+        mut repo,
+        mut book,
+        first,
+        if before {
+            live
+        } else {
+            None
+        },
+        binary,
+    )?
+    if left.size == 0 {
+        return Ok(None)
+    }
+    let right = rewrite_parts(
+        mut repo,
+        mut book,
+        last,
+        if before {
+            None
+        } else {
+            live
+        },
+        binary,
+    )?
+    let larger = order.max(left.size, right.size)
+    if larger < 400 {
+        return Ok(None)
+    }
+    let common = shared_bytes(mut book, left, right, i)
+    let scale = 100 * STEPS_PER_PERCENT
+    let removed = left.size - common
+    if (removed + right.normalized - common) * scale / larger < thresholds.change {
+        return Ok(None)
+    }
+    let lost = removed * scale / left.size
+    if retain {
+        map.insert(mut book.saved, (i, clone(first)), take left)
+        map.insert(mut book.saved, (i, clone(last)), take right)
+    }
+    Ok(Some(
+        if lost >= thresholds.loss {
+            lost / STEPS_PER_PERCENT
+        } else {
+            0
+        },
+    ))
+}
+
+pub fn detect_rewrites(
+    mut repo: Repository,
+    changes: List[Change],
+    bodies: Map[object.Path, Bytes],
+    search: Option[MoveSearch],
+    thresholds: RewriteThresholds,
+) -> Result[Rewrites, String] waits {
+    let mut split: Map[u64, u64] = map.new()
+    let mut book = empty_book()
+    let retain = if let Some(options) = search {
+        options.threshold < 100
+    } else {
+        false
+    }
+    for i in 0u64 .. list.len(changes) {
+        let row = view changes[i]
+        if (row.status == Modified || row.status == TypeChanged) && !is_unchanged(row) {
+            let keep = list.len(book.keys)
+            if let Some(
+                score,
+            ) = rewrite_score(mut repo, row, bodies, thresholds, i, mut book, retain)? {
+                map.insert(mut split, i, score)
+                if retain {
+                    continue
+                }
+            }
+            release_keys(mut book, keep)
+        }
+    }
+    let moves = if let Some(options) = search {
+        pair_rows(mut repo, changes, bodies, options, Unverified, split, take book)?
+    } else {
+        map.new()
+    }
+    for (i, _) in moves {
+        let _ = map.remove(mut split, i)
+    }
+    Ok(Rewrites(moves: take moves, dissimilar: take split))
+}
+
+fn find_pairs(
+    mut repo: Repository,
+    changes: List[Change],
+    bodies: Map[object.Path, Bytes],
+    search: MoveSearch,
+    check: Check,
+) -> Result[Map[u64, Similarity], String] waits {
+    pair_rows(mut repo, changes, bodies, search, check, map.new(), empty_book())
+}
+
+fn released(split: Map[u64, u64], i: u64) -> bool {
+    if let Some(n) = map.get(split, i) {
+        return n > 0
+    }
+    false
+}
+
+fn pair_rows(
+    mut repo: Repository,
+    changes: List[Change],
+    bodies: Map[object.Path, Bytes],
+    search: MoveSearch,
+    check: Check,
+    split: Map[u64, u64],
+    take book: PieceBook,
+) -> Result[Map[u64, Similarity], String] waits {
+    repo.compared = map.new()
+    let mut old: List[MoveSide] = []
+    let mut new: List[MoveSide] = []
+    for i in 0u64 .. list.len(changes) {
+        let row = view changes[i]
+        if row.status == Added
+            || row.status == Unmerged && map.contains(bodies, row.path)
+            || map.contains(split, i) {
+            if let Some((mode, id)) = row.after && mode != Directory {
+                list.push(mut new, move_side(i, row.path, mode, id, false))
+            }
+        }
+        let freed = row.status == Deleted || released(split, i)
+        if freed || search.copies && (row.status == Modified || row.status == TypeChanged) {
+            if let Some((mode, id)) = row.before && mode != Directory {
+                list.push(mut old, move_side(i, row.path, mode, id, !freed))
+            }
+        }
+    }
+    let mut found: Map[u64, Similarity] = map.new()
+    if list.is_empty(new) || list.is_empty(old) {
+        return Ok(take found)
+    }
+    exact_moves(mut old, new, search.copies, mut found)
+    if search.threshold < 100 && map.len(found) < list.len(new) {
+        edited_moves(
+            mut repo,
+            changes,
+            bodies,
+            search,
+            check,
+            mut old,
+            mut new,
+            mut found,
+            !map.is_empty(split),
+            take book,
+        )?
+    }
+    for (i, _) in split {
+        let same = if let Some(hit) = map.get(found, i) {
+            hit.source == i
+        } else {
+            false
+        }
+        if same {
+            let _ = map.remove(mut found, i)
+        }
+    }
+    if search.copies || !map.is_empty(split) {
+        let mut seen: Map[u64, ()] = map.new()
+        let mut j = list.len(new)
+        while j > 0 {
+            j -= 1
+            let at = new[j].row
+            if let Some(take hit) = map.remove(mut found, at) {
+                let stays = changes[hit.source].status != Deleted
+                    && (!released(split, hit.source) || !map.contains(found, hit.source))
+                let copied = stays || map.contains(seen, hit.source)
+                map.insert(mut seen, hit.source, ())
+                map.insert(
+                    mut found,
+                    at,
+                    Similarity(source: hit.source, score: hit.score, is_copy: copied),
+                )
+            }
+        }
+    }
+    Ok(take found)
+}
+
+pub fn detect_moves(
+    mut repo: Repository,
+    changes: List[Change],
+    bodies: Map[object.Path, Bytes],
+    search: MoveSearch,
+) -> Result[Map[u64, Similarity], String] waits {
+    find_pairs(mut repo, changes, bodies, search, Unverified)
+}
+
+pub fn origin_of(
+    mut repo: Repository,
+    before: object.Id,
+    changes: List[Change],
+    at: u64,
+    threshold: u64,
+    limit: Option[u64],
+) -> Result[Option[(Change, Similarity)], String] waits {
+    if at >= list.len(changes) || changes[at].status != Added {
+        return Ok(None)
+    }
+    let mut rows: List[Change] = []
+    for i in 0u64 .. list.len(changes) {
+        if i == at || changes[i].status != Added {
+            list.push(mut rows, clone(changes[i]))
+        }
+    }
+    let files = files_in(mut repo, before, whole_tree())?
+    rows = with_unchanged(take rows, take files)
+    let search = MoveSearch(copies: true, exhaustive: true, threshold, limit)
+    let found = detect_moves(mut repo, rows, map.new(), search)?
+    for (_, hit) in found {
+        return Ok(Some((clone(rows[hit.source]), clone(hit))))
+    }
+    Ok(None)
+}

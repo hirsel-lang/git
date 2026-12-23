@@ -1,0 +1,565 @@
+/// A commit written as a mail. The three parts follow each other in the mail.
+pub type RebaseMail {
+    head: Bytes,
+    patch: Bytes,
+    tail: Bytes,
+}
+
+// Reads the words that .git/rebase-apply/apply-opt keeps for a shell.
+fn patch_words(raw: String) -> Result[List[String], String] {
+    let Some(take words) = shell_words(raw) else {
+        return Error("invalid quoting in Git rebase state")
+    }
+    Ok(take words)
+}
+
+// How the patches of a rebase are to fit, and whether anything was said about whitespace errors.
+fn patch_fit(repo: Repository, words: List[String]) -> Result[(Fit, bool), String] {
+    let mut fit = configured_fit(repo, Warn)?
+    let mut told = config_value(repo, "apply.whitespace") != None
+    for word in words {
+        if let Some(raw) = string.strip_prefix(word, "--whitespace=") {
+            let Some(action) = whitespace_action(raw) else {
+                return Error("unrecognized whitespace option '\(raw)'")
+            }
+            fit.whitespace = action
+            told = true
+        } else if word == "--ignore-whitespace" || word == "--ignore-space-change" {
+            fit.loose = true
+        } else if let Some(raw) = string.strip_prefix(word, "-C") {
+            fit.context = Some(int.parse::[u64](raw) ?=> |_| "invalid Git rebase-apply/apply-opt")
+        } else {
+            return Error("unsupported Git rebase-apply/apply-opt '\(word)'")
+        }
+    }
+    Ok((take fit, told))
+}
+
+fn state_number(repo: Repository, name: String) -> Result[u64, String] waits {
+    let Some(raw) = replay_file(repo, name)? else {
+        return Error("missing Git rebase-apply/\(name)")
+    }
+    Ok(int.parse::[u64](string.trim_ascii(raw)) ?=> |_| "invalid Git rebase-apply/\(name)")
+}
+
+/// The name of the mail a rebase with patches stopped at.
+pub fn stopped_patch(repo: Repository) -> Result[String, String] waits {
+    Ok(mail_file(state_number(repo, "next")?))
+}
+
+/// The commits that a stopped rebase with patches still has to apply, the one it stopped at first.
+pub fn remaining_patches(repo: Repository) -> Result[List[object.Id], String] waits {
+    let mut out: List[object.Id] = []
+    let last = state_number(repo, "last")?
+    let mut at = state_number(repo, "next")?
+    while at <= last {
+        let name = mail_file(at)
+        let Some(raw) = replay_bytes(repo, name)? else {
+            return Error("missing Git rebase-apply/\(name)")
+        }
+        let end = option.unwrap_or(std.list.find_byte(raw, 0, list.len(raw), b'\n'), list.len(raw))
+        let line = string.lossy_utf8(list.slice(raw, 0, end))
+        let mut found: Option[object.Id] = None
+        if let Some(rest) = string.strip_prefix(line, "From ") {
+            if let Some((hex, _)) = string.split_once(rest, " ") {
+                found = object.parse(repo.format, hex)
+            }
+        }
+        let Some(take id) = found else {
+            return Error("invalid Git rebase-apply/\(name)")
+        }
+        list.push(mut out, take id)
+        at += 1
+    }
+    Ok(take out)
+}
+
+fn replay_bytes(repo: Repository, name: String) -> Result[Option[Bytes], String] waits {
+    let mut raw: Bytes = []
+    match std.file.read_bounded(repo.head, mut raw, "rebase-apply/\(name)", 1073741824) {
+        Ok(()) => Ok(Some(take raw)),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(_) => Error("cannot read Git rebase-apply/\(name)"),
+    }
+}
+
+// The steps after the stopped one, or from it on when nothing was stopped, how many are taken by
+// then, and how many there are.
+fn left_patches(
+    repo: Repository,
+    stopped: bool,
+) -> Result[(List[TodoStep], u64, u64), String] waits {
+    let next = state_number(repo, "next")?
+    let last = state_number(repo, "last")?
+    if next == 0 {
+        return Error("invalid Git rebase-apply/next")
+    }
+    let mut steps: List[TodoStep] = []
+    let ids = remaining_patches(repo)?
+    for i in 0u64 .. list.len(ids) {
+        if i > 0 || !stopped {
+            list.push(
+                mut steps,
+                TodoStep(verb: PickStep, flag: "", commit: Some(clone(ids[i])), rest: ""),
+            )
+        }
+    }
+    let taken = if stopped {
+        next
+    } else {
+        next - 1
+    }
+    Ok((take steps, taken, last))
+}
+
+fn mail_of(tools: ReplayTools, step: TodoStep) -> Result[View[RebaseMail], String] in tools {
+    if let Some(id) = step.commit {
+        if let Some(mail) = map.get(tools.mails, id) {
+            return Ok(mail)
+        }
+    }
+    Error("expected the patch of a commit to rebase")
+}
+
+fn numbered_mails(
+    steps: List[TodoStep],
+    tools: ReplayTools,
+) -> Result[List[(String, Bytes)], String] {
+    let mut out: List[(String, Bytes)] = []
+    for i in 0u64 .. list.len(steps) {
+        let mail = mail_of(tools, steps[i])?
+        let mut raw = clone(mail.head)
+        list.append(mut raw, mail.patch)
+        list.append(mut raw, mail.tail)
+        list.push(mut out, (mail_file(i + 1), take raw))
+    }
+    Ok(take out)
+}
+
+fn switch_file(on: bool) -> String {
+    if on {
+        "t\n"
+    } else {
+        "f\n"
+    }
+}
+
+// What a rebase with `count` patches records before it moves anything.
+fn patch_files(state: Replaying, count: u64) -> List[(String, String)] {
+    let options = view state.options
+    let mut words = string.new()
+    for word in option.unwrap_or(clone(options.patches), []) {
+        string.push(mut words, " \(quoted_author(word))")
+    }
+    if !string.is_empty(words) {
+        string.push(mut words, "\n")
+    }
+    let mut out: List[
+        (String, String),
+    ] = [
+        ("head-name", "\(option.unwrap_or(clone(state.branch), "detached HEAD"))\n"),
+        ("onto", "\(object.hex(state.onto))\n"),
+        ("orig-head", "\(object.hex(state.orig))\n"),
+        ("abort-safety", "\(object.hex(state.onto))\n"),
+        ("rebasing", ""),
+        // Git leaves this empty for --quiet, so a resumed rebase is no longer quiet.
+        (
+            "quiet",
+            if options.quiet {
+                ""
+            } else {
+                switch_file(false)
+            },
+        ),
+        ("apply-opt", take words),
+        ("sign", switch_file(options.signoff)),
+        ("keep", "f\n"),
+        ("messageid", "f\n"),
+        ("quoted-cr", ""),
+        ("scissors", ""),
+        ("threeway", "t\n"),
+        ("utf8", "t\n"),
+        ("last", "\(count)\n"),
+        ("next", "1\n"),
+    ]
+    if options.signoff {
+        list.push(mut out, ("signoff", "--signoff\n"))
+    }
+    if options.verbose {
+        list.push(mut out, ("verbose", ""))
+    }
+    if let Some(key) = options.sign {
+        list.push(mut out, ("gpg_sign_opt", "-S\(key)\n"))
+    }
+    if let Some(on) = options.stage_replayed {
+        let word = if on {
+            "--rerere-autoupdate"
+        } else {
+            "--no-rerere-autoupdate"
+        }
+        list.push(mut out, ("allow_rerere_autoupdate", "\(word)\n"))
+        list.push(mut out, ("rerere-autoupdate", switch_file(on)))
+    }
+    take out
+}
+
+// The files that patches name, as they are in a tree.
+fn patched_leaves(
+    mut repo: Repository,
+    root: object.Id,
+    files: List[FilePatch],
+) -> Result[Map[Bytes, Leaf], String] waits {
+    let mut out: Map[Bytes, Leaf] = map.new()
+    for file in files {
+        for name in [clone(file.name), clone(file.destination)] {
+            if list.is_empty(name) || map.contains(out, name) {
+                continue
+            }
+            if let Entry(
+                take id,
+                Some(mode),
+            ) = walk_path(mut repo, root, name, false)? && mode != Directory {
+                map.insert(mut out, clone(name), Leaf(mode, id: take id))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+// Whether a file that a patch makes would stand where a folder is, or below a file.
+fn collides(
+    mut repo: Repository,
+    root: object.Id,
+    edits: List[(object.Path, Option[Leaf])],
+) -> Result[bool, String] waits {
+    for (path, leaf) in edits {
+        if leaf == None {
+            continue
+        }
+        let name = object.path_bytes(path)
+        if let Entry(_, Some(Directory)) = walk_path(mut repo, root, name, false)? {
+            return Ok(true)
+        }
+        for i in 0u64 .. list.len(name) {
+            if name[i] != b'/' {
+                continue
+            }
+            let above = clone(list.slice(name, 0, i))
+            match walk_path(mut repo, root, above, false)? {
+                Entry(_, Some(Directory)) => (),
+                Absent => break,
+                _ => return Ok(true),
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn patch_hook_place(repo: Repository) -> HookPlace {
+    let mut place = hook_place(repo)
+    place.action = Some(log_action(repo, "rebase (pick)"))
+    take place
+}
+
+fn replay_message(mut repo: Repository, message: String) -> Result[String, String] waits {
+    if !starts_hooks(repo, "rebase", ["applypatch-msg"])? {
+        return Ok(clone(message))
+    }
+    let fresh = match host.mkdir(repo.head, "rebase-apply") {
+        Ok(()) => true,
+        Error(Exists) => false,
+        _ => return Error("cannot create Git rebase state"),
+    }
+    let result_of = run_patch_message(mut repo, message)
+    if fresh {
+        remove_state(repo, ["rebase-apply/final-commit"])?
+        host.remove(repo.head, "rebase-apply") ?=> |_| "cannot remove Git rebase state"
+    }
+    take result_of
+}
+
+fn run_patch_message(mut repo: Repository, message: String) -> Result[String, String] waits {
+    let site = option.unwrap(clone(repo.hook_site))
+    let state = host.open_dir(repo.head, "rebase-apply") ?=> |_| "cannot open Git rebase state"
+    mail_save(state, "final-commit", message)?
+    let place = patch_hook_place(repo)
+    if !run_hook(
+        mut repo,
+        "rebase",
+        MailMessage("\(site.git_dir)/rebase-apply/final-commit"),
+        place,
+    )? {
+        return Error("applypatch-msg hook declined")
+    }
+    let Some(take changed) = mail_raw_text(state, "final-commit")? else {
+        return Error("cannot read Git rebase-apply/final-commit")
+    }
+    Ok(take changed)
+}
+
+fn replay_patch(
+    mut repo: Repository,
+    state: Replaying,
+    tools: ReplayTools,
+    mut trip: Trip,
+    step: TodoStep,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+) -> Result[(), String] waits {
+    let id = option.unwrap(clone(step.commit))
+    repo.mended = []
+    let from = details_of(mut repo, id)?
+    let title = first_line(from.message)
+    let mail = mail_of(tools, step)?
+    let mut message = clone(from.message)
+    if state.options.signoff {
+        message = signed_off(message, tools.committer)
+    }
+    message = replay_message(mut repo, message)?
+    trip.draft = clone(message)
+    trip.author = clone(from.author)
+    if list.is_empty(mail.patch) {
+        list.push(mut trip.notes, Joining("Patch is empty."))
+        trip.end = Hollow(clone(step))
+        return Ok(())
+    }
+    if !state.options.quiet {
+        list.push(mut trip.notes, Joining("Applying: \(title)"))
+    }
+    let (fit, told) = patch_fit(repo, option.unwrap_or(clone(state.options.patches), []))?
+    let mut files = parse_patches(mail.patch, Some(1), false, usual_reading())?
+    let mut heard = patch_notes()
+    check_patches(mut repo, mut files, fit, mut heard)?
+    if refuses(fit, heard) {
+        list.push(mut trip.notes, Spaced(take heard, true))
+        trip.end = Unfit(clone(step), [NO_ANCESTOR])
+        return Ok(())
+    }
+    let mut root: Option[object.Id] = None
+    if !trip.merging {
+        let held = patched_leaves(mut repo, trip.root, files)?
+        let mut problems: List[String] = []
+        let mut unsaid = patch_notes()
+        let edits = patched_files(mut repo, files, held, fit, mut problems, mut unsaid)?
+        // Blank lines added at the end of a file only show once the patch is applied.
+        if list.is_empty(problems)
+            && !refuses(fit, unsaid)
+            && !collides(mut repo, trip.root, edits)? {
+            root = Some(edited_root(mut repo, trip.root, edits, [])?)
+        }
+    }
+    if root == None {
+        if told {
+            let mut first = clone(heard)
+            first.fixed = 0
+            list.push(mut trip.notes, Spaced(take first, false))
+        }
+        let mut said = string.new()
+        let merged = merge_patch(mut repo, files, trip.root, title, fit, mut said, mut heard)?
+        let refused = refuses(fit, heard)
+        list.push(mut trip.notes, Spaced(take heard, refused))
+        if !state.options.quiet {
+            for line in lines_of(said) {
+                list.push(mut trip.notes, Joining(clone(line)))
+            }
+        }
+        match merged {
+            Unbased(take problems) => {
+                trip.end = Unfit(clone(step), take problems)
+                return Ok(())
+            },
+            Joined(take merged) => {
+                for text in merged.warnings {
+                    list.push(mut trip.notes, Warned(clone(text)))
+                }
+                if !state.options.quiet {
+                    for note in merged.messages {
+                        list.push(mut trip.notes, Joining(clone(note.text)))
+                    }
+                }
+                if !merged.clean {
+                    trip.merged = Some(clone(merged.root))
+                    trip.root = clone(merged.root)
+                    trip.conflicts = clone(merged.conflicts)
+                    trip.end = Clashed(clone(step))
+                    return Ok(())
+                }
+                if merged.root == trip.root {
+                    if !state.options.quiet {
+                        list.push(mut trip.notes, Joining("No changes -- Patch already applied."))
+                    }
+                    return Ok(())
+                }
+                root = Some(clone(merged.root))
+            },
+        }
+    }
+    let made = option.unwrap(take root)
+    let (author, who) = replay_people(state, tools, from.author)?
+    let parents = replay_parents(state, trip.head)
+    let place = patch_hook_place(repo)
+    if !run_hook(mut repo, "rebase", PreMail, place)? {
+        return Error("pre-applypatch hook declined")
+    }
+    let written = write_signed_commit(mut repo, made, parents, author, who, message, sign)
+    trip.root = take made
+    match written {
+        Error(take why) => {
+            refuse(mut trip, tools, step, take why)
+            trip.repeat = false
+        },
+        Ok(take commit) => {
+            let _ = run_hook(mut repo, "rebase", PostMail, place)?
+            list.push(mut trip.rewritten, (take id, clone(commit)))
+            move_to(mut trip, commit, replay_line(repo, tools, "pick", message))
+        },
+    }
+    Ok(())
+}
+
+// Says what Git does of a patch that untracked files keep out, for which it tries a merge.
+fn blocked_patch(
+    mut repo: Repository,
+    state: Replaying,
+    tools: ReplayTools,
+    mut trip: Trip,
+    step: TodoStep,
+) -> Result[(), String] waits {
+    let from = details_of(mut repo, option.unwrap(clone(step.commit)))?
+    trip.draft = clone(from.message)
+    if state.options.signoff {
+        trip.draft = signed_off(from.message, tools.committer)
+    }
+    if state.options.quiet {
+        return Ok(())
+    }
+    let title = first_line(from.message)
+    list.push(mut trip.notes, Joining("Applying: \(title)"))
+    let (fit, _) = patch_fit(repo, option.unwrap_or(clone(state.options.patches), []))?
+    let files = parse_patches(mail_of(tools, step)?.patch, Some(1), false, usual_reading())?
+    let mut said = string.new()
+    let mut unsaid = patch_notes()
+    let _ = merge_patch(mut repo, files, trip.root, title, fit, mut said, mut unsaid)?
+    for line in lines_of(said) {
+        list.push(mut trip.notes, Joining(clone(line)))
+    }
+    Ok(())
+}
+
+// Commits what the user made of the patch a rebase stopped at. False when nothing is staged.
+fn conclude_patch(
+    mut repo: Repository,
+    state: Replaying,
+    tools: ReplayTools,
+    mut trip: Trip,
+    tip: object.Id,
+    root: object.Id,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+) -> Result[bool, String] waits {
+    let (
+        Some(script),
+        Some(message),
+    ) = (replay_file(repo, "author-script")?, replay_file(repo, "final-commit")?) else {
+        return Error("could not parse author script")
+    }
+    list.push(mut trip.notes, Joining("Applying: \(first_line(message))"))
+    if root == trip.root {
+        return Ok(false)
+    }
+    let (author, who) = replay_people(state, tools, read_author(script)?)?
+    let parents = replay_parents(state, tip)
+    let place = patch_hook_place(repo)
+    if !run_hook(mut repo, "rebase", PreMail, place)? {
+        return Error("pre-applypatch hook declined")
+    }
+    let made = write_signed_commit(mut repo, root, parents, author, who, message, sign)?
+    let _ = run_hook(mut repo, "rebase", PostMail, place)?
+    if replay_flag(repo, "original-commit") {
+        list.push(
+            mut trip.rewritten,
+            (state_id(repo, "rebase-apply/original-commit")?, clone(made)),
+        )
+    }
+    trip.root = clone(root)
+    move_to(mut trip, made, replay_line(repo, tools, "pick", message))
+    Ok(true)
+}
+
+fn worded_author(author: String) -> Result[String, String] {
+    let script = author_script(author)?
+    let (name, email, date) = person_fields(author)?
+    let Some((seconds, zone)) = string.split_once(date, " ") else {
+        return Ok(take script)
+    }
+    let west = string.starts_with(zone, "-")
+    let digits = string.slice(zone, 1, string.byte_len(zone))
+    let (Ok(at), Ok(ahead)) = (int.parse::[u64](seconds), int.parse::[i64](digits)) else {
+        return Ok(take script)
+    }
+    let east = if west {
+        0 - ahead
+    } else {
+        ahead
+    }
+    let style = dates.DateStyle(form: Default, local: false)
+    let Ok(words) = dates.show_stamp(at, east, style, dates.utc(0)) else {
+        return Ok(take script)
+    }
+    Ok(
+        "GIT_AUTHOR_NAME=\(quoted_author(name))\nGIT_AUTHOR_EMAIL=\(quoted_author(email))\nGIT_AUTHOR_DATE=\(quoted_author(words))\n",
+    )
+}
+
+// Records where a rebase with patches stopped. The message and author come last: without them a
+// killed run stopped at nothing, and what is staged is not committed under another's name.
+fn save_patches(
+    mut repo: Repository,
+    trip: Trip,
+    tools: ReplayTools,
+    over: bool,
+) -> Result[(), String] waits {
+    if !over || text(repo.head, "AUTO_MERGE")? != None {
+        remove_merge_ref(mut repo, ["AUTO_MERGE"])?
+    }
+    if let Some(root) = trip.merged && !list.is_empty(trip.conflicts) {
+        write_hooked_ref(mut repo, "AUTO_MERGE", object.hex(root))?
+    }
+    let stopped: Option[TodoStep] = match trip.end {
+        Clashed(step)
+            | Hollow(step)
+            | Unfit(step, _)
+            | Refused(step, _)
+            | InTheWay(_, Some(step)) => Some(clone(step)),
+        _ => None,
+    }
+    let mut pairs = option.unwrap_or(replay_file(repo, "rewritten")?, "")
+    for (from, to) in trip.rewritten {
+        string.push(mut pairs, "\(object.hex(from)) \(object.hex(to))\n")
+    }
+    if !string.is_empty(pairs) {
+        put_state(repo, "rebase-apply/rewritten", pairs)?
+    }
+    if let Some(step) = stopped {
+        let hex = object.hex(option.unwrap(clone(step.commit)))
+        write_hooked_ref(mut repo, "REBASE_HEAD", hex)?
+        put_state(repo, "rebase-apply/original-commit", "\(hex)\n")?
+        swap_file(repo.head, "rebase-apply/patch", mail_of(tools, step)?.patch)
+            ?=> |_| "cannot write Git rebase-apply/patch"
+    } else if !over || text(repo.head, "REBASE_HEAD")? != None {
+        clear_refs(mut repo, ["REBASE_HEAD"], ["REBASE_HEAD"])?
+    }
+    put_state(repo, "rebase-apply/abort-safety", "\(object.hex(trip.head))\n")?
+    let next = if over {
+        trip.count + 1
+    } else {
+        trip.count
+    }
+    put_state(repo, "rebase-apply/next", "\(next)\n")?
+    if stopped != None {
+        put_state(repo, "rebase-apply/final-commit", trip.draft)?
+        put_state(repo, "rebase-apply/author-script", worded_author(trip.author)?)?
+    }
+    if over && !replay_flag(repo, "autostash") {
+        end_replay(repo)?
+    }
+    Ok(())
+}

@@ -1,0 +1,173 @@
+@test
+fn gc_interop(parent: Dir) waits {
+    for format in [git.object.Sha1, git.object.Sha256] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(parent, mut name))
+        let (root, tip) = fixtures.transfer_fixture(d, format)
+        let src = result.unwrap(host.open_dir(d, "src"))
+        let before = fixtures.run(src, ["count-objects"], [])
+        assert(fixtures.run(src, ["gc", "--auto"], []) == Ok([]))
+        assert(fixtures.run(src, ["count-objects"], []) == before)
+        assert(fixtures.run(src, ["gc", "--prune=now"], []) == Ok([]))
+        assert(fixtures.run(src, ["count-objects"], []) == Ok(b"0 objects, 0 kilobytes\n"))
+        assert(fixtures.run(src, ["rev-parse", "next^"], []) == Ok(string.into_bytes("\(root)\n")))
+        assert(fixtures.run(src, ["rev-parse", "next"], []) == Ok(string.into_bytes("\(tip)\n")))
+        assert(fixtures.run(src, ["fsck"], []) == Ok([]))
+        result.unwrap(std.dir.remove_all(parent, name))
+    }
+}
+
+@test
+fn gc_respects_disabled_tasks(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let _ = fixtures.transfer_fixture(d, Sha1)
+    let src = result.unwrap(host.open_dir(d, "src"))
+    let mut config = fixtures.commit_file(src, ".git/config")
+    string.push(
+        mut config,
+        "\n[gc]\n\tauto = 0\n\tpackRefs = false\n\twriteCommitGraph = false\n\tpruneExpire = never\n",
+    )
+    result.unwrap(std.file.write(src, ".git/config", string.as_bytes(config)))
+    assert(fixtures.run(src, ["maintenance", "run"], []) == Ok([]))
+    assert(result.is_err(host.stat(src, ".git/packed-refs")))
+    assert(result.is_err(host.stat(src, ".git/objects/info/commit-graph")))
+    assert(fixtures.run(src, ["count-objects"], []) == Ok(b"0 objects, 0 kilobytes\n"))
+    result.unwrap(std.dir.remove_all(parent, name))
+}
+
+@test
+fn gc_never_drops_what_an_unreadable_worktree_needs(parent: Dir) waits {
+    for damage in ["none", "index", "log"] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(parent, mut name))
+        let (_, tip) = fixtures.transfer_fixture(d, Sha1)
+        let src = result.unwrap(host.open_dir(d, "src"))
+        result.unwrap(std.file.write(src, "only", b"only here\n"))
+        let stored = result.unwrap(fixtures.run(src, ["hash-object", "-w", "only"], []))
+        let id = clone(string.trim_ascii(option.unwrap(string.view_utf8(stored))))
+        let git_dir = result.unwrap(host.open_dir(src, ".git"))
+        let record = result.unwrap(std.dir.create_dir_all(git_dir, "worktrees/w"))
+        for (
+            file,
+            text,
+        ) in [
+            ("HEAD", "\(tip)\n"),
+            ("ORIG_HEAD", "\(id)\n"),
+            ("commondir", "../..\n"),
+            ("gitdir", "/away/w/.git\n"),
+            ("locked", ""),
+        ] {
+            result.unwrap(std.file.write(record, file, string.as_bytes(text)))
+        }
+        match damage {
+            "index" => result.unwrap(std.dir.create_dir(record, "index")),
+            "log" => {
+                let logs = result.unwrap(std.dir.create_dir_all(record, "logs"))
+                result.unwrap(std.file.write(logs, "HEAD", b"damaged\n"))
+            },
+            _ => (),
+        }
+        let outcome = fixtures.run(src, ["gc", "--prune=now"], [])
+        // Git drops the lines of a log that it cannot read, and goes on.
+        assert(result.is_ok(outcome) == (damage != "index"))
+        assert(fixtures.run(src, ["cat-file", "blob", id], []) == Ok(b"only here\n"))
+        result.unwrap(std.dir.remove_all(parent, name))
+    }
+}
+
+/// Every name that must keep an object: a branch, HEAD, the index, another worktree's HEAD, its
+/// private references, the index and each remaining log entry. Only what old entries alone named may go.
+@test
+fn gc_drops_only_what_old_log_entries_alone_named(parent: Dir) waits {
+    let cases: List[
+        (String, List[String]),
+    ] = [
+        (
+            "sha1",
+            ["-c", "gc.reflogExpire=1650000000", "-c", "gc.reflogExpireUnreachable=1650000000"],
+        ),
+        ("sha256", ["-c", "gc.reflogExpire=never", "-c", "gc.reflogExpireUnreachable=1650000000"]),
+    ]
+    for (format, limits) in cases {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(parent, mut name))
+        fixtures.session_repo(d, format)
+        result.unwrap(fixtures.run(d, ["commit", "-q", "--allow-empty", "-m", "base"], []))
+        let base = option
+            .unwrap(string.view_utf8(result.unwrap(fixtures.run(d, ["rev-parse", "HEAD"], []))))
+        let from = clone(string.trim_ascii(base))
+        let made = fn(d: Dir, note: String) -> String waits {
+            let out = result
+                .unwrap(fixtures.run(d, ["commit-tree", "HEAD^{tree}", "-m", clone(note)], []))
+            clone(string.trim_ascii(option.unwrap(string.view_utf8(out))))
+        }
+        let record = result.unwrap(std.dir.create_dir_all(d, ".git/worktrees/w"))
+        for (
+            file,
+            text,
+        ) in [("commondir", "../..\n"), ("gitdir", "/away/w/.git\n"), ("locked", "")] {
+            result.unwrap(std.file.write(record, file, string.as_bytes(text)))
+        }
+        let mut kept: List[String] = [clone(from)]
+        let mut gone: List[String] = []
+        // Where a value and a log are, and whether an old entry there may go.
+        for (
+            place,
+            log,
+            goes,
+        ) in [
+            (".git/refs/heads/side", ".git/logs/refs/heads/side", true),
+            (".git/worktrees/w/HEAD", ".git/worktrees/w/logs/HEAD", true),
+            (".git/worktrees/w/refs/bisect/x", ".git/worktrees/w/logs/refs/bisect/x", true),
+            (".git/worktrees/w/refs/worktree/x", ".git/worktrees/w/logs/refs/worktree/x", true),
+            (".git/refs/stash", ".git/logs/refs/stash", false),
+        ] {
+            let old = made(d, "old \(place)")
+            let recent = made(d, "recent \(place)")
+            let now = made(d, "now \(place)")
+            for file in [clone(place), clone(log)] {
+                let _ = result
+                    .unwrap(std.dir.create_dir_all(d, option.unwrap(std.path.parent(file))))
+            }
+            result.unwrap(std.file.write(d, place, string.as_bytes("\(now)\n")))
+            let mut text = string.new()
+            let mut last = clone(from)
+            for (
+                id,
+                seconds,
+            ) in [
+                (clone(old), 1600000000u64),
+                (clone(from), 1600000001u64),
+                (clone(recent), 1690000000u64),
+                (clone(now), 1690000001u64),
+            ] {
+                string.push(mut text, "\(last) \(id) L <l@x> \(seconds) +0000\tmove\n")
+                last = clone(id)
+            }
+            result.unwrap(std.file.write(d, log, string.as_bytes(text)))
+            list.push(mut kept, take recent)
+            list.push(mut kept, take now)
+            if goes {
+                list.push(mut gone, take old)
+            } else {
+                list.push(mut kept, take old)
+            }
+        }
+        result.unwrap(std.file.write(d, "staged", b"only staged\n"))
+        result.unwrap(fixtures.run(d, ["add", "staged"], []))
+        let mut words = clone(limits)
+        for word in ["gc", "--prune=now"] {
+            list.push(mut words, clone(word))
+        }
+        assert(fixtures.run(d, words, []) == Ok([]))
+        for id in kept {
+            assert(fixtures.run(d, ["cat-file", "-t", clone(id)], []) == Ok(b"commit\n"))
+        }
+        for id in gone {
+            assert(result.is_err(fixtures.run(d, ["cat-file", "-t", clone(id)], [])))
+        }
+        assert(fixtures.run(d, ["cat-file", "blob", ":staged"], []) == Ok(b"only staged\n"))
+        result.unwrap(std.dir.remove_all(parent, name))
+    }
+}

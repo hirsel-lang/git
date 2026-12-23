@@ -1,0 +1,931 @@
+/// The most a receiver accepts, checked before it spends memory or disk on it.
+pub type Limits: key + send {
+    pack: u64,
+    object: u64,
+    inflated: u64,
+    count: u64,
+    /// The bytes of one reference listing.
+    listing: u64,
+    /// The bytes of all the answers one budget pays for.
+    received: u64,
+}
+
+/// The limits for a program that fetches from servers its user did not choose.
+pub fn peer_limits() -> Limits {
+    Limits(
+        pack: 536870912,
+        object: 536870912,
+        inflated: 4294967296,
+        count: 4194304,
+        listing: 16777216,
+        received: 1073741824,
+    )
+}
+
+/// The limits for a pack the user asked for. Only `pack` bounds its size. Memory grows with the
+/// bytes that arrive, never with a size or count the pack claims.
+pub fn local_limits(pack: u64) -> Limits {
+    Limits(
+        pack,
+        object: 1 << 47,
+        inflated: 1 << 62,
+        count: ROW,
+        listing: NO_LIMIT,
+        received: NO_LIMIT,
+    )
+}
+
+fn over(limit: u64) -> String {
+    let size = if limit % 1073741824 == 0 {
+        "\(limit / 1073741824) GiB"
+    } else if limit % 1048576 == 0 {
+        "\(limit / 1048576) MiB"
+    } else {
+        "\(limit) byte"
+    }
+    "over the limit of \(size)"
+}
+
+const NONE: u32 = 0xffffffff
+
+const NO_MEMORY: String = "not enough memory to index the pack"
+
+type Entry: plain {
+    offset: u64,
+    size: u64,
+    // The entry a delta applies to, or NONE for a whole object. While `kind` is 7 it is
+    // the row of the base's ID instead.
+    base: u32,
+    crc: u32,
+    depth: u16,
+    // The bytes before the compressed stream.
+    head: u8,
+    // The object's type, or 6 or 7 until its base is known.
+    kind: u8,
+}
+
+// How a pack stores an entry. A field of a list element takes eight bytes however narrow it is,
+// so the fields share words.
+type EntryRow: plain {
+    // The offset, then the depth in 12 bits and the kind in 3.
+    place: u64,
+    // The size, then the head in 8 bits.
+    shape: u64,
+    // The CRC, then the base.
+    marks: u64,
+}
+
+// What an offset or a size must stay below to fit in a row.
+const WIDEST: u64 = 1 << 48
+
+const LOW48: u64 = 0xffffffffffff
+
+fn entry_row(e: Entry) -> EntryRow noalloc {
+    EntryRow(
+        place: e.offset
+            | (int.widen::[u16, u64](e.depth) << 48)
+            | (int.widen::[u8, u64](e.kind) << 60),
+        shape: e.size | (int.widen::[u8, u64](e.head) << 48),
+        marks: int.widen::[u32, u64](e.crc) | (int.widen::[u32, u64](e.base) << 32),
+    )
+}
+
+fn row_offset(r: EntryRow) -> u64 noalloc {
+    r.place & LOW48
+}
+
+fn row_kind(r: EntryRow) -> u8 noalloc {
+    int.narrow(r.place >> 60)
+}
+
+fn row_base(r: EntryRow) -> u32 noalloc {
+    int.narrow(r.marks >> 32)
+}
+
+fn row_depth(r: EntryRow) -> u16 noalloc {
+    int.narrow((r.place >> 48) & 4095)
+}
+
+fn row_crc(r: EntryRow) -> u32 noalloc {
+    int.narrow(r.marks & 0xffffffff)
+}
+
+fn entry_of(r: EntryRow) -> Entry noalloc {
+    Entry(
+        offset: row_offset(r),
+        size: r.shape & LOW48,
+        base: row_base(r),
+        crc: row_crc(r),
+        depth: row_depth(r),
+        head: int.narrow(r.shape >> 48),
+        kind: row_kind(r),
+    )
+}
+
+/// A verified pack. Its bytes stay in the file the caller supplied.
+pub opaque type Pack: send {
+    format: object.Format,
+    file: HostFile,
+    size: u64,
+    sum: Bytes,
+    entries: List[EntryRow],
+    // One ID for each entry, in pack order.
+    ids: Bytes,
+    // The entries by ID. See `sort_key`.
+    names: List[u64],
+    // Part of the file, which starts at byte `input_at`.
+    input: Bytes,
+    input_at: u64,
+    decoder: std.flate.Decoder,
+    bases: Map[u32, Bytes],
+    room: u64,
+    named: Option[Named],
+    // The entries that arrived. Lent bases follow them.
+    own: u64,
+    // Where to report how many deltas are resolved.
+    measure: Option[Sender[Advance]],
+}
+
+/// How many bytes `pack` has.
+pkg fn pack_size(pack: Pack) -> u64 {
+    pack.size
+}
+
+// What the objects of a pack name, collected while each is in memory.
+type Named: send {
+    names: repository.NameSet,
+    // The type each name must have, by its row.
+    kinds: Bytes,
+    // The current object, while it arrives in parts.
+    body: Bytes,
+    trees: u64,
+    // The entries of the current tree.
+    rows: List[tree.Row],
+    // Reusable scratch for tree entry start offsets.
+    starts: List[u32],
+    sound: bool,
+}
+
+fn header(raw: Bytes, most: u64) -> Result[u64, String] {
+    if list.len(raw) >= 4 && list.slice(raw, 0, 4) != b"PACK" {
+        return Error("bad header")
+    }
+    if list.len(raw) < 12 {
+        return Error("truncated at \(list.len(raw))")
+    }
+    let version: u32 = list.word_be(raw, 4)
+    if version != 2 && version != 3 {
+        return Error("bad header: version \(version)")
+    }
+    let count: u64 = int.widen(list.word_be::[u32](raw, 8))
+    if count > most {
+        return Error("over the limit of \(most) objects")
+    }
+    Ok(count)
+}
+
+fn base_offset(distance: u64, offset: u64, entries: List[EntryRow]) -> Result[u64, String] {
+    if distance > offset {
+        return Error("delta base at -\(distance - offset) is not an earlier entry")
+    }
+    let target = offset - distance
+    let mut low: u64 = 0
+    let mut high = list.len(entries)
+    while low < high {
+        let mid = (low + high) / 2
+        let found = row_offset(entries[mid])
+        if found == target {
+            return Ok(mid)
+        }
+        if found < target {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    Error("delta base at \(target) is not an earlier entry")
+}
+
+fn add_size(mut total: u64, result: u64, limits: Limits) -> Result[(), String] {
+    if result > limits.object {
+        return Error("\(over(limits.object)) object")
+    }
+    total += result
+    if total > limits.inflated {
+        return Error("\(over(limits.inflated)) inflated")
+    }
+    Ok(())
+}
+
+/// A long task that says how far it has come.
+pub type Stage: key + send =
+// Objects arrive in a pack.
+    Receiving
+    // Objects of a small pack are stored one by one.
+    | Unpacking
+    // Deltas of a pack are applied.
+    | Resolving
+    // Files are written to the worktree.
+    | Updating
+
+/// How far a long task has come. The task goes on once `heard` hears back.
+pub type Advance: send {
+    stage: Stage,
+    done: u64,
+    total: u64,
+    // The bytes of the pack so far. Zero where they do not count.
+    size: u64,
+    // Whether nothing more follows.
+    over: bool,
+    heard: Sender[()],
+}
+
+/// Sends an `Advance` for each percent and each mebibyte.
+pkg type Meter {
+    to: Option[Sender[Advance]],
+    stage: Stage,
+    total: u64,
+    percent: u64,
+    size: u64,
+}
+
+const NO_PERCENT: u64 = 101
+
+fn silent_meter() -> Meter {
+    Meter(to: None, stage: Resolving, total: 0, percent: NO_PERCENT, size: 0)
+}
+
+/// Starts to report on a task of `total` steps.
+pkg fn meter(to: Option[Sender[Advance]], stage: Stage, total: u64) -> Meter waits {
+    let m = Meter(to: same_sender(to), stage, total, percent: NO_PERCENT, size: 0)
+    send_advance(m, 0, 0, false)
+    m
+}
+
+pkg fn same_sender(to: Option[Sender[Advance]]) -> Option[Sender[Advance]] {
+    if let Some(to) = view to {
+        Some(channel.sender(to))
+    } else {
+        None
+    }
+}
+
+fn send_advance(m: Meter, done: u64, size: u64, over: bool) waits {
+    let Some(to) = view m.to else {
+        return
+    }
+    let (heard, answers) = channel.new::[()](1)
+    let sent = channel.send(
+        to,
+        Advance(stage: m.stage, done, total: m.total, size, over, heard: take heard),
+    )
+    if result.is_ok(sent) {
+        let _ = channel.receive(answers)
+    }
+}
+
+/// Reports that `done` steps are complete, if that is news.
+pkg fn step_meter(mut m: Meter, done: u64, size: u64) waits {
+    if option.is_none(m.to) || m.total == 0 {
+        return
+    }
+    let percent = done * 100 / m.total
+    if percent == m.percent && size < m.size + 1048576 {
+        return
+    }
+    m.percent = percent
+    m.size = size
+    send_advance(m, done, size, false)
+}
+
+/// Reports the end of a task that did all it had to.
+pkg fn finish_meter(m: Meter, size: u64) waits {
+    if m.percent != 100 {
+        send_advance(m, m.total, size, false)
+    }
+    send_advance(m, m.total, size, true)
+}
+
+type Scan: key = Header | Object | Size | Distance | Identity | Body | Trailer | Verified
+
+pub type PackSum = Sha1Sum(std.sha1.Sha1) | Sha256Sum(std.sha256.Sha256)
+
+pkg opaque type Stream {
+    format: object.Format,
+    limits: Limits,
+    file: HostFile,
+    phase: Scan,
+    count: u64,
+    total: u64,
+    // The bytes of the pack received before the current chunk.
+    before: u64,
+    sum: PackSum,
+    // A header, base ID or trailer that may arrive in parts.
+    held: Bytes,
+    entries: List[EntryRow],
+    ids: Bytes,
+    asked: Bytes,
+    naming: Naming,
+    offset: u64,
+    kind: u8,
+    size: u64,
+    shift: u64,
+    distance: u64,
+    more: bool,
+    crc: u32,
+    // Where the part of the chunk not yet in `crc` starts.
+    crc_from: u64,
+    written: u64,
+    measured: bool,
+    // The last refusal was about the file, not the pack.
+    unstored: bool,
+    prefix: Bytes,
+    decoder: std.flate.Decoder,
+    out: Bytes,
+    named: Option[Named],
+    // Where to report progress, for a pack of at least `least` objects.
+    measure: Option[Sender[Advance]],
+    least: u64,
+    meter: Option[Meter],
+    reported: u64,
+    // Threads that may apply its deltas.
+    help: Option[Help],
+}
+
+/// How much of a pack has arrived. A pack counts its objects at the start.
+pkg type Progress: key = Unstarted | Partial(u64) | Whole
+
+pkg fn received_count(s: Stream) -> u64 {
+    s.count
+}
+
+pkg fn progress(s: Stream) -> Progress {
+    match s.phase {
+        Header => Unstarted,
+        Verified => Whole,
+        _ => Partial(s.count),
+    }
+}
+
+pkg fn stream(format: object.Format, limits: Limits, take file: HostFile) -> Stream {
+    Stream(
+        format: clone(format),
+        limits,
+        file: take file,
+        phase: Header,
+        count: 0,
+        total: 0,
+        before: 0,
+        sum: new_sum(format),
+        held: [],
+        entries: [],
+        ids: [],
+        asked: [],
+        naming: naming(format),
+        offset: 0,
+        kind: 0,
+        size: 0,
+        shift: 0,
+        distance: 0,
+        more: false,
+        crc: 0,
+        crc_from: 0,
+        written: 0,
+        measured: false,
+        unstored: false,
+        prefix: [],
+        decoder: std.flate.decoder(Zlib),
+        out: list.with_capacity(65536),
+        named: None,
+        measure: None,
+        least: 0,
+        meter: None,
+        reported: 0,
+        help: None,
+    )
+}
+
+/// Reports how far the pack has come, once it proves to hold at least `least` objects.
+pkg fn measure(mut s: Stream, to: Option[Sender[Advance]], least: u64) {
+    s.measure = same_sender(to)
+    s.least = least
+}
+
+/// Lets threads apply the pack's deltas, once all of it is in the file that `help` names.
+pkg fn accept_help(mut s: Stream, take help: Option[Help]) {
+    s.help = take help
+}
+
+// Reports the entries that are whole. The last ends with the pack.
+fn count_up(mut s: Stream) waits {
+    if option.is_none(s.measure) || s.phase == Header || s.count < s.least {
+        return
+    }
+    if option.is_none(s.meter) {
+        s.meter = Some(meter(s.measure, Receiving, s.count))
+    }
+    let begun = list.len(s.entries)
+    let whole = match s.phase {
+        Trailer | Verified | Object => begun,
+        _ => begun - order.min(begun, 1),
+    }
+    let size = s.before
+    if let Some(mut m) = s.meter {
+        for done in s.reported + 1 .. whole {
+            step_meter(mut m, done, row_offset(s.entries[done]))
+        }
+        step_meter(mut m, whole, size)
+        s.reported = whole
+    }
+}
+
+/// Notes what the pack's objects name, for `outside`. Call this before the first byte.
+pkg fn watch_names(mut s: Stream) {
+    s.named = Some(new_named(s.format))
+}
+
+fn new_named(format: object.Format) -> Named {
+    Named(
+        names: repository.new_names(object.width(format)),
+        kinds: [],
+        body: [],
+        trees: 0,
+        rows: [],
+        starts: [],
+        sound: true,
+    )
+}
+
+/// Creates an empty file with an unused name and the permissions of any new file, and appends
+/// the name to `name`. `std.file.create_temp` makes private files, whose mode a rename keeps.
+pub fn create_unused(d: Dir, mut name: String) -> Result[HostFile, IoError] waits {
+    host.close(std.file.create_temp(d, mut name)?)?
+    host.remove(d, name)?
+    let mut file = host.open(d, name, CreateNew)?
+    claim(mut file)
+    Ok(take file)
+}
+
+// Marks a temporary file as in use for as long as this handle is open, so that pruning tells it
+// from one that a stopped process left. A file system without locks does without.
+fn claim(mut file: HostFile) waits {
+    let _ = host.try_lock(mut file)
+}
+
+/// Whether a process still has the temporary file open that it claimed.
+pub fn in_use(d: Dir, name: String) -> bool waits {
+    match host.open(d, name, Read) {
+        Ok(take file) => {
+            let mut held = take file
+            if let Ok(false) = host.try_lock(mut held) {
+                true
+            } else {
+                false
+            }
+        },
+        Error(_) => false,
+    }
+}
+
+/// What `spool` says when the folder may not be written to.
+pub const NO_SPOOL: String = "no permission to create a file to store the pack in"
+
+/// Creates an empty file to receive a pack in, and appends its name to `name`. The caller
+/// removes it.
+pub fn spool(d: Dir, mut name: String) -> Result[HostFile, String] waits {
+    let _ = create_unused(d, mut name)
+        ?=> |why| match why {
+            Denied => NO_SPOOL,
+            _ => "cannot create a file to store the pack in",
+        }
+    match host.open(d, name, ReadWrite) {
+        Ok(take file) => {
+            let mut store = take file
+            claim(mut store)
+            Ok(take store)
+        },
+        Error(_) => match host.remove(d, name) {
+            Ok(()) => Error("cannot open the file to store the pack in"),
+            Error(_) => Error("cannot open or remove \(name)"),
+        },
+    }
+}
+
+pub fn new_sum(format: object.Format) -> PackSum {
+    match format {
+        Sha1 => Sha1Sum(std.sha1.start()),
+        Sha256 => Sha256Sum(std.sha256.start()),
+    }
+}
+
+pub fn add_sum(mut sum: PackSum, data: Bytes, end: u64) {
+    match sum {
+        Sha1Sum(mut state) => std.sha1.add(mut state, data, 0, end),
+        Sha256Sum(mut state) => std.sha256.add(mut state, data, 0, end),
+    }
+}
+
+pub fn sum_of(sum: PackSum) -> Bytes {
+    let mut out: Bytes = []
+    match sum {
+        Sha1Sum(state) => list.append(mut out, inline.as_list(std.sha1.finish(state))),
+        Sha256Sum(state) => list.append(mut out, inline.as_list(std.sha256.finish(state))),
+    }
+    take out
+}
+
+fn start_body(mut s: Stream, at: u64, base: u32, depth: u16) -> Result[(), String] {
+    if depth > 4095 {
+        return Error("over the limit of 4095 delta links")
+    }
+    if s.size > s.limits.object {
+        return Error("\(over(s.limits.object)) object")
+    }
+    if s.size >= WIDEST || s.offset >= WIDEST {
+        return Error("\(over(WIDEST)) pack")
+    }
+    s.measured = s.kind <= 4
+    if s.measured {
+        add_size(mut s.total, s.size, s.limits)?
+        name_start(mut s.naming, kind(s.kind), s.size)
+    }
+    list.try_reserve(mut s.entries, 1) ?=> |_| NO_MEMORY
+    list.push(
+        mut s.entries,
+        entry_row(Entry(
+            offset: s.offset,
+            size: s.size,
+            base,
+            crc: 0,
+            depth,
+            head: int.narrow(s.before + at - s.offset),
+            kind: s.kind,
+        )),
+    )
+    s.written = 0
+    list.clear(mut s.prefix)
+    s.phase = Body
+    Ok(())
+}
+
+fn after_size(mut s: Stream, at: u64) -> Result[(), String] {
+    match s.kind {
+        1 | 2 | 3 | 4 => start_body(mut s, at, NONE, 0)?,
+        6 => {
+            s.phase = Distance
+            s.distance = 0
+            s.more = false
+        },
+        7 => {
+            s.phase = Identity
+        },
+        _ => return Error("object at \(s.offset) has an unknown type"),
+    }
+    Ok(())
+}
+
+fn finish_body(mut s: Stream, chunk: Bytes, at: u64) -> Result[(), String] {
+    if s.written != s.size {
+        return Error("object at \(s.offset) inflates to \(s.written) bytes, not \(s.size)")
+    }
+    if !s.measured {
+        return Error("delta at \(s.offset) does not apply to its base")
+    }
+    std.flate.next_member(mut s.decoder)
+    let width = object.width(s.format)
+    list.try_reserve(mut s.ids, width) ?=> |_| NO_MEMORY
+    if s.kind <= 4 {
+        name_later(mut s.naming, mut s.ids)?
+        if s.kind != 3 {
+            if let Some(mut named) = s.named {
+                let body = replace(mut named.body, [])
+                collect_names(mut named, s.format, s.kind, body)
+                named.body = take body
+                list.clear(mut named.body)
+            }
+        }
+    } else {
+        list.fill(mut s.ids, width, 0)
+    }
+    let last = list.len(s.entries) - 1
+    // The row still has a CRC of zero.
+    s.entries[last].marks |= int.widen::[u32, u64](std.crc32.update(s.crc, chunk, s.crc_from, at))
+    s.phase = Object
+    Ok(())
+}
+
+// Inflates one step of the current object. False means the chunk is used up.
+fn inflate_chunk(mut s: Stream, chunk: Bytes, mut at: u64) -> Result[bool, String] {
+    list.clear(mut s.out)
+    let step = std.flate.decode_step(mut s.decoder, mut s.out, chunk, at, list.len(chunk))
+        ?=> |_| "object at \(s.offset) does not inflate"
+    at += step.consumed
+    if s.kind <= 4 {
+        name_add(mut s.naming, s.out)
+        if s.kind != 3 {
+            if let Some(mut named) = s.named {
+                list.append(mut named.body, s.out)
+            }
+        }
+    } else if !s.measured {
+        let keep = order.min(20 - list.len(s.prefix), list.len(s.out))
+        list.append(mut s.prefix, list.slice(s.out, 0, keep))
+        let mut pos: u64 = 0
+        if let Ok((_, n)) = delta.sizes(s.prefix, mut pos) {
+            add_size(mut s.total, n, s.limits)?
+            s.measured = true
+        }
+    }
+    s.written += step.produced
+    if s.written > s.size {
+        return Error("object at \(s.offset) inflates to more than \(s.size) bytes")
+    }
+    match step.stop {
+        NeedInput => return Ok(false),
+        NeedOutput => {},
+        Done => finish_body(mut s, chunk, at)?,
+    }
+    Ok(true)
+}
+
+// Moves bytes from the chunk until `held` has `size` of them.
+fn hold(mut held: Bytes, chunk: Bytes, mut at: u64, size: u64) -> bool {
+    let n = order.min(size - list.len(held), list.len(chunk) - at)
+    list.append(mut held, list.slice(chunk, at, at + n))
+    at += n
+    list.len(held) == size
+}
+
+fn store_error(e: WriteError) -> String {
+    match e.error {
+        // ENOSPC.
+        Other(28) => "not enough disk space to store the pack",
+        _ => "cannot store the pack",
+    }
+}
+
+fn scan(mut s: Stream, chunk: Bytes, mut at: u64) -> Result[(), String] {
+    let end = list.len(chunk)
+    loop {
+        if at == end && s.phase != Object && s.phase != Body {
+            break
+        }
+        match s.phase {
+            Header => {
+                if !hold(mut s.held, chunk, mut at, 12) {
+                    break
+                }
+                s.count = header(s.held, s.limits.count)?
+                list.clear(mut s.held)
+                s.phase = Object
+            },
+            Object => {
+                if list.len(s.entries) == s.count {
+                    add_sum(mut s.sum, chunk, at)
+                    s.phase = Trailer
+                    continue
+                }
+                if at == end {
+                    break
+                }
+                s.offset = s.before + at
+                s.crc = 0
+                s.crc_from = at
+                let b = chunk[at]
+                at += 1
+                s.kind = (b >> 4) & 7
+                s.size = int.widen(b & 15)
+                s.shift = 4
+                if b >= 128 {
+                    s.phase = Size
+                } else {
+                    after_size(mut s, at)?
+                }
+            },
+            Size => {
+                let b = chunk[at]
+                at += 1
+                if s.shift > 57 {
+                    return Error("\(over(s.limits.object)) object")
+                }
+                let part: u64 = int.widen(b & 127)
+                s.size |= part << s.shift
+                s.shift += 7
+                if b < 128 {
+                    after_size(mut s, at)?
+                }
+            },
+            Distance => {
+                let b = chunk[at]
+                at += 1
+                let carry: u64 = if s.more {
+                    1
+                } else {
+                    0
+                }
+                s.more = true
+                s.distance = if s.distance > 0x01ffffffffffffff - carry {
+                    0xffffffffffffffff
+                } else {
+                    ((s.distance + carry) << 7) | int.widen(b & 127)
+                }
+                if b < 128 || s.distance > s.offset {
+                    let index = base_offset(s.distance, s.offset, s.entries)?
+                    let depth = row_depth(s.entries[index]) + 1
+                    start_body(mut s, at, int.narrow(index), depth)?
+                }
+            },
+            Identity => {
+                if !hold(mut s.held, chunk, mut at, object.width(s.format)) {
+                    break
+                }
+                let row = list.len(s.asked) / object.width(s.format)
+                list.try_reserve(mut s.asked, list.len(s.held)) ?=> |_| NO_MEMORY
+                list.append(mut s.asked, s.held)
+                list.clear(mut s.held)
+                start_body(mut s, at, int.narrow(row), 0)?
+            },
+            Body => if !inflate_chunk(mut s, chunk, mut at)? {
+                break
+            },
+            Trailer => {
+                if !hold(mut s.held, chunk, mut at, object.width(s.format)) {
+                    break
+                }
+                if sum_of(s.sum) != s.held {
+                    return Error("checksum mismatch")
+                }
+                s.phase = Verified
+            },
+            Verified => return Error("trailing bytes at \(s.before + at)"),
+        }
+    }
+    Ok(())
+}
+
+// Checks the next part of the pack.
+fn check(mut s: Stream, chunk: Bytes) -> Result[(), String] {
+    if list.len(chunk) > s.limits.pack - s.before {
+        return Error("\(over(s.limits.pack)) pack")
+    }
+    let mut at = 0u64
+    s.crc_from = 0
+    scan(mut s, chunk, mut at)?
+    match s.phase {
+        Trailer | Verified => {},
+        Object => add_sum(mut s.sum, chunk, at),
+        _ => {
+            add_sum(mut s.sum, chunk, at)
+            s.crc = std.crc32.update(s.crc, chunk, s.crc_from, at)
+        },
+    }
+    s.before += at
+    Ok(())
+}
+
+// The bytes of the shortest record: a header, then a zlib stream of nothing.
+const LEAST_RECORD: u64 = 9
+
+// Makes room at once for the entries of a pack that is in its file already. A count that the file
+// is too short for gets no more than would fit there.
+fn expect_entries(mut s: Stream) waits {
+    let Ok(info) = host.stat_file(mut s.file) else {
+        return
+    }
+    let most = order.min(s.count, info.size / LEAST_RECORD)
+    let held = list.len(s.entries)
+    if most > held {
+        // Without the room at once the lists grow as entries come.
+        let _ = list.try_reserve(mut s.entries, most - held)
+        let width = object.width(s.format)
+        let _ = list.try_reserve(mut s.ids, most * width - list.len(s.ids))
+    }
+}
+
+// Checks the next part of the pack and stores it.
+pkg fn feed(mut s: Stream, chunk: Bytes) -> Result[(), String] waits {
+    check(mut s, chunk)?
+    if let Error(e) = host.write(mut s.file, chunk) {
+        s.unstored = true
+        return Error(store_error(e))
+    }
+    count_up(mut s)
+    Ok(())
+}
+
+// Indexes a pack that has already been written to `file`, checking every byte and checksum.
+pkg fn index_spooled(
+    format: object.Format,
+    limits: Limits,
+    take file: HostFile,
+    to: Option[Sender[Advance]],
+    take help: Option[Help],
+) -> Result[Pack, String] waits {
+    let mut s = stream(format, limits, take file)
+    measure(mut s, to, 0)
+    accept_help(mut s, take help)
+    let mut chunk: Bytes = list.with_capacity(262144)
+    let mut at = 0u64
+    loop {
+        list.clear(mut chunk)
+        let n = host.read_at(mut s.file, at, mut chunk) ?=> |_| "cannot read the stored pack"
+        if n == 0 {
+            break
+        }
+        check(mut s, chunk)?
+        if at == 0 {
+            expect_entries(mut s)
+        }
+        count_up(mut s)
+        at += n
+    }
+    close_pack(take s)
+}
+
+pkg fn close_pack(take s: Stream) -> Result[Pack, String] waits {
+    let mut s = take s
+    let help = replace(mut s.help, None)
+    let (mut p, take asked, mut naming) = read_entries(take s)?
+    if let Some(links) = resolve(mut p, take asked, mut naming, help, unseen)? {
+        require_bases(p, links)?
+    }
+    sort_names(mut p)?
+    Ok(take p)
+}
+
+/// For a pack that must hold every delta base itself.
+pub fn no_base(_id: Bytes) -> Result[Option[Lent], String] waits {
+    Ok(None)
+}
+
+/// Finishes a pack whose missing delta bases come from `lend`. They are added to the file.
+pkg fn complete_pack(
+    take s: Stream,
+    lend: scoped fn(Bytes) -> Result[Option[Lent], String] waits,
+) -> Result[Pack, String] waits {
+    let (mut p, take asked, mut naming) = read_entries(take s)?
+    if let Some(mut links) = resolve(mut p, take asked, mut naming, None, unseen)? {
+        borrow_bases(mut p, mut links, mut naming, lend)?
+        require_bases(p, links)?
+    }
+    sort_names(mut p)?
+    Ok(take p)
+}
+
+// How much of the stored pack is read at once: a lot where it is read on from the last place, and
+// little for one small entry somewhere else.
+const WINDOW_BYTES: u64 = 32768
+
+const LITTLE: u64 = 4096
+
+fn read_entries(take s: Stream) -> Result[(Pack, Bytes, Naming), String] waits {
+    if s.phase == Header {
+        let _ = header(s.held, s.limits.count)?
+    }
+    if s.phase != Verified {
+        return Error("truncated at \(s.before)")
+    }
+    let shown = if let Some(m) = view s.meter {
+        finish_meter(m, s.before)
+        same_sender(s.measure)
+    } else {
+        None
+    }
+    let Stream(
+        format: take format,
+        file: take file,
+        before,
+        held: take sum,
+        entries: take entries,
+        ids: take ids,
+        asked: take asked,
+        naming: mut names,
+        decoder: take decoder,
+        named: take named,
+        ..,
+    ) = take s
+    settle(mut names)?
+    let own = list.len(entries)
+    let p = Pack(
+        format: take format,
+        file: take file,
+        size: before,
+        sum: take sum,
+        entries: take entries,
+        ids: take ids,
+        names: [],
+        input: list.with_capacity(WINDOW_BYTES),
+        input_at: 0,
+        decoder: take decoder,
+        bases: map.new(),
+        room: BASE_ROOM,
+        named: take named,
+        own,
+        measure: take shown,
+    )
+    Ok((take p, take asked, take names))
+}
+
+pkg fn at_trailer(s: Stream) -> bool noalloc {
+    s.phase == Verified
+}

@@ -1,0 +1,176 @@
+// A file that says where a submodule is, as it must read once the submodule has moved.
+type ModuleFile {
+    path: String,
+    data: Bytes,
+}
+
+// The files to rewrite when the submodule at `from` moves to `to`, with those of the submodules
+// inside it. Everything is read before anything moves. `top` is the full path of the worktree.
+fn module_files(
+    root: Dir,
+    top: String,
+    from: String,
+    to: String,
+    mut out: List[ModuleFile],
+) -> Result[(), String] waits {
+    match host.stat(root, "\(from)/.git") {
+        Ok(Stat(kind: File, ..)) => pointer_files(root, top, from, to, mut out)?,
+        Ok(Stat(kind: Directory, ..)) | Error(NotFound) => (),
+        _ => return Error("unsupported move of submodule '\(from)'"),
+    }
+    let dir = host.open_dir(root, from) ?=> |_| "cannot open '\(from)'"
+    let Some(raw) = modules_file(dir)? else {
+        return Ok(())
+    }
+    let known = parse_modules(raw) ?=> |_| "cannot read .gitmodules of submodule '\(from)'"
+    for row in known.rows {
+        let Some(path) = view row.path else {
+            continue
+        }
+        if object.index_path(string.as_bytes(path)) == None {
+            continue
+        }
+        let mut real = folders()
+        let inner = "\(from)/\(path)"
+        if let Some(Stat(kind: Directory, ..)) = look(root, mut real, string.as_bytes(inner))? {
+            module_files(root, top, inner, "\(to)/\(path)", mut out)?
+        }
+    }
+    Ok(())
+}
+
+fn pointer_files(
+    root: Dir,
+    top: String,
+    from: String,
+    to: String,
+    mut out: List[ModuleFile],
+) -> Result[(), String] waits {
+    let refused = "unsupported move of submodule '\(from)'"
+    let Some(line) = text(root, "\(from)/.git")? else {
+        return Error(refused)
+    }
+    let Some(target) = string.strip_prefix(line, "gitdir: ") else {
+        return Error(refused)
+    }
+    let mut base = string.new()
+    std.host_path.normalize(mut base, top)
+    let mut old = string.new()
+    std.host_path.join(mut old, base, from)
+    let mut new = string.new()
+    std.host_path.join(mut new, base, to)
+    let mut store = string.new()
+    std.host_path.join(mut store, old, target)
+    if std.host_path.strip_prefix(store, old) != None {
+        return Ok(())
+    }
+    let Some(at) = std.host_path.strip_prefix(store, base) else {
+        return Error(refused)
+    }
+    if !string.starts_with(at, ".git/") {
+        return Error(refused)
+    }
+    let mut pointer = string.new()
+    std.host_path.relative(mut pointer, new, store) ?=> |_| clone(refused)
+    pointer = "gitdir: \(pointer)"
+    if pointer != line {
+        list.push(mut out, ModuleFile(path: "\(to)/.git", data: string.into_bytes("\(pointer)\n")))
+    }
+    let name = "\(at)/config"
+    let mut raw: Bytes = []
+    std.file.read_bounded(root, mut raw, name, 1048576) ?=> |_| "cannot read '\(name)'"
+    let mut place = string.new()
+    std.host_path.relative(mut place, store, new) ?=> |_| clone(refused)
+    let next = config_set(raw, "core.worktree", place, false)?
+    if next != raw {
+        list.push(mut out, ModuleFile(path: clone(name), data: take next))
+    }
+    Ok(())
+}
+
+// The submodules among the moves, each with the files to rewrite once it has moved.
+fn moving_modules(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    top: String,
+    ready: List[Move],
+) -> Result[Map[String, List[ModuleFile]], String] waits {
+    let mut out: Map[String, List[ModuleFile]] = map.new()
+    for move in ready {
+        if let Some(at) = find_row(rows, move.from) && rows[at].mode == Submodule {
+            if map.is_empty(out) {
+                check_modules_file(mut work, mut repo, rows)?
+            }
+            let from = tree.name_text(move.from)?
+            let to = tree.name_text(move.to)?
+            let mut files: List[ModuleFile] = []
+            if move.way != Unseen {
+                module_files(work.root, top, from, to, mut files)?
+            }
+            map.insert(mut out, clone(from), take files)
+        }
+    }
+    Ok(take out)
+}
+
+fn finish_modules(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    done: List[Move],
+    modules: Map[String, List[ModuleFile]],
+    mut rows: List[index.Entry],
+    mut notes: List[String],
+) -> Result[(), String] waits {
+    let mut gone: List[(String, String)] = []
+    for move in done {
+        let from = string.lossy_utf8(move.from)
+        if let Some(files) = map.get(modules, from) {
+            write_module_files(work.root, files)?
+            list.push(mut gone, (take from, string.lossy_utf8(move.to)))
+        }
+    }
+    if list.is_empty(gone) {
+        return Ok(())
+    }
+    rename_modules(mut work, mut repo, gone, mut rows, mut notes)
+}
+
+fn write_module_files(root: Dir, files: List[ModuleFile]) -> Result[(), String] waits {
+    for file in files {
+        let parent = if let Some(name) = std.path.parent(file.path) {
+            clone(name)
+        } else {
+            "."
+        }
+        let dir = host.open_dir(root, parent) ?=> |_| "cannot open '\(parent)'"
+        swap_file(dir, std.path.name(file.path), file.data) ?=> |_| "cannot replace '\(file.path)'"
+    }
+    Ok(())
+}
+
+// Tells `.gitmodules` where the submodules went and stages it.
+fn rename_modules(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    gone: List[(String, String)],
+    mut rows: List[index.Entry],
+    mut notes: List[String],
+) -> Result[(), String] waits {
+    let Some(raw) = modules_file(work.root)? else {
+        return Ok(())
+    }
+    let known = parse_modules(raw) ?=> |_| "cannot read .gitmodules"
+    let mut next = clone(raw)
+    for (from, to) in gone {
+        if let Some(row) = module_for(known, from) {
+            next = config_set(next, "submodule.\(row.name).path", to, false)?
+        } else {
+            list.push(mut notes, "Could not find section in .gitmodules where path=\(from)")
+        }
+    }
+    if next != raw {
+        write_modules(mut work, mut repo, take next, mut rows)?
+    }
+    Ok(())
+}

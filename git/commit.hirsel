@@ -1,0 +1,1120 @@
+/// `Unchanged` holds the rows the commit would have had, if they are not the index's. A hook that
+/// refuses has said why itself.
+pub type CommitOutcome =
+    Committed(object.Id)
+    | Unchanged(Option[List[index.Entry]])
+    | EmptyMessage
+    | HookRefused
+
+pub type CommitContents: key = Staged | Tracked | Included(Pathspec) | Paths(Pathspec) | Retained
+
+/// The operation a commit would conclude.
+pub type Pending: key =
+    NoOperation
+    | PendingMerge(List[object.Id])
+    | PendingPick(object.Id)
+    | PendingRevert(object.Id)
+
+pub type CommitRequest {
+    author: String,
+    committer: Signature,
+    message: String,
+    // The message before its comments were dropped, for COMMIT_EDITMSG.
+    draft: String,
+    source: MessageSource,
+    // Whether an editor shows the message.
+    edited: bool,
+    contents: CommitContents,
+    allow_empty: bool,
+    allow_empty_message: bool,
+    pending: Pending,
+    amend: Option[object.Id],
+    verify: bool,
+}
+
+pub fn pending(repo: Repository) -> Result[Pending, String] waits {
+    if let Some(raw) = text(repo.head, "MERGE_HEAD")? {
+        let mut ids: List[object.Id] = []
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_line(raw, at) {
+            at = next
+            let Some(take id) = object.parse(repo.format, line) else {
+                return Error("invalid Git MERGE_HEAD")
+            }
+            list.push(mut ids, take id)
+        }
+        return Ok(PendingMerge(take ids))
+    }
+    if text(repo.head, "CHERRY_PICK_HEAD")? != None {
+        return Ok(PendingPick(state_id(repo, "CHERRY_PICK_HEAD")?))
+    }
+    if text(repo.head, "REVERT_HEAD")? != None {
+        return Ok(PendingRevert(state_id(repo, "REVERT_HEAD")?))
+    }
+    Ok(NoOperation)
+}
+
+/// The message prepared by a stopped merge, pick or squash.
+pub fn draft_message(repo: Repository) -> Result[Option[String], String] waits {
+    let mut out: Option[String] = None
+    for path in ["SQUASH_MSG", "MERGE_MSG"] {
+        let mut raw: Bytes = []
+        match std.file.read_bounded(repo.head, mut raw, path, 268435456) {
+            Error(ReadError(Io(NotFound))) => continue,
+            Error(_) => return Error("cannot read Git \(path)"),
+            Ok(()) => (),
+        }
+        let mut body = option.unwrap_or(take out, "")
+        string.push(mut body, raw_text(raw))
+        out = Some(take body)
+    }
+    Ok(take out)
+}
+
+/// Whether an editor or a hook can look at the index before the commit is made.
+pub fn shows_index(base: Repository, request: CommitRequest) -> Result[bool, String] waits {
+    if request.edited {
+        return Ok(true)
+    }
+    starts_hooks(base, "commit", commit_hooks(request.verify, request.amend != None))
+}
+
+/// Commits. `reread` makes the message of what the hooks left in COMMIT_EDITMSG.
+pub fn commit_index(
+    base: Repository,
+    worktree: Dir,
+    request: CommitRequest,
+    prepare: scoped fn(Repository) -> Result[String, String] waits,
+    edit: scoped fn(HookSite, String) -> Result[(), String] waits,
+    reread: scoped fn(Bytes) -> Result[String, String],
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+    head: scoped fn(String) -> Result[Option[object.Id], String] waits,
+) -> Result[CommitOutcome, String] waits {
+    if string.contains(request.message, "\0") {
+        return Error("a NUL byte in commit log message not allowed.")
+    }
+    check_person(request.author)?
+    let who = commit_line(request.committer)?
+    if shows_index(base, request)? {
+        return commit_hooked(base, worktree, request, who, prepare, edit, reread, sign, head)
+    }
+    with_worktree(
+        base,
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            mut index: Option[lockfile.Lock],
+        ) -> Result[CommitOutcome, String] waits {
+            index_changed(mut repo, false, false)?
+            // Git runs only this one before it finds that there is nothing to commit.
+            if request.verify {
+                check_hooks(repo, "commit", ["pre-commit"])?
+            }
+            if pending(repo)? != request.pending {
+                return Error("Git state changed while preparing the commit")
+            }
+            let mut reach: Option[WordReach] = None
+            let update = contents_update(
+                mut repo,
+                worktree,
+                request.contents,
+                false,
+                mut reach,
+                head,
+            )?
+            // The branch moves only once the index that goes with it is on the disk.
+            let mut next: Option[lockfile.Held] = None
+            if let Some(raw) = update {
+                let file = option.unwrap(replace(mut index, None))
+                next = Some(written_index(mut repo, take file, clone(raw))?)
+            }
+            let outcome = with_head(
+                mut repo,
+                scoped fn(
+                    mut repo: Repository,
+                    at: Position,
+                ) -> Result[(CommitOutcome, Option[object.Id]), String] waits {
+                    let hooks = commit_hooks(request.verify, request.amend != None)
+                    let made = stage_commit(
+                        mut repo,
+                        at,
+                        request,
+                        who,
+                        "commit",
+                        hooks,
+                        update,
+                        reach,
+                        sign,
+                    )?
+                    let next = if let Committed(id) = made {
+                        Some(clone(id))
+                    } else {
+                        None
+                    }
+                    Ok((take made, take next))
+                },
+            )?
+            let Committed(_) = outcome else {
+                return Ok(take outcome)
+            }
+            clear_pending(mut repo, request.pending)?
+            if let Some(take guard) = next {
+                let mut held = take guard
+                publish_index(mut repo, mut held)
+                    ?=> |_| "commit published but index update failed: cannot rename Git index"
+            } else if let Some(take file) = replace(mut index, None) {
+                finish_index(mut repo, take file, Ok(None))?
+            }
+            if let Paths(_) | Included(_) = request.contents {
+                refresh_times(mut repo, worktree)?
+            }
+            Ok(take outcome)
+        },
+    )
+}
+
+// The index file with what a commit of `contents` stages, if that is anything.
+fn contents_update(
+    mut repo: Repository,
+    worktree: Dir,
+    contents: CommitContents,
+    dry_run: bool,
+    mut reach: Option[WordReach],
+    head: scoped fn(String) -> Result[Option[object.Id], String] waits,
+) -> Result[Option[Bytes], String] waits {
+    let mut left = nothing_added()
+    let mut wanted = match contents {
+        Tracked => add_request(Tracked),
+        _ => add_request(Named),
+    }
+    wanted.dry_run = dry_run
+    wanted.stores_found = dry_run
+    let update: Option[Bytes] = match contents {
+        Staged | Retained => None,
+        Tracked => {
+            let roots = past_modules(mut repo, whole_tree())?
+            prepare_paths(mut repo, worktree, roots, wanted, None, mut left, head)?
+        },
+        Paths(roots) | Included(roots) => {
+            let partial = match contents {
+                Paths(_) => true,
+                _ => false,
+            }
+            let (
+                take held,
+                take lost,
+                take beside,
+            ) = commit_roots(mut repo, worktree, roots, partial)?
+            let mut known = take held
+            // Without roots every file is staged.
+            if !selects_everything(roots) {
+                for path in lost {
+                    known.positive = roots.positive
+                    list.push(mut known.items, clone(exact_path(path).items[0]))
+                }
+            }
+            let mut index = clone(known)
+            let mut tip = take beside
+            let mut made: Option[Bytes] = None
+            if !selects_everything(known) || !known.positive {
+                wanted.sparse_too = true
+                if !partial {
+                    known = past_modules(mut repo, known)?
+                }
+                let mut bare: List[String] = []
+                made = prepare_paths(
+                    mut repo,
+                    worktree,
+                    known,
+                    wanted,
+                    if partial {
+                        Some(take lost)
+                    } else {
+                        None
+                    },
+                    mut left,
+                    scoped fn(folder: String) -> Result[Option[object.Id], String] waits {
+                        let found = head(folder)?
+                        if found == None {
+                            list.push(mut bare, clone(folder))
+                        }
+                        Ok(take found)
+                    },
+                )?
+                if partial {
+                    check_replaced(worktree, left.changes)?
+                    for name in bare {
+                        // Only a submodule that is not checked out stays as the last commit has it.
+                        let path = kept_module(mut repo, name)?
+                        let mut item = clone(exact_path(path).items[0])
+                        item.exclude = true
+                        list.push(mut index.items, clone(item))
+                        list.push(mut tip.items, take item)
+                    }
+                }
+            }
+            reach = Some(WordReach(index: take index, tip: take tip))
+            take made
+        },
+    }
+    Ok(take update)
+}
+
+// `roots` without the submodules in the index, where `diff.ignoreSubmodules` leaves them all out.
+fn past_modules(mut repo: Repository, roots: Pathspec) -> Result[Pathspec, String] waits {
+    let mut out = clone(roots)
+    let all = match settings.last(repo.settings, "diff.ignoresubmodules") {
+        Some(row) => parse_ignore(option.unwrap_or(clone(row.value), ""))? == All,
+        None => false,
+    }
+    if all {
+        for row in index.read_rows(repo.format, index_file_data(mut repo)?)? {
+            if row.mode == Submodule && row.stage == 0 {
+                let mut item = clone(exact_path(row.path).items[0])
+                item.exclude = true
+                list.push(mut out.items, take item)
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn kept_module(mut repo: Repository, name: String) -> Result[object.Path, String] waits {
+    let raw = raw_bytes(name)
+    if let Some(path) = object.path(raw) {
+        let rows = index.read_rows(repo.format, index_file_data(mut repo)?)?
+        if let Some(at) = find_row(rows, raw) && rows[at].mode == Submodule {
+            if let Some(tip) = head(mut repo)? {
+                if let Some(old) = lookup(mut repo, tip.tree, path)? && old.mode == Submodule {
+                    return Ok(clone(path))
+                }
+            }
+        }
+    }
+    Error(folder_instead(name))
+}
+
+// `base` carries the settings and rule files that hold for the command.
+fn with_worktree[T](
+    base: Repository,
+    worktree: Dir,
+    operation: scoped fn(
+        mut repo: Repository,
+        mut index: Option[lockfile.Lock],
+    ) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    let mut repo = reopen(base, worktree)?
+    check_index_hook(repo)?
+    use_worktree(mut repo, worktree)?
+    hold_worktree(mut repo, operation)
+}
+
+// Like `with_worktree`, for an operation that may leave the index as it is. One that writes the
+// index calls `check_index_hook` before it changes anything.
+fn with_idle_index[T](
+    base: Repository,
+    worktree: Dir,
+    operation: scoped fn(
+        mut repo: Repository,
+        mut index: Option[lockfile.Lock],
+    ) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    let mut repo = reopen(base, worktree)?
+    use_worktree(mut repo, worktree)?
+    hold_worktree(mut repo, operation)
+}
+
+// Runs `operation` holding the locks of the index and the packed references.
+fn hold_worktree[T](
+    mut repo: Repository,
+    operation: scoped fn(
+        mut repo: Repository,
+        mut index: Option[lockfile.Lock],
+    ) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    if !repo.worktree_ref_writes {
+        return Error("expected a worktree with basic configuration")
+    }
+    let mut index = Some(take_index_lock(repo)?)
+    let outcome = hold_packed_refs(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[T, String] waits {
+            operation(mut repo, mut index)
+        },
+    )
+    if let Some(take file) = take index {
+        finish_index(mut repo, take file, Ok(None))?
+    }
+    take outcome
+}
+
+fn hold_packed_refs[T](
+    mut repo: Repository,
+    operation: scoped fn(mut repo: Repository) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    match hold_packed(repo) {
+        Error(_) => Error("cannot acquire Git packed reference lock"),
+        Ok(take guard) => {
+            let staged = operation(mut repo)
+            release_guard(take guard)?
+            take staged
+        },
+    }
+}
+
+// The hooks around a commit. `verify` is off where --no-verify skips two of them.
+fn commit_hooks(verify: bool, rewrites: bool) -> List[String] {
+    let mut names: List[String] = if verify {
+        ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"]
+    } else {
+        ["prepare-commit-msg", "post-commit"]
+    }
+    if rewrites {
+        list.push(mut names, "post-rewrite")
+    }
+    take names
+}
+
+fn check_stage_hooks(
+    repo: Repository,
+    command: String,
+    hooks: List[String],
+    nameless: bool,
+) -> Result[(), String] waits {
+    check_hooks(repo, command, hooks)?
+    if !nameless {
+        check_or_start(repo, command, ["reference-transaction"])?
+    }
+    Ok(())
+}
+
+/// Removes the files a concluded operation leaves behind. The sequencer directory goes with them
+/// once its last step is committed.
+fn clear_pending(mut repo: Repository, done: Pending) -> Result[(), String] waits {
+    let picking = match done {
+        PendingPick(_) | PendingRevert(_) => true,
+        _ => false,
+    }
+    if picking && sequence_ending(repo)? {
+        std.dir.remove_all(repo.head, "sequencer") ?=> |_| "cannot remove Git sequencer state"
+    }
+    if text(repo.head, "CHERRY_PICK_HEAD")? != None {
+        clear_refs(mut repo, ["CHERRY_PICK_HEAD"], ["CHERRY_PICK_HEAD"])?
+    }
+    if text(repo.head, "REVERT_HEAD")? != None {
+        clear_refs(mut repo, ["REVERT_HEAD"], ["REVERT_HEAD"])?
+    }
+    remove_merge_ref(
+        mut repo,
+        [
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "MERGE_HEAD",
+            "MERGE_MSG",
+            "MERGE_MODE",
+            "SQUASH_MSG",
+            "AUTO_MERGE",
+        ],
+    )
+}
+
+fn sequence_ending(repo: Repository) -> Result[bool, String] waits {
+    let Some(todo) = any_text(repo.head, "sequencer/todo")? else {
+        return Ok(false)
+    }
+    let mut at = 0u64
+    let mut steps = 0u64
+    while let Some((line, next)) = string.next_line(todo, at) {
+        at = next
+        if !string.is_empty(string.trim_ascii(line)) && !string.starts_with(line, "#") {
+            steps += 1
+        }
+    }
+    Ok(steps < 2)
+}
+
+// Removes files of an operation's state. A reference among them takes its log with it.
+fn remove_state(repo: Repository, names: List[String]) -> Result[(), String] waits {
+    for path in names {
+        match host.remove(repo.head, path) {
+            Ok(()) => {
+                if string.ends_with(path, "_HEAD") || path == "AUTO_MERGE" {
+                    let mut real = ref_places(repo)
+                    let _ = ref_remove(repo.head, mut real, "logs/\(path)")
+                }
+            },
+            Error(NotFound) => (),
+            _ => return Error("cannot remove Git \(path)"),
+        }
+    }
+    Ok(())
+}
+
+// What the words of a commit select. One that names a file of the index does not reach into a
+// folder of that name in the last commit, nor the other way around.
+type WordReach {
+    index: Pathspec,
+    tip: Pathspec,
+}
+
+// The files to stage for a commit of `roots`: the roots that the index holds, and with `committed`
+// the files there that only the last commit has. Those come first and are to be taken from the
+// worktree, where one that is gone is a deletion. Last come the roots as they select files of the
+// last commit.
+fn commit_roots(
+    mut repo: Repository,
+    worktree: Dir,
+    roots: Pathspec,
+    committed: bool,
+) -> Result[(Pathspec, List[object.Path], Pathspec), String] waits {
+    match_below(mut repo, worktree, roots)
+    let (input, aside) = index_beside(mut repo, roots)?
+    let rows = index.merged_folders(index.read_rows(repo.format, input)?, aside)
+    let mut used: List[bool] = []
+    for row in rows {
+        // `commit -i` stages, which leaves out what a sparse checkout does, but accepts the name of
+        // a folder that a sparse index records as one row.
+        if committed || !row.skip_worktree {
+            let _ = choose_path(
+                mut repo,
+                roots,
+                object.path_bytes(row.path),
+                row.mode == Submodule,
+                mut used,
+            )?
+        }
+    }
+    let mut files: List[(object.Path, tree.Entry)] = []
+    if committed {
+        if let Some(tip) = head(mut repo)? {
+            let trees = folder_trees(repo, input)
+            let named = without_excludes(roots)
+            files = versions_since(mut repo, Some(clone(tip.tree)), named, take trees)?
+        }
+    } else if let Some((raw, _)) = index_file_data(mut repo)? {
+        for row in option.unwrap_or(index.folders(repo.format, raw)?, []) {
+            if row.mode == Directory {
+                let _ = choose_path(mut repo, roots, object.path_bytes(row.path), true, mut used)?
+            }
+        }
+    }
+    let mut both = clone(used)
+    for (path, file) in files {
+        // A whole folder is there only where the index holds the same files.
+        if file.mode != Directory && find_row(rows, object.path_bytes(path)) == None {
+            let module = file.mode == Submodule
+            let _ = choose_path(mut repo, roots, object.path_bytes(path), module, mut both)?
+        }
+    }
+    let mut unknown: List[String] = []
+    for word in unmatched(roots, both) {
+        list.push(mut unknown, "pathspec '\(word)' did not match any file(s) known to git")
+    }
+    if !list.is_empty(unknown) {
+        let mut why = string.new()
+        string.join(mut why, unknown, "\nerror: ")
+        return Error(take why)
+    }
+    let mut known = whole_tree()
+    for i in 0u64 .. list.len(roots.items) {
+        let item = view roots.items[i]
+        // A word that names a file or submodule of the last commit does not reach into the folder
+        // that replaced it, neither to take files there nor to leave them out.
+        let replaced = names_one(item, files, tip_fits) && reaches_below(item, rows, row_fits)
+        if !replaced && (item.exclude || i < list.len(used) && used[i]) {
+            known.positive = known.positive || !item.exclude
+            list.push(mut known.items, clone(item))
+        }
+    }
+    if roots.positive && !known.positive {
+        // Nothing is selected.
+        known = Pathspec(items: [], positive: true)
+    }
+    // A word for a folder also takes what replaced the submodule there.
+    if list.any(
+        roots.items,
+        fn(item: PathspecItem) -> bool {
+            item.directory
+        },
+    ) {
+        for row in rows {
+            if row.mode == Submodule && selected_in(mut repo, row.path, Submodule, roots)? {
+                list.push(mut known.items, clone(exact_path(row.path).items[0]))
+            }
+        }
+    }
+    let mut beside = Pathspec(items: [], positive: roots.positive)
+    for item in roots.items {
+        if !(names_one(item, rows, row_fits) && reaches_below(item, files, tip_fits)) {
+            list.push(mut beside.items, clone(item))
+        }
+    }
+    let mut real = folders()
+    let mut lost: List[object.Path] = []
+    for (path, file) in files {
+        let name = object.path_bytes(path)
+        if file.mode == Directory
+            || find_row(rows, name) != None
+            || !selected_in(mut repo, path, file.mode, beside)? {
+            continue
+        }
+        let Some(place) = place_through(worktree, mut real, name)? else {
+            continue
+        }
+        match stat_path(worktree, mut real, place) {
+            Ok(Stat(kind: Directory, ..)) => {
+                if place != name || !holds_repository(worktree, mut real, name)? {
+                    return Error(folder_instead(string.lossy_utf8(name)))
+                }
+                list.push(mut lost, clone(path))
+            },
+            Ok(_) => list.push(mut lost, clone(path)),
+            Error(NotFound) => (),
+            Error(_) => return Error("cannot inspect '\(string.lossy_utf8(name))'"),
+        }
+    }
+    Ok((take known, take lost, take beside))
+}
+
+// Whether a word without a wildcard names one of the files.
+fn names_one[T](
+    item: PathspecItem,
+    files: List[T],
+    fits: fn(PathspecItem, T, bool) -> bool,
+) -> bool {
+    if list.is_empty(item.path) || item.literal != list.len(item.path) {
+        return false
+    }
+    for file in files {
+        if fits(item, file, false) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether a word reaches files in a folder that it names.
+fn reaches_below[T](
+    item: PathspecItem,
+    files: List[T],
+    fits: fn(PathspecItem, T, bool) -> bool,
+) -> bool {
+    for file in files {
+        if fits(item, file, true) {
+            return true
+        }
+    }
+    false
+}
+
+fn row_fits(item: PathspecItem, row: index.Entry, below: bool) -> bool {
+    let folder = item.exclude && row.mode == Submodule
+    (below || row.mode != Directory) && fits_name(item, object.path_bytes(row.path), folder, below)
+}
+
+fn tip_fits(item: PathspecItem, file: (object.Path, tree.Entry), below: bool) -> bool {
+    let (path, entry) = file
+    let folder = item.exclude && entry.mode == Submodule
+    (below || entry.mode != Directory) && fits_name(item, object.path_bytes(path), folder, below)
+}
+
+fn fits_name(item: PathspecItem, name: Bytes, folder: bool, below: bool) -> bool {
+    let long = list.len(name) > list.len(item.path)
+    long == below && list.len(name) >= list.len(item.path) && item_matches(item, name, folder)
+}
+
+fn folder_instead(text: String) -> String {
+    "error: '\(text)' does not have a commit checked out\nerror: unable to index file '\(text)'\nfatal: updating files failed"
+}
+
+// The rows of the index. A folder that a sparse index records as one row, and that `roots` does
+// not concern, stays one row.
+fn rows_beside(mut repo: Repository, roots: Pathspec) -> Result[List[index.Entry], String] waits {
+    let (input, folders) = index_beside(mut repo, roots)?
+    let Some((raw, _)) = input else {
+        return Ok([])
+    }
+    Ok(index.merged_folders(index.decode(repo.format, raw)?, folders))
+}
+
+// A folder in the place of a file named for a commit is not taken for the file's deletion.
+fn check_replaced(worktree: Dir, changes: List[(Bytes, bool)]) -> Result[(), String] waits {
+    let mut real = folders()
+    for (name, kept) in changes {
+        if kept {
+            continue
+        }
+        let Some(place) = place_through(worktree, mut real, name)? else {
+            continue
+        }
+        if let Ok(Stat(kind: Directory, ..)) = stat_path(worktree, mut real, place) {
+            return Error(folder_instead(string.lossy_utf8(name)))
+        }
+    }
+    Ok(())
+}
+
+// The tree `base` with everything that `reach` selects as the rows have it.
+fn partial_tree(
+    mut repo: Repository,
+    base: Option[object.Id],
+    reach: WordReach,
+    rows: List[index.Entry],
+) -> Result[object.Id, String] waits {
+    let mut edits: List[(object.Path, Option[Leaf])] = []
+    let mut start = clone(base)
+    if selects_everything(reach.tip) && !reach.tip.positive {
+        start = None
+    } else if names_paths(reach.tip) {
+        for item in reach.tip.items {
+            if item.directory && names_file(mut repo, base, item.path)? {
+                continue
+            }
+            if let Some(path) = object.path(item.path) {
+                list.push(mut edits, (take path, None))
+            } else {
+                start = None
+            }
+        }
+    } else if let Some(root) = base {
+        let obj = read(mut repo, root)?
+        for (path, row) in tree_files(mut repo, Some(take obj))? {
+            if selected_in(mut repo, path, row.mode, reach.tip)? {
+                list.push(mut edits, (clone(path), None))
+            }
+        }
+    }
+    for row in rows {
+        if row.stage == 0
+            && !row.intent_to_add
+            && selected_in(mut repo, row.path, row.mode, reach.index)? {
+            let there = match row.mode {
+                Submodule => true,
+                Directory => has(mut repo, row.id)?,
+                _ => holds(mut repo, row.id)?,
+            }
+            if !there {
+                return Error("missing Git object \(object.hex(row.id))")
+            }
+            let leaf = Leaf(mode: row.mode, id: clone(row.id))
+            list.push(mut edits, (clone(row.path), Some(take leaf)))
+        } else if row.intent_to_add && base != None {
+            // A path that is only announced is in no commit, so an empty file in the last one goes.
+            let old = lookup(mut repo, option.unwrap(clone(base)), row.path)?
+            if let Some(old) = old && same_record(row, old.mode, old.id) {
+                list.push(mut edits, (clone(row.path), None))
+            }
+        }
+    }
+    match edit_tree(mut repo, start, edits, [], 0, 0)? {
+        Some(take id) => Ok(take id),
+        None => write_cached(mut repo, Tree, []),
+    }
+}
+
+// Whether the tree has a file, not a folder, at `name`.
+fn names_file(
+    mut repo: Repository,
+    root: Option[object.Id],
+    name: Bytes,
+) -> Result[bool, String] waits {
+    let Some(root) = root else {
+        return Ok(false)
+    }
+    let Some(path) = object.path(name) else {
+        return Ok(false)
+    }
+    match lookup(mut repo, root, path)? {
+        Some(entry) => Ok(entry.mode != Directory && entry.mode != Submodule),
+        None => Ok(false),
+    }
+}
+
+// Whether a file that `roots` select stands where the path has a folder.
+fn below_selected(
+    mut repo: Repository,
+    rows: List[index.Entry],
+    roots: Pathspec,
+    path: object.Path,
+) -> Result[bool, String] waits {
+    let name = object.path_bytes(path)
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        if let Some(at) = find_row(rows, list.slice(name, 0, end)) {
+            if selected_in(mut repo, rows[at].path, rows[at].mode, roots)? {
+                return Ok(true)
+            }
+        }
+        start = end + 1
+    }
+    Ok(false)
+}
+
+// The rows of the current commit, with those of `rows` at `roots`.
+fn partial_rows(
+    mut repo: Repository,
+    at: Position,
+    reach: WordReach,
+    rows: List[index.Entry],
+) -> Result[List[index.Entry], String] waits {
+    let base = if let Some(id) = at.tip {
+        Some(clone(pinned(mut repo, id)?.tree))
+    } else {
+        None
+    }
+    // Folders outside the checkout that the index and the last commit share are not read.
+    let mut folded: Map[Bytes, object.Id] = map.new()
+    for row in rows {
+        if row.mode == Directory {
+            map.insert(mut folded, clone(object.path_bytes(row.path)), clone(row.id))
+        }
+    }
+    let mut next: List[(Bytes, index.Entry)] = []
+    // The folders of the rows that are taken, which replace a file or submodule there.
+    let mut above: Map[Bytes, ()] = map.new()
+    for row in rows {
+        if row.stage == 0 && selected_in(mut repo, row.path, row.mode, reach.index)? {
+            let mut folder = clone(parent_of(object.path_bytes(row.path)))
+            while !list.is_empty(folder) && !map.contains(above, folder) {
+                let next = clone(parent_of(folder))
+                map.insert(mut above, take folder, ())
+                folder = take next
+            }
+            list.push(mut next, (index.recorded_path(row), clone(row)))
+        }
+    }
+    for (path, file) in versions_since(mut repo, base, whole_tree(), take folded)? {
+        if !selected_in(mut repo, path, file.mode, reach.tip)?
+            && (file.mode == Directory || !map.contains(above, object.path_bytes(path)))
+            && !below_selected(mut repo, rows, reach.index, path)? {
+            let row = if file.mode == Directory {
+                index.folder(path, file.id)
+            } else {
+                index.fresh(repo.format, path, file.mode, file.id)?
+            }
+            list.push(mut next, (index.recorded_path(row), take row))
+        }
+    }
+    list.sort_stable(
+        mut next,
+        fn(a: (Bytes, index.Entry), b: (Bytes, index.Entry)) -> Order {
+            let (x, _) = a
+            let (y, _) = b
+            list.compare_bytes(x, y)
+        },
+    )
+    let mut out: List[index.Entry] = list.with_capacity(list.len(next))
+    for take (_, row) in take next {
+        list.push(mut out, take row)
+    }
+    Ok(take out)
+}
+
+// Gives each row the file times and marks that `rows` has for the same version of its path.
+fn recall(repo: Repository, mut next: List[index.Entry], rows: List[index.Entry]) {
+    let folded = folds(repo)
+    let mut known: Map[Bytes, u64] = map.new()
+    for i in 0u64 .. list.len(rows) {
+        if rows[i].stage == 0 {
+            map.insert(mut known, clone(object.path_bytes(rows[i].path)), i)
+        }
+    }
+    for i in 0u64 .. list.len(next) {
+        if let Some(at) = map.get(known, object.path_bytes(next[i].path)) {
+            let row = view rows[at]
+            if row.mode == next[i].mode && row.id == next[i].id {
+                next[i] = clone(row)
+            } else {
+                next[i].skip_worktree = row.skip_worktree
+                next[i].assume_valid = row.assume_valid
+            }
+        } else if folded && next[i].mode != Directory {
+            // A sparse index would record the folder it is in as one row.
+            next[i].skip_worktree = outside_sparse(repo, object.path_bytes(next[i].path))
+        }
+    }
+}
+
+// The rows of the index with `update` staged, for a commit of `roots` alone.
+fn named_rows(
+    mut repo: Repository,
+    roots: Pathspec,
+    update: Option[Bytes],
+) -> Result[List[index.Entry], String] waits {
+    if let Some(raw) = update {
+        return index.recorded(repo.format, raw)
+    }
+    rows_beside(mut repo, roots)
+}
+
+// The rows a commit would leave out of the index file because it changes nothing.
+fn proposed_rows(
+    mut repo: Repository,
+    at: Position,
+    contents: CommitContents,
+    update: Option[Bytes],
+    reach: Option[WordReach],
+) -> Result[Option[List[index.Entry]], String] waits {
+    if let Paths(roots) = contents {
+        let rows = named_rows(mut repo, roots, update)?
+        let mut next = partial_rows(
+            mut repo,
+            at,
+            option.unwrap_or(clone(reach), WordReach(index: clone(roots), tip: clone(roots))),
+            rows,
+        )?
+        recall(repo, mut next, rows)
+        return Ok(Some(take next))
+    }
+    if let Some(raw) = update {
+        return Ok(Some(index.recorded(repo.format, raw)?))
+    }
+    Ok(None)
+}
+
+// What a commit continues, and what its reflog line says it is.
+type CommitPlan {
+    parents: List[object.Id],
+    action: String,
+    merging: bool,
+    // The tree of the first parent.
+    base: Option[object.Id],
+}
+
+fn commit_plan(
+    mut repo: Repository,
+    at: Position,
+    request: CommitRequest,
+) -> Result[CommitPlan, String] waits {
+    let mut parents: List[object.Id] = []
+    let mut action = "commit"
+    let mut merging = false
+    if let Some(old) = request.amend {
+        if at.tip != Some(clone(old)) {
+            return Error("cannot lock ref 'HEAD': the amended commit moved")
+        }
+        parents = clone(details_of(mut repo, old)?.parents)
+        action = "commit (amend)"
+        merging = list.len(parents) > 1
+    } else {
+        if let Some(id) = at.tip {
+            list.push(mut parents, clone(id))
+        } else {
+            action = "commit (initial)"
+        }
+        match request.pending {
+            PendingMerge(ids) => {
+                for id in ids {
+                    // An entry may name an annotated tag of the commit.
+                    let found = revision(mut repo, object.hex(id))?
+                    list.push(mut parents, clone(found.id))
+                }
+                if text(repo.head, "MERGE_MODE")? != Some("no-ff") {
+                    parents = independent(mut repo, parents)?
+                }
+                merging = true
+                action = "commit (merge)"
+            },
+            PendingPick(_) => {
+                action = "commit (cherry-pick)"
+            },
+            _ => (),
+        }
+    }
+    check_logs(repo, at)?
+    let Ok(Stat(kind: File, ..)) | Error(NotFound) = host.stat(repo.head, "COMMIT_EDITMSG") else {
+        return Error("cannot write Git COMMIT_EDITMSG")
+    }
+    let base = if list.is_empty(parents) {
+        None
+    } else {
+        Some(clone(pinned(mut repo, parents[0])?.tree))
+    }
+    Ok(CommitPlan(parents: take parents, action, merging, base: take base))
+}
+
+fn commit_root(
+    mut repo: Repository,
+    at: Position,
+    contents: CommitContents,
+    update: Option[Bytes],
+    reach: Option[WordReach],
+) -> Result[object.Id, String] waits {
+    let root = match contents {
+        Retained => if let Some(id) = at.tip {
+            clone(pinned(mut repo, id)?.tree)
+        } else {
+            write(repo, Tree, [])?
+        },
+        Paths(roots) => {
+            let tip = if let Some(id) = at.tip {
+                Some(clone(pinned(mut repo, id)?.tree))
+            } else {
+                None
+            }
+            let rows = named_rows(mut repo, roots, update)?
+            let made = partial_tree(
+                mut repo,
+                tip,
+                option.unwrap_or(clone(reach), WordReach(index: clone(roots), tip: clone(roots))),
+                rows,
+            )?
+            if replaces_objects(mut repo) {
+                let saved = index_data(mut repo)?
+                let known = folder_trees(repo, saved)
+                index_tree(mut repo, made, known)?
+            } else {
+                take made
+            }
+        },
+        _ => if let Some(raw) = update {
+            write_index_tree(mut repo, raw, None, false)?
+        } else {
+            write_tree(mut repo, None, false)?
+        },
+    }
+    Ok(take root)
+}
+
+// Whether a commit of the tree `root` would change nothing and was not asked for regardless.
+fn plan_is_idle(
+    mut repo: Repository,
+    plan: CommitPlan,
+    request: CommitRequest,
+    root: object.Id,
+) -> Result[bool, String] waits {
+    if request.allow_empty || plan.merging {
+        return Ok(false)
+    }
+    let previous = option.unwrap_or(clone(plan.base), object.identify(repo.format, Tree, b""))
+    reads_alike(mut repo, previous, root)
+}
+
+// Writes the commit and its reflog lines.
+fn record_commit(
+    mut repo: Repository,
+    at: Position,
+    request: CommitRequest,
+    plan: CommitPlan,
+    root: object.Id,
+    message: String,
+    who: String,
+    command: String,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+) -> Result[object.Id, String] waits {
+    let id = write_signed_commit(mut repo, root, plan.parents, request.author, who, message, sign)?
+    let mut line = if command == "commit" {
+        "\(log_action(repo, plan.action)):"
+    } else {
+        "\(log_action(repo, command)):"
+    }
+    log_subject(mut line, message)
+    log_move(mut repo, at, id, who, trim_end(line))?
+    Ok(take id)
+}
+
+// `hooks` are those that Git runs once it has something to commit.
+fn stage_commit(
+    mut repo: Repository,
+    at: Position,
+    request: CommitRequest,
+    who: String,
+    command: String,
+    hooks: List[String],
+    update: Option[Bytes],
+    reach: Option[WordReach],
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+) -> Result[CommitOutcome, String] waits {
+    let plan = commit_plan(mut repo, at, request)?
+    let nameless = !request.allow_empty_message && string.is_empty(request.message)
+    // Git runs no more hooks when there is nothing to commit, which can take the new tree to know.
+    let certain = request.allow_empty || plan.merging
+    if certain {
+        check_stage_hooks(repo, command, hooks, nameless)?
+    }
+    let root = commit_root(mut repo, at, request.contents, update, reach)?
+    let unchanged = plan_is_idle(mut repo, plan, request, root)?
+    if !unchanged && !certain {
+        check_stage_hooks(repo, command, hooks, nameless)?
+    }
+    if command != "am" {
+        swap_file(repo.head, "COMMIT_EDITMSG", raw_bytes(request.draft))
+            ?=> |_| "cannot write Git commit message"
+    }
+    if unchanged {
+        return Ok(Unchanged(proposed_rows(mut repo, at, request.contents, update, reach)?))
+    }
+    if nameless {
+        return Ok(EmptyMessage)
+    }
+    let id = record_commit(mut repo, at, request, plan, root, request.message, who, command, sign)?
+    Ok(Committed(take id))
+}
+
+/// Drops repeated commits and those another one already contains.
+pub fn independent(
+    mut repo: Repository,
+    ids: List[object.Id],
+) -> Result[List[object.Id], String] waits {
+    let mut kept: List[object.Id] = []
+    for i in 0u64 .. list.len(ids) {
+        let mut redundant = false
+        for j in 0u64 .. list.len(ids) {
+            redundant = redundant
+                || (
+                    if ids[i] == ids[j] {
+                        j < i
+                    } else {
+                        is_ancestor(mut repo, object.hex(ids[i]), object.hex(ids[j]))?
+                    }
+                )
+        }
+        if !redundant {
+            list.push(mut kept, clone(ids[i]))
+        }
+    }
+    Ok(take kept)
+}
+
+fn append_log(take file: HostFile, line: String) -> Result[(), String] waits {
+    let mut handle = take file
+    let written = host.write(mut handle, raw_bytes(line))
+    let closed = host.close(take handle)
+    written ?=> |_| "cannot write Git reflog"
+    closed ?=> |_| "cannot close Git reflog"
+    Ok(())
+}
+
+/// Computes the index rows that a commit with `contents` would write, without locking or
+/// modifying the repository or index.
+pub fn preview_commit(
+    base: Repository,
+    worktree: Dir,
+    contents: CommitContents,
+    head_of: scoped fn(String) -> Result[Option[object.Id], String] waits,
+) -> Result[Option[List[index.Entry]], String] waits {
+    let mut repo = reopen(base, worktree)?
+    use_worktree(mut repo, worktree)?
+    let mut reach: Option[WordReach] = None
+    let update = contents_update(mut repo, worktree, contents, true, mut reach, head_of)?
+    let tip = if let Some(current) = head(mut repo)? {
+        Some(clone(current.id))
+    } else {
+        None
+    }
+    let at = Position(branch: None, tip)
+    if let Retained = contents {
+        if let Some(id) = at.tip {
+            let tree = pinned(mut repo, id)?.tree
+            let mut next: List[index.Entry] = []
+            for (path, file) in versions_since(mut repo, Some(tree), whole_tree(), map.new())? {
+                if file.mode != Directory {
+                    list.push(mut next, index.fresh(repo.format, path, file.mode, file.id)?)
+                }
+            }
+            return Ok(Some(take next))
+        }
+        return Ok(Some([]))
+    }
+    proposed_rows(mut repo, at, contents, update, reach)
+}

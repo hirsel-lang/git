@@ -1,0 +1,752 @@
+pub type PatchIdMode: key = Stable | Unstable | Verbatim
+
+pub type PatchIdEntry: key {
+    patch_id: object.Id,
+    commit_id: object.Id,
+}
+
+type StreamHasher {
+    format: object.Format,
+    sha1: Option[std.sha1.Sha1],
+    sha256: Option[std.sha256.Sha256],
+    buf: Bytes,
+}
+
+fn start_hasher(format: object.Format) -> StreamHasher {
+    let mut buf: Bytes = []
+    list.reserve(mut buf, 4096)
+    match format {
+        Sha1 => StreamHasher(format, sha1: Some(std.sha1.start()), sha256: None, buf: take buf),
+        Sha256 => StreamHasher(format, sha1: None, sha256: Some(std.sha256.start()), buf: take buf),
+    }
+}
+
+fn flush_hasher(mut h: StreamHasher) {
+    let n = list.len(h.buf)
+    if n == 0 {
+        return
+    }
+    match h.format {
+        Sha1 => {
+            if let Some(mut s) = replace(mut h.sha1, None) {
+                std.sha1.add(mut s, h.buf, 0, n)
+                h.sha1 = Some(take s)
+            }
+        },
+        Sha256 => {
+            if let Some(mut s) = replace(mut h.sha256, None) {
+                std.sha256.add(mut s, h.buf, 0, n)
+                h.sha256 = Some(take s)
+            }
+        },
+    }
+    list.clear(mut h.buf)
+}
+
+fn pid_add_bytes(mut h: StreamHasher, data: Bytes) {
+    let n = list.len(data)
+    if n == 0 {
+        return
+    }
+    if list.len(h.buf) + n >= 4096 {
+        flush_hasher(mut h)
+        if n >= 4096 {
+            match h.format {
+                Sha1 => {
+                    if let Some(mut s) = replace(mut h.sha1, None) {
+                        std.sha1.add(mut s, data, 0, n)
+                        h.sha1 = Some(take s)
+                    }
+                },
+                Sha256 => {
+                    if let Some(mut s) = replace(mut h.sha256, None) {
+                        std.sha256.add(mut s, data, 0, n)
+                        h.sha256 = Some(take s)
+                    }
+                },
+            }
+            return
+        }
+    }
+    list.append(mut h.buf, data)
+}
+
+fn finish_hasher(mut h: StreamHasher) -> Bytes {
+    flush_hasher(mut h)
+    let mut out: Bytes = []
+    match h.format {
+        Sha1 => {
+            if let Some(s) = replace(mut h.sha1, None) {
+                let d = std.sha1.finish(s)
+                for i in 0u64 .. 20 {
+                    list.push(mut out, d[i])
+                }
+            }
+            h.sha1 = Some(std.sha1.start())
+        },
+        Sha256 => {
+            if let Some(s) = replace(mut h.sha256, None) {
+                let d = std.sha256.finish(s)
+                for i in 0u64 .. 32 {
+                    list.push(mut out, d[i])
+                }
+            }
+            h.sha256 = Some(std.sha256.start())
+        },
+    }
+    take out
+}
+
+fn pid_zero_id(format: object.Format) -> object.Id {
+    let mut z: Bytes = []
+    list.fill(mut z, object.width(format), 0u8)
+    option.unwrap(object.from_bytes(format, z))
+}
+
+fn parse_uint_at(data: Bytes, start: u64) -> Option[(i64, u64)] {
+    let n = list.len(data)
+    if start >= n || data[start] < b'0' || data[start] > b'9' {
+        return None
+    }
+    match int.scan_decimal_i64(data, start, n) {
+        Ok(pair) => Some(pair),
+        Error(_) => None,
+    }
+}
+
+fn parse_hunk_header(line: Bytes) -> Option[(i64, i64)] {
+    if !list.starts_with(line, b"@@ -") {
+        return None
+    }
+    let Some((_, mut at)) = parse_uint_at(line, 4) else {
+        return None
+    }
+    let mut before = 1i64
+    if at < list.len(line) && line[at] == b',' {
+        let Some((v, next)) = parse_uint_at(line, at + 1) else {
+            return None
+        }
+        before = v
+        at = next
+    }
+    if at + 2 > list.len(line) || line[at] != b' ' || line[at + 1] != b'+' {
+        return None
+    }
+    let Some((_, mut at2)) = parse_uint_at(line, at + 2) else {
+        return None
+    }
+    let mut after = 1i64
+    if at2 < list.len(line) && line[at2] == b',' {
+        let Some((v, next)) = parse_uint_at(line, at2 + 1) else {
+            return None
+        }
+        after = v
+        at2 = next
+    }
+    Some((before, after))
+}
+
+fn add_digest(mut total: Bytes, digest: Bytes) {
+    let mut high = 0u16
+    for i in 0u64 .. list.len(total) {
+        let digit: u16 = int.widen(total[i])
+        let term: u16 = int.widen(digest[i])
+        let sum = digit + term + high
+        total[i] = int.truncate(sum)
+        high = sum >> 8
+    }
+}
+
+fn patch_space(c: u8) -> bool noalloc {
+    c == b' ' || c == b'\t' || c == b'\r' || c == b'\n'
+}
+
+fn compact_patch(mut out: Bytes, data: Bytes) {
+    let n = list.len(data)
+    if n < 32 {
+        for c in data {
+            if c > b' ' || !patch_space(c) {
+                list.push(mut out, c)
+            }
+        }
+        return
+    }
+    let space: Simd[u8, 32] = simd.splat(b' ')
+    let tab: Simd[u8, 32] = simd.splat(b'\t')
+    let cr: Simd[u8, 32] = simd.splat(b'\r')
+    let lf: Simd[u8, 32] = simd.splat(b'\n')
+    let mut start = 0u64
+    let mut i = 0u64
+    while i < n {
+        let base = order.min(i, n - 32)
+        let block: Simd[u8, 32] = list.lanes(data, base)
+        let blanks = simd.eq(block, space) | simd.eq(block, tab)
+        let breaks = simd.eq(block, cr) | simd.eq(block, lf)
+        let mut mask = simd.bitmask(blanks | breaks) >> (i - base)
+        while mask != 0 {
+            let at = i + int.widen(int.trailing_zeros(mask))
+            if start < at {
+                list.append(mut out, list.slice(data, start, at))
+            }
+            start = at + 1
+            mask = mask & (mask - 1)
+        }
+        i += 32
+    }
+    if start < n {
+        list.append(mut out, list.slice(data, start, n))
+    }
+}
+
+fn contribute(mut h: StreamHasher, data: Bytes, mode: PatchIdMode) {
+    if mode == Verbatim {
+        pid_add_bytes(mut h, data)
+    } else {
+        compact_patch(mut h.buf, data)
+        if list.len(h.buf) >= 65536 {
+            flush_hasher(mut h)
+        }
+    }
+}
+
+type PatchSection: key = Preamble | FileInfo | Lines | BinaryData
+
+type PatchReader {
+    mode: PatchIdMode,
+    section: PatchSection,
+    remaining_old: i64,
+    remaining_new: i64,
+    names: Bytes,
+    commit: object.Id,
+    hash: StreamHasher,
+    sum: Bytes,
+}
+
+fn finish_file(mut r: PatchReader) {
+    let digest = finish_hasher(mut r.hash)
+    add_digest(mut r.sum, digest)
+}
+
+fn close_patch(
+    mut r: PatchReader,
+    next: object.Id,
+    emit: scoped fn(PatchIdEntry) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if r.section != Preamble {
+        finish_file(mut r)
+        let patch_id = option.unwrap(object.from_bytes(r.hash.format, r.sum))
+        emit(PatchIdEntry(patch_id, commit_id: clone(r.commit)))?
+        for i in 0u64 .. list.len(r.sum) {
+            r.sum[i] = 0
+        }
+        r.section = Preamble
+    }
+    r.commit = clone(next)
+    Ok(())
+}
+
+fn patch_marker(format: object.Format, line: Bytes) -> Option[object.Id] {
+    let offset = if list.starts_with(line, b"commit ") {
+        7u64
+    } else if list.starts_with(line, b"From ") {
+        5u64
+    } else {
+        0u64
+    }
+    let end = offset + 2 * object.width(format)
+    if list.len(line) < end {
+        return None
+    }
+    object.parse_digits(format, list.slice(line, offset, end))
+}
+
+fn binary_names(mut names: Bytes, line: Bytes) {
+    let n = list.len(line)
+    let mut dot = 6u64
+    while dot + 1 < n && (line[dot] != b'.' || line[dot + 1] != b'.') {
+        dot += 1
+    }
+    if dot + 1 >= n {
+        return
+    }
+    list.clear(mut names)
+    let width = 2 * object.width(Sha256)
+    list.append(mut names, list.slice(line, 6, order.min(dot, 6 + width)))
+    let start = dot + 2
+    for i in start .. order.min(start + width, n) {
+        if line[i] == b' ' || line[i] == 10 {
+            break
+        }
+        list.push(mut names, line[i])
+    }
+}
+
+fn patch_header(
+    mut r: PatchReader,
+    line: Bytes,
+    emit: scoped fn(PatchIdEntry) -> Result[(), String] waits,
+) -> Result[bool, String] waits {
+    if list.starts_with(line, b"index ") {
+        binary_names(mut r.names, line)
+        return Ok(false)
+    }
+    if list.starts_with(line, b"Binary files") || list.starts_with(line, b"GIT binary patch") {
+        pid_add_bytes(mut r.hash, r.names)
+        if r.mode != Unstable {
+            finish_file(mut r)
+        }
+        r.section = BinaryData
+        return Ok(false)
+    }
+    if list.starts_with(line, b"--- ") {
+        r.section = Lines
+        r.remaining_old = 0
+        r.remaining_new = 1
+        return Ok(true)
+    }
+    let first = line[0]
+    if first >= b'A' && first <= b'Z' || first >= b'a' && first <= b'z' {
+        return Ok(true)
+    }
+    let zero = pid_zero_id(r.hash.format)
+    close_patch(mut r, zero, emit)?
+    Ok(false)
+}
+
+fn include_line(
+    mut r: PatchReader,
+    line: Bytes,
+    emit: scoped fn(PatchIdEntry) -> Result[(), String] waits,
+) -> Result[bool, String] waits {
+    if list.is_empty(line) {
+        if r.section == FileInfo
+            || r.section == Lines && r.remaining_old == 0 && r.remaining_new == 0 {
+            let zero = pid_zero_id(r.hash.format)
+            close_patch(mut r, zero, emit)?
+        }
+        return Ok(false)
+    }
+    let c = line[0]
+    if r.section == Lines && (r.remaining_old != 0 || r.remaining_new != 0) {
+        if c == b' ' || c == b'-' || c == b'+' {
+            if c != b'+' {
+                if r.remaining_old == 0 {
+                    r.section = FileInfo
+                } else {
+                    r.remaining_old -= 1
+                }
+            }
+            if c != b'-' {
+                r.remaining_new -= 1
+            }
+            return Ok(true)
+        }
+    }
+    if c == b'\\' && list.len(line) >= 13 && line[1] == b' ' {
+        return Ok(r.mode == Verbatim && r.section != Preamble)
+    }
+    if let Some(id) = patch_marker(r.hash.format, line) {
+        close_patch(mut r, id, emit)?
+        return Ok(false)
+    }
+    match r.section {
+        Preamble | BinaryData => {
+            if !list.starts_with(line, b"diff ") {
+                return Ok(false)
+            }
+            let include = r.section == Preamble
+            r.section = FileInfo
+            Ok(include)
+        },
+        FileInfo => patch_header(mut r, line, emit),
+        Lines => {
+            if r.remaining_old != 0 || r.remaining_new != 0 {
+                return Ok(true)
+            }
+            if let Some((old, new)) = parse_hunk_header(line) {
+                r.remaining_old = old
+                r.remaining_new = new
+            } else if list.starts_with(line, b"diff ") {
+                if r.mode != Unstable {
+                    finish_file(mut r)
+                }
+                r.section = FileInfo
+                return Ok(true)
+            } else {
+                let zero = pid_zero_id(r.hash.format)
+                close_patch(mut r, zero, emit)?
+            }
+            Ok(false)
+        },
+    }
+}
+
+/// Reads patches in chunks. 'read' appends to an empty 64 KiB buffer and leaves it empty
+/// at EOF. With reads of at most 64 KiB, storage is bounded by the chunk, one partial line
+/// of at most 64 KiB and at most 128 KiB of hash input, plus fixed state. Completed calls
+/// to 'emit' stand even if a later read or write fails.
+pub fn read_patch_ids(
+    format: object.Format,
+    mode: PatchIdMode,
+    read: scoped fn(mut Bytes) -> Result[(), String] waits,
+    emit: scoped fn(PatchIdEntry) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let zero = pid_zero_id(format)
+    let mut sum: Bytes = []
+    list.fill(mut sum, object.width(format), 0u8)
+    let mut r = PatchReader(
+        mode,
+        section: Preamble,
+        remaining_old: 0,
+        remaining_new: 0,
+        names: [],
+        commit: clone(zero),
+        hash: start_hasher(format),
+        sum: take sum,
+    )
+    let mut chunk: Bytes = list.with_capacity(65536)
+    let mut pending: Bytes = []
+    let mut continuation: Option[bool] = None
+    loop {
+        list.clear(mut chunk)
+        read(mut chunk)?
+        let n = list.len(chunk)
+        if n == 0 {
+            break
+        }
+        let mut at = 0u64
+        let mut nul = option.unwrap_or(std.list.find_byte(chunk, 0, n, 0), n)
+        while at < n {
+            let lf = std.list.find_byte(chunk, at, n, b'\n')
+            let next_line = if let Some(pos) = lf {
+                pos + 1
+            } else {
+                n
+            }
+            let end = order.min(nul, next_line)
+            let clipped = end < next_line
+            if clipped {
+                nul = option.unwrap_or(std.list.find_byte(chunk, next_line, n, 0), n)
+            }
+            if let Some(keep) = continuation {
+                if keep {
+                    contribute(mut r.hash, list.slice(chunk, at, end), mode)
+                }
+            } else if list.is_empty(pending) && (lf != None || clipped) {
+                let line = list.slice(chunk, at, end)
+                if include_line(mut r, line, emit)? {
+                    contribute(mut r.hash, line, mode)
+                }
+            } else {
+                let cut = order.min(end, at + 65536 - list.len(pending))
+                list.append(mut pending, list.slice(chunk, at, cut))
+                if lf != None || clipped || list.len(pending) == 65536 {
+                    let keep = include_line(mut r, pending, emit)?
+                    if keep {
+                        contribute(mut r.hash, pending, mode)
+                        contribute(mut r.hash, list.slice(chunk, cut, end), mode)
+                    }
+                    continuation = Some(keep)
+                    list.clear(mut pending)
+                }
+            }
+            if lf != None {
+                continuation = None
+            } else if clipped {
+                continuation = Some(false)
+            }
+            at = next_line
+        }
+    }
+    if !list.is_empty(pending) && include_line(mut r, pending, emit)? {
+        contribute(mut r.hash, pending, mode)
+    }
+    close_patch(mut r, zero, emit)
+}
+
+pub type CherryEntry {
+    id: object.Id,
+    equivalent: bool,
+    subject: String,
+}
+
+fn pid_mode_text(mode: tree.Mode) -> String {
+    match mode {
+        File => "100644",
+        GroupWritable => "100644",
+        Executable => "100755",
+        Link => "120000",
+        Submodule => "160000",
+        Directory => "040000",
+    }
+}
+
+fn patch_blob(
+    mut repo: Repository,
+    side: Option[(tree.Mode, object.Id)],
+) -> Result[Bytes, String] waits {
+    let Some((mode, id)) = side else {
+        return Ok([])
+    }
+    if mode == Submodule {
+        return Ok(raw_bytes(object.hex(id)))
+    }
+    blob(mut repo, id)
+}
+
+fn patch_side(mut h: StreamHasher, side: Option[(tree.Mode, object.Id)]) {
+    if let Some((mode, _)) = side {
+        pid_add_bytes(mut h, string.as_bytes(pid_mode_text(mode)))
+    } else {
+        pid_add_bytes(mut h, b"000000")
+    }
+}
+
+fn patch_text(mut h: StreamHasher, old: Bytes, new: Bytes) -> Result[(), String] {
+    if old == new {
+        return Ok(())
+    }
+    let diff = compare_text(old, new, Myers, Exact, false, false)?
+    if list.is_empty(diff.changes) {
+        return Ok(())
+    }
+    let first = diff.changes[0].before
+    let mut at = first - order.min(first, 3)
+    for edit in diff.changes {
+        let start = edit.before - order.min(edit.before, 3)
+        if at < start {
+            contribute(
+                mut h,
+                list.slice(old, diff.left[at], diff.left[order.min(start, at + 3)]),
+                Stable,
+            )
+            at = start
+        }
+        contribute(mut h, list.slice(old, diff.left[at], diff.left[edit.before]), Stable)
+        at = edit.before + edit.removed
+        for i in edit.before .. at {
+            list.push(mut h.buf, b'-')
+            contribute(mut h, list.slice(old, diff.left[i], diff.left[i + 1]), Stable)
+        }
+        for i in edit.after .. edit.after + edit.added {
+            list.push(mut h.buf, b'+')
+            contribute(mut h, list.slice(new, diff.right[i], diff.right[i + 1]), Stable)
+        }
+    }
+    let stop = order.min(list.len(diff.left) - 1, at + 3)
+    contribute(mut h, list.slice(old, diff.left[at], diff.left[stop]), Stable)
+    Ok(())
+}
+
+fn commit_patch_id(mut repo: Repository, changes: List[Change]) -> Result[object.Id, String] waits {
+    let mut total: Bytes = []
+    list.fill(mut total, object.width(repo.format), 0u8)
+    let mut h = start_hasher(repo.format)
+    for change in changes {
+        let path = object.path_bytes(change.path)
+        contribute(mut h, path, Stable)
+        list.push(mut h.buf, 0)
+        patch_side(mut h, change.before)
+        patch_side(mut h, change.after)
+        let old = patch_blob(mut repo, change.before)?
+        let new = patch_blob(mut repo, change.after)?
+        if is_binary(old) || is_binary(new) {
+            for side in [change.before, change.after] {
+                if let Some((_, id)) = side {
+                    pid_add_bytes(mut h, string.as_bytes(object.hex(id)))
+                }
+            }
+        } else {
+            patch_text(mut h, old, new)?
+        }
+        add_digest(mut total, finish_hasher(mut h))
+    }
+    Ok(option.unwrap(object.from_bytes(repo.format, total)))
+}
+
+fn patch_tree(
+    mut repo: Repository,
+    mut walk: CommitWalk,
+    id: object.Id,
+) -> Result[object.Id, String] waits {
+    if let Some(take tree) = walked_tree(mut walk, id)? {
+        return Ok(take tree)
+    }
+    Ok(clone(pinned(mut repo, id)?.tree))
+}
+
+fn commit_changes(
+    mut repo: Repository,
+    mut walk: CommitWalk,
+    id: object.Id,
+    parents: List[object.Id],
+) -> Result[List[Change], String] waits {
+    let tree = patch_tree(mut repo, mut walk, id)?
+    let base = if list.is_empty(parents) {
+        None
+    } else {
+        Some(patch_tree(mut repo, mut walk, parents[0])?)
+    }
+    root_changes(mut repo, base, Some(take tree), whole_tree())
+}
+
+fn changed_paths(changes: List[Change]) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    for row in changes {
+        let mut path: Bytes = []
+        compact_patch(mut path, object.path_bytes(row.path))
+        list.push(mut out, take path)
+    }
+    if !list.is_sorted(out) {
+        list.sort(
+            mut out,
+            fn(a: Bytes, b: Bytes) -> Order {
+                order.compare(a, b)
+            },
+        )
+    }
+    take out
+}
+
+fn first_line_subject(msg: String) -> String {
+    let raw = string.as_bytes(msg)
+    let n = list.len(raw)
+    let mut at = 0u64
+    while at < n && (raw[at] == b'\n' || raw[at] == b'\r') {
+        at += 1
+    }
+    let mut end = at
+    while end < n && raw[end] != b'\n' {
+        end += 1
+    }
+    if end > at && raw[end - 1] == b'\r' {
+        end -= 1
+    }
+    string.lossy_utf8(list.slice(raw, at, end))
+}
+
+/// Finds commits reachable from `head` but not `upstream` (and not `limit`), marking commits
+/// whose patch is already present on the `upstream` side (`head..upstream`) as equivalent.
+pub fn cherry_commits(
+    mut repo: Repository,
+    upstream: object.Id,
+    head: object.Id,
+    limit: Option[object.Id],
+    verbose: bool,
+) -> Result[List[CherryEntry], String] waits {
+    let mut tips: List[
+        WalkTip,
+    ] = [
+        WalkTip(id: clone(head), exclude: false, left: false, source: 0),
+        WalkTip(id: clone(upstream), exclude: true, left: false, source: 0),
+    ]
+    if let Some(lim) = clone(limit) {
+        list.push(mut tips, WalkTip(id: lim, exclude: true, left: false, source: 0))
+    }
+    let mut history = plain_history()
+    history.trees = true
+    let mut walk = walk_commits(
+        mut repo,
+        tips,
+        WalkOptions(
+            order: Newest,
+            first: false,
+            roots: whole_tree(),
+            rewrite: false,
+            bodies: false,
+            parents: true,
+            oldest: None,
+            whole: false,
+            simplify: clone(history),
+        ),
+    )?
+    let mut head_side: List[(object.Id, List[object.Id])] = []
+    while let Some(row) = next_commit(mut repo, mut walk)? {
+        if list.len(row.parents) <= 1 {
+            list.push(mut head_side, (clone(row.id), clone(row.parents)))
+        }
+    }
+    if list.is_empty(head_side) {
+        return Ok([])
+    }
+    // Reverse to chronological (oldest first) order.
+    list.reverse(mut head_side)
+    let mut wanted: Map[List[Bytes], List[(object.Id, List[Change])]] = map.new()
+    for (cid, parents) in head_side {
+        let ch = commit_changes(mut repo, mut walk, cid, parents)?
+        let paths = changed_paths(ch)
+        let mut bucket = option.unwrap_or(map.remove(mut wanted, paths), [])
+        list.push(mut bucket, (clone(cid), take ch))
+        map.insert(mut wanted, take paths, take bucket)
+    }
+
+    let mut matched: Map[object.Id, ()] = map.new()
+    if !map.is_empty(wanted) {
+        let mut up_walk = walk_commits(
+            mut repo,
+            [
+                WalkTip(id: clone(upstream), exclude: false, left: false, source: 0),
+                WalkTip(id: clone(head), exclude: true, left: false, source: 0),
+            ],
+            WalkOptions(
+                order: Newest,
+                first: false,
+                roots: whole_tree(),
+                rewrite: false,
+                bodies: false,
+                parents: true,
+                oldest: None,
+                whole: false,
+                simplify: clone(history),
+            ),
+        )?
+        let mut pending: Map[List[Bytes], Map[object.Id, List[object.Id]]] = map.new()
+        while let Some(row) = next_commit(mut repo, mut up_walk)? {
+            if list.len(row.parents) > 1 {
+                continue
+            }
+            let ch = commit_changes(mut repo, mut up_walk, row.id, row.parents)?
+            let paths = changed_paths(ch)
+            let mut candidates: Map[object.Id, List[object.Id]] = map.new()
+            if let Some(previous) = map.remove(mut pending, paths) {
+                candidates = take previous
+            } else if let Some(bucket) = map.remove(mut wanted, paths) {
+                for (hid, hch) in bucket {
+                    let key = commit_patch_id(mut repo, hch)?
+                    let mut group = option.unwrap_or(map.remove(mut candidates, key), [])
+                    list.push(mut group, clone(hid))
+                    map.insert(mut candidates, key, take group)
+                }
+            }
+            if !map.is_empty(candidates) {
+                let key = commit_patch_id(mut repo, ch)?
+                if let Some(ids) = map.remove(mut candidates, key) {
+                    for id in ids {
+                        map.insert(mut matched, clone(id), ())
+                    }
+                }
+            }
+            if !map.is_empty(candidates) {
+                map.insert(mut pending, take paths, take candidates)
+            }
+            if map.is_empty(wanted) && map.is_empty(pending) {
+                break
+            }
+        }
+    }
+
+    let mut result: List[CherryEntry] = []
+    for (cid, _) in head_side {
+        let subject = if verbose {
+            let det = commit_details(mut repo, object.hex(cid))?
+            first_line_subject(det.message)
+        } else {
+            ""
+        }
+        list.push(
+            mut result,
+            CherryEntry(id: clone(cid), equivalent: map.contains(matched, cid), subject),
+        )
+    }
+    Ok(take result)
+}

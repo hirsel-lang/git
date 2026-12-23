@@ -1,0 +1,415 @@
+pkg const USAGE: String =
+    "usage: git add [<options>] [--] <pathspec>...\n\n    -n, --[no-]dry-run    show what would happen, but change nothing\n    -v, --[no-]verbose    print more\n\n    -i, --[no-]interactive\n                          choose changes from a menu\n    -p, --[no-]patch      choose changes hunk by hunk\n    -U, --unified <n>     show <n> lines around each change\n    --inter-hunk-context <n>\n                          join hunks with up to <n> lines between them\n    -e, --[no-]edit       edit the diff, then stage what it says\n    -f, --[no-]force      also add ignored files\n    -u, --[no-]update     stage changes to tracked files only\n    --[no-]renormalize    convert the line endings of tracked files again\n    -N, --[no-]intent-to-add\n                          only note that the file will be added later\n    -A, --[no-]all        stage every change, deleted files too\n    --[no-]ignore-removal don't stage deleted files (same as --no-all)\n    --[no-]refresh        stage nothing, only refresh file times in the index\n    --[no-]ignore-errors  go on when a file can't be added\n    --[no-]ignore-missing with --dry-run, also check files that don't exist\n    --[no-]sparse         also change paths outside the sparse checkout\n    --[no-]chmod (+|-)x   set or clear the executable bit in the index\n    --[no-]pathspec-from-file <file>\n                          read the paths from <file> ('-' is standard input)\n    --[no-]pathspec-file-nul\n                          with --pathspec-from-file, NUL ends each path\n\n"
+
+// Ends the library's line on a file whose content it had no permission to store.
+const UNSTORED: String = ": failed to insert into database"
+
+/// `git add`.
+pkg fn add(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    root: String,
+    d: Dir,
+    words: List[String],
+    prefix: String,
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut modules: support_modules.Modules,
+    mut diagnostics: support_errors.Diagnostics,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[Bytes, String] waits {
+    let parsed = support_flags.parse_or_help(
+        words,
+        [
+            "n,dry-run",
+            "no-dry-run",
+            "v,verbose",
+            "no-verbose",
+            "i,interactive",
+            "no-interactive",
+            "p,patch",
+            "no-patch",
+            "e,edit",
+            "no-edit",
+            "f,force",
+            "no-force",
+            "u,update",
+            "no-update",
+            "renormalize",
+            "no-renormalize",
+            "N,intent-to-add",
+            "no-intent-to-add",
+            "A,all",
+            "no-all",
+            "ignore-removal",
+            "no-ignore-removal",
+            "refresh",
+            "no-refresh",
+            "ignore-errors",
+            "no-ignore-errors",
+            "ignore-missing",
+            "no-ignore-missing",
+            "sparse",
+            "no-sparse",
+            "warn-embedded-repo",
+            "no-warn-embedded-repo",
+            "chmod=",
+            "no-chmod",
+            "pathspec-from-file=",
+            "no-pathspec-from-file",
+            "pathspec-file-nul",
+            "no-pathspec-file-nul",
+            "U,unified=",
+            "inter-hunk-context=",
+        ],
+        USAGE,
+        mut diagnostics,
+    )?
+    let patches = support_flags.enabled(parsed, "patch", "no-patch")
+    let picks = patches || support_flags.enabled(parsed, "interactive", "no-interactive")
+    let edit = support_flags.enabled(parsed, "edit", "no-edit")
+    let context = support_hunks.context_options(repo, words, parsed.flags, picks, mut diagnostics)?
+    let update = support_flags.enabled(parsed, "update", "no-update")
+    let verbose = support_flags.enabled(parsed, "verbose", "no-verbose")
+    let sparse = support_flags.enabled(parsed, "sparse", "no-sparse")
+    let mut request = git.repository.add_request(
+        if update || support_flags.enabled(parsed, "renormalize", "no-renormalize") {
+            Tracked
+        } else if support_flags.enabled(parsed, "intent-to-add", "no-intent-to-add") {
+            Announced
+        } else {
+            Everything
+        },
+    )
+    request.force = support_flags.enabled(parsed, "force", "no-force")
+    request.sparse_too = sparse
+    request.dry_run = support_flags.enabled(parsed, "dry-run", "no-dry-run")
+    request.allow_missing = support_flags.enabled(parsed, "ignore-missing", "no-ignore-missing")
+    request.renormalize = support_flags.enabled(parsed, "renormalize", "no-renormalize")
+    let mut all: Option[bool] = None
+    let mut file: Option[String] = None
+    let mut chmod: Option[String] = None
+    let mut skip_failed: Option[bool] = None
+    let mut warns = true
+    for (flag, value) in parsed.flags {
+        match flag {
+            "all" | "no-ignore-removal" => {
+                all = Some(true)
+            },
+            "no-all" | "ignore-removal" => {
+                all = Some(false)
+            },
+            "chmod" => {
+                chmod = Some(clone(value))
+            },
+            "no-chmod" => {
+                chmod = None
+            },
+            "pathspec-from-file" => {
+                file = Some(clone(value))
+            },
+            "no-pathspec-from-file" => {
+                file = None
+            },
+            "ignore-errors" | "no-ignore-errors" => {
+                skip_failed = Some(flag == "ignore-errors")
+            },
+            "warn-embedded-repo" | "no-warn-embedded-repo" => {
+                warns = flag == "warn-embedded-repo"
+            },
+            _ => (),
+        }
+    }
+    request.skip_failed = match skip_failed {
+        Some(chosen) => chosen,
+        None => switched(repo, "add.ignoreerrors", false)?
+            || switched(repo, "add.ignore-errors", false)?,
+    }
+    request.keep_missing = all == Some(false) && !update
+    if all == Some(true) && update {
+        return Error("options '-A' and '-u' cannot be used together")
+    }
+    if picks && request.dry_run {
+        return Error("options '--dry-run' and '--interactive/--patch' cannot be used together")
+    }
+    if request.allow_missing && !request.dry_run {
+        return Error("the option '--ignore-missing' requires '--dry-run'")
+    }
+    if let Some(value) = chmod {
+        if value != "+x" && value != "-x" {
+            return Error("--chmod param '\(value)' must be either -x or +x")
+        }
+        request.executable = Some(value == "+x")
+    }
+    let nul = support_flags.enabled(parsed, "pathspec-file-nul", "no-pathspec-file-nul")
+    let mut args = clone(parsed.args)
+    if let Some(name) = file {
+        if !list.is_empty(args) {
+            return Error("'--pathspec-from-file' and pathspec arguments cannot be used together")
+        }
+        args = support_pathspec.from_file(repo, grant, d, root, prefix, name, nul, input, streams)?
+    } else if nul {
+        return Error("the option '--pathspec-file-nul' requires '--pathspec-from-file'")
+    }
+    if list.is_empty(args) && all != Some(true) && !update && !picks && !edit {
+        let mut said = "Nothing specified, nothing added.\n"
+        if switched(repo, "advice.addemptypathspec", true)? {
+            string.push(
+                mut said,
+                "hint: To add everything in this folder, run 'git add .'.\nhint: To hide this advice: git config advice.addEmptyPathspec false\n",
+            )
+        }
+        support_errors.show(mut diagnostics, said)
+        return Ok([])
+    }
+    if list.is_empty(args) {
+        request.executable = None
+    }
+    let spec = support_pathspec.pathspecs_with_attributes(repo, args, 0)?
+    if picks {
+        if git.repository.follows_attributes(spec) {
+            git.repository.attributes_below(mut repo, d)
+        }
+        let talk = support_hunks.talk(repo, input, streams, get)?
+        let mut picking = support_staging_menu.Picking(talk: take talk, context, spec: clone(spec))
+        if patches {
+            support_staging_menu.pick(
+                mut repo,
+                d,
+                mut picking,
+                spec,
+                mut modules,
+                mut diagnostics,
+                get,
+            )?
+        } else {
+            support_staging_menu.run(mut repo, d, mut picking, mut modules, mut diagnostics, get)?
+        }
+        return Ok([])
+    }
+    if edit {
+        if git.repository.follows_attributes(spec) {
+            git.repository.attributes_below(mut repo, d)
+        }
+        support_staging_menu.edit_add(mut repo, d, spec, mut modules, mut diagnostics, get)?
+        return Ok([])
+    }
+    if support_flags.enabled(parsed, "refresh", "no-refresh") {
+        modules.forced = Some(Nothing)
+        let stale = git.repository.refresh_paths(
+            mut repo,
+            d,
+            spec,
+            scoped fn(
+                path: String,
+                recorded: git.object.Id,
+            ) -> Result[Option[git.repository.ModuleState], String] waits {
+                support_modules.inspect(mut modules, path, recorded, get, mut diagnostics)
+            },
+        )?
+        let mut out: Bytes = []
+        if verbose && !list.is_empty(stale) {
+            list.append(mut out, b"Unstaged changes after refreshing the index:\n")
+            for row in stale {
+                list.push(mut out, cmd_status.status_code(Some(row.status)))
+                list.push(mut out, b'\t')
+                list.append(mut out, git.object.path_bytes(row.path))
+                list.push(mut out, b'\n')
+            }
+        }
+        return Ok(take out)
+    }
+    let mut simple = git.repository.add_request(Everything)
+    simple.force = request.force
+    simple.sparse_too = sparse
+    let one = if verbose || request != simple || list.len(args) != 1 {
+        None
+    } else {
+        named_file(d, args[0], git.repository.only_path(spec))
+    }
+    let mut done = git.repository.nothing_added()
+    let head = scoped fn(folder: String) -> Result[Option[git.object.Id], String] waits {
+        support_modules.head_of(mut modules, folder, get, mut diagnostics)
+    }
+    let result = if let Some(path) = view one {
+        git.repository.add_file(mut repo, d, path, request, mut done, head)
+    } else {
+        git.repository.add_paths(mut repo, d, spec, request, mut done, head)
+    }
+    if let Error(why) = result {
+        if let Some(
+            (line, rest),
+        ) = string.split_once(
+            why,
+            "\nerror: ",
+        ) && string.starts_with(line, "insufficient permission ") {
+            // The content of a file could not be stored: nothing was added.
+            let flag = support_flags.enabled(parsed, "intent-to-add", "no-intent-to-add")
+            let name = string.slice(rest, 0, string.byte_len(rest) - string.byte_len(UNSTORED))
+            let held = git.repository.index_listing(mut repo, false)?
+            let tail = if flag {
+                "fatal: cannot create an empty blob in the object database\n"
+            } else {
+                let step = if git.repository.is_tracked(held.rows, name, true) {
+                    "updating"
+                } else {
+                    "adding"
+                }
+                "error: \(rest)\nerror: unable to index file '\(name)'\nfatal: \(step) files failed\n"
+            }
+            return support_errors.stop(mut diagnostics, 128, "error: \(line)\n\(tail)")
+        }
+    }
+    let mut out: Bytes = []
+    if verbose || request.dry_run {
+        for (name, there) in done.changes {
+            let verb = if there {
+                "add"
+            } else {
+                "remove"
+            }
+            list.append(mut out, string.as_bytes("\(verb) '"))
+            list.append(mut out, name)
+            list.append(mut out, b"'\n")
+        }
+    }
+    let mut text = string.new()
+    let mut status = 0u8
+    let mut advised = !switched(repo, "advice.addembeddedrepo", true)?
+    for notice in done.notices {
+        match notice {
+            Failed(why) => {
+                string.push(mut text, "\(why)\n")
+                status = if request.renormalize {
+                    255
+                } else {
+                    1
+                }
+            },
+            Embedded(raw) => {
+                if !warns {
+                    continue
+                }
+                let name = string.lossy_utf8(raw)
+                string.push(mut text, "warning: adding embedded git repository: \(name)\n")
+                if !advised {
+                    string.push(mut text, embedded_advice(name))
+                    advised = true
+                }
+            },
+        }
+    }
+    if let Error(why) = result {
+        support_errors.show(mut diagnostics, text)
+        diagnostics.output = take out
+        return Error(clone(why))
+    }
+    if !list.is_empty(done.unknown) {
+        for word in done.unknown {
+            string.push(
+                mut text, "error: pathspec '\(word)' did not match any file(s) known to git\n",
+            )
+        }
+        return support_errors.stop(mut diagnostics, 128, text)
+    }
+    if one != None && !list.is_empty(done.skipped) {
+        done.skipped = [clone(args[0])]
+    }
+    let mut names: List[String] = []
+    for word in done.skipped {
+        if !list.contains(names, word) {
+            list.push(mut names, clone(word))
+        }
+    }
+    if sparse && !list.is_empty(names) {
+        return support_path_query.fatal(
+            mut diagnostics, "pathspec '\(names[0])' did not match any files",
+        )
+    }
+    if !request.dry_run {
+        git.repository.fit_index(mut repo)
+    }
+    let mut outside: List[String] = []
+    for name in done.outside {
+        list.push(mut outside, string.lossy_utf8(name))
+    }
+    let hints = support_pathspec.sparse_hints(repo)?
+    for group in [clone(names), take outside] {
+        if !list.is_empty(group) {
+            string.push(mut text, support_pathspec.sparse_advice(group, hints))
+            status = 1
+        }
+    }
+    if !list.is_empty(done.ignored) {
+        string.push(mut text, "The following paths are ignored by one of your .gitignore files:\n")
+        for name in done.ignored {
+            string.push(mut text, "\(string.lossy_utf8(name))\n")
+        }
+        if switched(repo, "advice.addignoredfile", true)? {
+            string.push(
+                mut text,
+                "hint: To add an ignored file anyway, use 'git add -f <file>'.\nhint: To hide this advice: git config advice.addIgnoredFile false\n",
+            )
+        }
+        status = 1
+    }
+    for name in done.fixed {
+        let sign = if request.executable == Some(true) {
+            "+x"
+        } else {
+            "-x"
+        }
+        string.push(mut text, "error: cannot chmod \(sign) '\(string.lossy_utf8(name))'\n")
+        status = 255
+    }
+    if status == 0 {
+        support_errors.show(mut diagnostics, text)
+        return Ok(take out)
+    }
+    diagnostics.output = take out
+    support_errors.stop(mut diagnostics, status, text)
+}
+
+/// The warnings for repositories that were added without being submodules, and one advice.
+pkg fn embedded_warnings(
+    repo: git.repository.Repository,
+    names: List[String],
+) -> Result[String, String] {
+    let mut advised = !switched(repo, "advice.addembeddedrepo", true)?
+    let mut text = string.new()
+    for name in names {
+        string.push(mut text, "warning: adding embedded git repository: \(name)\n")
+        if !advised {
+            string.push(mut text, embedded_advice(name))
+            advised = true
+        }
+    }
+    Ok(take text)
+}
+
+fn switched(repo: git.repository.Repository, key: String, usual: bool) -> Result[bool, String] {
+    Ok(option.unwrap_or(git.repository.config_switch(repo, key)?, usual))
+}
+
+// The path if the word names one file and nothing that can lie below it.
+fn named_file(
+    d: Dir,
+    word: String,
+    take path: Option[git.object.Path],
+) -> Option[git.object.Path] waits {
+    let found = path?
+    let name = string.view_utf8(git.object.path_bytes(found))?
+    if support_path_query.names_folder(word) {
+        return None
+    }
+    match host.stat(d, name) {
+        Ok(Stat(kind: Directory, ..)) => None,
+        // The message about a missing file repeats the word as it was typed.
+        Error(_) if word != name => None,
+        _ => Some(clone(found)),
+    }
+}
+
+fn embedded_advice(name: String) -> String {
+    "hint: You added a repository that lies inside this one. A clone of this\nhint: repository will not hold its files, nor say where to get them.\nhint:\nhint: To add it as a submodule instead, run:\nhint:\nhint: \tgit submodule add <url> \(name)\nhint:\nhint: If you added it by mistake, take it out of the index:\nhint:\nhint: \tgit rm --cached \(name)\nhint:\nhint: 'git help submodule' says more.\nhint: To hide this advice: git config advice.addEmbeddedRepo false\n"
+}

@@ -1,0 +1,581 @@
+// Where a tree's body was put in the ring, which later bodies may have overwritten since.
+type CachedFolder {
+    id: Option[object.Id],
+    lap: u64,
+    at: u64,
+    size: u64,
+}
+
+type FolderRef = Empty | Cached(u64) | Large(Bytes)
+
+// What a command that shows many commits reads again and again. Each part starts over when it is full.
+type Recent {
+    // The trees of commits, by commit (2-way direct-mapped cache).
+    roots: List[Option[(object.Id, object.Id)]],
+    root_count: u64,
+    root_hand: u64,
+    // Recently read trees (2-way direct-mapped), and the ring that has their bodies. A body of its
+    // own for each would keep the memory of the short-lived blocks around it.
+    folders: List[CachedFolder],
+    folder_count: u64,
+    folder_ring: Bytes,
+    folder_most: u64,
+    folder_lap: u64,
+    folder_end: u64,
+    // Where a tree is read before it is put in the ring.
+    folder_read: Option[Bytes],
+    // Whether the tree being read goes into the ring, and what its pack has to know once it does.
+    placing: bool,
+    placed: Option[PackedTree],
+    // The entry last looked up in some trees, each in the one slot its tree selects.
+    entries: List[Option[KnownEntry]],
+    known: u64,
+    sizes: Map[object.Id, u64],
+}
+
+type KnownEntry {
+    tree: object.Id,
+    name: Bytes,
+    entry: Option[(tree.Mode, object.Id)],
+}
+
+const FEW_ENTRIES: u64 = 64
+
+const MOST_ENTRIES: u64 = 4096
+
+const FEW_ROOT_SLOTS: u64 = 64
+
+const ROOT_SLOTS: u64 = 2048
+
+const FEW_FOLDER_SLOTS: u64 = 64
+
+const FOLDER_SLOTS: u64 = 4096
+
+const RECENT_FOLDER_BYTES: u64 = 8388608
+
+// A walk compares each commit with the next, so it uses most trees twice in a row and never again.
+const FEW_FOLDER_BYTES: u64 = 1048576
+
+const MORE_FOLDER_BYTES: u64 = 262144
+
+const RECENT_SIZES: u64 = 65536
+
+fn nothing_recent() -> Recent {
+    Recent(
+        roots: [],
+        root_count: 0,
+        root_hand: 0,
+        folders: [],
+        folder_count: 0,
+        folder_ring: [],
+        folder_most: FEW_FOLDER_BYTES,
+        folder_lap: 1,
+        folder_end: 0,
+        folder_read: None,
+        placing: false,
+        placed: None,
+        entries: [],
+        known: 0,
+        sizes: map.new(),
+    )
+}
+
+fn find_root(recent: Recent, id: object.Id) -> Option[object.Id] {
+    let slots = list.len(recent.roots)
+    if slots == 0 {
+        return None
+    }
+    let base = (object.hash_key(id) & (slots / 2 - 1)) * 2
+    if let Some((k, v)) = view recent.roots[base] && k == id {
+        return Some(clone(v))
+    }
+    if let Some((k, v)) = view recent.roots[base + 1] && k == id {
+        return Some(clone(v))
+    }
+    None
+}
+
+fn has_root(recent: Recent, id: object.Id) -> bool noalloc {
+    let slots = list.len(recent.roots)
+    if slots == 0 {
+        return false
+    }
+    let base = (object.hash_key(id) & (slots / 2 - 1)) * 2
+    if let Some((k, _)) = view recent.roots[base] && k == id {
+        return true
+    }
+    if let Some((k, _)) = view recent.roots[base + 1] && k == id {
+        return true
+    }
+    false
+}
+
+fn widen_roots(mut recent: Recent) {
+    let slots = if list.is_empty(recent.roots) {
+        FEW_ROOT_SLOTS
+    } else {
+        order.min(ROOT_SLOTS, list.len(recent.roots) * 8)
+    }
+    let mut old = replace(mut recent.roots, list.with_capacity(slots))
+    for _ in 0u64 .. slots {
+        list.push(mut recent.roots, None)
+    }
+    let buckets = slots / 2
+    recent.root_count = 0
+    while let Some(take entry) = list.pop(mut old) {
+        if let Some((take k, take v)) = take entry {
+            let base = (object.hash_key(k) & (buckets - 1)) * 2
+            if option.is_none(recent.roots[base]) {
+                recent.roots[base] = Some((take k, take v))
+                recent.root_count += 1
+            } else if option.is_none(recent.roots[base + 1]) {
+                recent.roots[base + 1] = Some((take k, take v))
+                recent.root_count += 1
+            } else {
+                recent.roots[base] = Some((take k, take v))
+            }
+        }
+    }
+}
+
+fn note_root(mut repo: Repository, id: object.Id, take root: object.Id) {
+    let count = list.len(repo.recent.roots)
+    if count == 0 || count < ROOT_SLOTS && repo.recent.root_count * 2 >= count {
+        widen_roots(mut repo.recent)
+    }
+    let buckets = list.len(repo.recent.roots) / 2
+    let base = (object.hash_key(id) & (buckets - 1)) * 2
+    let slot = if let Some((k, _)) = view repo.recent.roots[base] {
+        if k == id {
+            base
+        } else if let Some((k2, _)) = view repo.recent.roots[base + 1] {
+            if k2 == id {
+                base + 1
+            } else {
+                let pick = base + (repo.recent.root_hand & 1)
+                repo.recent.root_hand += 1
+                pick
+            }
+        } else {
+            base + 1
+        }
+    } else {
+        base
+    }
+    if option.is_none(repo.recent.roots[slot]) {
+        repo.recent.root_count += 1
+    }
+    repo.recent.roots[slot] = Some((clone(id), take root))
+}
+
+/// Remembers the trees of a commit and its parents as far as the walk or the commit gives them, so
+/// that `tree_of` need not read them.
+pub fn learn_trees(
+    mut repo: Repository,
+    mut walk: CommitWalk,
+    row: WalkCommit,
+) -> Result[(), String] waits {
+    let mut learned = has_root(repo.recent, row.id)
+    if !learned && !list.is_empty(row.body) {
+        if let Some(take root) = object.parse(repo.format, field(row.body, "tree ", 1)?) {
+            note_root(mut repo, row.id, take root)
+            learned = true
+        }
+    }
+    if !learned {
+        learn_tree(mut repo, mut walk, row.id)?
+    }
+    for id in row.parents {
+        learn_tree(mut repo, mut walk, id)?
+    }
+    Ok(())
+}
+
+fn learn_tree(
+    mut repo: Repository,
+    mut walk: CommitWalk,
+    id: object.Id,
+) -> Result[(), String] waits {
+    if has_root(repo.recent, id) {
+        return Ok(())
+    }
+    if let Some(take root) = walked_tree(mut walk, id)? {
+        note_root(mut repo, id, take root)
+    }
+    Ok(())
+}
+
+/// The tree of a commit.
+pub fn tree_of(mut repo: Repository, id: object.Id) -> Result[object.Id, String] waits {
+    if let Some(take root) = find_root(repo.recent, id) {
+        return Ok(take root)
+    }
+    let root = clone(pinned(mut repo, id)?.tree)
+    note_root(mut repo, id, clone(root))
+    Ok(take root)
+}
+
+fn entry_slot(slots: u64, id: object.Id) -> u64 {
+    list.word_le::[u64](inline.as_list(object.raw_bytes(id)), 0) & (slots - 1)
+}
+
+fn known_entry(
+    repo: Repository,
+    id: object.Id,
+    name: Bytes,
+) -> Option[Option[(tree.Mode, object.Id)]] {
+    let slots = list.len(repo.recent.entries)
+    if slots == 0 {
+        return None
+    }
+    if let Some(row) = view repo.recent.entries[entry_slot(slots, id)] {
+        if row.tree == id && row.name == name {
+            return Some(clone(row.entry))
+        }
+    }
+    None
+}
+
+// Commands that look at few trees never pay for the slots that a long walk fills.
+fn widen_entries(mut recent: Recent) {
+    let slots = if list.is_empty(recent.entries) {
+        FEW_ENTRIES
+    } else {
+        8 * list.len(recent.entries)
+    }
+    let mut old = replace(mut recent.entries, list.with_capacity(slots))
+    for _ in 0u64 .. slots {
+        list.push(mut recent.entries, None)
+    }
+    while let Some(take row) = list.pop(mut old) {
+        if let Some(take kept) = take row {
+            let slot = entry_slot(slots, kept.tree)
+            recent.entries[slot] = Some(take kept)
+        }
+    }
+}
+
+fn note_entry(
+    mut repo: Repository,
+    id: object.Id,
+    name: Bytes,
+    entry: Option[(tree.Mode, object.Id)],
+) {
+    let count = list.len(repo.recent.entries)
+    if count == 0 || count < MOST_ENTRIES && 2 * repo.recent.known >= count {
+        widen_entries(mut repo.recent)
+    }
+    let slot = entry_slot(list.len(repo.recent.entries), id)
+    if let Some(mut row) = repo.recent.entries[slot] {
+        row.tree = clone(id)
+        list.clear(mut row.name)
+        list.append(mut row.name, name)
+        row.entry = clone(entry)
+        return
+    }
+    repo.recent.known += 1
+    repo.recent.entries[
+        slot
+    ] = Some(KnownEntry(tree: clone(id), name: clone(name), entry: clone(entry)))
+}
+
+fn cached_folder_slot(recent: Recent, id: object.Id) -> Option[u64] noalloc {
+    let slots = list.len(recent.folders)
+    if slots == 0 {
+        return None
+    }
+    let slot = folder_slot(recent, id)
+    let row = view recent.folders[slot]
+    if names_folder(row, id) && in_ring(row, recent.folder_lap, recent.folder_end) {
+        return Some(slot)
+    }
+    None
+}
+
+fn names_folder(row: CachedFolder, id: object.Id) -> bool noalloc {
+    if let Some(k) = view row.id {
+        return k == id
+    }
+    false
+}
+
+// The one of its two slots that has this tree's name, or else the first.
+fn folder_slot(recent: Recent, id: object.Id) -> u64 noalloc {
+    let base = (object.hash_key(id) & (list.len(recent.folders) / 2 - 1)) * 2
+    if names_folder(recent.folders[base + 1], id) {
+        base + 1
+    } else {
+        base
+    }
+}
+
+// Whether a body is still there when this lap has been written up to `end`.
+fn in_ring(row: CachedFolder, lap: u64, end: u64) -> bool noalloc {
+    row.lap == lap || row.lap + 1 == lap && row.at >= end
+}
+
+fn ring_holds(recent: Recent, lap: u64, at: u64) -> bool noalloc {
+    lap == recent.folder_lap || lap + 1 == recent.folder_lap && at >= recent.folder_end
+}
+
+fn cached_body(recent: Recent, slot: u64) -> View[Bytes] in recent noalloc {
+    let row = view recent.folders[slot]
+    list.slice(recent.folder_ring, row.at, row.at + row.size)
+}
+
+fn entry_of(
+    mut repo: Repository,
+    parent: Option[object.Id],
+    name: Bytes,
+) -> Result[Option[(tree.Mode, object.Id)], String] waits {
+    let Some(id) = parent else {
+        return Ok(None)
+    }
+    if let Some(take entry) = known_entry(repo, id, name) {
+        return Ok(take entry)
+    }
+    let found = if let Some(slot) = cached_folder_slot(repo.recent, id) {
+        tree_child(repo.format, cached_body(repo.recent, slot), name)?
+    } else if let Some(take entry) = packed_child(mut repo, id, name)? {
+        take entry
+    } else {
+        match ensure_folder(mut repo, id, None)? {
+            Empty => None,
+            Cached(slot) => tree_child(repo.format, cached_body(repo.recent, slot), name)?,
+            Large(body) => tree_child(repo.format, body, name)?,
+        }
+    }
+    note_entry(mut repo, id, name, found)
+    Ok(take found)
+}
+
+// As `entry_of`, for a walk that looks up one path in many commits. It does not keep the trees,
+// most of which it meets once.
+fn walked_entry(
+    mut repo: Repository,
+    mut walk: CommitWalk,
+    parent: Option[object.Id],
+    name: Bytes,
+) -> Result[Option[(tree.Mode, object.Id)], String] waits {
+    let Some(id) = parent else {
+        return Ok(None)
+    }
+    if let Some(take entry) = known_entry(repo, id, name) {
+        return Ok(take entry)
+    }
+    let found = match packed_child(mut repo, id, name)? {
+        Some(take entry) => take entry,
+        None => held_child(mut repo, mut walk, parent, name)?,
+    }
+    note_entry(mut repo, id, name, found)
+    Ok(take found)
+}
+
+/// Whether two trees have the same file or folder, or neither, at a path.
+pub fn same_at(
+    mut repo: Repository,
+    a: object.Id,
+    b: object.Id,
+    path: object.Path,
+) -> Result[bool, String] waits {
+    let raw = object.path_bytes(path)
+    let size = list.len(raw)
+    let mut left = Some(clone(a))
+    let mut right = Some(clone(b))
+    let mut start = 0u64
+    while left != right {
+        let end = option.unwrap_or(std.list.find_byte(raw, start, size, b'/'), size)
+        let name = list.slice(raw, start, end)
+        let before = entry_of(mut repo, clone(left), name)?
+        let after = entry_of(mut repo, clone(right), name)?
+        if end == size {
+            return Ok(before == after)
+        }
+        left = directory(take before)
+        right = directory(take after)
+        start = end + 1
+    }
+    Ok(true)
+}
+
+fn widen_folders(mut recent: Recent) {
+    let slots = if list.is_empty(recent.folders) {
+        FEW_FOLDER_SLOTS
+    } else {
+        order.min(FOLDER_SLOTS, list.len(recent.folders) * 8)
+    }
+    let empty = CachedFolder(id: None, lap: 0, at: 0, size: 0)
+    let mut old = replace(mut recent.folders, list.filled(slots, empty))
+    recent.folder_count = 0
+    while let Some(take row) = list.pop(mut old) {
+        let Some(k) = view row.id else {
+            continue
+        }
+        let base = (object.hash_key(k) & (slots / 2 - 1)) * 2
+        let slot = if option.is_none(recent.folders[base].id) {
+            base
+        } else {
+            base + 1
+        }
+        if option.is_none(recent.folders[slot].id) {
+            recent.folder_count += 1
+        }
+        recent.folders[slot] = take row
+    }
+}
+
+// Ensures `id` is in the recent folder cache without evicting `pinned`, returning its slot or
+// its owned bytes when too large for the cache.
+fn ensure_folder(
+    mut repo: Repository,
+    id: object.Id,
+    pinned: Option[u64],
+) -> Result[FolderRef, String] waits {
+    let mut again = false
+    if !list.is_empty(repo.recent.folders) {
+        let slot = folder_slot(repo.recent, id)
+        let row = view repo.recent.folders[slot]
+        again = names_folder(row, id)
+        if again && in_ring(row, repo.recent.folder_lap, repo.recent.folder_end) {
+            return Ok(Cached(slot))
+        }
+    }
+    let mut body = if let Some(take kept) = replace(mut repo.recent.folder_read, None) {
+        take kept
+    } else {
+        []
+    }
+    repo.recent.placing = true
+    let read = read_walked_into(mut repo, id, mut body)
+    repo.recent.placing = false
+    let placed = replace(mut repo.recent.placed, None)
+    let kind = take read
+        ?=> |why| if is_unreadable(id, why) {
+            "unable to read tree (\(object.hex(id)))"
+        } else {
+            clone(why)
+        }
+    if kind != Tree {
+        return Error("invalid Git tree")
+    }
+    let size = list.len(body)
+    if size > RECENT_FOLDER_BYTES / 8 {
+        keep_unplaced(mut repo, placed, body)
+        return Ok(Large(take body))
+    }
+    // A tree read again was overwritten too early, and two that are compared always fit.
+    let most = repo.recent.folder_most
+        + if again {
+            order.max(4 * size, MORE_FOLDER_BYTES)
+        } else {
+            0
+        }
+    repo.recent.folder_most = order.min(RECENT_FOLDER_BYTES, order.max(most, 8 * size))
+    let mut lap = repo.recent.folder_lap
+    let mut at = repo.recent.folder_end
+    if at + size > repo.recent.folder_most {
+        lap += 1
+        at = 0
+    }
+    if let Some(held) = pinned && !in_ring(repo.recent.folders[held], lap, at + size) {
+        keep_unplaced(mut repo, placed, body)
+        return Ok(Large(take body))
+    }
+    let count = list.len(repo.recent.folders)
+    if count == 0
+        || option.is_none(pinned) && count < FOLDER_SLOTS && repo.recent.folder_count * 2 >= count {
+        widen_folders(mut repo.recent)
+    }
+    let named = folder_slot(repo.recent, id)
+    let other = named ^ 1
+    let older = {
+        let a = view repo.recent.folders[named]
+        let b = view repo.recent.folders[other]
+        b.lap < a.lap || b.lap == a.lap && b.at < a.at
+    }
+    let slot = if names_folder(repo.recent.folders[named], id) {
+        named
+    } else if Some(named) == pinned || Some(other) != pinned && older {
+        other
+    } else {
+        named
+    }
+    put_folder(mut repo.recent, lap, at, body)
+    repo.recent.folder_read = Some(take body)
+    if let Some(tree) = view placed {
+        keep_ring_base(mut repo.held[tree.held], tree, lap, at, size)
+    }
+    if option.is_none(repo.recent.folders[slot].id) {
+        repo.recent.folder_count += 1
+    }
+    repo.recent.folders[slot] = CachedFolder(id: Some(clone(id)), lap, at, size)
+    Ok(Cached(slot))
+}
+
+fn keep_unplaced(mut repo: Repository, placed: Option[PackedTree], body: Bytes) {
+    if let Some(tree) = placed {
+        let height = tree.height
+        keep_base(mut repo.held[tree.held], repo.recent, tree.pos, Tree, body, height)
+    }
+}
+
+fn put_folder(mut recent: Recent, lap: u64, at: u64, body: Bytes) {
+    if list.capacity(recent.folder_ring) == 0 {
+        recent.folder_ring = list.with_capacity(RECENT_FOLDER_BYTES)
+    }
+    let end = at + list.len(body)
+    if end <= list.len(recent.folder_ring) {
+        list.copy_from_slice(mut recent.folder_ring, at, body)
+    } else {
+        list.truncate(mut recent.folder_ring, at)
+        list.append(mut recent.folder_ring, body)
+    }
+    recent.folder_lap = lap
+    recent.folder_end = end
+}
+
+fn ensure_tree(
+    mut repo: Repository,
+    id: Option[object.Id],
+    pinned: Option[u64],
+) -> Result[FolderRef, String] waits {
+    let Some(key) = id else {
+        return Ok(Empty)
+    }
+    ensure_folder(mut repo, key, pinned)
+}
+
+fn cached_slot(held: FolderRef) -> Option[u64] noalloc {
+    match held {
+        Cached(slot) => Some(slot),
+        _ => None,
+    }
+}
+
+fn folder_body(mut repo: Repository, id: object.Id) -> Result[Bytes, String] waits {
+    match ensure_folder(mut repo, id, None)? {
+        Empty => Ok([]),
+        Cached(slot) => Ok(clone(cached_body(repo.recent, slot))),
+        Large(take body) => Ok(take body),
+    }
+}
+
+fn tree_body(mut repo: Repository, id: Option[object.Id]) -> Result[Bytes, String] waits {
+    let Some(key) = id else {
+        return Ok([])
+    }
+    folder_body(mut repo, key)
+}
+
+// Cached header size of a blob, avoiding repeated pack lookups across commits.
+fn recent_size(mut repo: Repository, id: object.Id) -> Result[u64, String] waits {
+    if let Some(size) = option.copied(map.get(repo.recent.sizes, id)) {
+        return Ok(size)
+    }
+    let (_, size) = unverified_header(mut repo, id)?
+    if map.len(repo.recent.sizes) >= RECENT_SIZES {
+        repo.recent.sizes = map.new()
+    }
+    map.insert(mut repo.recent.sizes, clone(id), size)
+    Ok(size)
+}

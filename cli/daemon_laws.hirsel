@@ -1,0 +1,146 @@
+fn refusal(
+    index: Sender[Lookup],
+    opts: Options,
+    path: String,
+    service: transport.Service,
+    why: String,
+) waits {
+    match exported(index, opts, Request(service, path: clone(path), version: 2)) {
+        Error(reason) => assert(reason == why),
+        Ok(_) => fail("unexpected export"),
+    }
+}
+
+@test
+fn daemon_checks_each_export_and_service_before_advertising(root: Dir, tasks: Tasks) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    result.unwrap(host.mkdir(d, "pub"))
+    result.unwrap(host.mkdir(d, "pub/a.git"))
+    let a = result.unwrap(host.open_dir(d, "pub/a.git"))
+    let _ = result.unwrap(git.repository.initialize(a, true, Sha256, "main"))
+    result.unwrap(host.mkdir(d, "public"))
+    let b = result.unwrap(host.open_dir(d, "public"))
+    let _ = result.unwrap(git.repository.initialize(b, true, Sha1, "main"))
+    let (index, inbox) = channel.new::[Lookup](1)
+    let worker = task.spawn(tasks, bytes 1048576, (d, take inbox), directories)
+    let mut opts = result.unwrap(options(".", ["daemon", "--base-path=/", "/pub"]))
+    let ask = result.unwrap(request(b"git-upload-pack /pub/a\0host=localhost\0\0version=2\0"))
+    assert(ask.service == UploadPack && ask.path == "/pub/a" && ask.version == 2)
+    refusal(index, opts, ask.path, UploadPack, "repository not exported")
+    result.unwrap(std.file.write(a, "git-daemon-export-ok", b""))
+    let (take repo, _, take chosen) = result.unwrap(exported(index, opts, ask))
+    assert(chosen == "/pub/a.git")
+    assert(git.repository.format(repo) == Sha256)
+    refusal(index, opts, ask.path, ReceivePack, "service not enabled")
+    result
+        .unwrap(std.file.write(
+        a,
+        "config",
+        b"[core]\n bare=true\n[daemon]\n receivepack=true\n uploadpack=false\n",
+    ))
+    refusal(index, opts, ask.path, UploadPack, "service not enabled")
+    let archive = result.unwrap(request(b"git-upload-archive /pub/a.git\0host=h\0"))
+    assert(archive.service == UploadArchive)
+    refusal(index, opts, archive.path, UploadArchive, "service not enabled")
+    result.unwrap(setting(mut opts.archive, "--enable"))
+    let _ = result.unwrap(exported(index, opts, archive))
+    let push = result.unwrap(request(b"git-receive-pack /pub/a.git\0host=h\0"))
+    assert(push.service == ReceivePack && push.version == 0)
+    let _ = result.unwrap(exported(index, opts, push))
+    result.unwrap(setting(mut opts.receive, "--forbid-override"))
+    refusal(index, opts, ask.path, ReceivePack, "service not enabled")
+    result.unwrap(host.remove(a, "git-daemon-export-ok"))
+    refusal(index, opts, ask.path, UploadPack, "repository not exported")
+    let all = result
+        .unwrap(options(
+        ".",
+        ["daemon", "--base-path=/pub", "--export-all", "--enable=receive-pack", "/pub"],
+    ))
+    let _ = result
+        .unwrap(exported(index, all, Request(service: ReceivePack, path: "/a", version: 0)))
+    opts.all = true
+    for path in [
+        "/public",
+        "/pub/../public",
+        "/pub/./a.git",
+        "/pub//a.git",
+        "//public",
+        "~user/a",
+        "/~user/a",
+        "pub/a",
+    ] {
+        refusal(index, opts, path, UploadPack, MISSING)
+    }
+    let strict = result
+        .unwrap(options(".", ["daemon", "--export-all", "--strict-paths", "/pub/a.git"]))
+    refusal(index, strict, "/pub/a", ReceivePack, MISSING)
+    let _ = result.unwrap(exported(index, strict, push))
+    let _ = std.task.cancel_join(take worker)
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn silent_and_partial_requests_do_not_delay_a_live_client(
+    root: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    network: Net,
+) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let _ = fixtures.transfer_fixture(d, Sha1)
+    result.unwrap(std.file.write(d, "src/.git/git-daemon-export-ok", b""))
+    let opts = result
+        .unwrap(options(
+        ".",
+        [
+            "daemon",
+            "--reuseaddr",
+            "--log-destination=stderr",
+            "--init-timeout=2",
+            "--max-connections=3",
+            "/src",
+        ],
+    ))
+    let server = Server(
+        root: d,
+        starter: None,
+        clock,
+        tasks,
+        host: (),
+        get: fn(_: (), _: u64, key: String) -> Result[String, String] {
+            fixtures.trusted_variable(key)
+        },
+        log: fn(_: (), _: String) waits {},
+        options: take opts,
+    )
+    let (take listening, addr) = result.unwrap(host.listen(network, std.net.localhost(0), 8))
+    let daemon = task.spawn(tasks, bytes 6979321856, (take server, d, take listening), serve)
+    let start = host.mono_ns(clock)
+    let until = At(clock, start + 5000000000)
+    let (take first, take silent) = net.split(result.unwrap(host.connect(network, addr, until)))
+    let (take second, take partial) = net.split(result.unwrap(host.connect(network, addr, until)))
+    let mut slow = take partial
+    result.unwrap(std.net.send_all(mut slow, b"000", b"", until))
+    let (take input, take output) = net.split(result.unwrap(host.connect(network, addr, until)))
+    let mut reader = take input
+    let mut writer = take output
+    let line = b"git-upload-pack /src\0host=localhost\0\0version=2\0"
+    let mut header: Bytes = []
+    git.wire.packet_header(mut header, list.len(line) + 4)
+    result.unwrap(std.net.send_all(mut writer, header, line, until))
+    let mut data: Bytes = []
+    assert(result.unwrap(std.net.read_exact(mut reader, mut data, 14, until)))
+    assert(data == b"000eversion 2\n")
+    assert(host.mono_ns(clock) - start < 2000000000)
+    let mut quiet = take first
+    let mut half = take second
+    assert(!result.unwrap(std.net.read_exact(mut quiet, mut data, 1, until)))
+    assert(host.mono_ns(clock) - start >= 1900000000)
+    assert(!result.unwrap(std.net.read_exact(mut half, mut data, 1, until)))
+    let _ = take silent
+    let _ = take slow
+    let _ = std.task.cancel_join(take daemon)
+    result.unwrap(std.dir.remove_all(root, name))
+}

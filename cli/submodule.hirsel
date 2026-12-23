@@ -1,0 +1,1149 @@
+pkg const USAGE: String =
+    "usage: git submodule [--quiet] [--cached]\n   or: git submodule [--quiet] add [-b <branch>] [-f|--force] [--name <name>] [--reference <repository>] [--] <repository> [<path>]\n   or: git submodule [--quiet] status [--cached] [--recursive] [--] [<path>...]\n   or: git submodule [--quiet] init [--] [<path>...]\n   or: git submodule [--quiet] deinit [-f|--force] (--all| [--] <path>...)\n   or: git submodule [--quiet] update [--init [--filter=<filter-spec>]] [--remote] [-N|--no-fetch] [-f|--force] [--checkout|--merge|--rebase] [--[no-]recommend-shallow] [--reference <repository>] [--recursive] [--[no-]single-branch] [--] [<path>...]\n   or: git submodule [--quiet] set-branch (--default|--branch <branch>) [--] <path>\n   or: git submodule [--quiet] set-url [--] <path> <newurl>\n   or: git submodule [--quiet] summary [--cached|--files] [--summary-limit <n>] [commit] [--] [<path>...]\n   or: git submodule [--quiet] foreach [--recursive] <command>\n   or: git submodule [--quiet] sync [--recursive] [--] [<path>...]\n   or: git submodule [--quiet] absorbgitdirs [--] [<path>...]\n"
+
+type Asked {
+    quiet: bool,
+    cached: bool,
+    recursive: bool,
+    // The directory the command runs in, below the outermost worktree.
+    prefix: String,
+}
+
+/// `git submodule`.
+pkg fn submodule(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    prefix: String,
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut asked = Asked(quiet: false, cached: false, recursive: false, prefix: clone(prefix))
+    let mut verb = "status"
+    let mut at = 1u64
+    while at < list.len(words) {
+        match words[at] {
+            "-h" | "--help-all" => {
+                return Ok(git.repository.raw_bytes(USAGE))
+            },
+            "-q" | "--quiet" => {
+                asked.quiet = true
+            },
+            "--cached" => {
+                asked.cached = true
+            },
+            _ => {
+                if string.starts_with(words[at], "-") {
+                    return support_errors.stop(mut diagnostics, 1, USAGE)
+                }
+                verb = clone(words[at])
+                at += 1
+                break
+            },
+        }
+        at += 1
+    }
+    let rest = clone(list.slice(words, at, list.len(words)))
+    match verb {
+        "status" => status(mut repo, d, rest, take asked, mut modules, get, mut diagnostics),
+        "summary" => summary(mut repo, d, rest, asked, mut modules, get, mut diagnostics),
+        "foreach" => {
+            if asked.cached {
+                return support_errors.stop(mut diagnostics, 1, USAGE)
+            }
+            let mut first = 0u64
+            while first < list.len(rest) && string.starts_with(rest[first], "-") {
+                match rest[first] {
+                    "--quiet" | "-q" => {
+                        asked.quiet = true
+                    },
+                    "--recursive" => {
+                        asked.recursive = true
+                    },
+                    _ => return support_errors.stop(mut diagnostics, 1, USAGE),
+                }
+                first += 1
+            }
+            each(
+                mut repo,
+                d,
+                "",
+                asked,
+                list.slice(rest, first, list.len(rest)),
+                mut modules,
+                get,
+                mut diagnostics,
+            )?
+            Ok([])
+        },
+        _ => support_errors.stop(mut diagnostics, 1, USAGE),
+    }
+}
+
+// Git runs both foreach and custom updates in the child worktree. A gitfile there
+// chooses its repository, independently of any explicit paths in the parent.
+pkg fn child(
+    place: String,
+    command: String,
+    args: List[String],
+    take variables: List[(String, Bytes)],
+    // The directory the user ran the command in.
+    from: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    let mut set = take variables
+    list.push(mut set, ("GIT_DIR", b".git"))
+    list.push(mut set, ("GIT_PROTOCOL_FROM_USER", b"0"))
+    list.push(mut set, ("OLDPWD", git.repository.raw_bytes(support_location.top(from))))
+    if string.is_empty(command) {
+        support_errors.show(mut diagnostics, "error: cannot run : No such file or directory\n")
+        return Ok(false)
+    }
+    let ran = support_programs.invoke(
+        diagnostics.programs,
+        place,
+        command,
+        args,
+        take set,
+        [
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_PREFIX",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            "GIT_SHALLOW_FILE",
+            "GIT_GRAFT_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_CONFIG",
+        ],
+        false,
+    )
+    if let Error(why) = view ran && why == "cannot run \(command): Permission denied" {
+        support_errors.show(mut diagnostics, "fatal: cannot exec '\(command)': Permission denied\n")
+        return Ok(false)
+    }
+    match ran? {
+        Status(0) => Ok(true),
+        // Git says nothing of an interrupt, a quit or a closed pipe.
+        Signal(n) if !list.contains([2u8, 3, 13], n) => {
+            support_errors.show(mut diagnostics, "error: \(command) died of signal \(n)\n")
+            Ok(false)
+        },
+        Missing if string.contains(command, "/") => {
+            support_errors.show(
+                mut diagnostics, "fatal: cannot exec '\(command)': No such file or directory\n",
+            )
+            Ok(false)
+        },
+        Missing => {
+            support_errors.show(
+                mut diagnostics, "error: cannot run \(command): No such file or directory\n",
+            )
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+fn each(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    above: String,
+    asked: Asked,
+    words: List[String],
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let rows = git.repository.staged(mut repo)?
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        // One that is in conflict is entered once, for its first version.
+        if row.mode != Submodule || i > 0 && rows[i - 1].path == row.path {
+            continue
+        }
+        let path = git.repository.raw_text(git.object.path_bytes(row.path))
+        let shown = beside_prefix(asked.prefix, "\(above)\(path)")
+        let all = support_modules.listed(mut modules, get, mut diagnostics)?
+        let Some(module) = git.repository.module_for(all, path) else {
+            return Error("No url found for submodule path '\(shown)' in .gitmodules")
+        }
+        support_modules.refuse_link(d, ".", path, mut diagnostics)?
+        let place = support_config.beside(modules.root, path)
+        let Some(
+            take inner,
+        ) = support_modules.opened_below(modules, path, get, mut diagnostics)? else {
+            continue
+        }
+        if !asked.quiet {
+            support_errors.print(mut diagnostics, git.repository.raw_bytes("Entering '\(shown)'\n"))
+        }
+        if !list.is_empty(words) {
+            let mut set = support_programs.environment(modules.overrides, get)?
+            let mut script = clone(words[0])
+            if list.len(words) == 1 {
+                for (
+                    key,
+                    value,
+                ) in [
+                    ("name", clone(module.name)),
+                    ("sm_path", clone(path)),
+                    ("displaypath", clone(shown)),
+                    ("sha1", git.object.hex(row.id)),
+                    ("toplevel", support_location.top(modules.root)),
+                ] {
+                    list.push(mut set, (clone(key), git.repository.raw_bytes(value)))
+                }
+                // path is a shell variable, not an exported replacement for PATH.
+                script = "path="
+                support_hook_runs.shell_quoted(mut script, path)
+                string.push(mut script, "; \(words[0])")
+            }
+            if !child(
+                place,
+                script,
+                list.slice(words, 1, list.len(words)),
+                take set,
+                support_config.beside(diagnostics.cwd, asked.prefix),
+                mut diagnostics,
+            )? {
+                return support_errors.stop(
+                    mut diagnostics,
+                    128, "fatal: run_command returned non-zero status for \(shown)\n.\n",
+                )
+            }
+        }
+        if asked.recursive {
+            let support_modules.Inner(
+                repo: take held,
+                d: within,
+                found: take found,
+                from: _,
+            ) = take inner
+            let mut below = take held
+            let mut deeper = support_modules.start(
+                modules.grant,
+                place,
+                modules.overrides,
+                found,
+                Nothing,
+            )
+            let result = each(
+                mut below,
+                within, "\(above)\(path)/",
+                asked,
+                words,
+                mut deeper,
+                get,
+                mut diagnostics,
+            )
+            if let Error(why) = result {
+                let mut text = string.new()
+                if diagnostics.status == None {
+                    string.push(mut text, "fatal: \(why)\n")
+                }
+                string.push(
+                    mut text, "fatal: run_command returned non-zero status while recursing in the nested submodules of \(shown)\n.\n",
+                )
+                return support_errors.stop(mut diagnostics, 128, text)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn status(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    take given: Asked,
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut asked = take given
+    let mut names: List[String] = []
+    let mut options = true
+    for word in words {
+        if !options || !string.starts_with(word, "-") {
+            list.push(mut names, clone(word))
+            options = false
+            continue
+        }
+        match word {
+            "-q" | "--quiet" => {
+                asked.quiet = true
+            },
+            "--cached" => {
+                asked.cached = true
+            },
+            "--recursive" => {
+                asked.recursive = true
+            },
+            "--" => {
+                options = false
+            },
+            _ => return support_errors.stop(mut diagnostics, 1, USAGE),
+        }
+    }
+    let rows = git.repository.staged(mut repo)?
+    refuse_unmatched(repo, rows, names, asked.prefix, mut diagnostics)?
+    let spec = selected_paths(repo, names, asked.prefix)?
+    let settings = git.repository.repository_settings(repo)
+    let mut out: Bytes = []
+    let ended = states(
+        d,
+        rows,
+        settings,
+        spec,
+        "",
+        asked,
+        mut modules,
+        mut out,
+        get,
+        mut diagnostics,
+    )
+    if let Error(why) = ended {
+        if !asked.quiet {
+            diagnostics.output = take out
+        }
+        return Error(clone(why))
+    }
+    Ok(
+        if asked.quiet {
+            []
+        } else {
+            take out
+        },
+    )
+}
+
+pkg fn selected_paths(
+    repo: git.repository.Repository,
+    names: List[String],
+    prefix: String,
+) -> Result[git.repository.Pathspec, String] {
+    let (top, _) = git.repository.place(repo)
+    let doors = git.repository.doors(repo)
+    git.repository.without_attributes(
+        git.repository.pathspec_with(
+            names,
+            prefix,
+            scoped fn(base: String, body: String) -> Result[String, String] {
+                support_path_query.reached(top, doors, base, body)
+            },
+        )?,
+    )
+}
+
+/// Fails unless every name selects something tracked.
+fn refuse_unmatched(
+    repo: git.repository.Repository,
+    rows: List[git.index.Entry],
+    names: List[String],
+    prefix: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] {
+    let mut matched: List[bool] = []
+    for name in names {
+        let one = selected_paths(repo, [clone(name)], prefix)?
+        let mut met = false
+        for row in rows {
+            met = met
+                || git.repository.path_selected(
+                    one,
+                    git.object.path_bytes(row.path),
+                    row.mode == Submodule,
+                )
+        }
+        list.push(mut matched, met)
+    }
+    check_matches(names, matched, mut diagnostics)
+}
+
+pkg fn check_matches(
+    names: List[String],
+    matched: List[bool],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] {
+    let mut unknown = string.new()
+    for i in 0u64 .. list.len(names) {
+        if !matched[i] {
+            let name = view names[i]
+            string.push(
+                mut unknown, "error: pathspec '\(name)' did not match any file(s) known to git\n",
+            )
+        }
+    }
+    if !string.is_empty(unknown) {
+        return support_errors.stop(mut diagnostics, 1, unknown)
+    }
+    Ok(())
+}
+
+// One line for each submodule of a worktree, which itself stands at `above`.
+fn states(
+    d: Dir,
+    rows: List[git.index.Entry],
+    settings: git.settings.Settings,
+    spec: git.repository.Pathspec,
+    above: String,
+    asked: Asked,
+    mut modules: support_modules.Modules,
+    mut out: Bytes,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut last = string.new()
+    for row in rows {
+        let raw = git.object.path_bytes(row.path)
+        if row.mode != Submodule || !git.repository.path_selected(spec, raw, true) {
+            continue
+        }
+        let path = git.repository.raw_text(raw)
+        if path == last {
+            continue
+        }
+        last = clone(path)
+        let shown = beside_prefix(asked.prefix, "\(above)\(path)")
+        support_modules.refuse_link(d, ".", path, mut diagnostics)?
+        let all = support_modules.listed(mut modules, get, mut diagnostics)?
+        let Some(module) = git.repository.module_for(all, path) else {
+            return Error("no submodule mapping found in .gitmodules for path '\(path)'")
+        }
+        let recorded = git.object.hex(row.id)
+        if row.stage != 0 {
+            let mut zeros = string.new()
+            string.push_repeat(mut zeros, "0", string.byte_len(recorded))
+            list.append(mut out, git.repository.raw_bytes("U\(zeros) \(shown)\n"))
+            continue
+        }
+        if !support_modules.active(settings, module.name, raw)? {
+            list.append(mut out, git.repository.raw_bytes("-\(recorded) \(shown)\n"))
+            continue
+        }
+        let place = support_config.beside(modules.root, path)
+        let Some(
+            take inner,
+        ) = support_modules.opened_below(modules, path, get, mut diagnostics)? else {
+            list.append(mut out, git.repository.raw_bytes("-\(recorded) \(shown)\n"))
+            continue
+        }
+        let support_modules.Inner(
+            repo: take held,
+            d: within,
+            found: take found,
+            from: _,
+        ) = take inner
+        let mut below = take held
+        let now = option.unwrap_or(git.repository.head_id(mut below)?, clone(row.id))
+        let mark = if now == row.id {
+            " "
+        } else {
+            "+"
+        }
+        let id = if asked.cached {
+            clone(row.id)
+        } else {
+            clone(now)
+        }
+        let label = if result.is_ok(git.repository.pinned(mut below, id)) {
+            label(mut below, id)?
+        } else {
+            ""
+        }
+        list.append(
+            mut out,
+            git.repository.raw_bytes("\(mark)\(git.object.hex(id)) \(shown) (\(label))\n"),
+        )
+        if asked.recursive {
+            let mut deeper = support_modules.start(
+                modules.grant,
+                place,
+                modules.overrides,
+                found,
+                Nothing,
+            )
+            let inside = git.repository.staged(mut below)?
+            states(
+                within,
+                inside,
+                found,
+                git.repository.whole_tree(), "\(above)\(path)/",
+                asked,
+                mut deeper,
+                mut out,
+                get,
+                mut diagnostics,
+            )?
+        }
+    }
+    Ok(())
+}
+
+// A tag that only later commits have names the commit after the tags before it and ahead of a branch.
+fn label(mut repo: git.repository.Repository, id: git.object.Id) -> Result[String, String] waits {
+    let mut how = git.repository.describe_options()
+    how.names = EveryTag
+    let mut tags = git.repository.describer(mut repo, take how)?
+    let before = match git.repository.describe_commit(mut repo, mut tags, id)? {
+        Described(_) => true,
+        _ => false,
+    }
+    if !before {
+        let rules = git.repository.NamingRules(tags: true, wanted: [], unwanted: [])
+        let mut names = git.repository.revision_names(mut repo, rules, Commits([clone(id)]))?
+        if let Some(name) = git.repository.revision_name(mut names, id)? {
+            return Ok(
+                if let Some(short) = string.strip_prefix(name, "tags/") {
+                    clone(short)
+                } else {
+                    clone(name)
+                },
+            )
+        }
+    }
+    git.repository.commit_label(mut repo, id)
+}
+
+pkg fn beside_prefix(prefix: String, path: String) -> String {
+    if prefix == "." {
+        return clone(path)
+    }
+    let mut shown = string.new()
+    result.unwrap(std.host_path.relative(mut shown, prefix, path))
+    take shown
+}
+
+fn summary(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    asked: Asked,
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut cached = asked.cached
+    let mut files = false
+    let mut for_status = false
+    let mut limit: Option[u64] = None
+    let mut names: List[String] = []
+    let mut saw_dash = false
+    let mut before_dash = 0u64
+    let mut at = 0u64
+    while at < list.len(words) {
+        let word = words[at]
+        at += 1
+        if !string.starts_with(word, "-") {
+            list.push(mut names, clone(word))
+            continue
+        }
+        if word == "--" {
+            saw_dash = true
+            before_dash = list.len(names)
+            break
+        }
+        let mut count: Option[String] = None
+        match word {
+            "--cached" => {
+                cached = true
+            },
+            "--files" => {
+                files = true
+            },
+            "--for-status" => {
+                for_status = true
+            },
+            "-n" | "--summary-limit" => {
+                if at == list.len(words) || string.is_empty(words[at]) {
+                    return support_errors.stop(mut diagnostics, 1, USAGE)
+                }
+                count = Some(clone(words[at]))
+                at += 1
+            },
+            _ => {
+                if let Some(value) = string.strip_prefix(word, "--summary-limit=") {
+                    count = Some(clone(value))
+                } else if let Some(value) = string.strip_prefix(word, "-n") {
+                    count = Some(clone(value))
+                } else {
+                    return support_errors.stop(mut diagnostics, 1, USAGE)
+                }
+            },
+        }
+        if let Some(value) = count {
+            let Ok(n) = git.settings.number(value) else {
+                let wanted = if string.is_empty(value) {
+                    "a numerical value"
+                } else {
+                    "an integer value with an optional k/m/g suffix"
+                }
+                return support_errors.stop(
+                    mut diagnostics,
+                    129, "error: option `summary-limit' expects \(wanted)\n",
+                )
+            }
+            limit = if n < 0 {
+                None
+            } else {
+                Some(int.truncate::[i64, u64](n))
+            }
+        }
+    }
+    if cached && files {
+        return Error("options '--cached' and '--files' cannot be used together")
+    }
+    let mut tree: Option[git.object.Id] = None
+    let mut chosen = false
+    while at < list.len(words) {
+        list.push(mut names, clone(words[at]))
+        at += 1
+    }
+    let tip = git.repository.head(mut repo)?
+    if !list.is_empty(names) && (!saw_dash || before_dash > 0) {
+        if let Some(take id) = tree_of(mut repo, names[0]) {
+            tree = Some(take id)
+            chosen = true
+        } else if tip == None && names[0] == "HEAD" {
+            chosen = true
+        }
+        if chosen {
+            let _ = list.remove(mut names, 0)
+            if saw_dash && before_dash == 1 && list.is_empty(names) {
+                return Ok([])
+            }
+        }
+    }
+    if !chosen {
+        if let Some(found) = tip {
+            tree = Some(clone(found.tree))
+        } else if !list.is_empty(names) {
+            return Error("could not fetch a revision for HEAD")
+        }
+    }
+    if limit == Some(0) {
+        return Ok([])
+    }
+    let spec = selected_paths(repo, names, asked.prefix)?
+    let span = if files {
+        IndexToFiles
+    } else if cached {
+        TreeToIndex
+    } else {
+        TreeToFiles
+    }
+    let rows = git.repository.staged(mut repo)?
+    let changes = if span == IndexToFiles {
+        []
+    } else {
+        git.repository.index_changes(mut repo, tree, git.repository.whole_tree(), false)?
+    }
+    let replaced = if span == TreeToIndex {
+        []
+    } else {
+        let whole = git.repository.whole_tree()
+        let mut bare = clone(modules)
+        bare.forced = Some(Dirty)
+        replacing(
+            git.repository.worktree_status(
+                mut repo,
+                d,
+                whole,
+                NoFiles,
+                0,
+                scoped fn(
+                    path: String,
+                    recorded: git.object.Id,
+                ) -> Result[Option[git.repository.ModuleState], String] waits {
+                    // A submodule that the index records is looked at below, broken or not.
+                    if !git.object.is_zero(recorded) {
+                        return Ok(None)
+                    }
+                    support_modules.inspect(mut bare, path, recorded, get, mut diagnostics)
+                },
+            )?,
+        )
+    }
+    summaries(
+        mut repo,
+        d,
+        span,
+        changes,
+        rows,
+        replaced,
+        spec,
+        for_status,
+        limit,
+        asked.prefix,
+        mut modules,
+        get,
+        mut diagnostics,
+    )
+}
+
+/// How many lines `status.submoduleSummary` shows of each submodule: none at all, or up to a
+/// number if it gives one.
+pkg fn status_limit(repo: git.repository.Repository) -> Result[Option[Option[u64]], String] {
+    let Some(
+        row,
+    ) = git.settings.last(
+        git.repository.repository_settings(repo),
+        "status.submodulesummary",
+    ) else {
+        return Ok(None)
+    }
+    if let Some(on) = git.settings.boolean_word(row.value) {
+        return Ok(
+            if on {
+                Some(None)
+            } else {
+                None
+            },
+        )
+    }
+    let value = option.unwrap_or(clone(row.value), "")
+    match git.settings.number(value) {
+        Ok(0) => Ok(None),
+        Ok(n) if n < 0 => Ok(Some(None)),
+        Ok(n) => Ok(Some(Some(int.truncate::[i64, u64](n)))),
+        Error(
+            _,
+        ) => Error(
+            "bad numeric config value '\(value)' for 'status.submodulesummary': invalid unit",
+        ),
+    }
+}
+
+/// The summaries in a long status: of what the next commit would change since `tree`, and of what
+/// the worktree changes after that. `proposed` are that commit's rows if they are not the index's.
+pkg fn for_status(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    limit: Option[u64],
+    proposed: Option[List[git.index.Entry]],
+    replaced: List[git.object.Path],
+    tree: Option[git.object.Id],
+    from: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut modules = clone(from)
+    modules.forced = None
+    modules.usual = Nothing
+    let whole = git.repository.whole_tree()
+    let (take rows, take changes) = if let Some(next) = proposed {
+        (clone(next), git.repository.staged_changes(mut repo, tree, next, whole)?)
+    } else {
+        (
+            git.repository.staged(mut repo)?,
+            git.repository.index_changes(mut repo, tree, whole, false)?,
+        )
+    }
+    let mut out: Bytes = []
+    for (
+        span,
+        title,
+    ) in [
+        (TreeToIndex, "Submodule changes to be committed:"),
+        (IndexToFiles, "Submodules changed but not updated:"),
+    ] {
+        let text = summaries(
+            mut repo,
+            d,
+            span,
+            changes,
+            rows,
+            replaced,
+            whole,
+            true,
+            limit,
+            "",
+            mut modules,
+            get,
+            mut diagnostics,
+        )?
+        if !list.is_empty(text) {
+            list.append(mut out, string.as_bytes("\(title)\n\n"))
+            list.append(mut out, text)
+        }
+    }
+    Ok(take out)
+}
+
+/// The files of the index that have a repository in their place.
+pkg fn replacing(rows: git.repository.WorkStatus) -> List[git.object.Path] {
+    let mut out: List[git.object.Path] = []
+    for row in rows.tracked {
+        if row.stages == 0
+            && row.mode == Some(Submodule)
+            && row.after != None
+            && !support_modules.is_module(row.after) {
+            list.push(mut out, clone(row.path))
+        }
+    }
+    out
+}
+
+type Span: key = TreeToFiles | TreeToIndex | IndexToFiles
+
+// `changes` are those of the index `rows` since the tree, and `replaced` the files among them that
+// have a repository in their place.
+fn summaries(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    span: Span,
+    changes: List[git.repository.Change],
+    rows: List[git.index.Entry],
+    replaced: List[git.object.Path],
+    spec: git.repository.Pathspec,
+    for_status: bool,
+    limit: Option[u64],
+    prefix: String,
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut sides: Map[git.object.Path, (Side, Side)] = map.new()
+    let mut unsettled: Map[git.object.Path, ()] = map.new()
+    let mut swapped: Map[git.object.Path, ()] = map.new()
+    if span != TreeToIndex {
+        for path in replaced {
+            map.insert(mut swapped, clone(path), ())
+        }
+    }
+    let mut numbers: Map[git.object.Path, u64] = map.new()
+    if span != IndexToFiles {
+        for change in changes {
+            map.insert(mut sides, clone(change.path), (clone(change.before), clone(change.after)))
+        }
+    }
+    for i in 0u64 .. list.len(rows) {
+        let row = rows[i]
+        let now: Side = Some((row.mode, clone(row.id)))
+        if row.stage == 0 {
+            if map.contains(sides, row.path) {
+                map.insert(mut numbers, clone(row.path), i)
+            } else if row.mode == Submodule || map.contains(swapped, row.path) {
+                map.insert(mut numbers, clone(row.path), i)
+                map.insert(mut sides, clone(row.path), (clone(now), take now))
+            }
+            continue
+        }
+        map.insert(mut numbers, clone(row.path), i)
+        map.insert(mut unsettled, clone(row.path), ())
+        let known: Side = match map.get(sides, row.path) {
+            Some((held, _)) => clone(held),
+            None => None,
+        }
+        map.insert(
+            mut sides,
+            clone(row.path),
+            match span {
+                TreeToIndex => (take known, None),
+                IndexToFiles => (None, take now),
+                // Only the worktree can say what a conflicted submodule is now.
+                TreeToFiles => (clone(known), take known),
+            },
+        )
+    }
+    let mut order_by: List[git.object.Path] = []
+    for (name, (before, staged)) in sides {
+        if support_modules.is_module(before)
+            || support_modules.is_module(staged)
+            || map.contains(swapped, name) {
+            list.push(mut order_by, clone(name))
+        }
+    }
+    list.sort_stable(
+        mut order_by,
+        fn(a: git.object.Path, b: git.object.Path) -> Order {
+            list.compare_bytes(git.object.path_bytes(a), git.object.path_bytes(b))
+        },
+    )
+    let mut out: Bytes = []
+    for name in order_by {
+        let raw = git.object.path_bytes(name)
+        if !git.repository.path_selected(spec, raw, true) {
+            continue
+        }
+        let (before, staged) = option.unwrap(map.get(sides, name))
+        let path = git.repository.raw_text(raw)
+        let mut after = clone(staged)
+        if let Some(i) = map.get(numbers, name) && span != TreeToIndex {
+            after = standing(mut repo, d, path, rows[i], mut modules, get, mut diagnostics)?
+        }
+        let conflict = map.contains(unsettled, name)
+        if before == after
+            && (before == staged || before == None)
+            && !(conflict && span == TreeToFiles && before != None) {
+            continue
+        }
+        if !support_modules.is_module(before) && !support_modules.is_module(after) && !conflict {
+            continue
+        }
+        // One that is added, removed or replaced by a file is shown even if it is ignored.
+        if for_status
+            && (conflict || support_modules.is_module(before) && support_modules.is_module(after))
+            && ignored_altogether(mut modules, path, get, mut diagnostics)? {
+            continue
+        }
+        list.append(
+            mut out,
+            section(
+                mut repo,
+                path,
+                beside_prefix(prefix, path),
+                before,
+                after,
+                conflict,
+                limit,
+                mut modules,
+                get,
+                mut diagnostics,
+            )?,
+        )
+    }
+    Ok(take out)
+}
+
+fn ignored_altogether(
+    mut modules: support_modules.Modules,
+    path: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    Ok(support_modules.ignored(mut modules, path, get, mut diagnostics)? == All)
+}
+
+// Git does not ask the setting for short names here.
+fn tree_of(mut repo: git.repository.Repository, name: String) -> Option[git.object.Id] waits {
+    let Ok(id) = git.repository.resolve_for(mut repo, name, AnyObject) else {
+        return None
+    }
+    result.ok(git.repository.resolve_object(mut repo, "\(git.object.hex(id))^{tree}"))
+}
+
+type Side = Option[(git.tree.Mode, git.object.Id)]
+
+fn open_summary_module(
+    grant: Dir,
+    root: String,
+    overrides: List[(String, Option[String])],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[support_modules.Inner], String] waits {
+    match support_modules.opened(grant, root, overrides, get, mut diagnostics) {
+        Ok(take inner) => Ok(take inner),
+        Error(why) => {
+            if string.starts_with(why, "not a git repository:")
+                || string.starts_with(why, "invalid gitfile format:") {
+                return Ok(None)
+            }
+            Error(why)
+        },
+    }
+}
+
+// What the worktree holds at the path of a submodule.
+fn standing(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    path: String,
+    row: git.index.Entry,
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Side, String] waits {
+    if let Some(link) = git.repository.linked_parent(d, path)? {
+        if link != path {
+            return Ok(None)
+        }
+        if row.mode == Submodule {
+            // Git gives the file that the link leads to.
+            let format = git.object.format(row.id)
+            let mut data: Bytes = []
+            let mut id = git.object.zero(format)
+            if let Ok(place) = support_location.physical(modules.grant, modules.root, path) {
+                if git.repository.read_whole(modules.grant, mut data, place) == Ok(()) {
+                    id = git.object.identify(format, Blob, data)
+                }
+            }
+            return Ok(Some((Link, take id)))
+        }
+    }
+    match host.stat(d, path) {
+        Error(NotFound) => Ok(None),
+        Error(_) => Error("cannot inspect '\(path)'"),
+        Ok(Stat(kind: Directory, ..)) => {
+            let unchanged: Side = if row.mode == Submodule {
+                Some((row.mode, clone(row.id)))
+            } else {
+                None
+            }
+            let Some(
+                take inner,
+            ) = open_summary_module(
+                modules.grant,
+                support_config.beside(modules.root, path),
+                modules.overrides,
+                get,
+                mut diagnostics,
+            )? else {
+                return Ok(unchanged)
+            }
+            let support_modules.Inner(repo: take held, d: _, found: _, from: _) = take inner
+            let mut below = take held
+            match git.repository.head_id(mut below)? {
+                Some(id) => Ok(Some((Submodule, clone(id)))),
+                None => Ok(unchanged),
+            }
+        },
+        Ok(_) => {
+            let mut asked = clone(row)
+            asked.mode = File
+            let Some(
+                (mode, take data),
+            ) = git.repository.worktree_content(mut repo, d, asked, Quiet)? else {
+                return Ok(None)
+            }
+            Ok(Some((mode, git.object.identify(git.object.format(row.id), Blob, data))))
+        },
+    }
+}
+
+fn section(
+    mut repo: git.repository.Repository,
+    path: String,
+    shown: String,
+    before: Side,
+    after: Side,
+    unsettled: bool,
+    limit: Option[u64],
+    mut modules: support_modules.Modules,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let typed = before != None
+        && after != None
+        && support_modules.is_module(before) != support_modules.is_module(after)
+    let place = support_config.beside(modules.root, path)
+    let inner = if support_modules.is_module(after) || unsettled && after == None {
+        open_summary_module(modules.grant, place, modules.overrides, get, mut diagnostics)?
+    } else {
+        None
+    }
+    let Some(take found) = inner else {
+        if support_modules.is_module(after) && !typed {
+            return Ok([])
+        }
+        let (a, b) = (short(mut repo, before)?, short(mut repo, after)?)
+        return Ok(
+            if typed {
+                string.into_bytes("* \(shown) \(a)(\(kind(before)))->\(b)(\(kind(after))):\n\n")
+            } else {
+                string.into_bytes("* \(shown) \(a)...\(b):\n\n")
+            },
+        )
+    }
+    let support_modules.Inner(repo: take held, d: _, found: _, from: _) = take found
+    let mut below = take held
+    let old = support_module_diff.module_id(before)
+    let new = support_module_diff.module_id(after)
+    let mut lost: List[String] = []
+    for side in [clone(old), clone(new)] {
+        if let Some(id) = side {
+            if result.is_err(git.repository.pinned(mut below, id)) {
+                list.push(mut lost, git.object.hex(id))
+            }
+        }
+    }
+    let a = if typed {
+        "\(short(mut repo, before)?)(\(kind(before)))->"
+    } else {
+        "\(short(mut below, before)?)..."
+    }
+    let b = if typed {
+        "\(short(mut below, after)?)(submodule)"
+    } else {
+        short(mut below, after)?
+    }
+    let mut text = string.into_bytes("* \(shown) \(a)\(b)")
+    if !list.is_empty(lost) {
+        let noun = if list.len(lost) == 1 {
+            "commit"
+        } else {
+            "commits"
+        }
+        let mut why = string.new()
+        string.join(mut why, lost, " and ")
+        list.append(
+            mut text,
+            string.as_bytes(":\n  Warn: \(shown) doesn't contain \(noun) \(why)\n\n"),
+        )
+        return Ok(take text)
+    }
+    let mut lines: List[Bytes] = []
+    let mut count = 0u64
+    let only = if old == None {
+        clone(new)
+    } else if new == None {
+        clone(old)
+    } else {
+        None
+    }
+    if let Some(id) = only {
+        let history = git.repository.range_history(mut below, [git.object.hex(id)], [], true, None)?
+        count = list.len(history)
+        let mut line = if new == None {
+            clone(b"  < ")
+        } else {
+            clone(b"  > ")
+        }
+        list.append(mut line, support_module_diff.subject(mut below, history[0])?)
+        list.push(mut line, b'\n')
+        list.push(mut lines, take line)
+    } else {
+        for (
+            line,
+            _,
+        ) in support_module_diff.commits_between(
+            mut below,
+            option.unwrap(old),
+            option.unwrap(new),
+        )? {
+            list.push(mut lines, clone(line))
+        }
+        count = list.len(lines)
+    }
+    list.append(mut text, string.as_bytes(" (\(count)):\n"))
+    for i in 0u64 .. order.min(list.len(lines), option.unwrap_or(limit, list.len(lines))) {
+        list.append(mut text, lines[i])
+    }
+    list.push(mut text, b'\n')
+    Ok(take text)
+}
+
+fn kind(side: Side) -> String {
+    if support_modules.is_module(side) {
+        "submodule"
+    } else {
+        "blob"
+    }
+}
+
+fn short(mut repo: git.repository.Repository, side: Side) -> Result[String, String] waits {
+    support_module_diff.short(
+        mut repo,
+        if let Some((_, id)) = side {
+            Some(clone(id))
+        } else {
+            None
+        },
+    )
+}

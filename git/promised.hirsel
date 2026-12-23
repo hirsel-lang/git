@@ -1,0 +1,293 @@
+/// Objects a repository lacks, and where to say that asking for them is over.
+pub type Wanted: send {
+    ids: List[object.Id],
+    done: Sender[bool],
+}
+
+/// How a repository asks for missing objects.
+pub type Promises: send {
+    ask: Sender[Wanted],
+    wait: fn(Sender[Wanted], List[object.Id]) waits,
+}
+
+/// Lets `repo` ask for missing objects. The other end stores what it can and then answers whether
+/// everything came. Pass `ask_and_wait` as `wait`.
+pub fn use_promises(
+    mut repo: Repository,
+    ask: Sender[Wanted],
+    wait: fn(Sender[Wanted], List[object.Id]) waits,
+) {
+    repo.promised = Some(Promises(ask: channel.sender(ask), wait: wait))
+}
+
+/// Asks for objects and waits for the answer. Only callers name this: a program that reads objects
+/// and never asks then builds without a task runtime.
+pub fn ask_and_wait(ask: Sender[Wanted], ids: List[object.Id]) waits {
+    let (done, answer) = channel.new::[bool](1)
+    if result.is_ok(channel.send(ask, Wanted(ids: clone(ids), done: take done))) {
+        let _ = channel.receive(answer)
+    }
+}
+
+/// Stops `repo` from asking for missing objects. Give the result back to `resume_promises`.
+pub fn pause_promises(mut repo: Repository) -> Option[Promises] {
+    replace(mut repo.promised, None)
+}
+
+pub fn resume_promises(mut repo: Repository, take promises: Option[Promises]) {
+    repo.promised = take promises
+}
+
+/// The remotes that promised to keep the objects this repository lacks, in the order to ask them.
+pub fn promisors(repo: Repository) -> Result[List[Remote], String] {
+    let last = option.unwrap_or(config_value(repo, "extensions.partialclone"), "")
+    let mut found: List[Remote] = []
+    let mut rest: List[Remote] = []
+    for name in remotes(repo) {
+        let Some(take one) = remote(repo, name)? else {
+            continue
+        }
+        if name == last {
+            list.push(mut rest, take one)
+        } else if one.promisor {
+            list.push(mut found, take one)
+        }
+    }
+    for take one in rest {
+        list.push(mut found, take one)
+    }
+    Ok(take found)
+}
+
+/// The configuration after a remote promised to keep what `filter` leaves out.
+pub fn promise_config(raw: Bytes, remote: String, filter: String) -> Result[Bytes, String] {
+    let mut text = config_set(raw, "core.repositoryformatversion", "1", false)?
+    text = config_set(text, "remote.\(remote).promisor", "true", false)?
+    config_set(text, "remote.\(remote).partialclonefilter", filter, false)
+}
+
+/// Records that `remote` promised to keep what `filter` leaves out.
+pub fn record_promise(
+    mut repo: Repository,
+    remote: String,
+    filter: String,
+) -> Result[(), String] waits {
+    let raw = promise_config(repo.config, remote, filter)?
+    write_config(mut repo, raw)
+}
+
+/// Whether `repo` can ask for missing objects.
+pub fn can_ask(repo: Repository) -> bool {
+    option.is_some(repo.promised)
+}
+
+/// Whether objects may be missing here because a remote promised to keep them.
+pub fn is_partial(repo: Repository) -> bool {
+    if option.is_some(config_value(repo, "extensions.partialclone")) {
+        return true
+    }
+    for row in repo.settings.rows {
+        if string.starts_with(row.key, "remote.")
+            && string.ends_with(row.key, ".promisor")
+            && config_flag(row.value) == Some(true) {
+            return true
+        }
+    }
+    false
+}
+
+/// Fetches those of the objects that are missing here together, if a remote promised them.
+/// A command that is about to read many objects calls this first.
+pub fn fetch_missing(mut repo: Repository, ids: List[object.Id]) -> Result[(), String] waits {
+    if option.is_none(repo.promised) {
+        return Ok(())
+    }
+    let empty = object.identify(repo.format, Tree, b"")
+    let mut met: Map[object.Id, ()] = map.new()
+    let mut lost: List[object.Id] = []
+    for id in ids {
+        if id == empty || map.contains(met, id) || map.contains(repo.unsaved, id) {
+            continue
+        }
+        map.insert(mut met, clone(id), ())
+        if !has_now(mut repo, id)? {
+            list.push(mut lost, clone(id))
+        }
+    }
+    if list.is_empty(lost) {
+        return Ok(())
+    }
+    if let Some(promises) = view repo.promised {
+        promises.wait(promises.ask, lost)
+    }
+    repo.indexes = None
+    for id in lost {
+        if !has_now(mut repo, id)? {
+            return Error("could not fetch \(object.hex(id)) from promisor remote")
+        }
+    }
+    Ok(())
+}
+
+/// Fetches the file contents that these changes name, as `fetch_missing` does. `held` has the
+/// contents of paths whose new version is not an object.
+pub fn fetch_changed(
+    mut repo: Repository,
+    changes: List[Change],
+    held: Map[object.Path, Bytes],
+) -> Result[(), String] waits {
+    if option.is_none(repo.promised) {
+        return Ok(())
+    }
+    let mut ids: List[object.Id] = []
+    for change in changes {
+        add_content(mut ids, change.before)
+        if !map.contains(held, change.path) {
+            add_content(mut ids, change.after)
+        }
+    }
+    fetch_missing(mut repo, ids)
+}
+
+fn add_content(mut ids: List[object.Id], version: Option[(tree.Mode, object.Id)]) {
+    if let Some((mode, id)) = version && mode != Directory && mode != Submodule {
+        list.push(mut ids, clone(id))
+    }
+}
+
+// Fetches the files that a plan is about to write.
+fn fetch_planned(mut repo: Repository, plan: WorkPlan) -> Result[(), String] waits {
+    if option.is_none(repo.promised) {
+        return Ok(())
+    }
+    let mut ids: List[object.Id] = []
+    for edit in plan.edits {
+        if let Some(at) = edit.target {
+            add_content(mut ids, Some((plan.rows[at].mode, clone(plan.rows[at].id))))
+        }
+    }
+    fetch_missing(mut repo, ids)
+}
+
+// Fetches the files that both sides of a merge changed.
+fn fetch_contested(mut repo: Repository, work: MergeWork) -> Result[(), String] waits {
+    if option.is_none(repo.promised) {
+        return Ok(())
+    }
+    let mut ids: List[object.Id] = []
+    for (_, triple) in work.walk.triples {
+        if triple.ours == triple.theirs
+            || !triple.moved && (triple.base == triple.ours || triple.base == triple.theirs) {
+            continue
+        }
+        for side in [clone(triple.base), clone(triple.ours), clone(triple.theirs)] {
+            if let Some(leaf) = side {
+                add_content(mut ids, Some((leaf.mode, clone(leaf.id))))
+            }
+        }
+    }
+    fetch_missing(mut repo, ids)
+}
+
+// Names of the objects that a remote promised: those in its packs and all that these name.
+fn promised_names(mut repo: Repository) -> Result[Map[object.Id, ()], String] waits {
+    let mut out: Map[object.Id, ()] = map.new()
+    for stem in pack_stems(repo)? {
+        if from_promisor(repo, stem) {
+            let Some(take names) = pack_names(repo, stem)? else {
+                continue
+            }
+            add_promised(mut repo, names, mut out)?
+        }
+    }
+    Ok(take out)
+}
+
+fn add_promised(
+    mut repo: Repository,
+    names: Bytes,
+    mut out: Map[object.Id, ()],
+) -> Result[(), String] waits {
+    let mut children: List[Link] = []
+    for i in 0u64 .. list.len(names) / repo.width {
+        let at = i * repo.width
+        let id = option
+            .unwrap(object.from_bytes(repo.format, list.slice(names, at, at + repo.width)))
+        if unverified_header(mut repo, id)?.0 != Blob {
+            let obj = read(mut repo, id)?
+            list.clear(mut children)
+            links(repo.format, obj, mut children)?
+            for link in children {
+                map.insert(mut out, clone(link.id), ())
+            }
+        }
+        map.insert(mut out, take id, ())
+    }
+    Ok(())
+}
+
+// Fails unless a remote promised these missing objects to this repository or to one it borrows
+// from.
+fn check_lent(mut repo: Repository, lost: List[object.Id]) -> Result[(), String] waits {
+    if list.is_empty(lost) {
+        return Ok(())
+    }
+    let mut packs: List[Bytes] = []
+    ensure_indexes(mut repo) ?=> |fault| load_error(fault)
+    if let Some(mut available) = repo.indexes {
+        for i in 0u64 .. list.len(available) {
+            let beside = "\(option.unwrap(string.strip_suffix(available[i].path, ".pack"))).promisor"
+            if let Error(NotFound) = host.stat(available[i].db, beside) {
+                continue
+            }
+            let mut file: Option[HostFile] = None
+            open_index(mut available[i], mut file, repo.width, repo.trust)
+                ?=> |fault| load_error(fault)
+            let mut names: Bytes = []
+            add_names(mut available[i], mut file, repo.width, mut names)
+                ?=> |fault| load_error(fault)
+            list.push(mut packs, take names)
+        }
+    }
+    let mut promised: Map[object.Id, ()] = map.new()
+    for names in packs {
+        add_promised(mut repo, names, mut promised)?
+    }
+    for id in lost {
+        if !map.contains(promised, id) {
+            return Error("missing object \(object.hex(id))")
+        }
+    }
+    Ok(())
+}
+
+/// Those of the objects that no remote promised to this repository, in the order given.
+pub fn unpromised(
+    mut repo: Repository,
+    ids: List[object.Id],
+) -> Result[List[object.Id], String] waits {
+    let mut out: List[object.Id] = []
+    if list.is_empty(ids) {
+        return Ok(take out)
+    }
+    let names = promised_names(mut repo)?
+    for id in ids {
+        if !map.contains(names, id) {
+            list.push(mut out, clone(id))
+        }
+    }
+    Ok(take out)
+}
+
+// Fails unless a remote promised every one of these missing objects.
+fn check_promised(mut repo: Repository, lost: List[object.Id]) -> Result[(), String] waits {
+    let missing = unpromised(mut repo, lost)?
+    if let Some(id) = list.first(missing) {
+        return Error("missing Git object \(object.hex(id))")
+    }
+    Ok(())
+}
+
+fn from_promisor(repo: Repository, stem: String) -> bool waits {
+    own_exists(repo, "\(stem).promisor")
+}

@@ -1,0 +1,1711 @@
+/// How messages in a series thread together.
+pub type Threading: key = Unthreaded | ReplyToFirst | ReplyToPrevious
+
+/// Transfer encoding for outgoing message bodies.
+pub type TransferEncoding: key = Auto | SevenBit | EightBit | QuotedPrintable | Base64
+
+/// Sources of automatically gathered Cc recipients that may be suppressed.
+pub type SuppressSource: key = Author | Sender | CcLine | BodyCc | SignedOff | OtherTrailers
+
+/// Where an automatically gathered recipient came from.
+pub type NoteSource: key = Mbox | Body
+
+/// Which header field an automatically gathered recipient was added to.
+pub type NoteField: key = To | Cc
+
+/// A parsed, single-line RFC 5322 email address. Cannot contain CR or LF.
+pub type Address: key {
+    name: Option[String],
+    email: String,
+    header: String,
+    wrong: Option[String],
+}
+
+/// Record of an address gathered from a patch header or body trailer.
+pub type RecipientNote {
+    source: NoteSource,
+    field: NoteField,
+    address: Address,
+    line: String,
+}
+
+/// Non-fatal warnings produced while preparing a batch of messages.
+pub type Warning = UndeclaredEightBit(patch_index: u64)
+
+/// Reason preparing a specific patch failed.
+pub type PrepareFailure: key =
+    NoSubject
+    | LineTooLong(line: u64)
+    | CannotSendSevenBit
+    | InvalidHeader(String)
+    | InvalidAddress(String)
+
+/// Error identifying which patch failed and why.
+pub type PrepareError {
+    patch_index: u64,
+    detail: PrepareFailure,
+}
+
+/// Pure options for preparing a batch of email messages.
+pub type SendEmailOptions {
+    from: Address,
+    envelope_sender: Option[Address],
+    to: List[Address],
+    cc: List[Address],
+    bcc: List[Address],
+    subject: Option[String],
+    reply_to: Option[Address],
+    in_reply_to: Option[String],
+    threading: Threading,
+    xmailer: Option[String],
+    cc_cover: bool,
+    to_cover: bool,
+    suppress: List[SuppressSource],
+    transfer_encoding: TransferEncoding,
+    assume_8bit_encoding: Option[String],
+    validate: bool,
+    when: dates.Moment,
+    /// Unpredictable bytes for Message-ID generation; callers must not pass the same bytes in two runs.
+    message_id_entropy: Bytes,
+}
+
+/// A prepared RFC 5322 message ready for dry-run display or delivery.
+pub type PreparedMessage {
+    sender: Address,
+    recipients: List[Address],
+    headers: List[(String, String)],
+    body: Bytes,
+    notes: List[RecipientNote],
+}
+
+/// Prepared messages and any batch-level warnings.
+pub type PreparedBatch {
+    messages: List[PreparedMessage],
+    warnings: List[Warning],
+}
+
+/// Returns the bare `local@domain` address.
+pub fn address_email(addr: Address) -> String {
+    clone(addr.email)
+}
+
+/// Returns the RFC 5322 header representation of the address.
+pub fn address_header(addr: Address) -> String {
+    clone(addr.header)
+}
+
+/// Returns the text to quote as malformed, or None if mail can be sent to the address.
+pub fn undeliverable(addr: Address) -> Option[String] {
+    clone(addr.wrong)
+}
+
+fn has_line_break_or_nul(s: String) -> bool {
+    for b in string.as_bytes(s) {
+        if b == b'\r' || b == b'\n' || b == 0 {
+            return true
+        }
+    }
+    false
+}
+
+// Sending preserves already prepared ASCII header text, including encoded words.
+fn needs_rfc2047(text: Bytes) -> bool {
+    for octet in text {
+        if octet >= 0x80 {
+            return true
+        }
+    }
+    false
+}
+
+fn push_hex(mut out: Bytes, b: u8) {
+    list.push(mut out, b'=')
+    list.push(mut out, b"0123456789ABCDEF"[int.widen(b >> 4)])
+    list.push(mut out, b"0123456789ABCDEF"[int.widen(b & 15)])
+}
+
+fn rfc2047_q_encode(text: Bytes, charset: String, _phrase: bool) -> String {
+    let mut out: Bytes = []
+    list.append(mut out, string.as_bytes("=?\(charset)?q?"))
+    for b in text {
+        let plain = int.is_ascii_alpha(b) || int.is_ascii_digit(b) || list.contains(b"!*+-/", b)
+        if plain {
+            list.push(mut out, b)
+        } else {
+            push_hex(mut out, b)
+        }
+    }
+    list.append(mut out, b"?=")
+    string.lossy_utf8(out)
+}
+
+fn field_text(raw: String, trim_end: bool) -> View[String] in raw {
+    let bs = string.as_bytes(raw)
+    let mut at = 0u64
+    let mut end = list.len(bs)
+    while at < end && (int.is_ascii_whitespace(bs[at]) || bs[at] == 11) {
+        at += 1
+    }
+    while trim_end && end > at && (int.is_ascii_whitespace(bs[end - 1]) || bs[end - 1] == 11) {
+        end -= 1
+    }
+    string.slice(raw, at, end)
+}
+
+fn format_display_name(name: String, quoted: bool, kind: MailboxKind) -> String {
+    let raw = repository.raw_bytes(name)
+    if needs_rfc2047(raw) {
+        return rfc2047_q_encode(raw, "UTF-8", true)
+    }
+    let mut needs_quote = quoted
+    for b in raw {
+        if b < 32 || b == 127 || list.contains(b"()<>[]:;@\\,.\"", b) {
+            needs_quote = true
+            break
+        }
+    }
+    if !needs_quote {
+        return clone(name)
+    }
+    let mut out: Bytes = [b'"']
+    for b in raw {
+        if b == b'"' || b == b'\\' && (kind == Literal || quoted) {
+            list.push(mut out, b'\\')
+        }
+        list.push(mut out, b)
+    }
+    list.push(mut out, b'"')
+    string.lossy_utf8(out)
+}
+
+fn strip_unquoted_comments(raw: String) -> String {
+    let bs = string.as_bytes(raw)
+    let n = list.len(bs)
+    let mut out: Bytes = []
+    let mut in_quotes = false
+    let mut depth = 0u64
+    let mut comment = 0u64
+    let mut i = 0u64
+    while i < n {
+        let b = bs[i]
+        if in_quotes {
+            if b == b'\\' && i + 1 < n {
+                list.push(mut out, b)
+                list.push(mut out, bs[i + 1])
+                i += 2
+                continue
+            }
+            if b == b'"' {
+                in_quotes = false
+            }
+            list.push(mut out, b)
+        } else if depth > 0 {
+            if b == b'\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == b'(' {
+                depth += 1
+            } else if b == b')' {
+                depth -= 1
+            }
+        } else if b == b'"' {
+            in_quotes = true
+            list.push(mut out, b)
+        } else if b == b'(' {
+            comment = i
+            list.push(mut out, b' ')
+            depth = 1
+        } else {
+            list.push(mut out, b)
+        }
+        i += 1
+    }
+    if depth > 0 {
+        list.append(mut out, list.slice(bs, comment, n))
+    }
+    clone(string.trim_ascii(string.lossy_utf8(out)))
+}
+
+fn display_name(raw: String, kind: MailboxKind) -> (String, bool) {
+    let strip_comments = kind == Recipient
+    let trimmed = if strip_comments {
+        strip_unquoted_comments(raw)
+    } else {
+        clone(field_text(raw, true))
+    }
+    if string.byte_len(trimmed) >= 2
+        && string.starts_with(trimmed, "\"")
+        && string.ends_with(trimmed, "\"") {
+        let inner = string.as_bytes(string.slice(trimmed, 1, string.byte_len(trimmed) - 1))
+        let mut out: Bytes = []
+        let mut i = 0u64
+        while i < list.len(inner) {
+            if inner[i] == b'\\' && i + 1 < list.len(inner) {
+                i += 1
+            }
+            list.push(mut out, inner[i])
+            i += 1
+        }
+        return (string.lossy_utf8(out), true)
+    }
+    let mut phrase: Bytes = []
+    let mut space = false
+    let paired = string.find(trimmed, 0, "\"") != string.rfind(trimmed, "\"")
+    for b in string.as_bytes(trimmed) {
+        if b == b'"' {
+            if kind == Recipient {
+                space = !list.is_empty(phrase)
+                if !paired {
+                    list.push(mut phrase, b' ')
+                }
+            }
+            continue
+        }
+        if kind == Recipient && (int.is_ascii_whitespace(b) || b == 11 || b == b'>') {
+            space = true
+            continue
+        }
+        let punctuation = kind == Recipient && list.contains(b".:@[]\\)", b)
+        if (space || punctuation) && !list.is_empty(phrase) {
+            list.push(mut phrase, b' ')
+        }
+        list.push(mut phrase, b)
+        space = punctuation
+    }
+    (string.lossy_utf8(phrase), false)
+}
+
+fn valid_bare_email(email: String) -> bool {
+    let bs = string.as_bytes(email)
+    let n = list.len(bs)
+    if n < 3 {
+        return false
+    }
+    let mut at_pos: Option[u64] = None
+    for i in 0u64 .. n {
+        let b = bs[i]
+        if b <= b' ' || b >= 127 || b == b'<' || b == b'>' || b == b',' || b == b'"' {
+            return false
+        }
+        if b == b'@' {
+            if at_pos != None {
+                return false
+            }
+            at_pos = Some(i)
+        }
+    }
+    match at_pos {
+        Some(pos) => pos > 0 && pos + 1 < n,
+        None => false,
+    }
+}
+
+pub type MailboxKind: key = Literal | Recipient
+
+/// Literal keeps sender and trailer phrasing. Recipient removes comments and
+/// spaces unquoted words and punctuation as in an address list.
+/// Unfold header continuations first. Both kinds reject CR, LF and NUL.
+pub fn parse_mailbox(raw: Bytes, kind: MailboxKind) -> Result[Address, String] {
+    mailbox_text(repository.raw_text(raw), kind)
+}
+
+fn mailbox_text(raw: String, kind: MailboxKind) -> Result[Address, String] {
+    if has_line_break_or_nul(raw) {
+        return Error("unable to extract a valid address from: \(raw)")
+    }
+    let input = string.as_bytes(raw)
+    let mut start = 0u64
+    if kind == Recipient {
+        while start < list.len(input)
+            && (
+                input[start] == b','
+                    || input[start] == b';'
+                    || int.is_ascii_whitespace(input[start])
+                    || input[start] == 11
+            ) {
+            start += 1
+        }
+    }
+    let trimmed = field_text(string.slice(raw, start, list.len(input)), true)
+    if string.is_empty(trimmed) {
+        return Error("unable to extract a valid address from: \(raw)")
+    }
+    let mut name: Option[String] = None
+    let mut quoted = false
+    let mut email = string.new()
+    if let Some((before_lt, after_lt)) = string.rsplit_once(trimmed, "<") {
+        let Some((inside, _)) = string.split_once(after_lt, ">") else {
+            return Error("unable to extract a valid address from: \(raw)")
+        }
+        email = clone(string.trim_ascii(inside))
+        let (take display, was_quoted) = display_name(before_lt, kind)
+        if kind == Recipient
+            && !was_quoted
+            && (
+                string.contains(display, "<")
+                    || string.contains(display, ";")
+                    || string.ends_with(display, "\\")
+            ) {
+            return Error("unable to extract a valid address from: \(raw)")
+        }
+        quoted = was_quoted
+        if !string.is_empty(display) {
+            name = Some(take display)
+        }
+    } else if string.ends_with(trimmed, ")") {
+        if let Some((before_paren, inside_paren)) = string.split_once(trimmed, "(") {
+            email = clone(string.trim_ascii(before_paren))
+            let display = clone(string
+                .trim_ascii(string.slice(inside_paren, 0, string.byte_len(inside_paren) - 1)))
+            if !string.is_empty(display) {
+                name = Some(take display)
+            }
+        } else {
+            email = clone(trimmed)
+        }
+    } else {
+        email = clone(trimmed)
+    }
+    if !valid_bare_email(email) {
+        return Error("unable to extract a valid address from: \(raw)")
+    }
+    let header = match name {
+        Some(n) => "\(format_display_name(n, quoted, kind)) <\(email)>",
+        None => clone(email),
+    }
+    Ok(Address(name: take name, email: take email, header: take header, wrong: None))
+}
+
+/// Parses a single RFC 5322 email address, rejecting line breaks and invalid addresses.
+pub fn parse_address(raw: String) -> Result[Address, String] {
+    parse_mailbox(string.as_bytes(raw), Literal)
+}
+
+/// What is gathered of one entry of a recipient list until its `,` or `;`.
+type ListEntry {
+    words: List[Bytes],
+    outside: Bytes,
+    inside: Bytes,
+    comments: List[Bytes],
+}
+
+fn empty_entry() -> ListEntry {
+    ListEntry(words: [], outside: [], inside: [], comments: [])
+}
+
+/// Whether mail can go to `email`. Only without a name may it be a plain local word.
+fn sendable(email: Bytes, named: bool) -> bool {
+    let n = list.len(email)
+    let mut at = 0u64
+    let mut quoted = false
+    while at < n && (quoted || email[at] != b'@') {
+        if email[at] == b'"' {
+            quoted = !quoted
+        }
+        at += 1
+    }
+    if at == n {
+        for b in email {
+            if int.is_ascii_whitespace(b) || b == b'"' || b == b'<' || b == b'>' {
+                return false
+            }
+        }
+        return !named && n > 0
+    }
+    if at == 0 {
+        return false
+    }
+    if email[0] == b'"' {
+        if at < 2 || email[at - 1] != b'"' {
+            return false
+        }
+        for i in 1u64 .. at - 1 {
+            if email[i] == b'"' {
+                return false
+            }
+        }
+    } else {
+        let mut after_dot = true
+        for i in 0u64 .. at {
+            let b = email[i]
+            if b <= b' '
+                || b >= 127
+                || list.contains(b"<>,\"():[]\\", b)
+                || b == b'.' && after_dot {
+                return false
+            }
+            after_dot = b == b'.'
+        }
+        if after_dot {
+            return false
+        }
+    }
+    let domain = list.slice(email, at + 1, n)
+    let size = list.len(domain)
+    if size > 2 && domain[0] == b'[' && domain[size - 1] == b']' {
+        for i in 1u64 .. size - 1 {
+            if domain[i] != b'.' && (domain[i] < b'0' || domain[i] > b'9') {
+                return false
+            }
+        }
+        return true
+    }
+    let mut dots = 0u64
+    let mut before = b'.'
+    for b in domain {
+        if b == b'.' {
+            dots += 1
+        } else if b != b'-' && !int.is_ascii_alpha(b) && (b < b'0' || b > b'9') {
+            return false
+        }
+        let edge = b == b'.' || b == b'-'
+        if edge && before == b'.' || b == b'.' && before == b'-' {
+            return false
+        }
+        before = b
+    }
+    dots > 0 && before != b'.' && before != b'-'
+}
+
+fn finish_entry(entry: ListEntry, mut out: List[Address]) {
+    let mut words = clone(entry.words)
+    let mut comment = string.new()
+    let mut doubtful = false
+    if !list.is_empty(entry.comments) {
+        if list.is_empty(words) {
+            words = [clone(entry.comments[0])]
+        } else {
+            comment = " \(string.lossy_utf8(entry.comments[0]))"
+        }
+        for c in entry.comments {
+            doubtful = doubtful || list.contains(c, b'@')
+        }
+    }
+    if !list.is_empty(entry.inside) {
+        let email = string.lossy_utf8(entry.inside)
+        let (take display, quoted) = display_name(string.lossy_utf8(entry.outside), Recipient)
+        let named = !string.is_empty(display)
+        let header = if named {
+            "\(format_display_name(display, quoted, Recipient)) <\(email)>"
+        } else {
+            clone(email)
+        }
+        let wrong = if sendable(entry.inside, named) {
+            None
+        } else {
+            Some("\(header)\(comment)")
+        }
+        let name = if named {
+            Some(take display)
+        } else {
+            None
+        }
+        list.push(
+            mut out,
+            Address(name: take name, email: take email, header: take header, wrong: take wrong),
+        )
+        return
+    }
+    for word in words {
+        let email = string.lossy_utf8(word)
+        let wrong = if !doubtful && sendable(word, false) {
+            None
+        } else {
+            Some("\(email)\(comment)")
+        }
+        list.push(
+            mut out,
+            Address(name: None, email: clone(email), header: clone(email), wrong: take wrong),
+        )
+        comment = string.new()
+    }
+}
+
+/// The end of the quoted string that starts at `start`, or None if it is never closed.
+fn quoted_end(raw: Bytes, start: u64) -> Option[u64] {
+    let mut at = start + 1
+    while at < list.len(raw) {
+        if raw[at] == b'\\' {
+            at += 2
+            continue
+        }
+        if raw[at] == b'"' {
+            return Some(at + 1)
+        }
+        at += 1
+    }
+    None
+}
+
+fn comment_end(raw: Bytes, start: u64) -> u64 {
+    let n = list.len(raw)
+    let mut depth = 0u64
+    let mut at = start
+    while at < n {
+        if raw[at] == b'\\' && at + 1 < n {
+            at += 2
+            continue
+        }
+        if raw[at] == b'(' {
+            depth += 1
+        } else if raw[at] == b')' {
+            depth -= 1
+        }
+        at += 1
+        if depth == 0 {
+            break
+        }
+    }
+    at
+}
+
+/// Reads a whole list of recipients, as To and Cc hold it. `,` and `;` end an
+/// entry. What stands in all brackets of an entry is joined into its address;
+/// without brackets each word is an address of its own. An address nobody can
+/// send to stays in the list, see `undeliverable`. Rejects CR, LF and NUL.
+pub fn read_recipients(raw: Bytes) -> Result[List[Address], String] {
+    recipients_in(repository.raw_text(raw))
+}
+
+fn recipients_in(raw: String) -> Result[List[Address], String] {
+    if has_line_break_or_nul(raw) {
+        return Error("unable to extract a valid address from: \(raw)")
+    }
+    let text = string.as_bytes(raw)
+    let n = list.len(text)
+    let mut out: List[Address] = []
+    let mut entry = empty_entry()
+    let mut bracket = false
+    let mut joined = false
+    let mut closing_square = true
+    let mut at = 0u64
+    while at < n {
+        let b = text[at]
+        if b == b',' || b == b';' {
+            finish_entry(entry, mut out)
+            entry = empty_entry()
+            bracket = false
+            joined = false
+            at += 1
+            continue
+        }
+        if b == b'<' || b == b'>' || int.is_ascii_whitespace(b) || b == 11 {
+            if b == b'<' {
+                bracket = true
+            } else if b == b'>' {
+                bracket = false
+            }
+            if b == b'>' || !bracket {
+                list.push(mut entry.outside, b' ')
+            }
+            joined = false
+            at += 1
+            continue
+        }
+        if b == b'(' {
+            let end = comment_end(text, at)
+            list.push(mut entry.comments, clone(list.slice(text, at, end)))
+            list.push(mut entry.outside, b' ')
+            joined = false
+            at = end
+            continue
+        }
+        let mut end = at + 1
+        let mut alone = false
+        let mut whole = false
+        if b == b'"' {
+            if let Some(past) = quoted_end(text, at) {
+                end = past
+                whole = true
+            }
+        } else if b == b'\\' && !bracket {
+            alone = true
+            whole = true
+        } else if b == b'[' && !bracket && closing_square {
+            let mut literal = false
+            if joined && !list.is_empty(entry.words) {
+                let last = view entry.words[list.len(entry.words) - 1]
+                literal = last[list.len(last) - 1] == b'@'
+            }
+            if !literal {
+                let mut close = at
+                while close < n && text[close] != b']' {
+                    close += 1
+                }
+                closing_square = close < n
+                if closing_square {
+                    end = close + 1
+                    alone = true
+                    whole = true
+                }
+            }
+        }
+        while !whole
+            && end < n
+            && !int.is_ascii_whitespace(text[end])
+            && !list.contains(b",;<>()\"\\[@", text[end]) {
+            end += 1
+        }
+        let piece = list.slice(text, at, end)
+        at = end
+        if bracket {
+            list.append(mut entry.inside, piece)
+            continue
+        }
+        list.append(mut entry.outside, piece)
+        let count = list.len(entry.words)
+        let mut follows = joined || b == b'@' || b == b'.'
+        if count > 0 && !follows {
+            let last = view entry.words[count - 1]
+            let ending = last[list.len(last) - 1]
+            follows = ending == b'@' || ending == b'.'
+        }
+        if count > 0 && !alone && follows {
+            list.append(mut entry.words[count - 1], piece)
+            joined = true
+        } else {
+            list.push(mut entry.words, clone(piece))
+            joined = !alone
+        }
+    }
+    finish_entry(entry, mut out)
+    Ok(take out)
+}
+
+fn same_email(a: Address, b: Address) -> bool {
+    string.eq_ignore_ascii_case(a.email, b.email)
+}
+
+fn has_email(items: List[Address], target: Address) -> bool {
+    for item in items {
+        if same_email(item, target) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_suppressed(suppress: List[SuppressSource], source: SuppressSource) -> bool {
+    for s in suppress {
+        if s == source {
+            return true
+        }
+    }
+    false
+}
+
+type ParsedPatch {
+    from: Option[(List[Address], String)],
+    subject: Option[String],
+    to: List[(Address, String)],
+    cc: List[(Address, String)],
+    declared_charset: Option[String],
+    declared_cte: Option[String],
+    body: Bytes,
+    body_start_line: u64,
+}
+
+fn parse_charset_param(ct: String) -> Option[String] {
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(ct, at, ";") {
+        at = next
+        let trimmed = string.trim_ascii(part)
+        if let Some((k, v)) = string.split_once(trimmed, "=") {
+            if string.eq_ignore_ascii_case(string.trim_ascii(k), "charset") {
+                let mut val = clone(string.trim_ascii(v))
+                if string.byte_len(val) >= 2
+                    && string.starts_with(val, "\"")
+                    && string.ends_with(val, "\"") {
+                    val = clone(string.slice(val, 1, string.byte_len(val) - 1))
+                }
+                if !string.is_empty(val) && !has_line_break_or_nul(val) {
+                    return Some(take val)
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_header_name_byte(b: u8) -> bool {
+    b >= 33 && b <= 126 && b != b':'
+}
+
+fn split_header_line(line: String) -> Option[(String, String)] {
+    let bs = string.as_bytes(line)
+    let mut colon: Option[u64] = None
+    for i in 0u64 .. list.len(bs) {
+        if bs[i] == b':' {
+            if i == 0 {
+                return None
+            }
+            colon = Some(i)
+            break
+        }
+        if !is_header_name_byte(bs[i]) {
+            return None
+        }
+    }
+    let Some(pos) = colon else {
+        return None
+    }
+    let name = clone(string.slice(line, 0, pos))
+    let val = clone(field_text(
+        string.slice(line, pos + 1, list.len(bs)),
+        !string.eq_ignore_ascii_case(name, "subject"),
+    ))
+    Some((take name, take val))
+}
+
+fn parse_patch(raw: Bytes) -> Result[ParsedPatch, String] {
+    let mut parsed = ParsedPatch(
+        from: None,
+        subject: None,
+        to: [],
+        cc: [],
+        declared_charset: None,
+        declared_cte: None,
+        body: [],
+        body_start_line: 1,
+    )
+    let n = list.len(raw)
+    let mut pos = 0u64
+    let mut line_no = 0u64
+    let mut header_lines: List[(String, String, String)] = []
+    let mut in_headers = true
+    let mut first_line = true
+    while pos < n && in_headers {
+        let line_start = pos
+        while pos < n && raw[pos] != b'\n' {
+            pos += 1
+        }
+        let mut line_end = pos
+        if pos < n && raw[pos] == b'\n' {
+            pos += 1
+        }
+        line_no += 1
+        if line_end > line_start && raw[line_end - 1] == b'\r' {
+            line_end -= 1
+        }
+        let line = repository.raw_text(list.slice(raw, line_start, line_end))
+        if first_line {
+            first_line = false
+            if string.starts_with(line, "From ") {
+                continue
+            }
+        }
+        if string.is_empty(line) {
+            in_headers = false
+            parsed.body_start_line = line_no + 1
+            break
+        }
+        let lbs = string.as_bytes(line)
+        if (lbs[0] == b' ' || lbs[0] == b'\t') && !list.is_empty(header_lines) {
+            let last = list.len(header_lines) - 1
+            let (take hname, take hval, take hraw) = clone(header_lines[last])
+            let cont = string.trim_ascii(line)
+            header_lines[last] = (take hname, "\(hval) \(cont)", "\(hraw) \(cont)")
+            continue
+        }
+        if let Some((take hname, take hval)) = split_header_line(line) {
+            list.push(mut header_lines, (take hname, take hval, clone(line)))
+        } else {
+            // Non-header line before blank line: treat from this line on as body.
+            pos = line_start
+            parsed.body_start_line = line_no
+            in_headers = false
+            break
+        }
+    }
+    if in_headers {
+        parsed.body_start_line = line_no + 1
+    } else if pos < n {
+        parsed.body = clone(list.slice(raw, pos, n))
+    }
+    for entry in header_lines {
+        let (hname, hval, hraw) = view entry
+        if has_line_break_or_nul(hraw) {
+            return Error("invalid control in patch header")
+        }
+        if string.eq_ignore_ascii_case(hname, "from") && parsed.from == None {
+            let found = recipients_in(hval)?
+            if !list.is_empty(found) {
+                parsed.from = Some((take found, clone(hraw)))
+            }
+        } else if string.eq_ignore_ascii_case(hname, "subject") && parsed.subject == None {
+            parsed.subject = Some(clone(hval))
+        } else if string.eq_ignore_ascii_case(hname, "to") {
+            for take addr in recipients_in(hval)? {
+                list.push(mut parsed.to, (take addr, clone(hraw)))
+            }
+        } else if string.eq_ignore_ascii_case(hname, "cc") {
+            for take addr in recipients_in(hval)? {
+                list.push(mut parsed.cc, (take addr, clone(hraw)))
+            }
+        } else if string.eq_ignore_ascii_case(hname, "content-type") {
+            if let Some(take cs) = parse_charset_param(clone(hval)) {
+                parsed.declared_charset = Some(take cs)
+            }
+        } else if string.eq_ignore_ascii_case(hname, "content-transfer-encoding") {
+            if !string.is_empty(hval) && !has_line_break_or_nul(hval) {
+                parsed.declared_cte = Some(clone(hval))
+            }
+        }
+    }
+    Ok(take parsed)
+}
+
+fn is_trailer_tag(tag: String) -> Option[SuppressSource] {
+    if string.eq_ignore_ascii_case(tag, "signed-off-by") {
+        return Some(SignedOff)
+    }
+    if string.eq_ignore_ascii_case(tag, "cc") {
+        return Some(BodyCc)
+    }
+    let bs = string.as_bytes(tag)
+    let n = list.len(bs)
+    if n < 4 {
+        return None
+    }
+    let Some(suffix) = string.view_utf8(list.slice(bs, n - 3, n)) else {
+        return None
+    }
+    if !string.eq_ignore_ascii_case(suffix, "-by") || bs[0] == b'-' {
+        return None
+    }
+    for b in bs {
+        if !int.is_ascii_alpha(b) && b != b'-' {
+            return None
+        }
+    }
+    Some(OtherTrailers)
+}
+
+fn trailer_phrase(part: String) -> Option[String] {
+    let mut phrase: Bytes = []
+    let mut quoted = false
+    let mut space = false
+    for b in string.as_bytes(part) {
+        if b == b'"' {
+            if !quoted && !list.is_empty(phrase) {
+                return None
+            }
+            quoted = !quoted
+        }
+        if b == b' ' && space {
+            continue
+        }
+        space = !quoted && b == b' '
+        list.push(mut phrase, b)
+    }
+    if quoted {
+        return None
+    }
+    Some(string.lossy_utf8(phrase))
+}
+
+/// The addresses of a trailer line, given what follows its colon and one blank.
+/// `phrase <...>` is one address, else the text up to the first blank, `"`, `,`
+/// or `#` counts if it holds an `@`.
+fn trailer_addresses(text: String) -> Result[List[Address], String] {
+    let bs = string.as_bytes(text)
+    let n = list.len(bs)
+    let mut start = 0u64
+    while start < n && (int.is_ascii_whitespace(bs[start]) || bs[start] == 11) {
+        start += 1
+    }
+    let mut open = start
+    if open < n && bs[open] == b'"' {
+        open += 1
+        while open < n && bs[open] != b'"' {
+            open += 1
+        }
+        if open < n {
+            open += 1
+        }
+        while open < n && (int.is_ascii_whitespace(bs[open]) || bs[open] == 11) {
+            open += 1
+        }
+    } else {
+        while open < n && bs[open] != b'"' && bs[open] != b'<' {
+            open += 1
+        }
+    }
+    let mut close = open
+    while close < n && bs[close] != b'>' {
+        close += 1
+    }
+    if close < n && close > open + 1 && bs[open] == b'<' {
+        let mut found = recipients_in(string.slice(text, open, close + 1))?
+        if list.is_empty(found) {
+            return Ok([])
+        }
+        let mut addr = clone(found[0])
+        let Some(phrase) = trailer_phrase(string.slice(text, start, open)) else {
+            return Ok([])
+        }
+        let (take display, quoted) = display_name(phrase, Literal)
+        if !string.is_empty(display) {
+            let shown = if start > 0 && bs[0] != b' ' {
+                "\(string.slice(text, 0, start))\(display)"
+            } else {
+                take display
+            }
+            addr.header = "\(format_display_name(shown, quoted, Literal)) <\(addr.email)>"
+            addr.wrong = if sendable(string.as_bytes(addr.email), true) {
+                None
+            } else {
+                Some(clone(addr.header))
+            }
+            addr.name = Some(take shown)
+        }
+        return Ok([take addr])
+    }
+    let mut end = 0u64
+    let mut last = 0u64
+    let mut holds = false
+    while end < n && !int.is_ascii_whitespace(bs[end]) && !list.contains(b"\",#\x0b", bs[end]) {
+        holds = holds || end > 0 && bs[end - 1] == b'@' && end > 1
+        end += 1
+        if bs[end - 1] == b'>' {
+            last = end
+        }
+    }
+    if !holds {
+        return Ok([])
+    }
+    recipients_in(string.slice(
+        text,
+        0,
+        if last > 0 {
+            last
+        } else {
+            end
+        },
+    ))
+}
+
+fn scan_body_trailers(body: Bytes) -> Result[List[(SuppressSource, Address, String)], String] {
+    let mut out: List[(SuppressSource, Address, String)] = []
+    let n = list.len(body)
+    let mut pos = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n && body[pos] != b'\n' {
+            pos += 1
+        }
+        let mut end = pos
+        if pos < n && body[pos] == b'\n' {
+            pos += 1
+        }
+        if end > start && body[end - 1] == b'\r' {
+            end -= 1
+        }
+        let line = repository.raw_text(list.slice(body, start, end))
+        // As in Git, the lines between "---" and the diff count too.
+        if string.starts_with(line, "diff --git ") {
+            break
+        }
+        if let Some((tag, rest)) = string.split_once(line, ":") && string.starts_with(rest, " ") {
+            if let Some(cat) = is_trailer_tag(tag) {
+                if has_line_break_or_nul(rest) {
+                    return Error("invalid control in trailer address")
+                }
+                let text = string.slice(rest, 1, string.byte_len(rest))
+                for take addr in trailer_addresses(text)? {
+                    list.push(mut out, (cat, take addr, clone(line)))
+                }
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn body_has_8bit(data: Bytes) -> bool {
+    for b in data {
+        if b >= 128 {
+            return true
+        }
+    }
+    false
+}
+
+fn body_has_crlf(data: Bytes) -> bool {
+    let n = list.len(data)
+    for i in 0u64 .. n {
+        if data[i] == b'\r' && i + 1 < n && data[i + 1] == b'\n' {
+            return true
+        }
+    }
+    false
+}
+
+fn first_long_line(raw: Bytes, limit: u64) -> Option[u64] {
+    let n = list.len(raw)
+    let mut pos = 0u64
+    let mut line_no = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n && raw[pos] != b'\n' {
+            pos += 1
+        }
+        let mut end = pos
+        if pos < n && raw[pos] == b'\n' {
+            pos += 1
+        }
+        line_no += 1
+        if end > start && raw[end - 1] == b'\r' {
+            end -= 1
+        }
+        if end - start > limit {
+            return Some(line_no)
+        }
+    }
+    None
+}
+
+fn encode_quoted_printable(data: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(data) + 64)
+    let n = list.len(data)
+    let mut col = 0u64
+    for i in 0u64 .. n {
+        let b = data[i]
+        if b == b'\n' {
+            list.push(mut out, b'\n')
+            col = 0
+            continue
+        }
+        let trailing_ws = (b == b' ' || b == b'\t')
+            && (i + 1 == n || data[i + 1] == b'\n' || data[i + 1] == b'\r')
+        let literal = !trailing_ws
+            && ((b >= 33 && b <= 126 && b != b'=') || b == b' ' || b == b'\t')
+        let width = if literal {
+            1u64
+        } else {
+            3u64
+        }
+        if col + width > 75 {
+            list.append(mut out, b"=\n")
+            col = 0
+        }
+        if literal {
+            list.push(mut out, b)
+        } else {
+            push_hex(mut out, b)
+        }
+        col += width
+    }
+    take out
+}
+
+fn encode_base64(data: Bytes) -> Bytes {
+    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = list.len(data)
+    let mut out: Bytes = list.with_capacity((n * 4) / 3 + (n / 57) + 16)
+    let mut col = 0u64
+    let mut i = 0u64
+    while i < n {
+        let b0 = data[i]
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 {
+            data[i + 1]
+        } else {
+            0u8
+        }
+        let b2 = if has2 {
+            data[i + 2]
+        } else {
+            0u8
+        }
+        let c0 = table[int.widen(b0 >> 2)]
+        let c1 = table[int.widen(((b0 & 3) << 4) | (b1 >> 4))]
+        let c2 = if has1 {
+            table[int.widen(((b1 & 15) << 2) | (b2 >> 6))]
+        } else {
+            b'='
+        }
+        let c3 = if has2 {
+            table[int.widen(b2 & 63)]
+        } else {
+            b'='
+        }
+        if col + 4 > 76 {
+            list.push(mut out, b'\n')
+            col = 0
+        }
+        list.push(mut out, c0)
+        list.push(mut out, c1)
+        list.push(mut out, c2)
+        list.push(mut out, c3)
+        col += 4
+        i += 3
+    }
+    if col > 0 {
+        list.push(mut out, b'\n')
+    }
+    take out
+}
+
+fn pad2(v: i64) -> String {
+    if v < 10 {
+        "0\(v)"
+    } else {
+        "\(v)"
+    }
+}
+
+fn pad4(v: i64) -> String {
+    if v < 10 {
+        "000\(v)"
+    } else if v < 100 {
+        "00\(v)"
+    } else if v < 1000 {
+        "0\(v)"
+    } else {
+        "\(v)"
+    }
+}
+
+fn utc_stamp_compact(seconds: i64) -> String {
+    let mut days = seconds / 86400
+    let mut rem = seconds % 86400
+    if rem < 0 {
+        rem += 86400
+        days -= 1
+    }
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+    // Howard Hinnant civil-from-days algorithm.
+    let z = days + 719468
+    let era = if z >= 0 {
+        z / 146097
+    } else {
+        (z - 146096) / 146097
+    }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let mut y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 {
+        mp + 3
+    } else {
+        mp - 9
+    }
+    if m <= 2 {
+        y += 1
+    }
+    "\(pad4(y))\(pad2(m))\(pad2(d))\(pad2(hh))\(pad2(mm))\(pad2(ss))"
+}
+
+fn entropy_token(entropy: Bytes) -> String {
+    if list.is_empty(entropy) {
+        return "0"
+    }
+    let mut acc = 0u64
+    let limit = order.min(list.len(entropy), 4)
+    for i in 0u64 .. limit {
+        acc = (acc << 8) | int.widen(entropy[i])
+    }
+    "\(acc)"
+}
+
+fn normalize_message_id(raw: String) -> Result[String, String] {
+    if has_line_break_or_nul(raw) {
+        return Error("in-reply-to contains a line break")
+    }
+    let trimmed = string.trim_ascii(raw)
+    if string.is_empty(trimmed) {
+        return Ok("")
+    }
+    if string.starts_with(trimmed, "<") && string.ends_with(trimmed, ">") {
+        return Ok(clone(trimmed))
+    }
+    let start = if string.starts_with(trimmed, "<") {
+        1u64
+    } else {
+        0u64
+    }
+    let end = if string.ends_with(trimmed, ">") {
+        string.byte_len(trimmed) - 1
+    } else {
+        string.byte_len(trimmed)
+    }
+    Ok("<\(string.slice(trimmed, start, order.max(start, end)))>")
+}
+
+fn join_header(addrs: List[Address], between: String) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(addrs) {
+        if i > 0 {
+            string.push(mut out, between)
+        }
+        string.push(mut out, addrs[i].header)
+    }
+    take out
+}
+
+fn join_references(refs: List[String]) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(refs) {
+        if i > 0 {
+            string.push(mut out, "\n ")
+        }
+        string.push(mut out, refs[i])
+    }
+    take out
+}
+
+fn encode_subject_value(subject: String, charset: String) -> Result[String, String] {
+    if has_line_break_or_nul(subject) {
+        return Error("subject contains a line break")
+    }
+    let bs = repository.raw_bytes(subject)
+    if needs_rfc2047(bs) {
+        return Ok(rfc2047_q_encode(bs, charset, false))
+    }
+    Ok(clone(subject))
+}
+
+fn sanitize_single_line(label: String, value: String) -> Result[String, String] {
+    if has_line_break_or_nul(value) {
+        return Error("\(label) contains a line break")
+    }
+    Ok(clone(value))
+}
+
+/// Prepares a sequence of patch inputs into RFC 5322 messages without performing I/O.
+pub fn prepare_messages(
+    patches: List[Bytes],
+    options: SendEmailOptions,
+) -> Result[PreparedBatch, PrepareError] {
+    let count = list.len(patches)
+    let sender = match options.envelope_sender {
+        Some(env) => clone(env),
+        None => clone(options.from),
+    }
+    let initial_irt = match options.in_reply_to {
+        Some(raw) => {
+            let norm = normalize_message_id(raw)
+                ?=> |why| PrepareError(patch_index: 0, detail: InvalidHeader(why))
+            if string.is_empty(norm) {
+                None
+            } else {
+                Some(norm)
+            }
+        },
+        None => None,
+    }
+    let xmailer = match options.xmailer {
+        Some(
+            xm,
+        ) => Some(
+            sanitize_single_line("x-mailer", xm)
+                ?=> |why| PrepareError(patch_index: 0, detail: InvalidHeader(why)),
+        ),
+        None => None,
+    }
+    let override_subject = match options.subject {
+        Some(
+            s,
+        ) => Some(
+            sanitize_single_line("subject", s)
+                ?=> |why| PrepareError(patch_index: 0, detail: InvalidHeader(why)),
+        ),
+        None => None,
+    }
+    let assume_charset = match options.assume_8bit_encoding {
+        Some(
+            cs,
+        ) => Some(
+            sanitize_single_line("8bit-encoding", cs)
+                ?=> |why| PrepareError(patch_index: 0, detail: InvalidHeader(why)),
+        ),
+        None => None,
+    }
+
+    let stamp = utc_stamp_compact(options.when.seconds)
+    let tok = entropy_token(options.message_id_entropy)
+
+    let mut messages: List[PreparedMessage] = []
+    let mut warnings: List[Warning] = []
+    let mut cover_to: List[Address] = []
+    let mut cover_cc: List[Address] = []
+    let mut first_id: Option[String] = None
+    let mut prev_id: Option[String] = None
+    let mut chain_refs: List[String] = []
+    if let Some(irt) = initial_irt {
+        list.push(mut chain_refs, clone(irt))
+    }
+
+    for i in 0u64 .. count {
+        let raw = view patches[i]
+        let parsed = parse_patch(raw)
+            ?=> |why| PrepareError(patch_index: i, detail: InvalidHeader(why))
+
+        // Subject
+        let raw_subject = match parsed.subject {
+            Some(s) => clone(s),
+            None => match override_subject {
+                Some(s) => clone(s),
+                None => return Error(PrepareError(patch_index: i, detail: NoSubject)),
+            },
+        }
+        if has_line_break_or_nul(raw_subject) {
+            return Error(PrepareError(
+                patch_index: i,
+                detail: InvalidHeader("subject contains a line break"),
+            ))
+        }
+
+        // Body with optional in-body From: if patch author differs from sender.
+        let mut body_bytes: Bytes = []
+        if let Some((authors, _)) = parsed.from {
+            let author = join_header(authors, ", ")
+            if author != options.from.header {
+                let body_str = string.lossy_utf8(parsed.body)
+                if !string.starts_with(body_str, "From: ") {
+                    list.append(mut body_bytes, string.as_bytes("From: \(author)\n\n"))
+                }
+            }
+        }
+        list.append(mut body_bytes, parsed.body)
+
+        // Determine transfer encoding and validate line length.
+        let has8_body = body_has_8bit(body_bytes)
+        let has8_subj = body_has_8bit(string.as_bytes(raw_subject))
+        let has_crlf = body_has_crlf(body_bytes)
+        let long_line = first_long_line(raw, 998)
+        let effective_te = match options.transfer_encoding {
+            Auto => if has_crlf || long_line != None {
+                QuotedPrintable
+            } else {
+                EightBit
+            },
+            SevenBit => {
+                if has8_body {
+                    return Error(PrepareError(patch_index: i, detail: CannotSendSevenBit))
+                }
+                SevenBit
+            },
+            EightBit => EightBit,
+            QuotedPrintable => QuotedPrintable,
+            Base64 => Base64,
+        }
+        if options.validate && (effective_te == SevenBit || effective_te == EightBit) {
+            if let Some(line_no) = long_line {
+                return Error(PrepareError(patch_index: i, detail: LineTooLong(line: line_no)))
+            }
+        }
+
+        // Charset and Content-Type
+        let mut content_type: Option[String] = None
+        let mut charset = "UTF-8"
+        if has8_body || has8_subj {
+            if let Some(cs) = parsed.declared_charset {
+                charset = clone(cs)
+            } else if let Some(cs) = assume_charset {
+                charset = clone(cs)
+            } else {
+                list.push(mut warnings, UndeclaredEightBit(patch_index: i))
+                charset = "UTF-8"
+            }
+            content_type = Some("text/plain; charset=\(charset)")
+        } else if let Some(cs) = parsed.declared_charset {
+            charset = clone(cs)
+            content_type = Some("text/plain; charset=\(charset)")
+        }
+
+        let encoded_subject = if parsed.declared_cte != None {
+            clone(raw_subject)
+        } else {
+            encode_subject_value(raw_subject, charset)
+                ?=> |why| PrepareError(patch_index: i, detail: InvalidHeader(why))
+        }
+
+        let encoded_body = match effective_te {
+            SevenBit => take body_bytes,
+            EightBit => take body_bytes,
+            QuotedPrintable => encode_quoted_printable(body_bytes),
+            Base64 => encode_base64(body_bytes),
+            Auto => take body_bytes,
+        }
+        let te_name = match effective_te {
+            SevenBit => "7bit",
+            EightBit => "8bit",
+            QuotedPrintable => "quoted-printable",
+            Base64 => "base64",
+            Auto => "8bit",
+        }
+
+        // Collect recipients and notes.
+        let mut to_list: List[Address] = []
+        let mut cc_list: List[Address] = []
+        let mut notes: List[RecipientNote] = []
+
+        for addr in options.to {
+            if !has_email(to_list, addr) {
+                list.push(mut to_list, clone(addr))
+            }
+        }
+        if i > 0 && options.to_cover {
+            for addr in cover_to {
+                if !has_email(to_list, addr) {
+                    list.push(mut to_list, clone(addr))
+                }
+            }
+        }
+        for addr in options.cc {
+            if !has_email(to_list, addr) && !has_email(cc_list, addr) {
+                list.push(mut cc_list, clone(addr))
+            }
+        }
+        if i > 0 && options.cc_cover {
+            for addr in cover_cc {
+                if !has_email(to_list, addr) && !has_email(cc_list, addr) {
+                    list.push(mut cc_list, clone(addr))
+                }
+            }
+        }
+
+        // Patch From -> Cc
+        if let Some((authors, raw_line)) = parsed.from {
+            let author = join_header(authors, ", ")
+            let unstripped_from_header = match split_header_line(raw_line) {
+                Some((_, raw_val)) => match mailbox_text(raw_val, Literal) {
+                    Ok(a) => clone(a.header),
+                    Error(_) => clone(author),
+                },
+                None => clone(author),
+            }
+            let is_self = unstripped_from_header == options.from.header
+            let blocked = is_suppressed(options.suppress, Author)
+                || (is_self && is_suppressed(options.suppress, Sender))
+            if !blocked {
+                list.push(
+                    mut notes,
+                    RecipientNote(
+                        source: Mbox,
+                        field: Cc,
+                        address: clone(authors[0]),
+                        line: clone(raw_line),
+                    ),
+                )
+                for patch_from in authors {
+                    if !has_email(to_list, patch_from) && !has_email(cc_list, patch_from) {
+                        list.push(mut cc_list, clone(patch_from))
+                    }
+                    if i == 0 && options.cc_cover && !has_email(cover_cc, patch_from) {
+                        list.push(mut cover_cc, clone(patch_from))
+                    }
+                }
+            }
+        }
+
+        // Patch To -> To (never suppressed by --suppress-cc=self).
+        for entry in parsed.to {
+            let (addr, raw_line) = view entry
+            list.push(
+                mut notes,
+                RecipientNote(source: Mbox, field: To, address: clone(addr), line: clone(raw_line)),
+            )
+            if !has_email(to_list, addr) {
+                list.push(mut to_list, clone(addr))
+            }
+            if i == 0 && options.to_cover && !has_email(cover_to, addr) {
+                list.push(mut cover_to, clone(addr))
+            }
+        }
+
+        // Patch Cc -> Cc (self only checks Sender, matching stock Git 2.53.0).
+        for entry in parsed.cc {
+            let (addr, raw_line) = view entry
+            let is_self = addr.header == options.from.header
+            let blocked = if is_self {
+                is_suppressed(options.suppress, Sender)
+            } else {
+                is_suppressed(options.suppress, CcLine)
+            }
+            if !blocked {
+                list.push(
+                    mut notes,
+                    RecipientNote(
+                        source: Mbox,
+                        field: Cc,
+                        address: clone(addr),
+                        line: clone(raw_line),
+                    ),
+                )
+                if !has_email(to_list, addr) && !has_email(cc_list, addr) {
+                    list.push(mut cc_list, clone(addr))
+                }
+                if i == 0 && options.cc_cover && !has_email(cover_cc, addr) {
+                    list.push(mut cover_cc, clone(addr))
+                }
+            }
+        }
+
+        // Body trailers -> Cc (self only checks Sender, matching stock Git 2.53.0).
+        let trailers = scan_body_trailers(parsed.body)
+            ?=> |why| PrepareError(patch_index: i, detail: InvalidHeader(why))
+        for trailer in trailers {
+            let (cat, addr, raw_line) = view trailer
+            let is_self = addr.header == options.from.header
+            let blocked = if is_self {
+                is_suppressed(options.suppress, Sender)
+            } else {
+                is_suppressed(options.suppress, cat)
+            }
+            if !blocked {
+                list.push(
+                    mut notes,
+                    RecipientNote(
+                        source: Body,
+                        field: Cc,
+                        address: clone(addr),
+                        line: clone(raw_line),
+                    ),
+                )
+                if !has_email(to_list, addr) && !has_email(cc_list, addr) {
+                    list.push(mut cc_list, clone(addr))
+                }
+                if i == 0 && options.cc_cover && !has_email(cover_cc, addr) {
+                    list.push(mut cover_cc, clone(addr))
+                }
+            }
+        }
+
+        // Remove from Cc any address that ended up in To (e.g. From: followed by To: in mbox).
+        let mut filtered_cc: List[Address] = []
+        for addr in cc_list {
+            if !has_email(to_list, addr) {
+                list.push(mut filtered_cc, clone(addr))
+            }
+        }
+        cc_list = take filtered_cc
+
+        // Envelope recipients: To + Cc + Bcc (deduplicated).
+        let mut recipients: List[Address] = []
+        for addr in to_list {
+            if !has_email(recipients, addr) {
+                list.push(mut recipients, clone(addr))
+            }
+        }
+        for addr in cc_list {
+            if !has_email(recipients, addr) {
+                list.push(mut recipients, clone(addr))
+            }
+        }
+        for addr in options.bcc {
+            if !has_email(recipients, addr) {
+                list.push(mut recipients, clone(addr))
+            }
+        }
+
+        // Date and Message-ID
+        let mut back = 0i64
+        for _ in i + 1 .. count {
+            back += 1
+        }
+        let msg_seconds = options.when.seconds - back
+        let msg_moment = dates.Moment(seconds: msg_seconds, zone: options.when.zone)
+        let date_str = dates.show(msg_moment, dates.plain(Rfc), dates.utc(0))
+            ?=> |why| PrepareError(patch_index: i, detail: InvalidHeader(why))
+        let message_id = "<\(stamp).\(tok)-\(i + 1)-\(options.from.email)>"
+
+        // Threading headers
+        let mut msg_irt: Option[String] = None
+        let mut msg_refs: List[String] = []
+        match options.threading {
+            Unthreaded => {
+                if let Some(irt) = initial_irt {
+                    msg_irt = Some(clone(irt))
+                    list.push(mut msg_refs, clone(irt))
+                }
+            },
+            ReplyToFirst => {
+                if i == 0 {
+                    if let Some(irt) = initial_irt {
+                        msg_irt = Some(clone(irt))
+                        list.push(mut msg_refs, clone(irt))
+                    }
+                } else {
+                    if let Some(irt) = initial_irt {
+                        list.push(mut msg_refs, clone(irt))
+                    }
+                    if let Some(fid) = first_id {
+                        msg_irt = Some(clone(fid))
+                        list.push(mut msg_refs, clone(fid))
+                    }
+                }
+            },
+            ReplyToPrevious => {
+                if i == 0 {
+                    if let Some(irt) = initial_irt {
+                        msg_irt = Some(clone(irt))
+                        list.push(mut msg_refs, clone(irt))
+                    }
+                } else {
+                    if let Some(pid) = prev_id {
+                        msg_irt = Some(clone(pid))
+                    }
+                    for r in chain_refs {
+                        list.push(mut msg_refs, clone(r))
+                    }
+                }
+            },
+        }
+        if first_id == None {
+            first_id = Some(clone(message_id))
+        }
+        prev_id = Some(clone(message_id))
+        list.push(mut chain_refs, clone(message_id))
+
+        // Assemble headers in canonical order (never includes Bcc).
+        let mut headers: List[(String, String)] = []
+        list.push(mut headers, ("From", clone(options.from.header)))
+        if !list.is_empty(to_list) {
+            list.push(mut headers, ("To", join_header(to_list, ",\n\t")))
+        }
+        if !list.is_empty(cc_list) {
+            list.push(mut headers, ("Cc", join_header(cc_list, ",\n\t")))
+        }
+        list.push(mut headers, ("Subject", take encoded_subject))
+        list.push(mut headers, ("Date", take date_str))
+        list.push(mut headers, ("Message-ID", take message_id))
+        if let Some(xm) = xmailer {
+            list.push(mut headers, ("X-Mailer", clone(xm)))
+        }
+        if let Some(irt) = msg_irt {
+            list.push(mut headers, ("In-Reply-To", clone(irt)))
+        }
+        if !list.is_empty(msg_refs) {
+            list.push(mut headers, ("References", join_references(msg_refs)))
+        }
+        if let Some(rt) = options.reply_to {
+            list.push(mut headers, ("Reply-To", clone(rt.header)))
+        }
+        list.push(mut headers, ("MIME-Version", "1.0"))
+        if let Some(ct) = content_type {
+            list.push(mut headers, ("Content-Type", clone(ct)))
+        }
+        list.push(mut headers, ("Content-Transfer-Encoding", clone(te_name)))
+
+        list.push(
+            mut messages,
+            PreparedMessage(
+                sender: clone(sender),
+                recipients: take recipients,
+                headers: take headers,
+                body: take encoded_body,
+                notes: take notes,
+            ),
+        )
+    }
+
+    Ok(PreparedBatch(messages: take messages, warnings: take warnings))
+}

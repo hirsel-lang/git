@@ -1,0 +1,492 @@
+// A checkout and where its own files are: below `at` in `dir`. Messages and references name them
+// below `name`, which is empty for the main one.
+type CheckoutBase {
+    name: String,
+    dir: Dir,
+    at: String,
+}
+
+// Where each checkout keeps its own files. The current one is first.
+fn checkout_bases(repo: Repository) -> Result[List[CheckoutBase], String] waits {
+    let mut out: List[CheckoutBase] = [CheckoutBase(name: "", dir: repo.common, at: "")]
+    let own = match host.stat(repo.head, "HEAD") {
+        Ok(meta) => Some(meta.inode),
+        Error(_) => None,
+    }
+    for entry in linked_records(repo)? {
+        let Ok(meta) = host.stat(entry.dir, "\(entry.at)HEAD") else {
+            continue
+        }
+        let base = CheckoutBase(
+            name: "worktrees/\(entry.name)/",
+            dir: entry.dir,
+            at: clone(entry.at),
+        )
+        if Some(meta.inode) == own {
+            list.insert(mut out, 0, take base)
+        } else {
+            list.push(mut out, take base)
+        }
+    }
+    Ok(take out)
+}
+
+fn check_all_refs(
+    repo: Repository,
+    mut run: FsckRun,
+    bases: List[CheckoutBase],
+) -> Result[RefTable, String] waits {
+    let mut refs = RefTable(values: map.new())
+    let shown = run.plan.references && run.plan.verbose
+    run.log.references = run.plan.references
+    // Git starts with the main checkout, wherever it runs.
+    for main in [true, false] {
+        for base in bases {
+            if (base.name == "") != main {
+                continue
+            }
+            if shown {
+                say_checking(mut run, "references consistency")
+            }
+            check_loose_refs(mut run.log, mut refs, repo, base, run.plan.place, shown)?
+            if main {
+                if shown {
+                    let file = "packed-refs file \(run.plan.place)/packed-refs"
+                    say_checking(mut run, file)
+                }
+                let (dir, file) = ref_spot(repo, "packed-refs")
+                let linked = is_link(repo.common, "packed-refs")
+                let place = clone(run.plan.place)
+                check_packed_refs(mut run.log, mut refs, repo.format, dir, file, linked, place)?
+            }
+        }
+    }
+    run.log.references = true
+    Ok(take refs)
+}
+
+// The object a reference leads to, or None when it leads nowhere. `own` is the current checkout.
+fn ref_end(refs: RefTable, own: String, name: String) -> Option[object.Id] {
+    let mut at = clone(name)
+    for _ in 0u64 .. 6 {
+        match map.get(refs.values, at)? {
+            Direct(id) => return Some(clone(id)),
+            Unreadable => return None,
+            Symbolic(target) => {
+                at = if private_ref(target) || !string.contains(target, "/") {
+                    "\(own)\(target)"
+                } else {
+                    clone(target)
+                }
+            },
+        }
+    }
+    None
+}
+
+fn add_ref_roots(
+    mut repo: Repository,
+    mut run: FsckRun,
+    refs: RefTable,
+    own: String,
+) -> Result[(), String] waits {
+    let mut names: List[(String, String)] = []
+    for (key, _) in refs.values {
+        if string.starts_with(key, "refs/") {
+            if own == "" || !private_ref(key) {
+                list.push(mut names, (clone(key), clone(key)))
+            }
+        } else if let Some(
+            name,
+        ) = string.strip_prefix(key, own) && own != "" && string.starts_with(name, "refs/") {
+            list.push(mut names, (clone(name), clone(key)))
+        }
+    }
+    list.sort_stable(
+        mut names,
+        fn(a: (String, String), b: (String, String)) -> Order {
+            compare_raw(a.0, b.0)
+        },
+    )
+    for (name, key) in names {
+        match ref_end(refs, own, key) {
+            Some(id) => add_start(mut repo, mut run, name, id)?,
+            None => {
+                let zero = object.hex(zero_object(repo))
+                fault(mut run.log, BAD_LINK, "\(name): invalid sha1 pointer \(zero)")
+            },
+        }
+    }
+    let head = "\(own)HEAD"
+    match ref_end(refs, own, head) {
+        Some(id) => add_start(mut repo, mut run, "HEAD", id)?,
+        None => {
+            if let Some(Unreadable) = map.get(refs.values, head) {
+                let zero = object.hex(zero_object(repo))
+                fault(mut run.log, BAD_LINK, "HEAD: invalid sha1 pointer \(zero)")
+            }
+        },
+    }
+    Ok(())
+}
+
+// Starts from what the other checkouts have checked out.
+fn add_other_heads(
+    mut repo: Repository,
+    mut run: FsckRun,
+    refs: RefTable,
+    bases: List[CheckoutBase],
+) -> Result[(), String] waits {
+    for i in 1u64 .. list.len(bases) {
+        if let Some(id) = ref_end(refs, bases[i].name, "\(bases[i].name)HEAD") {
+            let name = if bases[i].name == "" {
+                "main-worktree/HEAD"
+            } else {
+                "\(bases[i].name)HEAD"
+            }
+            add_start(mut repo, mut run, name, id)?
+        }
+    }
+    Ok(())
+}
+
+// Starts from an object that has to be there.
+fn add_start(
+    mut repo: Repository,
+    mut run: FsckRun,
+    name: String,
+    id: object.Id,
+) -> Result[(), String] waits {
+    if !list.is_empty(run.unusable) {
+        let row = id_row(mut run.graph, id)
+        read_once(mut repo, mut run, row)?
+    }
+    match load_once(mut repo, id, 0, NO_LIMIT, Named) {
+        Ok(obj) => {
+            if obj.kind != Commit && (name == "HEAD" || string.starts_with(name, "refs/heads/")) {
+                fault(mut run.log, BAD_REF, "\(name): not a commit")
+            }
+            let row = id_row(mut run.graph, id)
+            let _ = claim(mut run, row, claim_code(obj.kind))
+            place_row(mut run.graph, row)
+            claim_needs(mut run, repo.format, id, obj)
+            run.heads += 1
+            add_root(mut run, row, name)
+        },
+        Error(MissingObject(hex)) => {
+            if is_promised(mut repo, mut run.promised, id)? {
+                run.heads += 1
+            } else {
+                fault(mut run.log, BAD_LINK, "\(name): invalid sha1 pointer \(hex)")
+            }
+        },
+        Error(_) => {
+            if let Some(why) = damaged(mut repo, mut run, id)? {
+                return Error(why)
+            }
+            fault(mut run.log, BAD_LINK, "\(name): invalid sha1 pointer \(object.hex(id))")
+        },
+    }
+    Ok(())
+}
+
+// Says what is wrong with the commit that a name like `HEAD~1` starts from.
+fn lost_start(
+    mut repo: Repository,
+    mut run: FsckRun,
+    name: String,
+) -> Result[Option[String], String] waits {
+    let raw = string.as_bytes(name)
+    let mut end = 0u64
+    while end < list.len(raw) && raw[end] != b'~' && raw[end] != b'^' {
+        end += 1
+    }
+    if end == list.len(raw) {
+        return Ok(None)
+    }
+    let Ok(id) = resolve_object(mut repo, string.slice(name, 0, end)) else {
+        return Ok(None)
+    }
+    match load_once(mut repo, id, 0, NO_LIMIT, Named) {
+        Ok(_) | Error(MissingObject(_)) => Ok(None),
+        Error(_) => damaged(mut repo, mut run, id),
+    }
+}
+
+// Starts from the objects that were named instead of the references.
+fn add_chosen_roots(mut repo: Repository, mut run: FsckRun) -> Result[(), String] waits {
+    let names = clone(run.plan.heads)
+    for name in names {
+        let id = match resolve_object(mut repo, name) {
+            Ok(take found) => take found,
+            Error(_) => {
+                if let Some(why) = lost_start(mut repo, mut run, name)? {
+                    return Error(why)
+                }
+                fault(mut run.log, BAD_OBJECT, "invalid parameter: expected sha1, got '\(name)'")
+                continue
+            },
+        }
+        if let Some(whole) = string.strip_suffix(name, "^{tree}") {
+            if let Ok(outer) = resolve_object(mut repo, whole) {
+                let row = id_row(mut run.graph, outer)
+                read_once(mut repo, mut run, row)?
+            }
+            let row = id_row(mut run.graph, id)
+            let _ = claim(mut run, row, TREE)
+        }
+        add_start(mut repo, mut run, name, id)?
+    }
+    Ok(())
+}
+
+// Starts from what the logs of one checkout record. The shared ones, which `main` holds, count for
+// each checkout, so what is wrong there is said for each.
+fn add_log_roots(
+    mut repo: Repository,
+    mut run: FsckRun,
+    base: CheckoutBase,
+    main: CheckoutBase,
+    own: String,
+) -> Result[(), String] waits {
+    let mut names: List[(String, bool)] = []
+    let mut open = checkout_places(repo, base.at)
+    let mut shared = checkout_places(repo, main.at)
+    list_logs(base, mut open, false, mut names)?
+    if base.name != "" {
+        list_logs(main, mut shared, true, mut names)?
+    }
+    list.sort_stable(
+        mut names,
+        fn(a: (String, bool), b: (String, bool)) -> Order {
+            compare_raw(a.0, b.0)
+        },
+    )
+    for (name, lent) in names {
+        let shown = if lent || base.name == own || base.name == "" && !private_ref(name) {
+            clone(name)
+        } else if base.name == "" {
+            "main-worktree/\(name)"
+        } else {
+            "\(base.name)\(name)"
+        }
+        let mut raw: Bytes = []
+        if lent {
+            read_log(main, mut shared, mut raw, name)?
+        } else {
+            read_log(base, mut open, mut raw, name)?
+        }
+        let digits = repo.width * 2
+        let mut at = 0u64
+        while at < list.len(raw) {
+            let end = option.unwrap_or(
+                std.list.find_byte(raw, at, list.len(raw), b'\n'),
+                list.len(raw),
+            )
+            if let Some(row) = log_row(raw, at, end, repo.width) {
+                let after = at + digits + 1
+                if run.plan.verbose {
+                    let old = raw_text(list.slice(raw, at, at + digits))
+                    let new = raw_text(list.slice(raw, after, after + digits))
+                    say_checking(mut run, "reflog \(old)->\(new)")
+                }
+                for from in [at, after] {
+                    let hex = raw_text(list.slice(raw, from, from + digits))
+                    let id = option.unwrap(object.parse(repo.format, hex))
+                    if !object.is_zero(id) {
+                        add_logged(mut repo, mut run, shown, id, row.seconds)?
+                    }
+                }
+            }
+            at = end + 1
+        }
+    }
+    Ok(())
+}
+
+// The logs in a checkout's folder, or only those that all checkouts share.
+fn list_logs(
+    base: CheckoutBase,
+    mut open: Folders,
+    shared: bool,
+    mut names: List[(String, bool)],
+) -> Result[(), String] waits {
+    let root = "\(base.at)logs"
+    for path in all_ref_files(base.dir, root, mut open) ?=> |_| "cannot list Git reflogs" {
+        if let Ok(Stat(kind: File, ..)) = ref_stat(base.dir, mut open, path) {
+            let name = string.slice(path, string.byte_len(root) + 1, string.byte_len(path))
+            if !shared || !private_ref(name) {
+                list.push(mut names, (clone(name), shared))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_log(
+    base: CheckoutBase,
+    mut open: Folders,
+    mut raw: Bytes,
+    name: String,
+) -> Result[(), String] waits {
+    let path = "\(base.at)logs/\(name)"
+    read_ref_file(base.dir, mut open, mut raw, path, 1073741824) ?=> |why| read_error(why, path)
+    Ok(())
+}
+
+fn add_logged(
+    mut repo: Repository,
+    mut run: FsckRun,
+    name: String,
+    id: object.Id,
+    seconds: u64,
+) -> Result[(), String] waits {
+    let row = id_row(mut run.graph, id)
+    if run.graph.flags[row] & HERE != 0 {
+        add_root(mut run, row, "\(name)@{\(seconds)}")
+    } else if !is_missing_by_promise(mut repo, mut run, row)? {
+        let line = "\(name): invalid reflog entry \(object.hex(id))"
+        fault(mut run.log, BAD_LINK, line)
+    }
+    Ok(())
+}
+
+// Starts from everything the index of one checkout names.
+fn add_index_roots(
+    mut repo: Repository,
+    mut run: FsckRun,
+    base: CheckoutBase,
+    own: String,
+) -> Result[(), String] waits {
+    let shown = "\(run.plan.place)/\(base.name)index"
+    // Only the index of another checkout is named.
+    let label = if base.name == own {
+        ""
+    } else {
+        clone(shown)
+    }
+    let mut raw: Bytes = []
+    match read_whole(base.dir, mut raw, "\(base.at)index") {
+        Ok(()) => (),
+        Error(Missing) => return Ok(()),
+        Error(why) => return Error(read_error(why, shown)),
+    }
+    if list.len(raw) < 12 + repo.width {
+        return Error("\(shown): index file smaller than expected")
+    }
+    if !list.starts_with(raw, b"DIRC") {
+        let mut word = string.new()
+        for i in 0u64 .. 4 {
+            string.push(mut word, std.hex.encode_slice(raw, 3 - i, 4 - i))
+        }
+        report_line(mut run.log, "error: bad signature 0x\(word)")
+        return Error("index file corrupt")
+    }
+    let version: u32 = list.word_be(raw, 4)
+    if version < 2 || version > 4 {
+        report_line(mut run.log, "error: bad index version \(version)")
+        return Error("index file corrupt")
+    }
+    let mut notes: List[String] = []
+    let found = match whole_index(repo, base.dir, base.at, clone(raw), true) {
+        Ok((take whole, _)) => index.all_named_fsck(repo.format, whole, mut notes),
+        Error(take why) => Error(take why),
+    }
+    for note in notes {
+        report_line(mut run.log, note)
+    }
+    let (rows, extra) = match found {
+        Ok(take named) => take named,
+        Error("wrong Git index checksum") => {
+            report_line(mut run.log, "error: bad index file sha1 signature")
+            return Error("index file corrupt")
+        },
+        Error("unsorted Git index") => {
+            return Error("unordered stage entries in index")
+        },
+        Error(why) => {
+            if string.contains(why, ": index file open failed:") {
+                return Error(clone(why))
+            }
+            if string.starts_with(why, "index uses ") {
+                report_line(mut run.log, "error: \(why)")
+            } else {
+                report_line(mut run.log, "error: \(shown): \(why)")
+            }
+            return Error("index file corrupt")
+        },
+    }
+    for item in rows {
+        if item.mode == Submodule || item.intent_to_add {
+            continue
+        }
+        let row = id_row(mut run.graph, item.id)
+        if map.contains(run.graph.bad, row) {
+            map.insert(mut run.graph.bad, row, false)
+        }
+        if !claim(mut run, row, claim_code(tree.kind(item.mode))) {
+            continue
+        }
+        add_root(mut run, row, "\(label):\(raw_text(object.path_bytes(item.path)))")
+    }
+    let mut first = true
+    let mut lost = false
+    for (id, kind) in extra {
+        if lost && kind == Tree {
+            continue
+        }
+        let row = id_row(mut run.graph, id)
+        let title = if kind == Tree && first {
+            "\(label):"
+        } else {
+            ""
+        }
+        first = first && kind != Tree
+        if kind == Tree {
+            say_checking(mut run, "cache tree of \(shown)")
+            read_once(mut repo, mut run, row)?
+        }
+        let mut unreadable = false
+        if kind == Tree && run.plan.connectivity {
+            match load_once(mut repo, id, 0, NO_LIMIT, Named) {
+                Ok(_) => (),
+                Error(MissingObject(_)) => {
+                    unreadable = true
+                },
+                Error(_) => {
+                    if let Some(why) = damaged(mut repo, mut run, id)? {
+                        return Error(why)
+                    }
+                    unreadable = true
+                },
+            }
+        }
+        let here = run.graph.flags[row] & HERE != 0 || !run.plan.full && is_stored(mut repo, id)
+        if !here || unreadable {
+            if is_missing_by_promise(mut repo, mut run, row)? {
+                continue
+            }
+            let (bit, part) = if kind == Tree {
+                (BAD_REF, "cache-tree")
+            } else {
+                (BAD_LINK, "resolve-undo")
+            }
+            let line = "\(object.hex(id)): invalid sha1 pointer in \(part) of \(shown)"
+            fault(mut run.log, bit, line)
+            // Git doesn't look for the subtrees of a tree it hasn't got.
+            lost = lost || title != ""
+            continue
+        }
+        if !claim(mut run, row, claim_code(kind)) {
+            continue
+        }
+        if title == "" {
+            let named = replace(mut run.plan.name_objects, false)
+            add_root(mut run, row, title)
+            run.plan.name_objects = named
+        } else {
+            add_root(mut run, row, title)
+        }
+    }
+    Ok(())
+}

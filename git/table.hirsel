@@ -1,0 +1,561 @@
+/// How far an opened repository relies on its pack indexes and commit graphs. `Verified` hashes
+/// each file and checks its order before the first use, for work that deletes or repacks objects.
+/// `Structural` checks only the bounds of the parts it reads, so a damaged file can give a wrong
+/// lookup. `Appending` reads the same way and may add objects and move references, since that
+/// deletes nothing the damaged file describes. Object contents are checked against their names,
+/// except that `Structural` takes the commits, tags and trees it walks through as they are.
+pub type Trust: key = Verified | Structural | Appending
+
+// A pack index or commit graph, read whole or in the parts that are needed.
+type Table {
+    db: Dir,
+    path: String,
+    size: u64,
+    whole: bool,
+    // Too large for the memory allowed, so only short parts are held.
+    paged: bool,
+    // The whole file, or `SHORT_PARTS` short parts and then blocks.
+    pages: List[Bytes],
+    // Where each short part starts in the file, and the one to give up next.
+    starts: List[u64],
+    turn: u64,
+    // For each block of a file read in parts, how many short parts were read in it, or else its
+    // page and `BLOCK_HELD`.
+    places: List[u32],
+    // How many short parts of a block are read before the block.
+    patience: u32,
+    searches: u64,
+}
+
+const SMALL_TABLE: u64 = 65536
+
+const TABLE_BLOCK: u64 = 65536
+
+// Together with `TABLE_FIELD`, the largest buffer that does not take a memory mapping of its own.
+const TABLE_PART: u64 = 4032
+
+const SHORT_PARTS: u64 = 8
+
+// Reading a block into fresh memory costs about as much as 16 short reads. Names are looked up all
+// over an index, so few of its blocks earn that, while a walk through history comes back to every
+// block of a commit graph.
+const INDEX_PATIENCE: u32 = 32
+
+const GRAPH_PATIENCE: u32 = 4
+
+const BLOCK_HELD: u32 = 0x80000000
+
+// How long a short part is, unless the file ends before.
+const SHORT_READ: u64 = 4096
+
+// Each block repeats the start of the next one, so a field of this size never spans two.
+const TABLE_FIELD: u64 = 64
+
+// A file is worth holding whole after one search for each stretch of this size.
+const TABLE_SEARCH: u64 = 256
+
+fn open_table_file(db: Dir, path: String) -> Result[HostFile, LoadFault] waits {
+    match host.open(db, path, Read) {
+        Ok(take file) => Ok(take file),
+        Error(NotFound) => Error(PackGone),
+        Error(_) => Error(Invalid("cannot read Git \(path)")),
+    }
+}
+
+// `whole` is the largest file to hold as one page.
+fn open_table(
+    db: Dir,
+    path: String,
+    whole: u64,
+    mut file: Option[HostFile],
+) -> Result[Table, LoadFault] waits {
+    open_bounded_table(db, path, whole, NO_LIMIT, mut file)
+}
+
+fn open_bounded_table(
+    db: Dir,
+    path: String,
+    whole: u64,
+    budget: u64,
+    mut file: Option[HostFile],
+) -> Result[Table, LoadFault] waits {
+    let mut handle = open_table_file(db, path)?
+    let Ok(Stat(kind: File, size, ..)) = host.stat_file(mut handle) else {
+        return Error(Invalid("cannot read Git \(path)"))
+    }
+    let paged = size > budget
+    file = Some(take handle)
+    let mut t = Table(
+        db,
+        path: clone(path),
+        size,
+        whole: !paged && size <= whole,
+        paged,
+        pages: [],
+        starts: [],
+        turn: 1,
+        places: [],
+        patience: INDEX_PATIENCE,
+        searches: 0,
+    )
+    if t.whole {
+        list.push(mut t.pages, [])
+    } else if !paged {
+        list.fill(mut t.places, (size - 1) / TABLE_BLOCK + 1, 0)
+    }
+    Ok(take t)
+}
+
+// Reads n bytes at a position into a buffer, in place of what it held.
+fn read_part(
+    db: Dir,
+    path: String,
+    mut file: Option[HostFile],
+    at: u64,
+    n: u64,
+    mut raw: Bytes,
+) -> Result[(), LoadFault] waits {
+    if option.is_none(file) {
+        file = Some(open_table_file(db, path)?)
+    }
+    // The read fills all the room there is, so a buffer for a longer part would copy more than n.
+    if list.capacity(raw) != n {
+        raw = []
+    }
+    list.clear(mut raw)
+    list.try_reserve(mut raw, n) ?=> |_| Invalid("not enough memory to read Git \(path)")
+    if let Some(mut handle) = file {
+        let _ = host.read_at(mut handle, at, mut raw) ?=> |_| Invalid("cannot read Git \(path)")
+    }
+    if list.len(raw) < n {
+        return Error(Invalid("truncated Git \(path)"))
+    }
+    list.truncate(mut raw, n)
+    Ok(())
+}
+
+// Holds the whole file in one page from now on. False if that can't be done.
+fn read_table(mut t: Table, mut file: Option[HostFile]) -> bool waits {
+    let mut raw: Bytes = []
+    if result.is_err(read_part(t.db, t.path, mut file, 0, t.size, mut raw)) {
+        return false
+    }
+    t.whole = true
+    t.pages = [take raw]
+    t.starts = []
+    t.places = []
+    true
+}
+
+// Reads the page that holds n bytes at a position, and returns the page and the place in it. The
+// next call may put another part in that page.
+fn hold(
+    mut t: Table,
+    mut file: Option[HostFile],
+    at: u64,
+    n: u64,
+) -> Result[(u64, u64), LoadFault] waits {
+    if n == 0 || n > TABLE_FIELD || n > t.size || at > t.size - n {
+        return Error(Invalid("invalid position in Git \(t.path)"))
+    }
+    if t.whole {
+        if list.is_empty(t.pages[0]) {
+            read_part(t.db, t.path, mut file, 0, t.size, mut t.pages[0])?
+        }
+        return Ok((0, at))
+    }
+    let place = if t.paged {
+        0u32
+    } else {
+        t.places[at / TABLE_BLOCK]
+    }
+    if place >= BLOCK_HELD {
+        return Ok((int.widen(place - BLOCK_HELD), at % TABLE_BLOCK))
+    }
+    for i in 0u64 .. list.len(t.starts) {
+        // A part that starts later wraps around to a large distance.
+        let from = int.wrapping_sub(at, t.starts[i])
+        if from <= SHORT_READ - n {
+            return Ok((i, from))
+        }
+    }
+    read_more(mut t, mut file, at, place)
+}
+
+fn read_more(
+    mut t: Table,
+    mut file: Option[HostFile],
+    at: u64,
+    read: u32,
+) -> Result[(u64, u64), LoadFault] waits {
+    let block = at / TABLE_BLOCK
+    let count = list.len(t.pages)
+    if !t.paged && read == t.patience && count >= SHORT_PARTS {
+        let start = block * TABLE_BLOCK
+        let mut raw: Bytes = []
+        let size = order.min(TABLE_BLOCK + TABLE_FIELD, t.size - start)
+        read_part(t.db, t.path, mut file, start, size, mut raw)?
+        list.push(mut t.pages, take raw)
+        t.places[block] = BLOCK_HELD + int.narrow(count)
+        return Ok((count, at - start))
+    }
+    let start = at - order.min(at, TABLE_PART / 2)
+    let size = order.min(SHORT_READ, t.size - start)
+    let mut turn = list.len(t.starts)
+    if turn < SHORT_PARTS {
+        list.push(mut t.pages, [])
+        list.push(mut t.starts, t.size)
+    } else {
+        // The first part has the counts that every search starts from.
+        turn = t.turn
+        t.turn = turn % (SHORT_PARTS - 1) + 1
+    }
+    // Until the read succeeds, the part starts where no field does.
+    t.starts[turn] = t.size
+    read_part(t.db, t.path, mut file, start, size, mut t.pages[turn])?
+    t.starts[turn] = start
+    if !t.paged && read < t.patience {
+        t.places[block] = read + 1
+    }
+    Ok((turn, at - start))
+}
+
+fn table_word(mut t: Table, mut file: Option[HostFile], at: u64) -> Result[u64, LoadFault] waits {
+    if t.whole && !list.is_empty(t.pages[0]) && at + 4 <= t.size {
+        return Ok(int.widen(list.word_be::[u32](t.pages[0], at)))
+    }
+    let (page, from) = hold(mut t, mut file, at, 4)?
+    Ok(be32(t.pages[page], from))
+}
+
+fn table_long(mut t: Table, mut file: Option[HostFile], at: u64) -> Result[u64, LoadFault] waits {
+    let (page, from) = hold(mut t, mut file, at, 8)?
+    Ok(list.word_be(t.pages[page], from))
+}
+
+fn table_order(
+    mut t: Table,
+    mut file: Option[HostFile],
+    at: u64,
+    name: Bytes,
+) -> Result[Order, LoadFault] waits {
+    let n = list.len(name)
+    let (page, from) = hold(mut t, mut file, at, n)?
+    Ok(list.compare_bytes(list.slice(t.pages[page], from, from + n), name))
+}
+
+fn table_hex(
+    mut t: Table,
+    mut file: Option[HostFile],
+    at: u64,
+    n: u64,
+) -> Result[String, LoadFault] waits {
+    let (page, from) = hold(mut t, mut file, at, n)?
+    Ok(std.hex.encode_slice(t.pages[page], from, from + n))
+}
+
+// Checks that 256 running totals never fall and end at the row count, so that every range they
+// give stays inside the names.
+fn check_fanout(
+    mut t: Table,
+    mut file: Option[HostFile],
+    start: u64,
+    count: u64,
+) -> Result[bool, LoadFault] waits {
+    let mut prior = 0u64
+    let mut fan = 0u64
+    while fan < 256 {
+        let (page, from) = hold(mut t, mut file, start + fan * 4, 4)?
+        let held = order.min(256 - fan, (list.len(t.pages[page]) - from) / 4)
+        let totals = list.slice(t.pages[page], from, from + held * 4)
+        for i in 0u64 .. held {
+            let next: u64 = int.widen(list.word_be::[u32](totals, i * 4))
+            if next < prior {
+                return Ok(false)
+            }
+            prior = next
+        }
+        fan += held
+    }
+    Ok(prior == count)
+}
+
+fn table_search_whole(
+    raw: Bytes,
+    fanout: u64,
+    first: u64,
+    stride: u64,
+    name: Bytes,
+) -> Result[u64, LoadFault] noalloc {
+    let size = list.len(raw)
+    let n = list.len(name)
+    let at = fanout + 4 * int.widen::[u8, u64](name[0])
+    if at + 4 > size {
+        return Error(Invalid("invalid position in Git index"))
+    }
+    let mut lo: u64 = if at == fanout {
+        0u64
+    } else {
+        int.widen(list.word_be::[u32](raw, at - 4))
+    }
+    let mut hi: u64 = int.widen(list.word_be::[u32](raw, at))
+    if hi <= lo {
+        return Ok(lo)
+    }
+    if n == 0 || n > size || first > size - n || hi - 1 > (size - first - n) / stride {
+        return Error(Invalid("invalid position in Git index"))
+    }
+    let long = n >= 8
+    let key: u64 = if long {
+        list.word_be(name, 0)
+    } else {
+        0
+    }
+    let mut part = (key >> 24) & 0xffffffffu64
+    if !long {
+        for i in 1u64 .. 5 {
+            part = part << 8
+            if i < n {
+                part = part | int.widen::[u8, u64](name[i])
+            }
+        }
+    }
+    let rows = order.min(hi - lo, 0xffffffff)
+    let mut mid = lo + ((hi - lo) * part >> 32)
+    let mut guesses = 0u64
+    while lo < hi {
+        let pos = first + mid * stride
+        let there: u64 = if long {
+            list.word_be(raw, pos)
+        } else {
+            key
+        }
+        let less = if there == key {
+            let order = list.compare_bytes(list.slice(raw, pos, pos + n), name)
+            if order == Equal
+                && long
+                && (mid == lo || list.word_be::[u64](raw, pos - stride) != key) {
+                return Ok(mid)
+            }
+            order == Less
+        } else {
+            there < key
+        }
+        if less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+        guesses += 1
+        let gap = if there < key {
+            key - there
+        } else {
+            there - key
+        }
+        let far = (order.min(gap, 0xffffffffffffffu64) >> 24) * rows >> 32
+        mid = if guesses > 4 || gap >> 56 != 0 {
+            lo + (hi - lo) / 2
+        } else if less {
+            order.min(lo + far, order.max(hi, 1) - 1)
+        } else {
+            order.max(hi - order.min(hi, far + 1), lo)
+        }
+    }
+    Ok(lo)
+}
+
+// The first row at or after a name, among rows of stride bytes whose names start at first.
+fn table_search(
+    mut t: Table,
+    mut file: Option[HostFile],
+    fanout: u64,
+    first: u64,
+    stride: u64,
+    name: Bytes,
+) -> Result[u64, LoadFault] waits {
+    let mut same = false
+    search_rows(mut t, mut file, fanout, first, stride, name, mut same)
+}
+
+// The first row with a name, among `count` rows.
+fn table_find(
+    mut t: Table,
+    mut file: Option[HostFile],
+    fanout: u64,
+    first: u64,
+    stride: u64,
+    count: u64,
+    name: Bytes,
+) -> Result[Option[u64], LoadFault] waits {
+    let mut same = false
+    let row = search_rows(mut t, mut file, fanout, first, stride, name, mut same)?
+    if same || (row < count && table_order(mut t, mut file, first + row * stride, name)? == Equal) {
+        return Ok(Some(row))
+    }
+    Ok(None)
+}
+
+// How many names start with a smaller byte, and how many with this one or a smaller one.
+fn fan_range(
+    mut t: Table,
+    mut file: Option[HostFile],
+    fanout: u64,
+    byte: u8,
+) -> Result[(u64, u64), LoadFault] waits {
+    if byte == 0 {
+        return Ok((0, table_word(mut t, mut file, fanout)?))
+    }
+    let both = table_long(mut t, mut file, fanout + 4 * int.widen::[u8, u64](byte) - 4)?
+    Ok((both >> 32, both & 0xffffffff))
+}
+
+// As `table_search`. `same` becomes true where the search saw that the row has the name. Otherwise
+// that is still open.
+fn search_rows(
+    mut t: Table,
+    mut file: Option[HostFile],
+    fanout: u64,
+    first: u64,
+    stride: u64,
+    name: Bytes,
+    mut same: bool,
+) -> Result[u64, LoadFault] waits {
+    if t.whole && !list.is_empty(t.pages[0]) {
+        return table_search_whole(t.pages[0], fanout, first, stride, name)
+    }
+    t.searches += 1
+    if !t.paged && t.searches == t.size / TABLE_SEARCH && read_table(mut t, mut file) {
+        return table_search_whole(t.pages[0], fanout, first, stride, name)
+    }
+    let (mut lo, mut hi) = fan_range(mut t, mut file, fanout, name[0])?
+    if hi <= lo {
+        return Ok(lo)
+    }
+    // Names are spread evenly, so look around where this one should be. A prefix can be shorter
+    // than the digits that say where.
+    let n = list.len(name)
+    let long = n >= 8
+    let key: u64 = if long {
+        list.word_be(name, 0)
+    } else {
+        0
+    }
+    let mut part = (key >> 24) & 0xffffffff
+    if !long {
+        for i in 1u64 .. 5 {
+            part = part << 8
+            if i < n {
+                part = part | int.widen::[u8, u64](name[i])
+            }
+        }
+    }
+    let rows = order.min(hi - lo, 0xffffffff)
+    let mut row = lo + ((hi - lo) * part >> 32)
+    let bits = 64 - int.widen::[u32, u64](int.leading_zeros(hi - lo))
+    let reach = 2u64 << (bits / 2)
+    let mut tries = 0u64
+    while lo < hi {
+        // Search the rows near this one that lie in the same page.
+        let (page, from) = hold(mut t, mut file, first + row * stride, n)?
+        let raw = view t.pages[page]
+        let start = row - order.min(order.min(from / stride, row - lo), reach)
+        let end = row
+            + 1
+            + order.min(order.min((list.len(raw) - from - n) / stride, hi - 1 - row), reach)
+        let base = from - (row - start) * stride
+        let mut low = start
+        let mut high = end
+        let mut mid = row
+        let mut guesses = 0u64
+        while low < high {
+            let at = base + (mid - start) * stride
+            let there: u64 = if long {
+                list.word_be(raw, at)
+            } else {
+                key
+            }
+            let less = if there == key {
+                let order = list.compare_bytes(list.slice(raw, at, at + n), name)
+                // Only the first of several rows with the name will do.
+                if order == Equal
+                    && long
+                    && (
+                        if mid > start {
+                            list.word_be::[u64](raw, at - stride) != key
+                        } else {
+                            mid == lo
+                        }
+                    ) {
+                    same = true
+                    return Ok(mid)
+                }
+                order == Less
+            } else {
+                there < key
+            }
+            if less {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+            // Names this far apart are usually that many rows apart.
+            guesses += 1
+            let gap = if there < key {
+                key - there
+            } else {
+                there - key
+            }
+            let far = (order.min(gap, 0xffffffffffffffu64) >> 24) * rows >> 32
+            mid = if guesses > 4 || gap >> 56 != 0 {
+                low + (high - low) / 2
+            } else if less {
+                order.min(low + far, order.max(high, 1) - 1)
+            } else {
+                order.max(high - order.min(high, far + 1), low)
+            }
+        }
+        if low == start {
+            hi = start
+        } else if low == end {
+            lo = end
+        } else {
+            return Ok(low)
+        }
+        // Then the rows next to those, and halves when the names are not spread evenly.
+        tries += 1
+        row = if tries > 2 || hi == lo {
+            lo + (hi - lo) / 2
+        } else if low == start {
+            hi - 1
+        } else {
+            lo
+        }
+    }
+    Ok(lo)
+}
+
+fn table_checksum_matches(
+    mut t: Table,
+    mut file: Option[HostFile],
+    format: object.Format,
+) -> Result[bool, String] waits {
+    let end = t.size - object.width(format)
+    if t.whole {
+        let raw = view t.pages[0]
+        return Ok(
+            object.checksum(format, list.slice(raw, 0, end))
+                == std.hex.encode_slice(raw, end, t.size),
+        )
+    }
+    let mut sum = wire.new_sum(format)
+    let mut chunk: Bytes = []
+    let mut at = 0u64
+    while at < end {
+        let n = order.min(PART, end - at)
+        read_part(t.db, t.path, mut file, at, n, mut chunk) ?=> |why| load_error(why)
+        wire.add_sum(mut sum, chunk, n)
+        at += n
+    }
+    read_part(t.db, t.path, mut file, end, t.size - end, mut chunk) ?=> |why| load_error(why)
+    Ok(wire.sum_of(sum) == chunk)
+}

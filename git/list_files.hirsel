@@ -1,0 +1,586 @@
+/// The staged rows with what else a listing shows about them.
+pub type IndexListing {
+    rows: List[index.Entry],
+    /// The recorded sizes that `rows` leaves out because the file may have changed since, by
+    /// position.
+    unsure: List[(u64, u32)],
+    /// The versions that were in conflict at the paths resolved since.
+    resolved: List[index.Entry],
+}
+
+/// Reads the index row by row, for a listing that needs nothing else. Returns nothing without an
+/// index, and in a sparse checkout, where a row's marks also depend on the worktree.
+pub fn index_reader(mut repo: Repository) -> Result[Option[index.Reader], String] waits {
+    if option.is_some(repo.sparse_root) && !repo.sparse_shown {
+        return Ok(None)
+    }
+    index_reader_plain(mut repo)
+}
+
+/// Reads the index row by row when the caller does not inspect skip-worktree marks.
+pub fn index_reader_plain(mut repo: Repository) -> Result[Option[index.Reader], String] waits {
+    let Some((take raw, _)) = index_data(mut repo)? else {
+        return Ok(None)
+    }
+    Ok(Some(index.reader(repo.format, take raw)?))
+}
+
+/// With `folded`, a folder that a sparse index records as one row stays one. Its row has mode
+/// `Directory` and a path without the trailing slash.
+pub fn index_listing(mut repo: Repository, folded: bool) -> Result[IndexListing, String] waits {
+    let mut rows: List[index.Entry] = []
+    let mut raw: Bytes = []
+    let mut modified_ns = 0i64
+    let mut kept = false
+    if folded {
+        if let Some(take found) = folded_rows(mut repo)? {
+            if let Some((take file_raw, mtime)) = index_file_data(mut repo)? {
+                kept = true
+                rows = take found
+                raw = take file_raw
+                modified_ns = mtime
+            }
+        }
+    }
+    if !kept {
+        let Some((take expanded, mtime)) = index_data(mut repo)? else {
+            return Ok(IndexListing(rows: [], unsure: [], resolved: []))
+        }
+        rows = index.decode(repo.format, expanded)?
+        raw = take expanded
+        modified_ns = mtime
+    }
+    reveal(repo, mut rows)?
+    let unsure = index.distrust(mut rows, modified_ns)
+    Ok(IndexListing(
+        rows: take rows,
+        unsure: take unsure,
+        resolved: index.resolved(repo.format, raw)?,
+    ))
+}
+
+/// How a tracked file differs from its row. `Displaced` has a directory or special file in its
+/// place.
+pub type FileChange: key + send = Kept | Edited | Displaced | Missing
+
+// Whether Git cannot look at the file, once it has said so.
+fn says_barred(mut work: WorkFiles, repo: Repository, name: Bytes) -> bool waits {
+    let Some(why) = barred(work.root, mut work.dirs.real, name) else {
+        return false
+    }
+    say(repo, "error: cannot lstat '", name, "': \(why)")
+    true
+}
+
+/// Compares each wanted row with the worktree. Without `contents`, only files that are missing are
+/// told apart. `head` finds the commit a submodule is at, if it
+/// has one.
+pub fn file_changes(
+    mut repo: Repository,
+    worktree: Dir,
+    rows: List[index.Entry],
+    wanted: List[bool],
+    contents: bool,
+    head: scoped fn(path: String) -> Result[Option[object.Id], String] waits,
+) -> Result[List[FileChange], String] waits {
+    let mut work = work_files(repo, worktree, ".", rows)
+    work.sizes = Reading
+    attributes_below(mut repo, worktree)
+    attributes_with(mut repo, rows, false)
+    let pre = precheck_rows(repo, worktree, rows, wanted, contents)
+    let has_pre = !list.is_empty(pre)
+    let mut out: List[FileChange] = list.with_capacity(list.len(rows))
+    for at in 0u64 .. list.len(rows) {
+        let row = view rows[at]
+        if !wanted[at] || row.skip_worktree {
+            list.push(mut out, Kept)
+            continue
+        }
+        let name = object.path_bytes(row.path)
+        let mut found: FileChange = Kept
+        if row.assume_valid || row.intent_to_add || !contents {
+            if has_pre && !contents {
+                match pre[at] {
+                    Clean(_) => {
+                        list.push(mut out, Kept)
+                        continue
+                    },
+                    _ => (),
+                }
+            }
+            let seen = look(work.root, mut work.dirs.real, name)
+            let there = match seen {
+                Ok(Some(_)) => true,
+                _ => false,
+            }
+            if !there && says_barred(mut work, repo, name) {
+                list.push(mut out, Missing)
+                continue
+            }
+            match seen? {
+                None => {
+                    found = Missing
+                },
+                Some(_) if row.intent_to_add && contents => {
+                    found = Edited
+                },
+                Some(_) => (),
+            }
+            list.push(mut out, found)
+            continue
+        }
+        if has_pre {
+            match pre[at] {
+                Clean(_) => {
+                    list.push(mut out, Kept)
+                    continue
+                },
+                Changed(_, _) => {
+                    list.push(mut out, Edited)
+                    continue
+                },
+                _ => (),
+            }
+        }
+        let state = row_state(mut work, mut repo, rows, at)
+        let there = match state {
+            Ok(Same(_) | Differs(_, _)) => true,
+            _ => false,
+        }
+        if !there && says_barred(mut work, repo, name) {
+            list.push(mut out, Missing)
+            continue
+        }
+        match state? {
+            Same(_) => {
+                if row.mode == Submodule {
+                    let at = head(row_name(row)?)?
+                    if at != None && at != Some(clone(row.id)) {
+                        found = Edited
+                    }
+                }
+            },
+            Differs(_, _) => {
+                found = Edited
+            },
+            Gone => {
+                found = if option.is_none(look(work.root, mut work.dirs.real, name)?) {
+                    Missing
+                } else {
+                    Displaced
+                }
+            },
+        }
+        list.push(mut out, found)
+    }
+    Ok(take out)
+}
+
+/// What to list of the files no row names.
+pub type OtherFiles {
+    /// Only what the rules ignore, or only the rest.
+    ignored: bool,
+    /// Whether there are any rules.
+    ruled: bool,
+    /// Names a directory without tracked files instead of what is in it.
+    directories: bool,
+    empty: bool,
+}
+
+type OtherState: key + send = Nothing | Ignored | Plain
+
+type OtherDirectory {
+    name: Bytes,
+    // The closest directory above it without tracked files.
+    above: Option[u64],
+    state: OtherState,
+    // Ignored by a rule of its own.
+    hidden: bool,
+    // Listed by its contents, because a path names something inside it.
+    open: bool,
+}
+
+fn raise(mut dirs: List[OtherDirectory], at: Option[u64], state: OtherState) {
+    if let Some(i) = at {
+        if dirs[i].state == Nothing || state == Plain {
+            dirs[i].state = state
+        }
+    }
+}
+
+fn known_paths(repo: Repository, rows: List[index.Entry]) -> Result[Tracked, String] {
+    let mut known = no_paths(repo)
+    let mut last: Option[u64] = None
+    for at in 0u64 .. list.len(rows) {
+        if let Some(i) = last && rows[i].path == rows[at].path {
+            continue
+        }
+        last = Some(at)
+        let name = object.path_bytes(rows[at].path)
+        track(mut known, name)
+        if rows[at].mode == Submodule {
+            map.insert(mut known.modules, clone(name), ())
+        }
+    }
+    Ok(take known)
+}
+
+/// The untracked files and directories, which end in a slash, in order.
+pub fn other_files(
+    mut repo: Repository,
+    worktree: Dir,
+    rows: List[index.Entry],
+    spec: Pathspec,
+    mut rules: Ignores,
+    want: OtherFiles,
+    mut used: List[bool],
+) -> Result[List[Bytes], String] waits {
+    let known = known_paths(repo, rows)?
+    let mut out: List[Bytes] = []
+    let mut dirs: List[OtherDirectory] = []
+    let mut places: Map[Bytes, u64] = map.new()
+    // Files and other repositories, each with the closest directory without tracked files.
+    let mut files: List[(Bytes, Option[u64], bool)] = []
+    let mut scan = walk_asked(repo, worktree, spec, map.new())
+    while let Some(kind) = walk_listed(mut repo, mut scan, mut rules.real)? {
+        let name = clone(scan.path)
+        if ends_in_dot_git(repo, name) {
+            walk_past(mut scan)
+            continue
+        }
+        let above = if want.directories {
+            option.copied(map.get(places, parent_of(name)))
+        } else {
+            None
+        }
+        let mut nested = false
+        if let Directory = kind {
+            if map.contains(known.modules, name) {
+                walk_past(mut scan)
+                continue
+            }
+            if spelled(known.dirs, known.fold, name) != None {
+                if !may_select_below(spec, name) {
+                    walk_past(mut scan)
+                } else if follows_attributes(spec) {
+                    // Git enters it either way, and says which attribute files it cannot read.
+                    let _ = walk_enters(mut repo, spec, name)?
+                }
+                continue
+            }
+            if !walk_enters(mut repo, spec, name)? {
+                walk_past(mut scan)
+                continue
+            }
+            let replaced = spelled(known.files, known.fold, name) != None
+            if replaced && want.directories {
+                walk_past(mut scan)
+                continue
+            }
+            let hidden = !replaced
+                && want.ruled
+                && is_ignored(mut rules, mut repo, worktree, name, true)?
+            if hidden && !want.ignored {
+                walk_past(mut scan)
+                continue
+            }
+            nested = !replaced && holds_repository(worktree, mut rules.real, name)?
+            if !nested {
+                if !want.directories {
+                    continue
+                }
+                let open = if want.ignored {
+                    names_below(spec, name)
+                } else {
+                    let mut seen: List[bool] = []
+                    !choose_path(mut repo, spec, path_in(name, []), true, mut seen)?
+                }
+                let mut state: OtherState = Nothing
+                if hidden && want.empty {
+                    state = Ignored
+                }
+                if !want.ignored && want.empty && !open {
+                    // What it holds makes no difference.
+                    walk_past(mut scan)
+                    state = Plain
+                }
+                if hidden && want.empty {
+                    walk_past(mut scan)
+                }
+                map.insert(mut places, clone(name), list.len(dirs))
+                list.push(mut dirs, OtherDirectory(name: clone(name), above, state, hidden, open))
+                continue
+            }
+            walk_past(mut scan)
+        } else if spelled(known.files, known.fold, name) != None {
+            continue
+        }
+        if let Other = kind {
+            continue
+        }
+        let ignored = want.ruled && is_ignored(mut rules, mut repo, worktree, name, nested)?
+        if want.directories {
+            raise(
+                mut dirs,
+                above,
+                if ignored {
+                    Ignored
+                } else {
+                    Plain
+                },
+            )
+        } else if ignored != want.ignored {
+            continue
+        }
+        if let Some(i) = above && !want.ignored && !dirs[i].open {
+            continue
+        }
+        let shown = if nested {
+            path_in(name, [])
+        } else {
+            clone(name)
+        }
+        if want.directories || choose_path(mut repo, spec, shown, nested, mut used)? {
+            list.push(mut files, (take shown, above, ignored))
+        }
+    }
+    // Each directory comes after the ones above it.
+    let mut left = list.len(dirs)
+    while left > 0 {
+        left -= 1
+        let mut state = dirs[left].state
+        if state == Nothing && want.empty {
+            state = Plain
+            dirs[left].state = Plain
+        }
+        if state != Nothing {
+            let above = dirs[left].above
+            raise(mut dirs, above, state)
+        }
+    }
+    // Whether something above already stands for what is inside, by directory.
+    let mut covered: List[bool] = []
+    for i in 0u64 .. list.len(dirs) {
+        let dir = view dirs[i]
+        let under = if let Some(k) = dir.above {
+            covered[k] || !want.ignored && !dirs[k].open || !want.empty && !dirs[k].open
+        } else {
+            false
+        }
+        list.push(mut covered, under)
+        let wanted: OtherState = if want.ignored {
+            Ignored
+        } else {
+            Plain
+        }
+        if under || dir.state != wanted || dir.open && !want.ignored {
+            continue
+        }
+        let shown = path_in(dir.name, [])
+        if choose_path(mut repo, spec, shown, true, mut used)? || dir.open && dir.hidden {
+            list.push(mut out, take shown)
+        }
+    }
+    for (name, above, ignored) in files {
+        if ignored != want.ignored {
+            continue
+        }
+        if let Some(i) = above && (covered[i] || !want.empty && !dirs[i].open) {
+            continue
+        }
+        let nested = list.ends_with(name, b"/")
+        if !want.directories || choose_path(mut repo, spec, name, nested, mut used)? {
+            list.push(mut out, clone(name))
+        }
+    }
+    list.sort_stable(
+        mut out,
+        fn(a: Bytes, b: Bytes) -> Order {
+            list.compare_bytes(a, b)
+        },
+    )
+    Ok(take out)
+}
+
+/// The untracked files that stand where a checkout has to put something else. Unless `deep`, a
+/// directory in place of a file counts only for the files directly in it.
+pub fn killed_files(
+    mut repo: Repository,
+    worktree: Dir,
+    rows: List[index.Entry],
+    spec: Pathspec,
+    mut rules: Ignores,
+    want: OtherFiles,
+    deep: bool,
+    mut used: List[bool],
+) -> Result[List[Bytes], String] waits {
+    let known = known_paths(repo, rows)?
+    let mut out: List[Bytes] = []
+    let mut scan = walk_asked(repo, worktree, spec, map.new())
+    // The directory in place of a file that the scan is in.
+    let mut within: Bytes = []
+    while let Some(kind) = walk_listed(mut repo, mut scan, mut rules.real)? {
+        let name = clone(scan.path)
+        if ends_in_dot_git(repo, name) {
+            walk_past(mut scan)
+            continue
+        }
+        let inside = !list.is_empty(within) && list.starts_with(name, within)
+        let mut shown = clone(name)
+        let mut directory = false
+        if let Directory = kind {
+            if map.contains(known.modules, name) || !may_select_below(spec, name) {
+                walk_past(mut scan)
+                continue
+            }
+            if spelled(known.dirs, known.fold, name) != None {
+                continue
+            }
+            if spelled(known.files, known.fold, name) == None {
+                if !inside || !deep {
+                    walk_past(mut scan)
+                }
+                continue
+            }
+            if !want.directories {
+                within = path_in(name, [])
+                continue
+            }
+            walk_past(mut scan)
+            list.push(mut shown, b'/')
+            directory = true
+        } else if !inside && spelled(known.dirs, known.fold, name) == None {
+            continue
+        }
+        if let Other = kind {
+            continue
+        }
+        if want.ruled
+            && !directory
+            && is_ignored(mut rules, mut repo, worktree, name, false)? != want.ignored {
+            continue
+        }
+        if choose_path(mut repo, spec, shown, directory, mut used)? {
+            list.push(mut out, take shown)
+        }
+    }
+    list.sort_stable(
+        mut out,
+        fn(a: Bytes, b: Bytes) -> Order {
+            list.compare_bytes(a, b)
+        },
+    )
+    Ok(take out)
+}
+
+/// Classifies the original bytes for either column of ls-files --eol.
+pub fn line_ends(body: Bytes) -> String {
+    let endings = count_lines(body)
+    if endings.binary {
+        return "-text"
+    }
+    if endings.crlf > 0 {
+        return if endings.lf > 0 {
+            "mixed"
+        } else {
+            "crlf"
+        }
+    }
+    if endings.lf > 0 {
+        "lf"
+    } else {
+        "none"
+    }
+}
+
+/// The line endings of the version of a path in the index: the resolved one, or else ours.
+pub fn staged_ends(
+    mut repo: Repository,
+    rows: List[index.Entry],
+    path: Bytes,
+) -> Result[String, String] waits {
+    let Some(first) = find_row(rows, path) else {
+        return Ok("")
+    }
+    for at in first .. list.len(rows) {
+        if object.path_bytes(rows[at].path) != path {
+            break
+        }
+        if rows[at].stage != 0 && rows[at].stage != 2 {
+            continue
+        }
+        if rows[at].mode != File && rows[at].mode != Executable {
+            return Ok("")
+        }
+        if option.is_none(object_kind(mut repo, rows[at].id)?) {
+            break
+        }
+        return Ok(line_ends(read(mut repo, rows[at].id)?.body))
+    }
+    Ok("none")
+}
+
+/// The line endings of the file at a path, empty where there is no readable regular file.
+pub fn file_ends(mut reader: WorkReader, name: Bytes) -> Result[String, String] waits {
+    if list.ends_with(name, b"/") {
+        return Ok("")
+    }
+    let mut body: Bytes = []
+    match read_work_file(mut reader, name, None, mut body) {
+        Ok(true) => Ok(line_ends(body)),
+        Ok(false) | Error(_) => Ok(""),
+    }
+}
+
+/// How the attributes of a path say to convert its line endings, in the words of a rule.
+pub fn shown_ending_rule(mut repo: Repository, path: Bytes) -> Result[String, String] waits {
+    let found = path_attributes(mut repo, path, ["text", "crlf", "eol"])?
+    let mut kind = ""
+    for i in 0u64 .. 2 {
+        kind = match view found[i] {
+            Set => "text",
+            Unset => return Ok("-text"),
+            Value(b"auto") => "text=auto",
+            Value(b"input") => "input",
+            _ => "",
+        }
+        if kind != "" {
+            break
+        }
+    }
+    let ending = if found[2] == Value(b"lf") {
+        " eol=lf"
+    } else if found[2] == Value(b"crlf") {
+        " eol=crlf"
+    } else if kind == "input" {
+        " eol=lf"
+    } else {
+        ""
+    }
+    if kind == "input" || kind == "" && ending != "" {
+        kind = "text"
+    }
+    Ok("\(kind)\(ending)")
+}
+
+/// The rows of a tree that `rows` has no resolved version of, as rows of stage one.
+pub fn tree_overlay(
+    mut repo: Repository,
+    rows: List[index.Entry],
+    obj: Object,
+    spec: Pathspec,
+) -> Result[List[index.Entry], String] waits {
+    let every = TreeSelection(recursive: true, show_trees: false, only_trees: false, roots: [])
+    let mut walk = walk_tree(repo, obj, take every)?
+    let mut out: List[index.Entry] = []
+    while let Some(entry) = next_tree(mut repo, mut walk)? {
+        let raw = object.path_bytes(entry.path)
+        if let Some(at) = find_row(rows, raw) && rows[at].stage == 0 {
+            continue
+        }
+        if may_select_below(spec, raw) {
+            list.push(mut out, index.staged(repo.format, entry.path, entry.mode, entry.id, 1)?)
+        }
+    }
+    Ok(take out)
+}

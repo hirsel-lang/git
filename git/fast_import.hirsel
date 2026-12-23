@@ -1,0 +1,1157 @@
+/// Counts by kind are (new objects, duplicates). A rejected ref gives a failing exit even
+/// when other refs moved. Fatal stream errors are returned separately.
+pub type ImportCounts {
+    blobs: (u64, u64),
+    trees: (u64, u64),
+    commits: (u64, u64),
+    tags: (u64, u64),
+    marks: u64,
+    branches: u64,
+    blob_deltas: (u64, u64),
+    tree_deltas: (u64, u64),
+    rejected: bool,
+    stats: bool,
+}
+
+type ImportBranch {
+    name: String,
+    target: String,
+    old: Option[object.Id],
+    tip: Option[object.Id],
+    changed: bool,
+    tag: bool,
+}
+
+// A delta this many times shorter than the whole record is expected to be is taken without making
+// that record.
+const SURE_GAIN: u64 = 2
+
+// How much of a line's beginning is compared, and the words of the table of beginnings.
+const MARK_BYTES: u64 = 32
+
+const MARK_WORDS: u64 = 4096
+
+type ImportState {
+    rules: ImportOptions,
+    roots: Map[u64, (object.Id, object.Id)],
+    gitlinks: Map[object.Id, object.Id],
+    counts: ImportCounts,
+    consecutive: Bytes,
+    sparse: Map[u64, object.Id],
+    numbers: List[u64],
+    refs: Map[String, u64],
+    branches: List[ImportBranch],
+    batch: ObjectBatch,
+    pending: Map[object.Id, Object],
+    cached_bytes: u64,
+    memory: u64,
+    tree_bytes: u64,
+    ref_bytes: u64,
+    last_blob: Option[(object.Id, Bytes)],
+    // Bytes of the last whole blob and the last whole tree, and of their records.
+    blob_ratio: (u64, u64),
+    tree_ratio: (u64, u64),
+    trial: Bytes,
+    // Where the lines of the last blob begin, as bits of a hash.
+    marks: List[u64],
+    prior_tree: Option[object.Id],
+    // The earlier versions of trees that still wait in the batch.
+    waiting_priors: Map[object.Id, object.Id],
+    edges: Bytes,
+    unpack: u64,
+}
+
+// How many objects an import may leave as files of their own. Stock Git counts the limit itself in,
+// and takes a negative one as no limit.
+fn import_limit(repo: Repository) -> Result[u64, String] {
+    let most = 10000u64
+    for key in ["fastimport.unpacklimit", "transfer.unpacklimit"] {
+        if let Some(value) = config_value(repo, key) {
+            if let Ok(n) = settings.number(value) && n < 0 {
+                return Ok(most)
+            }
+            return Ok(order.min(most, config_number(repo, key, 0)?))
+        }
+    }
+    Ok(100)
+}
+
+fn import_row(batch: ObjectBatch, id: object.Id) -> Option[u64] {
+    find_entry(batch.set, list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)))
+}
+
+fn import_known(batch: ObjectBatch, id: object.Id) -> bool {
+    if list.is_empty(batch.raw) {
+        map.contains(batch.known, id)
+    } else {
+        option.is_some(import_row(batch, id))
+    }
+}
+
+fn import_flush(mut repo: Repository, mut state: ImportState) -> Result[(), String] waits {
+    if option.is_some(state.rules.edges) && !list.is_empty(state.batch.raw) {
+        let mut tips: Bytes = []
+        for branch in state.branches {
+            if let Some(tip) = branch.tip && !branch.tag && import_known(state.batch, tip) {
+                list.push(mut tips, b' ')
+                object.append_hex(mut tips, tip)
+            }
+        }
+        let sum = install_batch(mut state.batch, mut repo)?
+        let home = match repo.home {
+            Some(place) => clone(place.name),
+            None => ".git"
+        }
+        let store = option.unwrap_or(clone(repo.store_name), "\(home)/objects")
+        list.append(mut state.edges, string.as_bytes("\(store)/pack/pack-\(sum).pack:"))
+        list.append(mut state.edges, tips)
+        list.push(mut state.edges, b'\n')
+        if list.len(state.edges) > BATCH_BYTES {
+            return Error("too many fast-import pack edges")
+        }
+    } else {
+        finish_batch(mut state.batch, mut repo)?
+    }
+    map.clear(mut state.batch.known)
+    map.clear(mut state.pending)
+    state.cached_bytes = 0
+    state.last_blob = None
+    state.memory = 0
+    Ok(())
+}
+
+fn import_count(mut pair: (u64, u64), duplicate: bool) {
+    if duplicate {
+        pair.1 += 1
+    } else {
+        pair.0 += 1
+    }
+}
+
+// Whether the last blob has enough lines of this one for a delta to pay. The lines of this one
+// take their place.
+fn import_alike(mut state: ImportState, body: Bytes) -> bool {
+    let last = replace(mut state.marks, [])
+    let mut marks: List[u64] = []
+    list.fill(mut marks, MARK_WORDS, 0)
+    let n = list.len(body)
+    let mut lines = 0u64
+    let mut shared = 0u64
+    let mut at = 0u64
+    while at + MARK_BYTES <= n {
+        let mut sum = 0u64
+        for k in 0u64 .. 4u64 {
+            let word: u64 = list.word_le(body, at + 8 * k)
+            sum = int.wrapping_mul(sum ^ word, 0x9e3779b97f4a7c15)
+            sum = sum ^ (sum >> 29)
+        }
+        let bit = 1u64 << (sum & 63)
+        let slot = (sum >> 6) % MARK_WORDS
+        lines += 1
+        if !list.is_empty(last) && last[slot] & bit != 0 {
+            shared += 1
+        }
+        marks[slot] = marks[slot] | bit
+        let Some(end) = std.list.find_byte(body, at, n, b'\n') else {
+            break
+        }
+        at = end + 1
+    }
+    state.marks = take marks
+    lines < 4 || shared * 10 >= lines
+}
+
+fn import_delta(
+    mut state: ImportState,
+    kind: object.Kind,
+    body: Bytes,
+    prior: Option[object.Id],
+    alike: bool,
+    mut program: Bytes,
+) -> Option[(u64, u16)] {
+    if state.rules.depth == 0 || list.len(body) > DELTA_MOST {
+        return None
+    }
+    let (id, base) = if kind == Blob {
+        if list.len(body) > state.rules.threshold {
+            return None
+        }
+        let Some(take pair) = replace(mut state.last_blob, None) else {
+            return None
+        }
+        take pair
+    } else if kind == Tree {
+        let Some(id) = prior else {
+            return None
+        }
+        let Some(obj) = map.get(state.pending, id) else {
+            return None
+        }
+        (clone(id), clone(obj.body))
+    } else {
+        return None
+    }
+    // No delta is shorter than an object the size of its base's name. Stock Git doesn't count these
+    // as attempts either.
+    if list.is_empty(base) || list.len(base) > DELTA_MOST || list.len(body) <= object.size(id) {
+        return None
+    }
+    let row = import_row(state.batch, id)?
+    let depth = depth_of(state.batch.set, row)
+    if int.widen::[u16, u64](depth) >= state.rules.depth {
+        return None
+    }
+    if kind == Tree {
+        state.counts.tree_deltas.1 += 1
+    } else {
+        state.counts.blob_deltas.1 += 1
+    }
+    if !alike {
+        return None
+    }
+    let mut hashes = no_hashes()
+    start_hashes(mut hashes, body)
+    if encode_delta(mut program, base, index_blocks(base), body, mut hashes, list.len(body)) {
+        Some((state.batch.set.entries[row].out, depth + 1))
+    } else {
+        None
+    }
+}
+
+// The bytes a delta inserts, and the bytes of its copy commands.
+fn delta_parts(program: Bytes) -> (u64, u64) noalloc {
+    let n = list.len(program)
+    let mut at = 0u64
+    for _ in 0u64 .. 2u64 {
+        while at < n && program[at] >= 128 {
+            at += 1
+        }
+        at += 1
+    }
+    let mut inserted = 0u64
+    let mut copies = 0u64
+    while at < n {
+        let op = program[at]
+        if op >= 128 {
+            let mut bits = op
+            let mut size = 0u64
+            while bits > 0 {
+                size += int.widen::[u8, u64](bits & 1)
+                bits = bits >> 1
+            }
+            copies += size
+            at += size
+        } else {
+            let size = int.widen::[u8, u64](op)
+            inserted += size
+            at += size + 1
+        }
+    }
+    (inserted, copies)
+}
+
+// Writes the shorter record of the two. What the last whole object of the kind compressed to tells
+// where only one of them needs making.
+fn import_record(
+    mut state: ImportState,
+    id: object.Id,
+    kind: object.Kind,
+    body: Bytes,
+    program: Bytes,
+    base: Option[(u64, u16)],
+) -> Result[(), String] {
+    let row = list.len(state.batch.set.entries)
+    batch_open(mut state.batch)
+    let start = list.len(state.batch.raw)
+    let mut depth = 0u16
+    let mut whole = true
+    let (plain, packed) = if kind == Tree {
+        state.tree_ratio
+    } else {
+        state.blob_ratio
+    }
+    if let Some((offset, deep)) = base {
+        let (inserted, copies) = delta_parts(program)
+        if plain == 0 || inserted * packed + copies * plain < list.len(body) * packed {
+            put_record_head(mut state.batch.raw, 6, list.len(program))
+            put_distance(mut state.batch.raw, start - offset)
+            compress_into(mut state.batch.raw, program, mut state.batch.coder)
+            depth = deep
+            let size = list.len(state.batch.raw) - start
+            whole = plain == 0 || SURE_GAIN * size * plain > list.len(body) * packed
+        }
+    }
+    if whole {
+        let mut record = replace(mut state.trial, [])
+        list.clear(mut record)
+        put_record_head(mut record, kind_number(kind), list.len(body))
+        compress_into(mut record, body, mut state.batch.coder)
+        let size = list.len(record)
+        if !list.is_empty(body) {
+            if kind == Tree {
+                state.tree_ratio = (list.len(body), size)
+            } else if kind == Blob {
+                state.blob_ratio = (list.len(body), size)
+            }
+        }
+        if depth == 0 || size <= list.len(state.batch.raw) - start {
+            list.truncate(mut state.batch.raw, start)
+            list.append(mut state.batch.raw, record)
+            depth = 0
+        }
+        state.trial = take record
+    }
+    batch_close(mut state.batch, id, start)?
+    if depth > 0 {
+        if kind == Tree {
+            state.counts.tree_deltas.0 += 1
+        } else {
+            state.counts.blob_deltas.0 += 1
+        }
+    }
+    let mut stored = entry(state.batch.set, row)
+    stored.kind = kind_number(kind)
+    stored.depth = depth
+    put_entry(mut state.batch.set, row, stored)
+    Ok(())
+}
+
+// Packs an object, as a delta where that takes less room, and keeps it as a base for the next.
+fn import_store(
+    mut state: ImportState,
+    id: object.Id,
+    kind: object.Kind,
+    take body: Bytes,
+    prior: Option[object.Id],
+) -> Result[(), String] {
+    let mut delta: Bytes = []
+    let alike = kind != Blob
+        || state.rules.depth == 0
+        || list.len(body) > state.rules.threshold
+        || import_alike(mut state, body)
+    let base = import_delta(mut state, kind, body, prior, alike, mut delta)
+    import_record(mut state, id, kind, body, delta, base)?
+    if kind == Tree && !map.contains(state.pending, id) {
+        if map.len(state.pending) >= 1024 || state.cached_bytes + list.len(body) > 8388608 {
+            map.clear(mut state.pending)
+            state.cached_bytes = 0
+        }
+        state.cached_bytes += list.len(body)
+        map.insert(mut state.pending, clone(id), Object(kind: kind, body: take body))
+    } else if kind == Blob {
+        state.last_blob = if list.len(body) <= state.rules.threshold {
+            Some((clone(id), take body))
+        } else {
+            None
+        }
+    }
+    Ok(())
+}
+
+fn import_save(
+    mut repo: Repository,
+    mut state: ImportState,
+    kind: object.Kind,
+    take body: Bytes,
+) -> Result[object.Id, String] waits {
+    let id = object.identify(repo.format, kind, body)
+    ensure_indexes(mut repo) ?=> |fault| load_error(fault)
+    let duplicate = import_known(state.batch, id)
+        || (
+            match locate(mut repo, id) {
+                Ok(_) => true,
+                Error(MissingObject(_)) => false,
+                Error(fault) => return Error(load_error(fault)),
+            }
+        )
+    match kind {
+        Blob => import_count(mut state.counts.blobs, duplicate),
+        Commit => import_count(mut state.counts.commits, duplicate),
+        Tree => import_count(mut state.counts.trees, duplicate),
+        Tag => import_count(mut state.counts.tags, duplicate),
+    }
+    if duplicate {
+        return Ok(take id)
+    }
+    if state.memory + list.len(body) > BATCH_BYTES
+        || list.len(state.batch.raw) + list.len(body) > state.rules.pack_limit
+        || list.len(state.batch.set.entries) >= 131072 {
+        import_flush(mut repo, mut state)?
+    }
+    if kind != Blob {
+        state.memory += list.len(body)
+    }
+    if list.is_empty(state.batch.raw)
+        && list.len(state.batch.waiting) < state.unpack
+        && state.memory + list.len(body) <= 8388608 {
+        map.insert(mut state.batch.known, clone(id), ())
+        if kind == Blob {
+            state.memory += list.len(body)
+        } else {
+            state.cached_bytes += list.len(body)
+            map.insert(mut state.pending, clone(id), Object(kind: kind, body: clone(body)))
+        }
+        if kind == Tree {
+            if let Some(take prior) = replace(mut state.prior_tree, None) {
+                map.insert(mut state.waiting_priors, clone(id), take prior)
+            }
+        }
+        list.push(mut state.batch.waiting, (clone(id), kind, take body))
+    } else {
+        if !list.is_empty(state.batch.waiting) {
+            let waiting = replace(mut state.batch.waiting, [])
+            let priors = replace(mut state.waiting_priors, map.new())
+            for take (old, k, data) in waiting {
+                let prior = match map.get(priors, old) {
+                    Some(id) => Some(clone(id)),
+                    None => None,
+                }
+                import_store(mut state, old, k, take data, prior)?
+            }
+            map.clear(mut state.batch.known)
+        }
+        let prior = replace(mut state.prior_tree, None)
+        import_store(mut state, id, kind, take body, prior)?
+    }
+    Ok(take id)
+}
+
+fn import_kind(
+    mut repo: Repository,
+    state: ImportState,
+    id: object.Id,
+) -> Result[object.Kind, String] waits {
+    if let Some(row) = import_row(state.batch, id) {
+        return Ok(code_kind(kind_of(state.batch.set, row)))
+    }
+    if let Some(obj) = map.get(state.pending, id) {
+        return Ok(obj.kind)
+    }
+    if map.contains(state.batch.known, id) {
+        return Ok(Blob)
+    }
+    ref_target_kind(mut repo, id)
+}
+
+// The open pack contains only full records and backwards deltas.
+fn import_packed(raw: Bytes, offset: u64, width: u64) -> Result[Object, String] {
+    let mut at = offset
+    let mut chain: List[Bytes] = []
+    let mut decoder = std.flate.decoder(Zlib)
+    loop {
+        let (base, size, start) = pack_header(list.slice(raw, at, list.len(raw)), at, width)?
+        let mut body: Bytes = list.with_capacity(size + RECORD_SPARE)
+        let step = std.flate.decode_step(mut decoder, mut body, raw, at + start, list.len(raw))
+            ?=> |_| "invalid fast-import pack stream"
+        if step.stop != Done || list.len(body) != size {
+            return Error("wrong fast-import record size")
+        }
+        match base {
+            Full(kind) => {
+                while let Some(take data) = list.pop(mut chain) {
+                    body = apply_delta(body, data) ?=> |fault| load_error(fault)
+                }
+                return Ok(Object(kind: kind, body: take body))
+            },
+            Back(offset) => {
+                list.push(mut chain, take body)
+                at = offset
+                std.flate.next_member(mut decoder)
+            },
+            ById(_) => return Error("unexpected fast-import reference delta"),
+        }
+    }
+}
+
+fn import_object(
+    mut repo: Repository,
+    mut state: ImportState,
+    id: object.Id,
+) -> Result[Object, String] waits {
+    if let Some(obj) = map.get(state.pending, id) {
+        return Ok(clone(obj))
+    }
+    if let Some(row) = import_row(state.batch, id) {
+        return import_packed(state.batch.raw, state.batch.set.entries[row].out, repo.width)
+    }
+    if map.contains(state.batch.known, id) {
+        import_flush(mut repo, mut state)?
+    }
+    read(mut repo, id)
+}
+
+fn import_marked(state: ImportState, format: object.Format, mark: u64) -> Option[object.Id] {
+    let width = object.width(format)
+    if mark > 0 && mark <= list.len(state.consecutive) / width {
+        let end = mark * width
+        return object.from_bytes(format, list.slice(state.consecutive, end - width, end))
+    }
+    let id = map.get(state.sparse, mark)?
+    Some(clone(id))
+}
+
+fn import_assign(mut state: ImportState, mark: u64, id: object.Id) -> Result[(), String] {
+    if mark == 0 {
+        return Ok(())
+    }
+    let width = object.size(id)
+    let count = list.len(state.consecutive) / width
+    if mark <= count {
+        let raw = object.raw_bytes(id)
+        let at = (mark - 1) * width
+        for i in 0u64 .. width {
+            state.consecutive[at + i] = raw[i]
+        }
+        return Ok(())
+    }
+    if map.contains(state.sparse, mark) {
+        map.insert(mut state.sparse, mark, clone(id))
+        return Ok(())
+    }
+    if list.len(state.numbers) >= 8388608 {
+        return Error("too many fast-import marks")
+    }
+    list.push(mut state.numbers, mark)
+    if mark == count + 1 {
+        object.append_raw(mut state.consecutive, id)
+    } else {
+        map.insert(mut state.sparse, mark, clone(id))
+    }
+    Ok(())
+}
+
+fn import_id(
+    mut repo: Repository,
+    state: ImportState,
+    text: String,
+) -> Result[object.Id, String] waits {
+    if string.starts_with(text, ":") {
+        let mark = import_mark(text)?
+        let Some(id) = import_marked(state, repo.format, mark) else {
+            return Error("mark \(text) not declared")
+        }
+        return Ok(clone(id))
+    }
+    if let Some(index) = map.get(state.refs, text) {
+        if let Some(id) = state.branches[index].tip {
+            return Ok(clone(id))
+        }
+    }
+    if let Some(id) = object.parse(repo.format, text) {
+        return Ok(clone(id))
+    }
+    Ok(resolve_object(mut repo, text) ?=> |_| "invalid ref name or SHA1 expression: \(text)")
+}
+
+fn import_peel(
+    mut repo: Repository,
+    mut state: ImportState,
+    first: object.Id,
+    kind: object.Kind,
+) -> Result[object.Id, String] waits {
+    let mut id = clone(first)
+    for _ in 0u64 .. 64 {
+        let found = import_kind(mut repo, state, id)?
+        if found == kind {
+            return Ok(take id)
+        }
+        let key = if found == Tag {
+            "object "
+        } else if found == Commit && kind == Tree {
+            "tree "
+        } else {
+            return Error("Expected \(object.name(kind)), got \(object.name(found))")
+        }
+        let obj = import_object(mut repo, mut state, id)?
+        let Some(next) = object.parse(repo.format, field(obj.body, key, 1)?) else {
+            return Error("invalid object link")
+        }
+        id = clone(next)
+    }
+    Error("too many nested tags")
+}
+
+fn import_branch(
+    mut repo: Repository,
+    mut state: ImportState,
+    name: String,
+) -> Result[u64, String] waits {
+    if !valid_ref(name) || string.byte_len(name) > 4096 {
+        return Error("branch name doesn't conform to Git standards: \(name)")
+    }
+    if let Some(i) = map.get(state.refs, name) {
+        return Ok(i)
+    }
+    let i = list.len(state.branches)
+    state.ref_bytes += string.byte_len(name)
+    if i >= 262144 || state.ref_bytes > BATCH_BYTES {
+        return Error("too many fast-import refs")
+    }
+    let mut packed = cached_refs(mut repo)
+    let (path, value) = follow_ref(repo, repo.head, name, true, mut packed)?
+    repo.packed = take packed
+    if !string.starts_with(path, "refs/") {
+        return Error("branch name doesn't conform to Git standards: \(name)")
+    }
+    let old = match value {
+        Some(hex) => object.parse(repo.format, hex),
+        None => None
+    }
+    list.push(
+        mut state.branches,
+        ImportBranch(
+            name: clone(name),
+            target: take path,
+            old: take old,
+            tip: None,
+            changed: false,
+            tag: false,
+        ),
+    )
+    map.insert(mut state.refs, clone(name), i)
+    Ok(i)
+}
+
+fn hold_import_alias(
+    mut repo: Repository,
+    branch: ImportBranch,
+    mut held: RefLocks,
+) -> Result[bool, String] waits {
+    let mut name = clone(branch.name)
+    for _ in 0u64 .. 16 {
+        if name == branch.target {
+            return Ok(true)
+        }
+        if !string.starts_with(name, "refs/") {
+            return Ok(false)
+        }
+        if !map.contains(held.locks, name) && !hold_ref(mut repo, name, None, mut held)? {
+            return Ok(false)
+        }
+        let Some(take next) = symbolic_target(mut repo, name, false)? else {
+            return Ok(false)
+        }
+        name = take next
+    }
+    Ok(false)
+}
+
+fn import_publish(
+    mut repo: Repository,
+    mut state: ImportState,
+    committer: Signature,
+) -> Result[(), String] waits {
+    let mut changes: List[RefChange] = []
+    let mut pending: Map[String, u64] = map.new()
+    let mut held = ref_locks(repo)
+    let mut rows: List[u64] = []
+    for aliases in [true, false] {
+        for i in 0u64 .. list.len(state.branches) {
+            let branch = view state.branches[i]
+            if branch.changed && (branch.name != branch.target) == aliases {
+                list.push(mut rows, i)
+            }
+        }
+    }
+    for i in rows {
+        let branch = view state.branches[i]
+        let previous: Option[u64] = if let Some(index) = map.get(pending, branch.target) {
+            Some(index)
+        } else {
+            None
+        }
+        let current = if let Some(row) = previous {
+            clone(changes[row].next)
+        } else {
+            clone(branch.old)
+        }
+        if current == branch.tip {
+            continue
+        }
+        if let (Some(old), Some(tip)) = (current, branch.tip) && !branch.tag && !state.rules.force {
+            let from = object.hex(old)
+            let to = object.hex(tip)
+            if !is_ancestor(mut repo, from, to)? {
+                pass_on(
+                    repo,
+                    string.into_bytes(
+                        "warning: not updating \(branch.name) (new tip \(to) does not contain \(from))\n",
+                    ),
+                )
+                state.counts.rejected = true
+                continue
+            }
+        }
+        if branch.name != branch.target && !hold_import_alias(mut repo, branch, mut held)? {
+            pass_on(repo, string.into_bytes("error: cannot lock ref '\(branch.name)'\n"))
+            state.counts.rejected = true
+            continue
+        }
+        if let Some(row) = previous {
+            changes[row].next = clone(branch.tip)
+            continue
+        }
+        map.insert(mut pending, clone(branch.target), list.len(changes))
+        list.push(
+            mut changes,
+            RefChange(
+                name: clone(branch.target),
+                old: clone(branch.old),
+                next: clone(branch.tip),
+                note: "fast-import",
+                log: false,
+            ),
+        )
+    }
+    let result = change_refs(mut repo, changes, committer, false)
+    release_refs(repo, take held)
+    let faults = take result?
+    for i in 0u64 .. list.len(faults) {
+        if option.is_some(faults[i]) {
+            pass_on(repo, string.into_bytes("error: cannot update ref '\(changes[i].name)'\n"))
+            state.counts.rejected = true
+        }
+    }
+    for i in 0u64 .. list.len(state.branches) {
+        if let Some(row) = map.get(pending, state.branches[i].target) && faults[row] == None {
+            state.branches[i].old = clone(changes[row].next)
+            state.branches[i].changed = false
+        }
+    }
+    Ok(())
+}
+
+fn marks_place(
+    repo: Repository,
+    directory: Option[Dir],
+    file: MarkFile,
+) -> Result[(Dir, String), String] {
+    let Some(dir) = directory else {
+        return Error("marks files require a directory")
+    }
+    if !object.is_path(string.as_bytes(file.path)) {
+        return Error("invalid marks path '\(file.path)'")
+    }
+    if file.relative {
+        return Ok((repo.common, "info/fast-import/\(file.path)"))
+    }
+    Ok((dir, clone(file.path)))
+}
+
+fn import_marks(
+    mut repo: Repository,
+    mut state: ImportState,
+    directory: Option[Dir],
+    file: MarkFile,
+) -> Result[(), String] waits {
+    let (dir, path) = marks_place(repo, directory, file)?
+    each_mark(
+        dir,
+        path,
+        file.optional,
+        scoped fn(mark: u64, hex: String) -> Result[(), String] waits {
+            let Some(id) = object.parse(repo.format, hex) else {
+                return Error("corrupt mark line: \(path)")
+            }
+            if option.is_none(stored_kind(mut repo, id)?) {
+                return Error("object not found: \(hex)")
+            }
+            import_assign(mut state, mark, id)
+        },
+    )
+}
+
+fn import_link_id(hex: String) -> Result[object.Id, String] {
+    let format: object.Format = if string.byte_len(hex) == 40 {
+        Sha1
+    } else {
+        Sha256
+    }
+    let Some(id) = object.parse(format, hex) else {
+        return Error("invalid submodule ID \(hex)")
+    }
+    Ok(clone(id))
+}
+
+fn import_rewrites(
+    repo: Repository,
+    mut state: ImportState,
+    directory: Option[Dir],
+) -> Result[(), String] waits {
+    let mut from: Map[String, String] = map.new()
+    let mut to: Map[String, String] = map.new()
+    for (name, path, target) in state.rules.rewrites {
+        if !object.is_path(string.as_bytes(path)) {
+            return Error("invalid marks path '\(path)'")
+        }
+        if target {
+            map.insert(mut to, clone(name), clone(path))
+        } else {
+            map.insert(mut from, clone(name), clone(path))
+        }
+    }
+    if map.len(from) != map.len(to) {
+        return Error("unpaired submodule marks")
+    }
+    for (name, path) in from {
+        let Some(dir) = directory else {
+            return Error("marks files require a directory")
+        }
+        let Some(other) = map.get(to, name) else {
+            return Error("unpaired submodule marks for \(name)")
+        }
+        let mut ids: Map[u64, object.Id] = map.new()
+        each_mark(
+            dir,
+            path,
+            false,
+            scoped fn(mark: u64, hex: String) -> Result[(), String] waits {
+                if map.len(ids) >= 1048576 {
+                    return Error("too many submodule marks")
+                }
+                map.insert(mut ids, mark, import_link_id(hex)?)
+                Ok(())
+            },
+        )?
+        each_mark(
+            dir,
+            other,
+            false,
+            scoped fn(mark: u64, hex: String) -> Result[(), String] waits {
+                let Some(id) = object.parse(repo.format, hex) else {
+                    return Error("invalid submodule ID \(hex)")
+                }
+                if let Some(old) = map.get(ids, mark) {
+                    if map.len(state.gitlinks) >= 1048576 {
+                        return Error("too many submodule marks")
+                    }
+                    map.insert(mut state.gitlinks, clone(old), clone(id))
+                }
+                Ok(())
+            },
+        )?
+    }
+    Ok(())
+}
+
+fn each_mark(
+    dir: Dir,
+    path: String,
+    optional: bool,
+    visit: scoped fn(u64, String) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut data: Bytes = []
+    match read_most(dir, mut data, path, IMPORT_DATA + 1) {
+        Error(Missing) if optional => return Ok(()),
+        Error(_) => return Error("cannot read '\(path)': No such file or directory"),
+        Ok(()) => (),
+    }
+    if list.len(data) > IMPORT_DATA {
+        return Error("marks file too large")
+    }
+    let mut at = 0u64
+    while at < list.len(data) {
+        let Some(end) = std.list.find_byte(data, at, list.len(data), b'\n') else {
+            return Error("corrupt mark line: \(path)")
+        }
+        let line = list.slice(data, at, end)
+        let Some((number, hex)) = string.split_once(raw_text(line), " ") else {
+            return Error("corrupt mark line: \(path)")
+        }
+        let mark = import_mark(number)?
+        visit(mark, hex)?
+        at = end + 1
+    }
+    Ok(())
+}
+
+fn export_marks(
+    repo: Repository,
+    mut state: ImportState,
+    directory: Option[Dir],
+) -> Result[(), String] waits {
+    if let Some(file) = state.rules.edges {
+        let (dir, path) = marks_place(repo, directory, file)?
+        let mut lock = lockfile.open(dir, "\(path).lock")
+            ?=> |_| "cannot open pack edges file \(path)"
+        host.write(mut lock.file, state.edges) ?=> |_| "cannot write pack edges file \(path)"
+        lockfile.publish(mut lock.held, path) ?=> |_| "cannot replace pack edges file \(path)"
+    }
+    let Some(file) = state.rules.output else {
+        return Ok(())
+    }
+    let (dir, path) = marks_place(repo, directory, file)?
+    if file.relative {
+        let _ = std.dir.create_dir_all(dir, "info/fast-import")
+            ?=> |_| "cannot create marks directory"
+    }
+    let mut lock = lockfile.open(dir, "\(path).lock") ?=> |_| "cannot open marks file \(path)"
+    list.sort_stable(
+        mut state.numbers,
+        scoped fn(a: u64, b: u64) -> Order {
+            if a < b {
+                Less
+            } else if a == b {
+                Equal
+            } else {
+                Greater
+            }
+        },
+    )
+    let mut out: Bytes = []
+    for n in state.numbers {
+        let Some(id) = import_marked(state, repo.format, n) else {
+            return Error("missing mark")
+        }
+        list.append(mut out, string.as_bytes(":\(n) "))
+        object.append_hex(mut out, id)
+        list.push(mut out, b'\n')
+        if list.len(out) >= 65536 {
+            host.write(mut lock.file, out) ?=> |_| "cannot write marks file \(path)"
+            list.clear(mut out)
+        }
+    }
+    host.write(mut lock.file, out) ?=> |_| "cannot write marks file \(path)"
+    lockfile.publish(mut lock.held, path) ?=> |_| "cannot replace marks file \(path)"
+    Ok(())
+}
+
+fn import_run(
+    mut repo: Repository,
+    mut state: ImportState,
+    directory: Option[Dir],
+    committer: Signature,
+    take first: String,
+    next: scoped fn(bool) -> Result[Option[Bytes], String] waits,
+    reply: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut line = take first
+    let mut none: List[ImportFolder] = []
+    while line != "\0" {
+        state.tree_bytes = 0
+        if line == "done" {
+            return Ok(())
+        }
+        if line == "blob" {
+            let mut header = import_command(next)?
+            let mark = import_header(mut header, next)?
+            let body = import_data(header, next)?
+            let id = import_save(mut repo, mut state, Blob, take body)?
+            import_assign(mut state, mark, id)?
+        } else if let Some(name) = import_after(line, "commit ") {
+            import_commit(mut repo, mut state, name, mut line, next, reply)?
+            continue
+        } else if let Some(name) = import_after(line, "reset ") {
+            import_reset(mut repo, mut state, name, mut line, next)?
+            continue
+        } else if let Some(name) = import_after(line, "tag ") {
+            import_tag(mut repo, mut state, name, next)?
+        } else if line == "alias" {
+            let mut header = import_command(next)?
+            let mark = import_header(mut header, next)?
+            let Some(source) = import_after(header, "to ") else {
+                return Error("Expected to command")
+            }
+            if mark == 0 {
+                return Error("Expected mark command")
+            }
+            let id = import_id(mut repo, state, source)?
+            let target = import_peel(mut repo, mut state, id, Commit)?
+            import_assign(mut state, mark, target)?
+        } else if let Some(number) = import_after(line, "get-mark ") {
+            let _ = import_mark(number)?
+            let id = import_id(mut repo, state, number)?
+            reply(string.as_bytes("\(object.hex(id))\n"))?
+        } else if string.starts_with(line, "progress ") {
+            reply(raw_bytes("\(line)\n"))?
+        } else if line == "checkpoint" {
+            import_flush(mut repo, mut state)?
+            import_publish(mut repo, mut state, committer)?
+            export_marks(repo, mut state, directory)?
+        } else if let Some(word) = import_after(line, "feature ") {
+            return Error("got feature command '\(word)' after data command")
+        } else if let Some(word) = import_after(line, "option git ") {
+            return Error("got option command '\(word)' after data command")
+        } else if !string.is_empty(line)
+            && !import_query(mut repo, mut state, mut none, line, reply)? {
+            return Error("unsupported command: \(line)")
+        }
+        line = import_command(next)?
+    }
+    if state.rules.done {
+        return Error("stream ends early")
+    }
+    Ok(())
+}
+
+fn import_crash(repo: Repository, state: ImportState, why: String) -> Result[String, String] waits {
+    let mut name = string.with_capacity(32 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, "fast_import_crash_")
+    let mut file = std.file.create_temp(repo.head, mut name)
+        ?=> |_| "cannot open fast-import crash report"
+    host.write(
+        mut file,
+        raw_bytes("fast-import crash report:\nfatal: \(why)\n\nActive branches\n---------------\n"),
+    )
+        ?=> |_| "cannot write crash report"
+    for branch in state.branches {
+        if let Some(id) = branch.tip {
+            host.write(mut file, string.as_bytes("\(branch.name) \(object.hex(id))\n"))
+                ?=> |_| "cannot write crash report"
+        }
+    }
+    host.write(mut file, b"\nMarks\n-----\n") ?=> |_| "cannot write crash report"
+    for n in state.numbers {
+        if let Some(id) = import_marked(state, repo.format, n) {
+            host.write(mut file, string.as_bytes(":\(n) \(object.hex(id))\n"))
+                ?=> |_| "cannot write crash report"
+        }
+    }
+    host.write(mut file, b"-------------------\nEND OF CRASH REPORT\n")
+        ?=> |_| "cannot write crash report"
+    host.close(take file) ?=> |_| "cannot close crash report"
+    if let Some(home) = repo.home && home.name != "." {
+        return Ok("\(home.name)/\(name)")
+    }
+    if !option.is_some(repo.home) && is_worktree(repo) {
+        return Ok(".git/\(name)")
+    }
+    Ok(take name)
+}
+
+fn import_start(
+    mut repo: Repository,
+    directory: Option[Dir],
+    options: List[String],
+    committer: Signature,
+    next: scoped fn(bool) -> Result[Option[Bytes], String] waits,
+    reply: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[ImportCounts, String] waits {
+    let _ = import_settings(options, [])?
+    let mut lines: List[String] = []
+    let mut line = import_command(next)?
+    let mut size = 0u64
+    while string.starts_with(line, "feature ") || string.starts_with(line, "option ") {
+        size += string.byte_len(line)
+        if size > IMPORT_LINE {
+            return Error("too many fast-import options")
+        }
+        list.push(mut lines, take line)
+        line = import_command(next)?
+    }
+    let rules = import_settings(options, lines)?
+    let counts = ImportCounts(
+        blobs: (0, 0),
+        trees: (0, 0),
+        tags: (0, 0),
+        commits: (0, 0),
+        marks: 0,
+        branches: 0,
+        blob_deltas: (0, 0),
+        tree_deltas: (0, 0),
+        rejected: false,
+        stats: rules.stats,
+    )
+    let mut state = ImportState(
+        rules: take rules,
+        roots: map.new(),
+        gitlinks: map.new(),
+        counts: take counts,
+        consecutive: [],
+        sparse: map.new(),
+        numbers: [],
+        refs: map.new(),
+        branches: [],
+        batch: object_batch(repo)?,
+        pending: map.new(),
+        cached_bytes: 0,
+        memory: 0,
+        tree_bytes: 0,
+        ref_bytes: 0,
+        last_blob: None,
+        blob_ratio: (0, 0),
+        tree_ratio: (0, 0),
+        trial: [],
+        marks: [],
+        prior_tree: None,
+        waiting_priors: map.new(),
+        edges: [],
+        unpack: import_limit(repo)?,
+    )
+    state.batch.form = read_index_form(repo, None)
+        ?=> |fault| match fault {
+            Outside(
+                why,
+                row,
+            ) => "error: \(why)\nfatal: \(settings.bad_variable(repo.settings, row))",
+            Unreadable(take why) => why,
+        }
+    import_rewrites(repo, mut state, directory)?
+    if let Some(file) = state.rules.edges {
+        let _ = marks_place(repo, directory, file)?
+    }
+    if let Some(file) = state.rules.output {
+        let _ = marks_place(repo, directory, file)?
+    }
+    for file in clone(state.rules.inputs) {
+        import_marks(mut repo, mut state, directory, file)?
+    }
+    let outcome = import_run(mut repo, mut state, directory, committer, take line, next, reply)
+    import_flush(mut repo, mut state)?
+    if let Error(why) = outcome {
+        let report = import_crash(repo, state, why)
+        let _ = export_marks(repo, mut state, directory)
+        if let Ok(path) = report {
+            return Error("\(why)\nfast-import: dumping crash report to \(path)")
+        }
+        return Error(clone(why))
+    }
+    import_publish(mut repo, mut state, committer)?
+    export_marks(repo, mut state, directory)?
+    state.counts.branches = list.len(state.branches)
+    state.counts.marks = list.len(state.numbers)
+    Ok(state.counts)
+}
+
+// Whether a pack could be received at all, which Git finds out before it reads anything.
+fn check_spools(mut repo: Repository) -> Result[(), String] waits {
+    let dir = new_pack_dir(mut repo)?
+    let mut name = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, "tmp_pack_")
+    let file = wire.spool(dir, mut name)?
+    let _ = host.close(take file)
+    host.remove(dir, name) ?=> |_| "cannot remove \(name)"
+    Ok(())
+}
+
+/// Import a Git fast-import stream. An empty fill from next means end of input.
+/// The reply callback receives progress and query results as they occur.
+/// With no directory, no marks file can be read or written.
+pub fn fast_import(
+    mut repo: Repository,
+    directory: Option[Dir],
+    options: List[String],
+    committer: Signature,
+    next: scoped fn(mut Bytes) -> Result[(), String] waits,
+    reply: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[ImportCounts, String] waits {
+    check_writable(repo)?
+    check_spools(mut repo)?
+    let mut stream = ImportReader(
+        chunk: list.with_capacity(65536),
+        at: 0,
+        ended: false,
+        separator: false,
+        directive: None,
+    )
+    import_start(
+        mut repo,
+        directory,
+        options,
+        committer,
+        scoped fn(data: bool) -> Result[Option[Bytes], String] waits {
+            import_read(mut stream, next, data)
+        },
+        reply,
+    )
+}

@@ -1,0 +1,713 @@
+const PART_SIZE: u64 = 65536
+
+type BodyPart {
+    raw: Bytes,
+    // How many messages in it are still to be given out.
+    live: u64,
+}
+
+// Messages by monotonic id, one after another in shared parts: a buffer for each takes several
+// times its size. A part goes once its messages have been given out, and `spans` trims its dead
+// prefix so streamed walks stay O(frontier) in memory.
+// Each span packs `start | (size << 16) | (part << 33)`, or 0 when freed.
+type Bodies {
+    parts: List[BodyPart],
+    spans: List[u64],
+    // 0-based id corresponding to spans[0].
+    base: u64,
+    // First potentially live index in spans.
+    head: u64,
+    // Total live messages across all parts.
+    live: u64,
+}
+
+fn no_bodies() -> Bodies {
+    Bodies(parts: [], spans: [], base: 0, head: 0, live: 0)
+}
+
+fn reset_empty_bodies(mut held: Bodies) {
+    held.base += list.len(held.spans)
+    list.clear(mut held.spans)
+    held.head = 0
+    if list.len(held.parts) > 1 {
+        let last = list.len(held.parts) - 1
+        let raw = replace(mut held.parts[last].raw, [])
+        list.clear(mut held.parts)
+        list.push(mut held.parts, BodyPart(raw: take raw, live: 0))
+    }
+}
+
+// A message that doesn't fit in a part isn't kept, so whoever wants it reads it again.
+// Returns a 1-based id, or 0 if the message was not kept.
+fn keep_body(mut held: Bodies, body: Bytes) -> u64 {
+    let size = list.len(body)
+    if size == 0 || size > PART_SIZE {
+        return 0
+    }
+    if held.live == 0 {
+        if !list.is_empty(held.spans) || list.len(held.parts) > 1 {
+            reset_empty_bodies(mut held)
+        }
+    } else if held.head >= 1024 && held.head * 2 >= list.len(held.spans) {
+        let len = list.len(held.spans)
+        let rem = len - held.head
+        for i in 0u64 .. rem {
+            held.spans[i] = held.spans[held.head + i]
+        }
+        list.truncate(mut held.spans, rem)
+        held.base += held.head
+        held.head = 0
+    }
+    let mut count = list.len(held.parts)
+    if count == 0 || list.len(held.parts[count - 1].raw) + size > PART_SIZE {
+        list.push(mut held.parts, BodyPart(raw: list.with_capacity(PART_SIZE), live: 0))
+        count += 1
+    }
+    let part = count - 1
+    let start = list.len(held.parts[part].raw)
+    let idx = list.len(held.spans)
+    list.push(mut held.spans, start | (size << 16) | (part << 33))
+    list.append(mut held.parts[part].raw, body)
+    held.parts[part].live += 1
+    held.live += 1
+    held.base + idx + 1
+}
+
+fn drop_body(mut held: Bodies, id: u64) {
+    if id == 0 {
+        return
+    }
+    let slot = id - 1
+    if slot < held.base {
+        return
+    }
+    let idx = slot - held.base
+    if idx >= list.len(held.spans) {
+        return
+    }
+    let span = held.spans[idx]
+    if span == 0 {
+        return
+    }
+    let part = span >> 33
+    held.spans[idx] = 0
+    held.parts[part].live -= 1
+    held.live -= 1
+    if held.parts[part].live == 0 {
+        if part + 1 == list.len(held.parts) {
+            list.clear(mut held.parts[part].raw)
+        } else {
+            held.parts[part].raw = []
+        }
+    }
+    if held.live == 0 {
+        reset_empty_bodies(mut held)
+    } else {
+        while held.head < list.len(held.spans) && held.spans[held.head] == 0 {
+            held.head += 1
+        }
+    }
+}
+
+fn take_body_into(mut held: Bodies, id: u64, mut out: Bytes) -> bool {
+    if id == 0 {
+        return false
+    }
+    let slot = id - 1
+    if slot < held.base {
+        return false
+    }
+    let idx = slot - held.base
+    if idx >= list.len(held.spans) {
+        return false
+    }
+    let span = held.spans[idx]
+    if span == 0 {
+        return false
+    }
+    let start = span & 0xffff
+    let size = (span >> 16) & 0x1ffff
+    let part = span >> 33
+    list.clear(mut out)
+    list.append(mut out, list.slice(held.parts[part].raw, start, start + size))
+    drop_body(mut held, id)
+    true
+}
+
+fn take_body(mut held: Bodies, id: u64) -> Option[Bytes] {
+    let mut body: Bytes = []
+    if !take_body_into(mut held, id, mut body) {
+        return None
+    }
+    Some(take body)
+}
+
+const ONLY_NAMED: u64 = 0xffffffffffffffff
+
+type TrailStep: key {
+    // ONLY_NAMED for a commit that was not read.
+    date: u64,
+    // Low 32 bits: where the later parents end in `others`; high 32 bits: 1-based id in `bodies`.
+    meta: u64,
+}
+
+// The commits that expressions such as `HEAD~1000` stepped through. The first parent of each one
+// that was read is the next.
+type Trail {
+    names: Bytes,
+    trees: Bytes,
+    others: Bytes,
+    steps: List[TrailStep],
+    // Where each run of steps begins.
+    starts: Map[object.Id, u64],
+    bodies: Option[Bodies],
+    // One bit for each graph row stepped through.
+    rows: List[u64],
+}
+
+/// Remembers the commits that revision expressions step through, for the next walk to use instead
+/// of reading them again. With `bodies` it keeps their messages too.
+pub fn keep_steps(mut repo: Repository, bodies: bool) {
+    repo
+        .trail = Some(Trail(
+        names: [],
+        trees: [],
+        others: [],
+        steps: [],
+        starts: map.new(),
+        bodies: if bodies {
+            Some(no_bodies())
+        } else {
+            None
+        },
+        rows: [],
+    ))
+}
+
+type CommitEntry: key {
+    date: u64,
+    parent_end: u64,
+    // Its text in `texts`, or zero.
+    text: u64,
+}
+
+// How much text a command keeps of commits it will read again.
+const KEPT_TEXTS: u64 = 16777216
+
+// Flat cache of commit headers for commands that walk the same history more than once.
+type CommitCache {
+    names: Bytes,
+    trees: Bytes,
+    parents: Bytes,
+    entries: List[CommitEntry],
+    slots: List[u32],
+    // The whole commits, for a command that goes on to show them. Each is given out once.
+    texts: Option[Bodies],
+}
+
+fn cache_name(cache: CommitCache, width: u64, row: u64) -> View[Bytes] in cache {
+    list.slice(cache.names, row * width, (row + 1) * width)
+}
+
+fn cache_slot(cache: CommitCache, width: u64, name: Bytes) -> u64 {
+    let mask = list.len(cache.slots) - 1
+    let mut slot = list.word_be::[u64](name, 0) & mask
+    while cache.slots[slot] != 0 {
+        let row = int.widen::[u32, u64](cache.slots[slot]) - 1
+        if cache_name(cache, width, row) == name {
+            break
+        }
+        slot = (slot + 1) & mask
+    }
+    slot
+}
+
+fn widen_cache(mut cache: CommitCache, width: u64) {
+    let size = 2 * list.len(cache.slots)
+    let old = replace(mut cache.slots, list.filled(size, 0u32))
+    for held in old {
+        if held != 0 {
+            let row = int.widen::[u32, u64](held) - 1
+            let slot = cache_slot(cache, width, cache_name(cache, width, row))
+            cache.slots[slot] = held
+        }
+    }
+}
+
+/// Keeps the parents, tree and date of every commit that is unpacked from now on, for a command
+/// that goes through the same history more than once.
+pub fn keep_commits(mut repo: Repository) {
+    if option.is_none(repo.commits) {
+        repo
+            .commits = Some(CommitCache(
+            names: [],
+            trees: [],
+            parents: [],
+            entries: [],
+            slots: list.filled(64, 0u32),
+            texts: None,
+        ))
+    }
+}
+
+// After `keep_commits`, keeps the text of the commits too, so that `read_walked_into` need not
+// unpack them again.
+fn keep_texts(mut repo: Repository) {
+    if let Some(mut cache) = repo.commits && option.is_none(cache.texts) {
+        cache.texts = Some(no_bodies())
+    }
+}
+
+fn take_text_into(mut repo: Repository, id: object.Id, mut out: Bytes) -> bool {
+    let width = object.width(repo.format)
+    if let Some(mut cache) = repo.commits {
+        if option.is_none(cache.texts) {
+            return false
+        }
+        let raw = object.raw_bytes(id)
+        let slot = cache_slot(cache, width, list.slice(inline.as_list(raw), 0, width))
+        if cache.slots[slot] != 0 {
+            let text = cache.entries[int.widen::[u32, u64](cache.slots[slot]) - 1].text
+            if let Some(mut texts) = cache.texts {
+                return take_body_into(mut texts, text, mut out)
+            }
+        }
+    }
+    false
+}
+
+/// The kind of an object that is about to be walked from. After `keep_commits`, the walk need not
+/// unpack a commit again.
+pub fn walked_kind(mut repo: Repository, id: object.Id) -> Result[object.Kind, String] waits {
+    let mut body: Bytes = []
+    let kind = read_walked_into(mut repo, id, mut body)?
+    if kind == Commit && option.is_some(repo.commits) {
+        let mut before: List[object.Id] = []
+        if let Some((take tree, date, _)) = usual_commit_into(repo.format, body, mut before) {
+            keep_links(mut repo, id, body, (take tree, take before, date))
+        }
+    }
+    Ok(kind)
+}
+
+fn keep_links(
+    mut repo: Repository,
+    id: object.Id,
+    body: Bytes,
+    links: (object.Id, List[object.Id], u64),
+) {
+    let width = object.width(repo.format)
+    if let Some(mut cache) = repo.commits {
+        let raw = object.raw_bytes(id)
+        let name = list.slice(inline.as_list(raw), 0, width)
+        let slot = cache_slot(cache, width, name)
+        if cache.slots[slot] != 0 {
+            return
+        }
+        let (tree, before, date) = links
+        let row = list.len(cache.entries)
+        list.append(mut cache.names, name)
+        list.append(mut cache.trees, list.slice(inline.as_list(object.raw_bytes(tree)), 0, width))
+        for parent in before {
+            list.append(
+                mut cache.parents,
+                list.slice(inline.as_list(object.raw_bytes(parent)), 0, width),
+            )
+        }
+        let mut text = 0u64
+        if let Some(mut texts) = cache.texts && list.len(texts.parts) <= KEPT_TEXTS / PART_SIZE {
+            text = keep_body(mut texts, body)
+        }
+        list.push(
+            mut cache.entries,
+            CommitEntry(date, parent_end: list.len(cache.parents) / width, text),
+        )
+        cache.slots[slot] = int.narrow(row + 1)
+        if 3 * (row + 1) > 2 * list.len(cache.slots) {
+            widen_cache(mut cache, width)
+        }
+    }
+}
+
+fn kept_links(repo: Repository, id: object.Id) -> Option[(object.Id, List[object.Id], u64)] {
+    let width = object.width(repo.format)
+    if let Some(cache) = view repo.commits {
+        let raw = object.raw_bytes(id)
+        let name = list.slice(inline.as_list(raw), 0, width)
+        let slot = cache_slot(cache, width, name)
+        if cache.slots[slot] != 0 {
+            let row = int.widen::[u32, u64](cache.slots[slot]) - 1
+            let tree = kept_name(repo.format, cache.trees, row)
+            let from = if row == 0 {
+                0
+            } else {
+                cache.entries[row - 1].parent_end
+            }
+            let to = cache.entries[row].parent_end
+            let mut before: List[object.Id] = list.with_capacity(to - from)
+            for i in from .. to {
+                list.push(mut before, kept_name(repo.format, cache.parents, i))
+            }
+            return Some((take tree, take before, cache.entries[row].date))
+        }
+    }
+    None
+}
+
+fn name_step(mut trail: Trail, id: object.Id) {
+    let width = object.size(id)
+    let count = list.len(trail.steps)
+    let others = if count == 0 {
+        0u64
+    } else {
+        trail.steps[count - 1].meta & 0xffffffff
+    }
+    list.append(mut trail.names, list.slice(inline.as_list(object.raw_bytes(id)), 0, width))
+    list.fill(mut trail.trees, width, 0)
+    list.push(mut trail.steps, TrailStep(date: ONLY_NAMED, meta: others))
+}
+
+fn step_name(trail: Trail, row: u64, width: u64) -> View[Bytes] in trail {
+    list.slice(trail.names, row * width, (row + 1) * width)
+}
+
+// One of the parents of a commit with usual headers. None says nothing about the commit.
+fn step_back_into(
+    mut repo: Repository,
+    id: object.Id,
+    kind: object.Kind,
+    body: Bytes,
+    number: u64,
+    mut before: List[object.Id],
+) -> Option[object.Id] {
+    if kind != Commit {
+        return None
+    }
+    let (take tree, date, _) = usual_commit_into(repo.format, body, mut before)?
+    if option.is_some(repo.commits) {
+        keep_links(mut repo, id, body, (clone(tree), clone(before), date))
+    }
+    if number > list.len(before) {
+        return None
+    }
+    if let Some(mut trail) = repo.trail {
+        let width = object.size(id)
+        let count = list.len(trail.steps)
+        let own = list.slice(inline.as_list(object.raw_bytes(id)), 0, width)
+        if count == 0 || step_name(trail, count - 1, width) != own {
+            map.insert(mut trail.starts, clone(id), count)
+            name_step(mut trail, id)
+        }
+        let row = list.len(trail.steps) - 1
+        let raw = object.raw_bytes(tree)
+        for i in 0 .. width {
+            trail.trees[row * width + i] = raw[i]
+        }
+        for i in 1u64 .. list.len(before) {
+            list.append(
+                mut trail.others,
+                list.slice(inline.as_list(object.raw_bytes(before[i])), 0, width),
+            )
+        }
+        let body_id = if let Some(mut bodies) = trail.bodies {
+            keep_body(mut bodies, body)
+        } else {
+            0u64
+        }
+        trail.steps[row] = TrailStep(date, meta: (list.len(trail.others) / width) | (body_id << 32))
+        name_step(mut trail, before[0])
+    }
+    Some(clone(before[number - 1]))
+}
+
+// How far the kept steps lead from a commit, at most so many, and where to.
+fn retrace(repo: Repository, id: object.Id, most: u64) -> (u64, object.Id) {
+    if let Some(trail) = view repo.trail {
+        if let Some(start) = option.copied(map.get(trail.starts, id)) {
+            let mut gone = 0u64
+            while gone < most && trail.steps[start + gone].date != ONLY_NAMED {
+                gone += 1
+            }
+            let name = step_name(trail, start + gone, object.size(id))
+            return (gone, option.unwrap(object.from_bytes(repo.format, name)))
+        }
+    }
+    (0, clone(id))
+}
+
+// What a whole ID and one `~` or `^` name, where the kept steps lead that far.
+fn kept_ancestor(repo: Repository, name: String) -> Option[object.Id] {
+    let digits = repo.width * 2
+    let raw = string.as_bytes(name)
+    if option.is_none(repo.trail) || list.len(raw) <= digits {
+        return None
+    }
+    let steps = if digits + 1 == list.len(raw) {
+        1u64
+    } else if raw[digits] == b'~' {
+        result.ok(int.parse::[u64](string.slice(name, digits + 1, list.len(raw))))?
+    } else {
+        return None
+    }
+    if raw[digits] != b'~' && raw[digits] != b'^' || steps == 0 {
+        return None
+    }
+    let start = object.parse(repo.format, string.slice(name, 0, digits))?
+    let (gone, take there) = retrace(repo, start, steps)
+    if gone == steps {
+        Some(take there)
+    } else {
+        None
+    }
+}
+
+fn id_inside(format: object.Format, raw: Bytes, at: u64) -> object.Id {
+    option.unwrap(object.from_bytes(format, list.slice(raw, at, at + object.width(format))))
+}
+
+fn kept_name(format: object.Format, names: Bytes, row: u64) -> object.Id {
+    id_inside(format, names, row * object.width(format))
+}
+
+// Hands the kept steps to a history, which then reads none of those commits again.
+fn learn_steps(mut repo: Repository, mut history: History) -> Result[(), String] waits {
+    let Some(take trail) = replace(mut repo.trail, None) else {
+        return Ok(())
+    }
+    let mut other = 0u64
+    for row in 0 .. list.len(trail.steps) {
+        let step = trail.steps[row]
+        let from = other
+        let to = step.meta & 0xffffffff
+        other = to
+        if step.date == ONLY_NAMED {
+            continue
+        }
+        let pos = history_add(mut history, kept_name(repo.format, trail.names, row))?
+        if pos < history.graph.count || option.is_some(history.spans[pos - history.graph.count]) {
+            continue
+        }
+        let start = list.len(history.edges)
+        let first = history_add(mut history, kept_name(repo.format, trail.names, row + 1))?
+        list.push(mut history.edges, first)
+        for i in from .. to {
+            let later = history_add(mut history, kept_name(repo.format, trail.others, i))?
+            list.push(mut history.edges, later)
+        }
+        let at = pos - history.graph.count
+        history.spans[at] = Some((start, list.len(history.edges)))
+        history.dates[at] = step.date
+    }
+    Ok(())
+}
+
+// Makes the kept steps the first strays of a walk without a graph.
+fn follow_steps(mut walk: CommitWalk, take trail: Trail) {
+    let Trail(
+        names: take names,
+        trees: take trees,
+        others: take others,
+        steps: take steps,
+        bodies: take bodies,
+        ..,
+    ) = take trail
+    let width = object.width(walk.format)
+    let count = list.len(steps)
+    let mut size = list.len(walk.slots)
+    while 3 * count > 2 * size {
+        size *= 2
+    }
+    walk.slots = list.filled(size, 0u32)
+    walk.strays = take names
+    if option.is_some(walk.stray_trees) {
+        walk.stray_trees = Some(take trees)
+    }
+    if walk.options.bodies {
+        walk.bodies = option.unwrap_or(take bodies, no_bodies())
+    }
+    walk.steps = take steps
+    walk.step_parents = take others
+    for row in 0 .. count {
+        let slot = stray_slot(walk, list.slice(walk.strays, row * width, (row + 1) * width))
+        let body_id = if walk.options.bodies {
+            walk.steps[row].meta >> 32
+        } else {
+            0u64
+        }
+        if walk.slots[slot] == 0 {
+            let added = add_node(mut walk, STRAY + row)
+            if body_id != 0 {
+                set_node_body(mut walk, added, body_id)
+            }
+            walk.slots[slot] = int.narrow(added + 1)
+        } else if walk.steps[row].date != ONLY_NAMED {
+            // An earlier run may have ended at this commit without reading it.
+            let at = int.widen::[u32, u64](walk.slots[slot]) - 1
+            if walk.steps[walk.nodes[at].place - STRAY].date == ONLY_NAMED {
+                walk.nodes[at].place = STRAY + row
+                set_node_body(mut walk, at, body_id)
+            }
+        }
+    }
+}
+
+fn mark_row(mut rows: List[u64], count: u64, pos: u64) {
+    if list.is_empty(rows) {
+        rows = list.filled(count / 64 + 1, 0)
+    }
+    rows[pos / 64] |= 1 << (pos % 64)
+}
+
+// Notes which commits the kept steps read. Those that the graph lacks become the first strays.
+fn mark_steps(mut walk: CommitWalk, take trail: Trail) -> Result[(), String] waits {
+    let width = object.width(walk.format)
+    walk.stepped = replace(mut trail.rows, [])
+    for row in 0 .. list.len(trail.steps) {
+        if trail.steps[row].date != ONLY_NAMED {
+            if let Some(pos) = position(mut walk.graph, step_name(trail, row, width))? {
+                mark_row(mut walk.stepped, walk.graph.count, pos)
+            } else {
+                let id = object.from_bytes(walk.format, step_name(trail, row, width))
+                let _ = walk_node(mut walk, option.unwrap(id))?
+                walk.stepped_strays = list.len(walk.strays) / width
+            }
+        }
+    }
+    Ok(())
+}
+
+// Whether a revision expression read a commit that the walk hasn't come to.
+fn was_stepped(walk: CommitWalk, at: u64) -> bool noalloc {
+    let node = walk.nodes[at]
+    if node.state & SEEN != 0 {
+        return false
+    }
+    if node.place < STRAY {
+        return !list.is_empty(walk.stepped)
+            && walk.stepped[node.place / 64] >> (node.place % 64) & 1 != 0
+    }
+    let row = node.place - STRAY
+    row < walk.stepped_strays || row < list.len(walk.steps) && walk.steps[row].date != ONLY_NAMED
+}
+
+// Links a stray to its parents if a revision expression read it before.
+fn recall_step(mut walk: CommitWalk, at: u64) -> Result[bool, String] waits {
+    let row = walk.nodes[at].place - STRAY
+    if row >= list.len(walk.steps) || walk.steps[row].date == ONLY_NAMED {
+        return Ok(false)
+    }
+    let next = walk.slots[stray_slot(walk, stray_name(walk, row + 1))]
+    list.push(mut walk.links, int.widen::[u32, u64](next) - 1)
+    let width = object.width(walk.format)
+    let from = if row == 0 {
+        0u64
+    } else {
+        walk.steps[row - 1].meta & 0xffffffff
+    }
+    let to = walk.steps[row].meta & 0xffffffff
+    for i in from .. to {
+        let id = option
+            .unwrap(object.from_bytes(
+            walk.format,
+            list.slice(walk.step_parents, i * width, (i + 1) * width),
+        ))
+        let parent = walk_node(mut walk, id)?
+        list.push(mut walk.links, parent)
+    }
+    walk.nodes[at].date = walk.steps[row].date
+    Ok(true)
+}
+
+const ROWS_PART: u64 = 262144
+
+// Date, source, counts of parents and sizes, after everything else of a row.
+const ROW_TAIL: u64 = 32
+
+/// Commits put away to be given out from the last to the first. A list of rows takes several times
+/// the room, since each one has two buffers of its own.
+pub opaque type RowStack {
+    format: object.Format,
+    parts: List[Bytes],
+}
+
+pub fn row_stack(repo: Repository) -> RowStack {
+    RowStack(format: repo.format, parts: [])
+}
+
+pub fn put_row(mut held: RowStack, row: WalkCommit) {
+    let width = object.width(held.format)
+    let body = list.len(row.body)
+    let named = list.len(row.parents)
+    let size = 2 * width + named * width + body + ROW_TAIL
+    let count = list.len(held.parts)
+    if count == 0 || list.len(held.parts[count - 1]) + size > ROWS_PART {
+        list.push(mut held.parts, list.with_capacity(order.max(ROWS_PART, size)))
+    }
+    let last = list.len(held.parts) - 1
+    object.append_raw(mut held.parts[last], row.id)
+    let mut flags = if row.left {
+        1u64
+    } else {
+        0u64
+    }
+    if row.boundary {
+        flags |= 2
+    }
+    if let Some(tree) = view row.tree {
+        flags |= 4
+        object.append_raw(mut held.parts[last], tree)
+    }
+    for parent in row.parents {
+        object.append_raw(mut held.parts[last], parent)
+    }
+    list.append(mut held.parts[last], row.body)
+    list.put_word_le(mut held.parts[last], row.date)
+    list.put_word_le(mut held.parts[last], row.source)
+    list.put_word_le(mut held.parts[last], named | (row.born << 32))
+    list.put_word_le(mut held.parts[last], flags | (body << 3))
+}
+
+fn read_row(format: object.Format, raw: Bytes, mut row: WalkCommit) -> u64 {
+    let width = object.width(format)
+    let tail = list.len(raw) - ROW_TAIL
+    let counts = list.word_le::[u64](raw, tail + 16)
+    let sizes = list.word_le::[u64](raw, tail + 24)
+    row.date = list.word_le(raw, tail)
+    row.source = list.word_le(raw, tail + 8)
+    row.born = counts >> 32
+    row.left = sizes & 1 != 0
+    row.boundary = sizes & 2 != 0
+    let mut at = tail - (sizes >> 3)
+    list.clear(mut row.body)
+    list.append(mut row.body, list.slice(raw, at, tail))
+    let named = counts & 0xffffffff
+    at -= named * width
+    list.clear(mut row.parents)
+    for i in 0u64 .. named {
+        list.push(mut row.parents, id_inside(format, raw, at + i * width))
+    }
+    row.tree = if sizes & 4 != 0 {
+        at -= width
+        Some(id_inside(format, raw, at))
+    } else {
+        None
+    }
+    at -= width
+    row.id = id_inside(format, raw, at)
+    at
+}
+
+/// Fills `row` with the commit put away last, or returns false when none is left.
+pub fn take_last_row(mut held: RowStack, mut row: WalkCommit) -> bool {
+    let count = list.len(held.parts)
+    if count == 0 {
+        return false
+    }
+    let start = read_row(held.format, held.parts[count - 1], mut row)
+    if start == 0 {
+        let _ = list.pop(mut held.parts)
+    } else {
+        list.truncate(mut held.parts[count - 1], start)
+    }
+    true
+}

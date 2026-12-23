@@ -1,0 +1,355 @@
+// What a reference's file says.
+type RefText: key = Direct(object.Id) | Symbolic(String) | Unreadable
+
+type RefTable {
+    values: Map[String, RefText],
+}
+
+// Whether Git keeps a reference of this name beside HEAD.
+fn is_root_ref(name: String) -> bool noalloc {
+    match name {
+        "FETCH_HEAD" | "MERGE_HEAD" => return false,
+        "HEAD"
+            | "AUTO_MERGE"
+            | "BISECT_EXPECTED_REV"
+            | "NOTES_MERGE_PARTIAL"
+            | "NOTES_MERGE_REF"
+            | "MERGE_AUTOSTASH" => return true,
+        _ => (),
+    }
+    for b in string.as_bytes(name) {
+        if b != b'_' && b != b'-' && (b < b'A' || b > b'Z') {
+            return false
+        }
+    }
+    string.ends_with(name, "_HEAD")
+}
+
+fn right_trimmed(raw: Bytes) -> View[Bytes] in raw noalloc {
+    let mut end = list.len(raw)
+    while end > 0 && raw[end - 1] <= b' ' {
+        end -= 1
+    }
+    list.slice(raw, 0, end)
+}
+
+fn check_ref_text(mut log: FsckLog, format: object.Format, shown: String, raw: Bytes) -> RefText {
+    let size = list.len(raw)
+    if list.starts_with(raw, b"ref:") {
+        let mut start = 4u64
+        while start < size && raw[start] <= b' ' {
+            start += 1
+        }
+        let rest = list.slice(raw, start, size)
+        let target = right_trimmed(rest)
+        let tail = list.slice(rest, list.len(target), list.len(rest))
+        if list.is_empty(tail) || rest[list.len(rest) - 1] != b'\n' {
+            ref_fault(mut log, shown, "refMissingNewline", b"misses LF at the end")
+        } else if tail != b"\n" {
+            let text = b"has trailing whitespaces or newlines"
+            ref_fault(mut log, shown, "trailingRefContent", text)
+        }
+        return check_target(mut log, shown, raw_text(target))
+    }
+    let digits = object.width(format) * 2
+    let head = list.slice(raw, 0, order.min(size, digits))
+    let id = object.parse(format, raw_text(head))
+    let Some(found) = id else {
+        ref_fault(mut log, shown, "badRefContent", right_trimmed(raw))
+        return Unreadable
+    }
+    if size > digits && raw[digits] > b' ' {
+        ref_fault(mut log, shown, "badRefContent", right_trimmed(raw))
+        return Unreadable
+    }
+    if object.is_zero(found) {
+        let text = raw_bytes("points to invalid object ID '\(object.hex(found))'")
+        ref_fault(mut log, shown, "badRefOid", text)
+        return Unreadable
+    }
+    let tail = list.slice(raw, digits, size)
+    if list.is_empty(tail) {
+        ref_fault(mut log, shown, "refMissingNewline", b"misses LF at the end")
+    } else if tail != b"\n" {
+        let mut text = b"has trailing garbage: '"
+        list.append(mut text, tail)
+        list.push(mut text, b'\'')
+        ref_fault(mut log, shown, "trailingRefContent", text)
+    }
+    Direct(found)
+}
+
+fn check_target(mut log: FsckLog, shown: String, target: String) -> RefText {
+    let head = shown == "HEAD"
+        || string.starts_with(shown, "worktrees/") && string.ends_with(shown, "/HEAD")
+    if head && !string.starts_with(target, "refs/heads/") {
+        let text = raw_bytes("HEAD points to non-branch '\(target)'")
+        ref_fault(mut log, shown, "badHeadTarget", text)
+        return Symbolic(clone(target))
+    }
+    if is_root_ref(target) {
+        return Symbolic(clone(target))
+    }
+    if !string.contains(target, "/") || !valid_ref("refs/\(target)") {
+        let text = raw_bytes("points to invalid refname '\(target)'")
+        ref_fault(mut log, shown, "badReferentName", text)
+        return Unreadable
+    }
+    if !string.starts_with(target, "refs/") && !string.starts_with(target, "worktrees/") {
+        let text = raw_bytes("points to non-ref target '\(target)'")
+        ref_fault(mut log, shown, "symrefTargetIsNotARef", text)
+    }
+    Symbolic(clone(target))
+}
+
+// The reference that a symbolic link leads to.
+fn linked_ref(dir: Dir, mut open: Folders, name: String) -> RefText waits {
+    let Some(target) = link_text(dir, mut open, name) else {
+        return Unreadable
+    }
+    let mut full = string.new()
+    if string.starts_with(target, "refs/") {
+        full = clone(target)
+    } else {
+        let folder = match std.path.parent(name) {
+            Some(path) => clone(path),
+            None => "",
+        }
+        std.host_path.join(mut full, folder, target)
+    }
+    if valid_ref(full) {
+        Symbolic(take full)
+    } else {
+        Unreadable
+    }
+}
+
+fn check_ref_file(
+    mut log: FsckLog,
+    mut into: RefTable,
+    format: object.Format,
+    dir: Dir,
+    mut open: Folders,
+    path: String,
+    name: String,
+    kind: Kind,
+) waits {
+    let mut raw: Bytes = []
+    let read = result.is_ok(read_ref_file(dir, mut open, mut raw, path, 1073741824))
+    let value: RefText = match kind {
+        Symlink => {
+            let text = b"use deprecated symbolic link for symref"
+            ref_fault(mut log, name, "symlinkRef", text)
+            linked_ref(dir, mut open, path)
+        },
+        File => {
+            if !read {
+                Unreadable
+            } else {
+                check_ref_text(mut log, format, name, raw)
+            }
+        },
+        _ => {
+            ref_fault(mut log, name, "badRefFiletype", b"unexpected file type")
+            return
+        },
+    }
+    map.insert(mut into.values, clone(name), take value)
+}
+
+// Checks what one Git directory keeps as references: its own, and all under refs/.
+fn check_loose_refs(
+    mut log: FsckLog,
+    mut into: RefTable,
+    repo: Repository,
+    base: CheckoutBase,
+    place: String,
+    verbose: bool,
+) -> Result[(), String] waits {
+    // In the order the folders list them, those outside `refs` last, as Git goes through them.
+    // With whether the file is right where its name says.
+    let mut found: List[(String, Kind, bool)] = []
+    let mut plain = folders()
+    let mut open = checkout_places(repo, base.at)
+    // Git takes a link in the place of a folder for a reference. What lies behind it is checked too.
+    let mut behind: List[String] = []
+    let all = "\(base.at)refs"
+    if is_link(base.dir, all) {
+        if log.references {
+            fault(mut log, BAD_REF, "cannot open directory \(place)/\(all): Not a directory")
+        }
+        list.push(mut behind, clone(all))
+    } else {
+        let mut walk = walk_below(base.dir, string.as_bytes(all))
+        loop {
+            match walk_next(mut walk, mut plain) {
+                Ok(None) | Error(NotFound) => break,
+                Ok(Some(kind)) => {
+                    if is_directory(kind) || list.ends_with(walk.path, b".lock") {
+                        continue
+                    }
+                    let path = raw_text(walk.path)
+                    if let Symlink = kind {
+                        if leads_to_folder(base.dir, open, path) {
+                            list.push(mut behind, clone(path))
+                        }
+                    }
+                    list.push(mut found, (clone(path), kind, true))
+                },
+                Error(_) => return Error("cannot list references in \(raw_text(walk.path))"),
+            }
+        }
+    }
+    for folder in behind {
+        for path in all_ref_files(base.dir, folder, mut open)? {
+            if let Ok(meta) = ref_stat(base.dir, mut open, path) {
+                list.push(mut found, (clone(path), meta.kind, false))
+            }
+        }
+    }
+    let mut top: List[std.dir.Entry] = []
+    std.dir.list(base.dir, mut top, own_root(base.at)) ?=> |_| "cannot list references"
+    for entry in top {
+        if !is_directory(entry.kind) && is_root_ref(entry.name) {
+            list.push(mut found, ("\(base.at)\(entry.name)", entry.kind, true))
+        }
+    }
+    for (path, kind, direct) in found {
+        let name = string.slice(path, string.byte_len(base.at), string.byte_len(path))
+        let shown = "\(base.name)\(name)"
+        if verbose {
+            list.append(mut log.report.err, raw_bytes("Checking \(shown)\n"))
+        }
+        if string.starts_with(name, "refs/") && !valid_ref(name) {
+            ref_fault(mut log, shown, "badRefName", b"invalid refname format")
+            map.insert(mut into.values, clone(shown), Unreadable)
+            continue
+        }
+        if direct {
+            check_ref_file(mut log, mut into, repo.format, base.dir, mut plain, path, shown, kind)
+        } else {
+            check_ref_file(mut log, mut into, repo.format, base.dir, mut open, path, shown, kind)
+        }
+    }
+    Ok(())
+}
+
+// Adds the packed references that no file replaces. An error stops the whole check, as in Git.
+fn check_packed_refs(
+    mut log: FsckLog,
+    mut into: RefTable,
+    format: object.Format,
+    dir: Dir,
+    file: String,
+    linked: bool,
+    place: String,
+) -> Result[(), String] waits {
+    if linked {
+        ref_fault(mut log, "packed-refs", "badRefFiletype", b"not a regular file but a symlink")
+    }
+    let mut raw: Bytes = []
+    match read_whole(dir, mut raw, file) {
+        Ok(()) => (),
+        Error(Missing) => return Ok(()),
+        Error(why) => return Error(read_error(why, "packed-refs")),
+    }
+    let end = list.len(raw)
+    if end == 0 {
+        ref_fault(mut log, "packed-refs", "emptyPackedRefsFile", b"file is empty")
+    }
+    let sorted = has_trait(raw, "sorted")
+    let digits = object.width(format) * 2
+    let mut at = 0u64
+    let mut number = 0u64
+    let mut peelable = false
+    let mut prior: Option[(u64, u64)] = None
+    while at < end {
+        number += 1
+        let stop = option.unwrap_or(std.list.find_byte(raw, at, end, b'\n'), end)
+        let line = list.slice(raw, at, stop)
+        let shown = raw_text(line)
+        let spot = "packed-refs line \(number)"
+        let start = at
+        at = stop + 1
+        if stop == end {
+            let text = raw_bytes("'\(shown)' is not terminated with a newline")
+            ref_fault(mut log, spot, "packedRefEntryNotTerminated", text)
+        }
+        let unexpected = if stop == end {
+            "unterminated line in \(place)/packed-refs: \(shown)"
+        } else {
+            "unexpected line in \(place)/packed-refs: \(shown)"
+        }
+        if number == 1 && list.starts_with(line, b"#") {
+            if !list.starts_with(line, b"# pack-refs with: ") {
+                let text = raw_bytes("'\(shown)' does not start with '# pack-refs with: '")
+                ref_fault(mut log, "packed-refs.header", "badPackedRefHeader", text)
+                return Error(unexpected)
+            }
+            if stop == end {
+                return Error(unexpected)
+            }
+            continue
+        }
+        if peelable && list.starts_with(line, b"^") {
+            peelable = false
+            let hex = raw_text(list.slice(line, 1, list.len(line)))
+            if object.parse(format, hex) == None {
+                let text = raw_bytes("'\(hex)' has invalid peeled oid")
+                ref_fault(mut log, spot, "badPackedRefEntry", text)
+                return Error(unexpected)
+            }
+            if stop == end {
+                return Error(unexpected)
+            }
+            continue
+        }
+        let hex = raw_text(list.slice(line, 0, order.min(digits, list.len(line))))
+        let Some(id) = object.parse(format, hex) else {
+            let text = raw_bytes("'\(shown)' has invalid oid")
+            ref_fault(mut log, spot, "badPackedRefEntry", text)
+            return Error(unexpected)
+        }
+        if list.len(line) <= digits || line[digits] > b' ' {
+            let rest = raw_text(list.slice(line, digits, list.len(line)))
+            let text = raw_bytes("has no space after oid '\(object.hex(id))' but with '\(rest)'")
+            ref_fault(mut log, spot, "badPackedRefEntry", text)
+            return Error(unexpected)
+        }
+        let name = raw_text(list.slice(line, digits + 1, list.len(line)))
+        let valid = valid_ref(name)
+        if !valid {
+            let text = raw_bytes("has bad refname '\(name)'")
+            ref_fault(mut log, spot, "badRefName", text)
+        }
+        if stop == end {
+            return Error(unexpected)
+        }
+        let ours = string.starts_with(name, "refs/")
+        if !valid
+            && (ours && string.contains(name, "/../") || !ours && !valid_ref("refs/\(name)")) {
+            return Error("packed refname is dangerous: \(name)")
+        }
+        let here = (start + digits + 1, stop)
+        if let Some((from, to)) = prior {
+            let before = list.slice(raw, from, to)
+            let next = list.slice(raw, here.0, here.1)
+            if sorted && list.compare_bytes(before, next) != Less {
+                let was = raw_text(before)
+                let text = raw_bytes("refname '\(name)' is less than previous refname '\(was)'")
+                ref_fault(mut log, spot, "packedRefUnsorted", text)
+            }
+        }
+        prior = Some(here)
+        peelable = true
+        if ours && !map.contains(into.values, name) {
+            let value = if valid {
+                Direct(id)
+            } else {
+                Unreadable
+            }
+            map.insert(mut into.values, clone(name), take value)
+        }
+    }
+    Ok(())
+}

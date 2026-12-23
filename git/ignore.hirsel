@@ -1,0 +1,526 @@
+/// A rule file from outside the repository, with the name Git shows for it.
+pub type RuleFile {
+    shown: String,
+    text: RuleText,
+}
+
+/// What a rule file outside the worktree holds, or why it can't be read.
+pub type RuleText = Rules(Bytes) | Folder | Unread(String)
+
+type IgnoreFile {
+    shown: Bytes,
+    data: Bytes,
+    base: u64,
+    rules: List[rules.Rule],
+}
+
+type Verdict: key {
+    file: u64,
+    rule: u64,
+}
+
+// What applies inside a directory: ignore files from the closest out, or the rule that already
+// excludes the directory.
+type IgnoreScope {
+    files: List[u64],
+    excluded: Option[Verdict],
+}
+
+/// The rule that decides whether a path is ignored. `source` is empty for the repository's own
+/// `info/exclude`.
+pub type IgnoreMatch {
+    source: Bytes,
+    line: u64,
+    pattern: Bytes,
+    negated: bool,
+}
+
+/// Ignore files, each read once.
+pub opaque type Ignores {
+    files: List[IgnoreFile],
+    scopes: Map[Bytes, IgnoreScope],
+    // Rules from the command line, which come before every file.
+    given: Option[u64],
+    // The name of the ignore file in each directory, empty for none.
+    own: String,
+    // The files that apply everywhere, closest first, where the usual ones do not.
+    shared: Option[List[u64]],
+    // Ignore files that a sparse checkout leaves out of the worktree.
+    skipped: Map[Bytes, object.Id],
+    fold: bool,
+    real: Folders,
+    // The user's file and what stands for `info/exclude`, and the folder that one is in, if any.
+    outer: RuleFiles,
+    common: Option[Dir],
+    warn: Option[Sender[Warning]],
+}
+
+fn no_ignores(outer: RuleFiles, fold: bool, take warn: Option[Sender[Warning]]) -> Ignores {
+    Ignores(
+        files: [],
+        scopes: map.new(),
+        given: None,
+        own: ".gitignore",
+        shared: None,
+        skipped: map.new(),
+        fold,
+        real: folders(),
+        outer: clone(outer),
+        common: None,
+        warn: take warn,
+    )
+}
+
+/// The rules for a folder that no repository holds: the user's, and ignore files in each directory.
+/// `fold` ignores case. Files that can't be read are told to `warn`, and refused without it.
+pub fn outside_ignores(
+    outer: RuleFiles,
+    fold: bool,
+    warn: Option[Sender[Warning]],
+) -> Result[Ignores, String] waits {
+    let mut told: Option[Sender[Warning]] = None
+    if let Some(to) = view warn {
+        told = Some(channel.sender(to))
+    }
+    let mut out = no_ignores(outer, fold, take told)
+    // A file that can't be used stops the command before any search.
+    let shared = usual_files(mut out)?
+    out.shared = Some(take shared)
+    Ok(take out)
+}
+
+/// The usual rules. `rows` is the index, which has the ignore files that a sparse checkout leaves
+/// out.
+pub fn ignores(repo: Repository, rows: List[index.Entry]) -> Ignores {
+    let mut out = repository_ignores(repo)
+    skipped_ignores(mut out, rows)
+    take out
+}
+
+fn repository_ignores(repo: Repository) -> Ignores {
+    let mut out = no_ignores(repo.rule_files, repo.ignore_case, warner(repo))
+    out.common = Some(repo.common)
+    take out
+}
+
+fn skipped_ignores(mut from: Ignores, rows: List[index.Entry]) {
+    from.skipped = map.new()
+    let own = clone(string.as_bytes(from.own))
+    if list.is_empty(own) {
+        return
+    }
+    let mut at = next_skipped(rows, 0)
+    while at < list.len(rows) {
+        let row = view rows[at]
+        let path = object.path_bytes(row.path)
+        if row.mode != Submodule
+            && row.mode != Directory
+            && list.slice(path, rules.name_start(path), list.len(path)) == own {
+            map.insert(mut from.skipped, clone(path), clone(row.id))
+        }
+        at = next_skipped(rows, at + 1)
+    }
+}
+
+fn next_skipped(rows: List[index.Entry], start: u64) -> u64 noalloc {
+    let mut at = start
+    while at < list.len(rows) && !rows[at].skip_worktree {
+        at += 1
+    }
+    at
+}
+
+/// Where rules for a whole worktree come from. `Usual` is the user's file and `info/exclude`.
+pub type RuleSource = Usual | Given(RuleFile)
+
+/// Follows only the patterns in `given`, then ignore files called `own` in each directory, then
+/// `sources`. In each of them a later rule wins over an earlier one. `rows` is as for `ignores`.
+pub fn chosen_ignores(
+    repo: Repository,
+    rows: List[index.Entry],
+    given: List[String],
+    own: String,
+    sources: List[RuleSource],
+) -> Result[Ignores, String] waits {
+    let mut out = repository_ignores(repo)
+    out.own = clone(own)
+    skipped_ignores(mut out, rows)
+    if !list.is_empty(given) {
+        let mut lone: List[rules.Rule] = []
+        for word in given {
+            list.push(mut lone, rules.lone(string.as_bytes(word)))
+        }
+        out.given = Some(0)
+        list.push(mut out.files, IgnoreFile(shown: [], data: [], base: 0, rules: take lone))
+    }
+    let mut shared: List[u64] = []
+    for source in sources {
+        match source {
+            Given(file) => {
+                if let Some(take data) = outer_rules(out, file)? {
+                    list.push(mut shared, list.len(out.files))
+                    push_ignores(mut out, string.as_bytes(file.shown), take data, 0)
+                }
+            },
+            Usual => {
+                let mut usual = usual_files(mut out)?
+                list.reverse(mut usual)
+                list.append(mut shared, usual)
+            },
+        }
+    }
+    list.reverse(mut shared)
+    out.shared = Some(take shared)
+    Ok(take out)
+}
+
+// Reads the ignore files outside the worktree's directories, closest first.
+fn usual_files(mut from: Ignores) -> Result[List[u64], String] waits {
+    let mut out: List[u64] = []
+    let own = if let Some(file) = view from.outer.exclude {
+        outer_rules(from, file)?
+    } else if let Some(common) = from.common {
+        own_excludes(from, common)?
+    } else {
+        None
+    }
+    if let Some(take data) = own {
+        list.push(mut out, list.len(from.files))
+        push_ignores(mut from, [], take data, 0)
+    }
+    if let Some(file) = clone(from.outer.ignores) {
+        if let Some(take data) = outer_rules(from, file)? {
+            list.push(mut out, list.len(from.files))
+            push_ignores(mut from, string.as_bytes(file.shown), take data, 0)
+        }
+    }
+    Ok(take out)
+}
+
+fn outer_rules(from: Ignores, file: RuleFile) -> Result[Option[Bytes], String] waits {
+    match view file.text {
+        Rules(data) => {
+            check_excludes(from, data, file.shown)?
+            Ok(Some(clone(data)))
+        },
+        Folder => Error("cannot use \(file.shown) as an exclude file"),
+        Unread(why) => without_rules(from, string.as_bytes(file.shown), why),
+    }
+}
+
+fn push_ignores(mut from: Ignores, shown: Bytes, take data: Bytes, base: u64) {
+    let rules = rules.parse(data)
+    list.push(
+        mut from.files,
+        IgnoreFile(shown: clone(shown), data: take data, base, rules: take rules),
+    )
+}
+
+const OVERSIZED: String = "warning: ignoring excessively large pattern file: "
+
+fn tell_oversized(from: Ignores, file: Bytes) waits {
+    let mut text = clone(string.as_bytes(OVERSIZED))
+    list.append(mut text, file)
+    list.push(mut text, b'\n')
+    warn_about(from.warn, take text)
+}
+
+// Git goes on without a directory's ignore file of this size, but not without these.
+fn check_excludes(from: Ignores, data: Bytes, shown: String) -> Result[(), String] waits {
+    if list.len(data) >= RULES_LIMIT {
+        tell_oversized(from, string.as_bytes(shown))
+        return Error("cannot use \(shown) as an exclude file")
+    }
+    Ok(())
+}
+
+// The repository's own file, which must be a file if it is there.
+fn own_excludes(from: Ignores, dir: Dir) -> Result[Option[Bytes], String] waits {
+    let file = "info/exclude"
+    match host.stat(dir, file) {
+        Ok(Stat(kind: Symlink, ..)) => Error("cannot follow the link \(file)"),
+        Ok(Stat(kind: Directory, ..)) => Error("cannot use .git/\(file) as an exclude file"),
+        Ok(Stat(kind: File, ..)) => {
+            let mut data: Bytes = []
+            let opened = host.open(dir, file, Read)
+            if let Error(why) = view opened {
+                return without_rules(from, b".git/info/exclude", io_reason(why))
+            }
+            read_opened(take opened, mut data, RULES_LIMIT) ?=> |why| read_error(why, file)
+            check_excludes(from, data, ".git/info/exclude")?
+            Ok(Some(take data))
+        },
+        Ok(_) | Error(NotFound) => Ok(None),
+        Error(_) => Error("cannot inspect '\(file)'"),
+    }
+}
+
+// None when there is no such file. Git does not follow a link here, and warns and goes on
+// without a file it may not read.
+fn rule_file(mut from: Ignores, root: Dir, file: Bytes) -> Result[Option[Bytes], String] waits {
+    match look_at(root, mut from.real, file) {
+        Ok(Some(Stat(kind: File, ..))) => (),
+        Ok(Some(Stat(kind: Symlink, ..))) => {
+            let mut text: Bytes = []
+            note_unread(mut text, file, LINKED)
+            warn_about(from.warn, take text)
+            return Ok(None)
+        },
+        Ok(_) => return Ok(None),
+        Error(Unseen(why, ..)) => return without_rules(from, file, io_reason(why)),
+    }
+    let opened = read_path_file(root, mut from.real, file)
+    if let Error(why) = view opened {
+        return without_rules(from, file, io_reason(why))
+    }
+    let mut data: Bytes = []
+    read_opened(take opened, mut data, RULES_LIMIT)
+        ?=> |why| read_error(why, string.lossy_utf8(file))
+    if list.len(data) >= RULES_LIMIT {
+        if option.is_none(from.warn) {
+            return Error("ignore file '\(string.lossy_utf8(file))' is too large")
+        }
+        tell_oversized(from, file)
+        return Ok(None)
+    }
+    Ok(Some(take data))
+}
+
+// Refuses where nobody would see the warning, because a command could then take ignored files.
+fn without_rules(from: Ignores, file: Bytes, why: String) -> Result[Option[Bytes], String] waits {
+    let shown = string.lossy_utf8(file)
+    if option.is_none(from.warn) {
+        return Error("cannot read '\(shown)'")
+    }
+    let mut text: Bytes = []
+    note_unread(mut text, file, why)
+    warn_about(from.warn, take text)
+    Ok(None)
+}
+
+// Git reads the index's version of a file that a sparse checkout leaves out, also where a link or a
+// file it may not read has taken its place.
+fn skipped_rules(
+    mut from: Ignores,
+    root: Dir,
+    stored: scoped fn(id: object.Id) -> Result[Object, String] waits,
+    file: Bytes,
+    id: object.Id,
+) -> Result[Option[Bytes], String] waits {
+    if let Ok(Some(Stat(kind: Directory, ..))) = look_at(root, mut from.real, file) {
+        return Ok(None)
+    }
+    let shown = string.lossy_utf8(file)
+    let Object(kind, body: take data) = stored(id) ?=> |why| "cannot read '\(shown)': \(why)"
+    if kind != Blob {
+        return Ok(None)
+    }
+    if list.len(data) >= RULES_LIMIT {
+        if option.is_none(from.warn) {
+            return Error("ignore file '\(shown)' is too large")
+        }
+        tell_oversized(from, file)
+        return Ok(None)
+    }
+    Ok(Some(take data))
+}
+
+fn ensure_scope(
+    mut from: Ignores,
+    root: Dir,
+    stored: scoped fn(id: object.Id) -> Result[Object, String] waits,
+    dir: Bytes,
+) -> Result[(), String] waits {
+    if map.contains(from.scopes, dir) {
+        return Ok(())
+    }
+    let mut files: List[u64] = []
+    let mut excluded: Option[Verdict] = None
+    let mut path = clone(string.as_bytes(from.own))
+    let mut base = 0u64
+    let mut outer: List[u64] = []
+    if list.is_empty(dir) {
+        outer = if let Some(files) = from.shared {
+            clone(files)
+        } else {
+            usual_files(mut from)?
+        }
+    } else {
+        let parent = parent_of(dir)
+        ensure_scope(mut from, root, stored, parent)?
+        let above = option.unwrap(map.get(from.scopes, parent))
+        excluded = above.excluded
+        outer = clone(above.files)
+        if excluded == None {
+            if let Some(found) = last_match(from, above.files, dir, true) {
+                if !from.files[found.file].rules[found.rule].negated {
+                    excluded = Some(found)
+                }
+            }
+        }
+        path = path_in(dir, string.as_bytes(from.own))
+        base = list.len(dir) + 1
+    }
+    if excluded == None && !string.is_empty(from.own) {
+        let mut data = rule_file(mut from, root, path)?
+        if data == None {
+            let left_out = match map.get(from.skipped, path) {
+                Some(id) => Some(clone(id)),
+                None => None,
+            }
+            if let Some(id) = left_out {
+                data = skipped_rules(mut from, root, stored, path, id)?
+            }
+        }
+        if let Some(take data) = data {
+            list.push(mut files, list.len(from.files))
+            push_ignores(mut from, path, take data, base)
+        }
+    }
+    list.append(mut files, outer)
+    map.insert(mut from.scopes, clone(dir), IgnoreScope(files: take files, excluded))
+    Ok(())
+}
+
+fn last_in(from: Ignores, file: u64, path: Bytes, name: u64, directory: bool) -> Option[Verdict] {
+    let source = view from.files[file]
+    let mut i = list.len(source.rules)
+    while i > 0 {
+        i -= 1
+        if rules.matches(source.rules[i].pattern, path, source.base, name, directory, from.fold) {
+            return Some(Verdict(file, rule: i))
+        }
+    }
+    None
+}
+
+fn last_match(from: Ignores, files: List[u64], path: Bytes, directory: bool) -> Option[Verdict] {
+    let start = rules.name_start(path)
+    if let Some(given) = from.given {
+        if let Some(found) = last_in(from, given, path, start, directory) {
+            return Some(found)
+        }
+    }
+    for file in files {
+        if let Some(found) = last_in(from, file, path, start, directory) {
+            return Some(found)
+        }
+    }
+    None
+}
+
+fn ignore_verdict(
+    mut from: Ignores,
+    root: Dir,
+    stored: scoped fn(id: object.Id) -> Result[Object, String] waits,
+    name: Bytes,
+    directory: bool,
+) -> Result[Option[Verdict], String] waits {
+    let parent = parent_of(name)
+    ensure_scope(mut from, root, stored, parent)?
+    let scope = option.unwrap(map.get(from.scopes, parent))
+    if scope.excluded != None {
+        return Ok(scope.excluded)
+    }
+    Ok(last_match(from, scope.files, name, directory))
+}
+
+/// The rule that decides about a path, which may be a rule that includes it again. A path that
+/// ends in `/` matches as what is inside the directory.
+pub fn ignore_match(
+    mut from: Ignores,
+    mut repo: Repository,
+    root: Dir,
+    name: Bytes,
+    directory: bool,
+) -> Result[Option[IgnoreMatch], String] waits {
+    let Some(
+        found,
+    ) = ignore_verdict(
+        mut from,
+        root,
+        scoped fn(id: object.Id) -> Result[Object, String] waits {
+            read(mut repo, id)
+        },
+        name,
+        directory,
+    )? else {
+        return Ok(None)
+    }
+    let file = view from.files[found.file]
+    let rule = view file.rules[found.rule]
+    Ok(Some(IgnoreMatch(
+        source: clone(file.shown),
+        line: rule.line,
+        pattern: clone(list.slice(file.data, rule.start, rule.end)),
+        negated: rule.negated,
+    )))
+}
+
+/// Whether a path or a directory above it is ignored.
+pub fn is_ignored(
+    mut from: Ignores,
+    mut repo: Repository,
+    root: Dir,
+    name: Bytes,
+    directory: bool,
+) -> Result[bool, String] waits {
+    let found = ignore_verdict(
+        mut from,
+        root,
+        scoped fn(id: object.Id) -> Result[Object, String] waits {
+            read(mut repo, id)
+        },
+        name,
+        directory,
+    )?
+    Ok(hides(from, found))
+}
+
+/// The same for rules from `outside_ignores`.
+pub fn is_ignored_outside(
+    mut from: Ignores,
+    root: Dir,
+    name: Bytes,
+    directory: bool,
+) -> Result[bool, String] waits {
+    let found = ignore_verdict(
+        mut from,
+        root,
+        scoped fn(id: object.Id) -> Result[Object, String] waits {
+            Error("no repository holds \(object.hex(id))")
+        },
+        name,
+        directory,
+    )?
+    Ok(hides(from, found))
+}
+
+fn hides(from: Ignores, found: Option[Verdict]) -> bool {
+    if let Some(at) = found {
+        return !from.files[at.file].rules[at.rule].negated
+    }
+    false
+}
+
+// The path itself or the outermost directory above it that is ignored.
+fn ignored_path(
+    mut from: Ignores,
+    mut repo: Repository,
+    root: Dir,
+    name: Bytes,
+    directory: bool,
+) -> Result[Option[Bytes], String] waits {
+    let mut at = 0u64
+    while let Some(end) = next_slash(name, at) {
+        let above = list.slice(name, 0, end)
+        if is_ignored(mut from, mut repo, root, above, true)? {
+            return Ok(Some(clone(above)))
+        }
+        at = end + 1
+    }
+    if is_ignored(mut from, mut repo, root, name, directory)? {
+        return Ok(Some(clone(name)))
+    }
+    Ok(None)
+}

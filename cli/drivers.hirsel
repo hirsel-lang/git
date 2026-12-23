@@ -1,0 +1,699 @@
+pkg fn attach_drivers(programs: Option[Host], mut repo: git.repository.Repository, cwd: String) {
+    if let Some(h) = view programs {
+        git.repository.use_drivers(mut repo, support_location.top(cwd), h.drivers)
+    }
+}
+
+type Server {
+    child: Proc,
+    writer: WriteHalf,
+    reader: ReadHalf,
+    clean: bool,
+    smudge: bool,
+    delay: bool,
+    incoming: Bytes,
+    pos: u64,
+    outgoing: Bytes,
+}
+
+fn transmit(mut server: Server, data: Bytes) -> Result[(), String] waits {
+    let _ = std.net.send_all(mut server.writer, [], data, Never)
+        ?=> |_| "cannot write to filter process"
+    Ok(())
+}
+
+fn fill_filter(mut server: Server, end: u64) -> Result[(), String] waits {
+    while list.len(server.incoming) < end {
+        list.reserve(mut server.incoming, 8192)
+        let n = host.recv_bounded(mut server.reader, mut server.incoming, 8192, Never)
+            ?=> |_| "cannot read filter process"
+        if n == 0 {
+            return Error("unexpected end of filter process")
+        }
+    }
+    Ok(())
+}
+
+fn next_packet(mut server: Server) -> Result[Option[(u64, u64)], String] waits {
+    if server.pos == list.len(server.incoming) {
+        list.clear(mut server.incoming)
+        server.pos = 0
+    } else if server.pos >= 65520 {
+        let rest = clone(list.slice(server.incoming, server.pos, list.len(server.incoming)))
+        list.clear(mut server.incoming)
+        list.append(mut server.incoming, rest)
+        server.pos = 0
+    }
+    let from = server.pos
+    fill_filter(mut server, from + 4)?
+    let Some(size) = git.wire.packet_size(list.slice(server.incoming, from, from + 4)) else {
+        return Error("invalid filter packet header")
+    }
+    server.pos += 4
+    if size == 0 {
+        return Ok(None)
+    }
+    if size < 4 || size > 65520 {
+        return Error("invalid filter packet length")
+    }
+    fill_filter(mut server, from + size)?
+    server.pos = from + size
+    Ok(Some((from + 4, from + size)))
+}
+
+fn packet(mut server: Server) -> Result[Option[Bytes], String] waits {
+    let Some((from, end)) = next_packet(mut server)? else {
+        return Ok(None)
+    }
+    Ok(Some(clone(list.slice(server.incoming, from, end))))
+}
+
+fn handshake(mut server: Server) -> Result[(), String] waits {
+    transmit(mut server, b"0016git-filter-client\n000eversion=2\n0000")?
+    if packet(mut server)? != Some(b"git-filter-server\n")
+        || packet(mut server)? != Some(b"version=2\n")
+        || packet(mut server)? != None {
+        return Error("expected git-filter-server version 2")
+    }
+    transmit(
+        mut server,
+        b"0015capability=clean\n0016capability=smudge\n0015capability=delay\n0000",
+    )?
+    while let Some(line) = packet(mut server)? {
+        if line == b"capability=clean\n" {
+            server.clean = true
+        } else if line == b"capability=smudge\n" {
+            server.smudge = true
+        } else if line == b"capability=delay\n" {
+            server.delay = true
+        }
+    }
+    Ok(())
+}
+
+fn status_of(mut server: Server, initial: String) -> Result[String, String] waits {
+    let mut status = clone(initial)
+    while let Some(line) = packet(mut server)? {
+        if let Some(value) = string.strip_prefix(string.lossy_utf8(line), "status=") {
+            status = clone(string.trim_ascii(value))
+        }
+    }
+    Ok(take status)
+}
+
+fn available_blobs(mut server: Server) -> Result[git.repository.DriverReply, String] waits {
+    transmit(mut server, b"0021command=list_available_blobs\n0000")?
+    let mut paths: List[Bytes] = []
+    while let Some((from, end)) = next_packet(mut server)? {
+        let line = list.slice(server.incoming, from, end)
+        if !list.starts_with(line, b"pathname=")
+            || list.len(line) < 11
+            || !list.ends_with(line, b"\n") {
+            return Error("invalid pathname from filter process")
+        }
+        list.push(mut paths, clone(list.slice(line, 9, list.len(line) - 1)))
+    }
+    if status_of(mut server, "")? != "success" {
+        return Error("filter process failed to list available blobs")
+    }
+    Ok(AvailableBlobs(take paths))
+}
+
+fn convert_file(
+    mut server: Server,
+    writing: bool,
+    checkout: bool,
+    path: Bytes,
+    data: Bytes,
+) -> Result[git.repository.DriverReply, String] waits {
+    if writing && !server.smudge || !writing && !server.clean {
+        return Ok(NotFiltered)
+    }
+    if list.len(path) > 65506 {
+        return Error("pathname too long for filter process")
+    }
+    let mut header = replace(mut server.outgoing, [])
+    list.clear(mut header)
+    list.append(
+        mut header,
+        if writing {
+            b"0013command=smudge\n"
+        } else {
+            b"0012command=clean\n"
+        },
+    )
+    git.wire.packet_header(mut header, list.len(path) + 14)
+    list.append(mut header, b"pathname=")
+    list.append(mut header, path)
+    list.push(mut header, b'\n')
+    let can_delay = checkout && server.delay
+    if can_delay {
+        list.append(mut header, b"0010can-delay=1\n")
+    }
+    list.append(mut header, b"0000")
+    let mut at = 0u64
+    while at < list.len(data) {
+        let end = order.min(at + 65516, list.len(data))
+        git.wire.packet_header(mut header, end - at + 4)
+        if end - at <= 4096 {
+            list.append(mut header, list.slice(data, at, end))
+        } else {
+            let _ = std.net.send_all(mut server.writer, header, list.slice(data, at, end), Never)
+                ?=> |_| "cannot write filter input"
+            list.clear(mut header)
+        }
+        at = end
+    }
+    list.append(mut header, b"0000")
+    transmit(mut server, header)?
+    server.outgoing = take header
+    let mut status = status_of(mut server, "")?
+    if can_delay && status == "delayed" {
+        return Ok(FilterDelayed)
+    }
+    let mut result: Bytes = []
+    if status == "success" {
+        while let Some((from, end)) = next_packet(mut server)? {
+            list.append(mut result, list.slice(server.incoming, from, end))
+        }
+        status = status_of(mut server, "success")?
+    }
+    if status == "success" {
+        return Ok(Filtered(take result))
+    }
+    if status == "abort" {
+        if writing {
+            server.smudge = false
+        } else {
+            server.clean = false
+        }
+    } else if status != "error" {
+        return Error("unexpected filter status '\(status)'")
+    }
+    Ok(NotFiltered)
+}
+
+fn start_filter(host: HostExec, job: git.repository.DriverRequest) -> Result[Server, String] waits {
+    let command = HostCommand(
+        args: [],
+        inherit_env: true,
+        set: [],
+        remove: [],
+        cwd: clone(job.cwd),
+        stdin: Pipe,
+        stdout: Pipe,
+        stderr: Inherited,
+        foreground: false,
+    )
+    let Spawned(take child, take writer, take reader, _) = launch(host, job.command, take command)?
+    let mut server = Server(
+        child: take child,
+        writer: option.unwrap(take writer),
+        reader: option.unwrap(take reader),
+        clean: false,
+        smudge: false,
+        delay: false,
+        incoming: list.with_capacity(8192),
+        pos: 0,
+        outgoing: [],
+
+    )
+    handshake(mut server)?
+    Ok(take server)
+}
+
+fn finish_server(take server: Server) waits {
+    let Server(mut child, ..) = take server
+    let _ = exec.wait(mut child, Never)
+}
+
+fn process_file(
+    host: HostExec,
+    mut active: Map[(String, String), Server],
+    job: git.repository.DriverRequest,
+) -> Result[git.repository.DriverReply, String] waits {
+    let key = (clone(job.cwd), clone(job.command))
+    let mut server = match map.remove(mut active, key) {
+        Some(take running) => take running,
+        None => match view job.action {
+            NameRecent => return Error("not a filter"),
+            ListAvailable | ResumeSmudge => return Error("filter process stopped during checkout"),
+            _ => start_filter(host, job)?,
+        },
+    }
+    let reply = match view job.action {
+        ListAvailable => available_blobs(mut server),
+        NameRecent => Error("not a filter"),
+        CheckoutSmudge => convert_file(mut server, true, true, job.path, job.input),
+        ResumeSmudge => convert_file(mut server, true, false, job.path, job.input),
+        Textconv(_) | ExternalDiff(_, _) | MergeContent(_) => Error("unexpected driver request"),
+        Convert(writing, _) => convert_file(mut server, writing, false, job.path, job.input),
+    }
+    if result.is_ok(reply) {
+        map.insert(mut active, take key, take server)
+    } else {
+        finish_server(take server)
+    }
+    take reply
+}
+
+fn expanded_filter(command: String, path: Bytes) -> String {
+    let mut out = string.new()
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(command, at, "%") {
+        string.push(mut out, part)
+        at = next
+        if at > string.byte_len(command) {
+            break
+        }
+        let tail = string.slice(command, at, string.byte_len(command))
+        if string.starts_with(tail, "f") {
+            support_hook_runs.shell_quoted(mut out, git.repository.raw_text(path))
+            at += 1
+        } else {
+            string.push(mut out, "%")
+            if string.starts_with(tail, "%") {
+                at += 1
+            }
+        }
+    }
+    take out
+}
+
+fn run_driver(
+    h: HostExec,
+    tasks: Tasks,
+    job: git.repository.DriverRequest,
+) -> Result[git.repository.DriverReply, String] waits {
+    let name = expanded_filter(job.command, job.path)
+    let reply = if string.view_utf8(job.path) == None && string.contains(job.command, "%f") {
+        let script = git.repository.raw_bytes(name)
+        pipe_run(h, tasks, job.cwd, "/bin/sh", [b"-c", clone(script), take script], job.input)
+    } else {
+        pipe_run(h, tasks, job.cwd, name, [], job.input)
+    }
+    let failure = "external filter '\(job.command)' failed"
+    match take reply {
+        Ok((Status(0), take out)) => Ok(Filtered(take out)),
+        Ok((Status(code), _)) => Error("\(failure) \(code)\nerror: \(failure)"),
+        Ok(
+            (Missing, _),
+        ) => Error(
+            "cannot run \(name): No such file or directory\nerror: cannot fork to run external filter '\(name)'\nerror: \(failure)",
+        ),
+        Ok((Signal(n), _)) => Error("\(name) died of signal \(n)\nerror: \(failure)"),
+        Error(why) => Error("\(why)\nerror: \(failure)"),
+    }
+}
+
+// A command that exits with a failure has said why itself.
+fn name_recent(
+    h: HostExec,
+    tasks: Tasks,
+    job: git.repository.DriverRequest,
+) -> Result[git.repository.DriverReply, String] waits {
+    if string.is_empty(job.command) {
+        return Error("cannot run : No such file or directory")
+    }
+    match pipe_run(h, tasks, job.cwd, job.command, [], [])? {
+        (Status(0), take out) => Ok(Filtered(take out)),
+        (Status(_), _) => Error(""),
+        (Missing, _) => Error("cannot run \(job.command): No such file or directory"),
+        (Signal(n), _) => Error("\(job.command) died of signal \(n)"),
+    }
+}
+
+pkg fn drivers(
+    take work: (
+        HostExec,
+        Tasks,
+        Receiver[git.repository.DriverRequest],
+        Dir,
+        Env,
+        Stderr,
+        Receiver[()],
+    ),
+) waits {
+    let mut scratch: List[DiffFolder] = []
+    let mut roots: Map[String, Dir] = map.new()
+    let mut active: Map[(String, String), Server] = map.new()
+    while let Ok(take job) = channel.receive(work.2) {
+        let reply = match view job.action {
+            Textconv(_)
+                | ExternalDiff(
+                    _,
+                    _,
+                ) => run_diff(
+                work.0,
+                work.3,
+                work.4,
+                work.5,
+                channel.depth(work.6) != 0,
+                mut scratch,
+                job,
+            ),
+            MergeContent(call) => run_merge(work.0, work.3, work.5, mut roots, job, call),
+            Convert(_, false) => run_driver(work.0, work.1, job),
+            NameRecent => name_recent(work.0, work.1, job),
+            _ => process_file(work.0, mut active, job),
+        }
+        let _ = channel.send(job.answer, take reply)
+    }
+    for folder in scratch {
+        if let Error(_) = host.remove(folder.parent, folder.name) {
+            let _ = stderr.write(work.5, "warning: cannot remove diff temporary directory\n")
+        }
+    }
+    let mut keys: List[(String, String)] = []
+    for (key, _) in active {
+        list.push(mut keys, clone(key))
+    }
+    for key in keys {
+        finish_server(option.unwrap(map.remove(mut active, key)))
+    }
+}
+
+type DiffFolder {
+    parent: Dir,
+    name: String,
+    dir: Dir,
+    full: String,
+}
+
+fn diff_file(
+    root: Dir,
+    vars: Env,
+    mut scratch: List[DiffFolder],
+    mut files: List[(Dir, String)],
+    path: Bytes,
+    data: Bytes,
+) -> Result[Bytes, String] waits {
+    let at = list.len(files)
+    if at == list.len(scratch) {
+        let temp = result.unwrap_or(support_identity.environment(vars, 0, "TMPDIR"), "/tmp")
+        let base = support_location.physical(root, ".", temp)?
+        let parent = host.open_dir(root, base) ?=> |_| "cannot open diff temporary directory"
+        let mut name = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+        string.push(mut name, "git-blob-")
+        let dir = std.dir.create_temp(parent, mut name)
+            ?=> |_| "cannot create diff temporary directory"
+        let full = "\(support_location.top(base))/\(name)"
+        list.push(mut scratch, DiffFolder(parent, name: take name, dir, full: take full))
+    }
+    let folder = view scratch[at]
+    let mut first = list.len(path)
+    while first > 0 && path[first - 1] != b'/' {
+        first -= 1
+    }
+    let mut leaf = string.lossy_utf8(list.slice(path, first, list.len(path)))
+    if !std.path.is_valid(leaf) {
+        leaf = "blob"
+    }
+    let mut file = host.open(folder.dir, leaf, CreateNew)
+        ?=> |_| "cannot create diff temporary file"
+    list.push(mut files, (folder.dir, clone(leaf)))
+    host.write(mut file, data) ?=> |_| "cannot write diff temporary file"
+    host.close(take file) ?=> |_| "cannot close diff temporary file"
+    Ok(string.into_bytes("\(folder.full)/\(leaf)"))
+}
+
+fn run_diff(
+    h: HostExec,
+    root: Dir,
+    vars: Env,
+    err: Stderr,
+    direct: bool,
+    mut scratch: List[DiffFolder],
+    job: git.repository.DriverRequest,
+) -> Result[git.repository.DriverReply, String] waits {
+    let mut files: List[(Dir, String)] = []
+    let reply = invoke_diff(h, root, vars, err, direct, mut scratch, mut files, job)
+    for (dir, name) in files {
+        if let Error(_) = host.remove(dir, name) {
+            let _ = stderr.write(err, "warning: cannot remove diff temporary file\n")
+        }
+    }
+    take reply
+}
+
+fn invoke_diff(
+    h: HostExec,
+    root: Dir,
+    vars: Env,
+    err: Stderr,
+    direct: bool,
+    mut scratch: List[DiffFolder],
+    mut files: List[(Dir, String)],
+    job: git.repository.DriverRequest,
+) -> Result[git.repository.DriverReply, String] waits {
+    let mut args: List[Bytes] = []
+    let mut set: List[(String, Bytes)] = []
+    let mut external = false
+    let mut trust = false
+    match view job.action {
+        Textconv(live) => {
+            let name = if live {
+                clone(job.path)
+            } else {
+                diff_file(root, vars, mut scratch, mut files, job.path, job.input)?
+            }
+            list.push(mut args, take name)
+        },
+        ExternalDiff(call, counter) => {
+            external = true
+            trust = call.trust
+            list.push(mut set, ("GIT_DIFF_PATH_COUNTER", string.into_bytes("\(counter)")))
+            list.push(mut set, ("GIT_DIFF_PATH_TOTAL", string.into_bytes("\(call.total)")))
+            list.push(mut args, clone(job.path))
+            if option.is_some(call.before) || option.is_some(call.after) {
+                for first in [true, false] {
+                    let side = if first {
+                        view call.before
+                    } else {
+                        view call.after
+                    }
+                    if let Some(input) = side {
+                        let name = if input.live {
+                            clone(input.path)
+                        } else {
+                            diff_file(root, vars, mut scratch, mut files, input.path, input.data)?
+                        }
+                        list.push(mut args, take name)
+                        list.push(mut args, clone(string.as_bytes(input.id)))
+                        list.push(mut args, clone(string.as_bytes(input.mode)))
+                    } else {
+                        list.push(mut args, b"/dev/null")
+                        list.push(mut args, b".")
+                        list.push(mut args, b".")
+                    }
+                }
+            }
+            for arg in call.extra {
+                list.push(mut args, clone(arg))
+            }
+        },
+        _ => return Error("unexpected filter request"),
+    }
+    let command = HostCommand(
+        args: take args,
+        inherit_env: true,
+        set: take set,
+        remove: [],
+        cwd: clone(job.cwd),
+        stdin: Inherited,
+        stdout: if external && direct {
+            Inherited
+        } else {
+            Pipe
+        },
+        stderr: Inherited,
+        foreground: false,
+    )
+    match launch(h, job.command, take command) {
+        Error(why) => {
+            let start = "cannot run \(job.command): "
+            let text = if let Some(
+                rest,
+            ) = string.strip_prefix(why, start) && string.contains(job.command, "/") {
+                "fatal: cannot exec '\(job.command)': \(rest)\n"
+            } else {
+                "error: \(why)\n"
+            }
+            let _ = stderr.write(err, text)
+        },
+        Ok(Spawned(take child, _, take reader, _)) => {
+            let mut process = take child
+            let out = match take reader {
+                Some(take pipe) => drain(take pipe),
+                None => Ok([]),
+            }
+            let status = exec.wait(mut process, Never)
+            if let Ok(Exited(code)) = status {
+                if external && (code == 0 || trust && code == 1) {
+                    return Ok(Compared(Some(!trust || code == 1), out?))
+                }
+                if !external && code == 0 {
+                    return Ok(Filtered(out?))
+                }
+            }
+            if let Ok(Signalled(n)) = status && support_hook_runs.report_signal(n) {
+                let _ = stderr.write(err, "error: \(job.command) died of signal \(n)\n")
+            }
+            if external {
+                return Ok(Compared(None, out?))
+            }
+        },
+    }
+    if external {
+        return Ok(Compared(None, []))
+    }
+    Error("unable to read files to diff")
+}
+
+fn merge_command(
+    job: git.repository.DriverRequest,
+    call: git.repository.MergeCall,
+    files: List[String],
+) -> String {
+    let mut out = string.new()
+    let command = git.repository.as_raw(clone(job.command))
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(command, at, "%") {
+        string.push(mut out, part)
+        at = next
+        if at >= string.byte_len(command) {
+            if at == string.byte_len(command) {
+                string.push(mut out, "%")
+            }
+            break
+        }
+        let ch = string.as_bytes(command)[at]
+        match ch {
+            b'O' => string.push(mut out, files[0]),
+            b'A' => string.push(mut out, files[1]),
+            b'B' => string.push(mut out, files[2]),
+            b'L' => string.push(mut out, "\(call.marker)"),
+            b'P' => support_hook_runs.shell_quoted(mut out, git.repository.raw_text(job.path)),
+            b'S' => support_hook_runs.shell_quoted(
+                mut out,
+                git.repository.raw_text(call.ancestor_label),
+            ),
+            b'X' => support_hook_runs.shell_quoted(
+                mut out,
+                git.repository.raw_text(call.our_label),
+            ),
+            b'Y' => support_hook_runs.shell_quoted(
+                mut out,
+                git.repository.raw_text(call.their_label),
+            ),
+            b'%' => string.push(mut out, "%"),
+            _ => {
+                string.push(mut out, "%")
+                continue
+            },
+        }
+        at += 1
+    }
+    take out
+}
+
+fn merge_input(dir: Dir, mut files: List[String], data: Bytes) -> Result[(), String] waits {
+    let mut name = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, ".merge_file_")
+    let mut file = std.file.create_temp(dir, mut name) ?=> |_| "cannot create merge input"
+    list.push(mut files, take name)
+    let wrote = host.write(mut file, data)
+    let closed = host.close(take file)
+    let _ = wrote ?=> |_| "cannot write merge input"
+    closed ?=> |_| "cannot close merge input"
+    Ok(())
+}
+
+fn invoke_merge(
+    h: HostExec,
+    err: Stderr,
+    dir: Dir,
+    mut files: List[String],
+    job: git.repository.DriverRequest,
+    call: git.repository.MergeCall,
+) -> Result[git.repository.DriverReply, String] waits {
+    merge_input(dir, mut files, call.base)?
+    merge_input(dir, mut files, job.input)?
+    merge_input(dir, mut files, call.theirs)?
+    let name = merge_command(job, call, files)
+    let mut command = HostCommand(
+        args: [],
+        inherit_env: true,
+        set: [],
+        remove: [],
+        cwd: clone(job.cwd),
+        stdin: Inherited,
+        stdout: Inherited,
+        stderr: Inherited,
+        foreground: false,
+    )
+    let spawned = if git.repository.names_itself(name) {
+        match spawn_program(h, name, take command, false) {
+            Ok(take child) => take child,
+            Error(Other(2)) => {
+                let _ = stderr.write(err, "error: cannot run \(name): No such file or directory\n")
+                return Ok(MergeUnavailable)
+            },
+            Error(Denied) | Error(Other(13)) => {
+                let _ = stderr.write(err, "error: cannot run \(name): Permission denied\n")
+                return Ok(MergeUnavailable)
+            },
+            Error(_) => return Error("cannot run merge driver '\(call.name)'"),
+        }
+    } else {
+        let script = git.repository.raw_bytes(name)
+        command.args = [b"-c", clone(script), take script]
+        launch(h, "/bin/sh", take command)?
+    }
+    let Spawned(take child, _, _, _) = take spawned
+    let mut process = take child
+    let conflict = match exec.wait(mut process, Never) {
+        Ok(Exited(code)) if code <= 128 => code != 0,
+        Ok(Signalled(n)) => {
+            let _ = stderr.write(err, "error: \(name) died of signal \(n)\n")
+            return Error("merge driver died of signal \(n)")
+        },
+        _ => return Error("failed to execute merge driver"),
+    }
+    let mut data: Bytes = []
+    std.file.read(dir, mut data, files[1]) ?=> |_| "cannot read merge result"
+    Ok(Merged(conflict, take data))
+}
+
+fn run_merge(
+    h: HostExec,
+    root: Dir,
+    err: Stderr,
+    mut roots: Map[String, Dir],
+    job: git.repository.DriverRequest,
+    call: git.repository.MergeCall,
+) -> Result[git.repository.DriverReply, String] waits {
+    let dir = if let Some(saved) = map.get(roots, job.cwd) {
+        clone(saved)
+    } else {
+        let path = support_location.within_root(job.cwd)?
+        let opened = if path == "." {
+            root
+        } else {
+            host.open_dir(root, path) ?=> |_| "cannot open merge directory"
+        }
+        map.insert(mut roots, clone(job.cwd), opened)
+        opened
+    }
+    let mut files: List[String] = []
+    let reply = invoke_merge(h, err, dir, mut files, job, call)
+    for name in files {
+        match host.remove(dir, name) {
+            Ok(_) | Error(NotFound) => (),
+            Error(_) => {
+                let _ = stderr.write(err, "warning: cannot remove merge input '\(name)'\n")
+            },
+        }
+    }
+    take reply
+}

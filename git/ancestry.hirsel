@@ -1,0 +1,648 @@
+fn parents(
+    repo: Repository,
+    roots: Map[String, ()],
+    id: String,
+    obj: Object,
+) -> Result[List[String], String] {
+    if obj.kind != Commit {
+        return Error("invalid parent commit")
+    }
+    let mut ids: List[String] = []
+    if !map.contains(roots, id) {
+        let mut at = 0u64
+        while let Some(value) = next_header(obj.body, "parent ", mut at)? {
+            list.push(mut ids, parent_name(repo, value)?)
+        }
+    }
+    Ok(take ids)
+}
+
+// Commits by position: the rows of the commit-graph, then the commits it lacks.
+type History {
+    graph: Graph,
+    // Whether the graph has corrected dates.
+    dated: bool,
+    roots: Map[String, ()],
+    names: Bytes,
+    slots: List[u32],
+    // Where the parents of each commit the graph lacks lie in edges, once it has been read.
+    spans: List[Option[(u64, u64)]],
+    edges: List[u64],
+    // The date of each commit the graph lacks, once it has been read.
+    dates: List[u64],
+    scratch: Bytes,
+    scratch_parents: List[object.Id],
+}
+
+// The level of a commit the graph lacks. The graph holds every ancestor of its own commits, so
+// none of them can reach such a commit.
+const ABOVE: u64 = 0xffffffffffffffff
+
+const MISSING: u64 = 1 << 62
+
+fn graft_rows(mut repo: Repository) -> Result[List[List[object.Id]], String] waits {
+    let mut grafts: Bytes = []
+    match read_whole(repo.common, mut grafts, "info/grafts") {
+        Error(Missing) => (),
+        Error(why) => {
+            let Ok(Stat(kind: File, ..)) = host.stat(repo.common, "info") else {
+                return Error(read_error(why, "info/grafts"))
+            }
+        }
+        Ok(()) => (),
+    }
+    let mut rows: List[List[object.Id]] = []
+    if list.is_empty(grafts) {
+        return Ok([])
+    }
+    let Some(text) = string.view_utf8(grafts) else {
+        return Error("invalid Git graft")
+    }
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let row = string.trim_ascii(line)
+        if string.is_empty(row) || string.starts_with(row, "#") {
+            continue
+        }
+        let mut ids: List[object.Id] = []
+        let mut offset = 0u64
+        while let Some((word, end)) = string.next_split(row, offset, " ") {
+            offset = end
+            if !string.is_empty(word) {
+                let Some(take id) = object.parse(repo.format, word) else {
+                    return Error("invalid Git graft")
+                }
+                list.push(mut ids, take id)
+            }
+        }
+        if !list.is_empty(ids) {
+            list.push(mut rows, take ids)
+        }
+    }
+    Ok(take rows)
+}
+
+fn open_history(mut repo: Repository) -> Result[History, String] waits {
+    let roots = shallow_roots(repo)?
+    let grafts = graft_rows(mut repo)?
+    let graph = if map.len(roots) == 0 && list.is_empty(grafts) {
+        walk_graph(mut repo)
+    } else {
+        Graph(layers: [], width: repo.width, count: 0)
+    }
+    let mut dated = true
+    for layer in graph.layers {
+        dated = dated && layer.dates != 0
+    }
+    let mut history = History(
+        graph: take graph,
+        dated,
+        roots: take roots,
+        names: [],
+        slots: list.filled(64, 0u32),
+        spans: [],
+        edges: [],
+        dates: [],
+        scratch: [],
+        scratch_parents: [],
+    )
+    for ids in grafts {
+        if map.contains(history.roots, object.hex(ids[0])) {
+            continue
+        }
+        let pos = history_add(mut history, ids[0])?
+        let obj = load_walked(mut repo, ids[0])?
+        link_missing(mut history, pos, list.slice(ids, 1, list.len(ids)), commit_date(obj))?
+    }
+    Ok(take history)
+}
+
+fn history_from(mut repo: Repository, name: String) -> Result[(History, u64), String] waits {
+    let (id, obj) = commit(mut repo, name)?
+    let mut history = open_history(mut repo)?
+    let pos = history_commit(repo, mut history, id, obj)?
+    Ok((take history, pos))
+}
+
+fn history_missing_count(history: History) -> u64 noalloc {
+    list.len(history.spans)
+}
+
+fn history_missing_id(history: History, at: u64) -> object.Id {
+    kept_name(graph_format(history.graph.width), history.names, at)
+}
+
+fn history_name(history: History, at: u64) -> View[Bytes] in history {
+    let width = history.graph.width
+    list.slice(history.names, at * width, (at + 1) * width)
+}
+
+fn history_slot(history: History, name: Bytes) -> u64 {
+    let mask = list.len(history.slots) - 1
+    let mut slot = list.word_be::[u64](name, 0) & mask
+    while history.slots[slot] != 0 {
+        let at = int.widen::[u32, u64](history.slots[slot]) - 1
+        if history_name(history, at) == name {
+            break
+        }
+        slot = (slot + 1) & mask
+    }
+    slot
+}
+
+fn widen_history(mut history: History) {
+    let size = 2 * list.len(history.slots)
+    let old = replace(mut history.slots, list.filled(size, 0u32))
+    for held in old {
+        if held != 0 {
+            let at = int.widen::[u32, u64](held) - 1
+            let slot = history_slot(history, history_name(history, at))
+            history.slots[slot] = held
+        }
+    }
+}
+
+fn history_size(history: History) -> u64 noalloc {
+    history.graph.count + list.len(history.spans)
+}
+
+fn history_find(history: History, id: object.Id) -> Option[u64] {
+    let raw = object.raw_bytes(id)
+    let name = list.slice(inline.as_list(raw), 0, object.size(id))
+    let slot = history_slot(history, name)
+    if history.slots[slot] != 0 {
+        Some(history.graph.count + int.widen::[u32, u64](history.slots[slot]) - 1)
+    } else {
+        None
+    }
+}
+
+fn history_add(mut history: History, id: object.Id) -> Result[u64, String] waits {
+    let raw = object.raw_bytes(id)
+    let name = list.slice(inline.as_list(raw), 0, object.size(id))
+    let slot = history_slot(history, name)
+    if history.slots[slot] != 0 {
+        return Ok(history.graph.count + int.widen::[u32, u64](history.slots[slot]) - 1)
+    }
+    if let Some(pos) = position(mut history.graph, name)? {
+        return Ok(pos)
+    }
+    let at = list.len(history.spans)
+    let pos = history.graph.count + at
+    list.append(mut history.names, name)
+    list.push(mut history.spans, None)
+    list.push(mut history.dates, 0)
+    history.slots[slot] = int.narrow(at + 1)
+    if 3 * (at + 1) > 2 * list.len(history.slots) {
+        widen_history(mut history)
+    }
+    Ok(pos)
+}
+
+fn history_commit(
+    repo: Repository,
+    mut history: History,
+    name: String,
+    obj: Object,
+) -> Result[u64, String] waits {
+    let id = option.unwrap(object.parse(repo.format, name))
+    let pos = history_add(mut history, id)?
+    if pos >= history.graph.count {
+        add_edges(repo, mut history, pos - history.graph.count, id, obj)?
+    }
+    Ok(pos)
+}
+
+fn add_edges(
+    repo: Repository,
+    mut history: History,
+    at: u64,
+    id: object.Id,
+    obj: Object,
+) -> Result[(), String] waits {
+    if option.is_some(history.spans[at]) {
+        return Ok(())
+    }
+    let start = list.len(history.edges)
+    let usual = if obj.kind == Commit && map.is_empty(history.roots) {
+        usual_commit_into(repo.format, obj.body, mut history.scratch_parents)
+    } else {
+        None
+    }
+    if let Some((_, date, _)) = take usual {
+        let n = list.len(history.scratch_parents)
+        for i in 0u64 .. n {
+            let parent = history.scratch_parents[i]
+            let pos = history_add(mut history, parent)?
+            list.push(mut history.edges, pos)
+        }
+        history.dates[at] = date
+        history.spans[at] = Some((start, list.len(history.edges)))
+        return Ok(())
+    } else {
+        for parent in parents(repo, history.roots, object.hex(id), obj)? {
+            let id = option.unwrap(object.parse(repo.format, parent))
+            let pos = history_add(mut history, id)?
+            list.push(mut history.edges, pos)
+        }
+        // Taken as a commit without parents, damaged content would give wrong merge bases.
+        if object.parse(repo.format, field(obj.body, "tree ", 1)?) == None {
+            return Error("invalid Git tree")
+        }
+        history.dates[at] = commit_date(obj)
+    }
+    history.spans[at] = Some((start, list.len(history.edges)))
+    Ok(())
+}
+
+fn link_missing(
+    mut history: History,
+    at: u64,
+    before: List[object.Id],
+    date: u64,
+) -> Result[(), String] waits {
+    let start = list.len(history.edges)
+    for id in before {
+        let pos = history_add(mut history, id)?
+        list.push(mut history.edges, pos)
+    }
+    history.dates[at] = date
+    history.spans[at] = Some((start, list.len(history.edges)))
+    Ok(())
+}
+
+// The commit a reference names, through any tags. The graph answers without reading the commit.
+fn history_ref(
+    mut repo: Repository,
+    mut history: History,
+    id: object.Id,
+) -> Result[Option[u64], String] waits {
+    let mut tag_time: Option[i64] = None
+    ref_destination(mut repo, mut history, id, mut tag_time)
+}
+
+fn ref_destination(
+    mut repo: Repository,
+    mut history: History,
+    id: object.Id,
+    mut tag_time: Option[i64],
+) -> Result[Option[u64], String] waits {
+    let mut target = clone(id)
+    for _ in 0u64 .. 17 {
+        if let Some(
+            pos,
+        ) = position(
+            mut history.graph,
+            list.slice(inline.as_list(object.raw_bytes(target)), 0, object.size(target)),
+        )? {
+            return Ok(Some(pos))
+        }
+        let obj = load_walked(mut repo, target)?
+        if obj.kind == Commit {
+            return Ok(Some(history_commit(repo, mut history, object.hex(target), obj)?))
+        }
+        if obj.kind != Tag {
+            return Ok(None)
+        }
+        tag_time = Some(written_at(option.unwrap_or(header(obj.body, "tagger ", 1)?, "")))
+        let Some(take next) = object.parse(repo.format, field(obj.body, "object ", 1)?) else {
+            return Error("invalid Git object reference")
+        }
+        target = take next
+    }
+    Error("too many Git tag indirections")
+}
+
+// Reads a commit the graph lacks.
+fn read_missing(mut repo: Repository, mut history: History, at: u64) -> Result[(), String] waits {
+    if option.is_none(history.spans[at]) {
+        let id = history_missing_id(history, at)
+        if map.is_empty(history.roots) {
+            if let Some((_, take before, date)) = kept_links(repo, id) {
+                return link_missing(mut history, at, before, date)
+            }
+        }
+        let kind = read_walked_into(mut repo, id, mut history.scratch)?
+        let usual = if kind == Commit && map.is_empty(history.roots) {
+            usual_commit_into(repo.format, history.scratch, mut history.scratch_parents)
+        } else {
+            None
+        }
+        if let Some((take tree, date, _)) = take usual {
+            if option.is_some(repo.commits) {
+                keep_links(
+                    mut repo,
+                    id,
+                    history.scratch,
+                    (take tree, clone(history.scratch_parents), date),
+                )
+            }
+            let start = list.len(history.edges)
+            let n = list.len(history.scratch_parents)
+            for i in 0u64 .. n {
+                let parent = history.scratch_parents[i]
+                let pos = history_add(mut history, parent)?
+                list.push(mut history.edges, pos)
+            }
+            history.dates[at] = date
+            history.spans[at] = Some((start, list.len(history.edges)))
+        } else {
+            let obj = Object(kind, body: clone(history.scratch))
+            add_edges(repo, mut history, at, id, obj)?
+        }
+    }
+    Ok(())
+}
+
+// The commits the graph lacks come first by date, then its own by corrected date or level. Only a
+// plain date can place a commit below its parents.
+fn history_order(
+    mut repo: Repository,
+    mut history: History,
+    pos: u64,
+) -> Result[u64, String] waits {
+    if pos < history.graph.count {
+        return if history.dated {
+            Ok(order.min(graph_corrected(mut history.graph, pos)?, MISSING - 1))
+        } else {
+            history_level(mut history, pos)
+        }
+    }
+    let at = pos - history.graph.count
+    read_missing(mut repo, mut history, at)?
+    Ok(MISSING | order.min(history.dates[at], MISSING - 1))
+}
+
+fn missing_parents(
+    mut repo: Repository,
+    mut history: History,
+    pos: u64,
+    mut parents: List[u64],
+) -> Result[(), String] waits {
+    let at = pos - history.graph.count
+    read_missing(mut repo, mut history, at)?
+    let (start, end) = option.unwrap(history.spans[at])
+    list.clear(mut parents)
+    list.append(mut parents, list.slice(history.edges, start, end))
+    Ok(())
+}
+
+// Replaces parents with those of one commit. A walk must mark what it has seen, since a damaged
+// graph can hold a cycle.
+fn history_links(
+    mut repo: Repository,
+    mut history: History,
+    pos: u64,
+    mut parents: List[u64],
+) -> Result[(), String] waits {
+    if pos >= history.graph.count {
+        return missing_parents(mut repo, mut history, pos, mut parents)
+    }
+    let _ = graph_row(mut history.graph, pos, mut parents)?
+    Ok(())
+}
+
+// As history_links, and also requires every parent to have a lower level.
+fn history_parents(
+    mut repo: Repository,
+    mut history: History,
+    pos: u64,
+    mut parents: List[u64],
+) -> Result[(), String] waits {
+    if pos >= history.graph.count {
+        return missing_parents(mut repo, mut history, pos, mut parents)
+    }
+    let _ = graph_step(mut history.graph, pos, mut parents)?
+    Ok(())
+}
+
+fn history_level(mut history: History, pos: u64) -> Result[u64, String] waits {
+    if pos >= history.graph.count {
+        return Ok(ABOVE)
+    }
+    let level = graph_level(mut history.graph, pos)?
+    if level == 0 {
+        return Error("invalid Git commit-graph generation")
+    }
+    Ok(level)
+}
+
+fn cover(mut marks: Bytes, history: History) {
+    while list.len(marks) < history_size(history) {
+        list.push(mut marks, 0)
+    }
+}
+
+fn marks_for(history: History, tip: u64) -> Bytes {
+    let mut marks = list.filled(history_size(history), 0u8)
+    marks[tip] = 1
+    take marks
+}
+
+fn mark_ancestors(
+    mut repo: Repository,
+    mut history: History,
+    tip: u64,
+    floor: u64,
+) -> Result[Bytes, String] waits {
+    let mut marked = marks_for(history, tip)
+    let mut todo: List[u64] = [tip]
+    let mut parents: List[u64] = []
+    while let Some(pos) = list.pop(mut todo) {
+        if pos < history.graph.count && history_level(mut history, pos)? <= floor {
+            continue
+        }
+        history_links(mut repo, mut history, pos, mut parents)?
+        cover(mut marked, history)
+        for parent in parents {
+            if marked[parent] == 0 && history_level(mut history, parent)? >= floor {
+                marked[parent] = 1
+                list.push(mut todo, parent)
+            }
+        }
+    }
+    Ok(take marked)
+}
+
+// Which commits lead to a target: 1 for those that do, 2 for those that don't.
+type Leading {
+    target: u64,
+    known: Bytes,
+    // Ancestors of a target the graph lacks, newest first, whose own parents aren't known yet.
+    older: List[(u64, u64)],
+}
+
+fn leading_to(
+    mut repo: Repository,
+    mut history: History,
+    target: u64,
+) -> Result[Leading, String] waits {
+    let mut older: List[(u64, u64)] = []
+    if target >= history.graph.count {
+        list.push(mut older, (history_order(mut repo, mut history, target)?, target))
+    }
+    Ok(Leading(target, known: marks_for(history, target), older: take older))
+}
+
+// No ancestor of the target leads to it, so a search can stop where it meets one. Dates only say
+// how far to look for them.
+fn rule_out(
+    mut repo: Repository,
+    mut history: History,
+    mut leading: Leading,
+    pos: u64,
+) -> Result[(), String] waits {
+    if pos < history.graph.count || list.is_empty(leading.older) {
+        return Ok(())
+    }
+    let turn = history_order(mut repo, mut history, pos)?
+    let mut parents: List[u64] = []
+    while !list.is_empty(leading.older) && leading.older[0].0 >= turn {
+        let next = pop_row(mut leading.older)
+        missing_parents(mut repo, mut history, next, mut parents)?
+        cover(mut leading.known, history)
+        for parent in parents {
+            if parent >= history.graph.count && leading.known[parent] == 0 {
+                leading.known[parent] = 2
+                let row = (history_order(mut repo, mut history, parent)?, parent)
+                push_row(mut leading.older, row)
+            }
+        }
+    }
+    cover(mut leading.known, history)
+    Ok(())
+}
+
+fn contains(
+    mut repo: Repository,
+    mut history: History,
+    mut leading: Leading,
+    tip: u64,
+) -> Result[bool, String] waits {
+    let floor = history_level(mut history, leading.target)?
+    cover(mut leading.known, history)
+    let mut parents: List[u64] = []
+    // Each commit on the path, with where its untried parents start in the shared list.
+    let mut path: List[(u64, u64)] = []
+    let mut untried: List[u64] = [tip]
+    loop {
+        let start = if list.is_empty(path) {
+            0u64
+        } else {
+            path[list.len(path) - 1].1
+        }
+        if list.len(untried) > start {
+            let next = untried[list.len(untried) - 1]
+            if leading.known[next] == 0
+                && next < history.graph.count
+                && history_level(mut history, next)? <= floor {
+                leading.known[next] = 2
+            }
+            if leading.known[next] == 0 {
+                rule_out(mut repo, mut history, mut leading, next)?
+            }
+            if leading.known[next] == 0 {
+                history_parents(mut repo, mut history, next, mut parents)?
+                cover(mut leading.known, history)
+                list.push(mut path, (next, list.len(untried)))
+                for i in 0u64 .. list.len(parents) {
+                    list.push(mut untried, parents[list.len(parents) - 1 - i])
+                }
+                continue
+            }
+            if leading.known[next] == 2 {
+                let _ = list.pop(mut untried)
+                continue
+            }
+        }
+        let hit = list.len(untried) > start
+        let Some((pos, _)) = list.pop(mut path) else {
+            return Ok(hit)
+        }
+        leading.known[pos] = if hit {
+            1
+        } else {
+            2
+        }
+        list.truncate(mut untried, start)
+    }
+}
+
+pub fn commit_count(mut repo: Repository, name: String) -> Result[u64, String] waits {
+    let (take found, tip) = history_from(mut repo, name)?
+    let mut history = take found
+    let mut marked = marks_for(history, tip)
+    let mut todo: List[u64] = [tip]
+    let mut parents: List[u64] = []
+    let mut total = 1u64
+    while let Some(pos) = list.pop(mut todo) {
+        history_links(mut repo, mut history, pos, mut parents)?
+        cover(mut marked, history)
+        for parent in parents {
+            if marked[parent] == 0 {
+                marked[parent] = 1
+                total += 1
+                list.push(mut todo, parent)
+            }
+        }
+    }
+    Ok(total)
+}
+
+pub fn is_ancestor(
+    mut repo: Repository,
+    older: String,
+    newer: String,
+) -> Result[bool, String] waits {
+    let (id, obj) = commit(mut repo, older)?
+    let (take found, tip) = history_from(mut repo, newer)?
+    let mut history = take found
+    learn_steps(mut repo, mut history)?
+    let target = history_commit(repo, mut history, id, obj)?
+    if target >= history.graph.count || tip >= history.graph.count {
+        if tip == target {
+            check_base_parents(mut repo, mut history, tip)?
+            return Ok(true)
+        }
+        let search = trace_sources(mut repo, mut history, [(tip, 1u64), (target, 2u64)], 3)?
+        let bases = best_shared(mut repo, mut history, search)?
+        if option.is_some(repo.commits) {
+            let left = history_id(mut history, tip)?
+            let right = history_id(mut history, target)?
+            keep_meeting(mut repo, left, right, take history, take search)
+        }
+        return Ok(list.len(bases) == 1 && bases[0] == target)
+    }
+    let mut leading = leading_to(mut repo, mut history, target)?
+    contains(mut repo, mut history, mut leading, tip)
+}
+
+pub fn first_parent(
+    mut repo: Repository,
+    name: String,
+    limit: Option[u64],
+) -> Result[List[object.Id], String] waits {
+    let (take found, tip) = history_from(mut repo, name)?
+    let mut history = take found
+    let mut cursor = tip
+    let mut result: List[object.Id] = []
+    let mut parents: List[u64] = []
+    while limit != Some(list.len(result)) {
+        list.push(mut result, history_id(mut history, cursor)?)
+        history_parents(mut repo, mut history, cursor, mut parents)?
+        let Some(next) = option.copied(list.first(parents)) else {
+            break
+        }
+        cursor = next
+    }
+    Ok(take result)
+}
+
+fn history_id(mut history: History, pos: u64) -> Result[object.Id, String] waits {
+    if pos >= history.graph.count {
+        return Ok(history_missing_id(history, pos - history.graph.count))
+    }
+    let name = graph_id(mut history.graph, pos)?
+    Ok(option.unwrap(object.parse(graph_format(history.graph.width), name)))
+}

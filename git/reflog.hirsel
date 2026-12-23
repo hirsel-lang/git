@@ -1,0 +1,591 @@
+/// One movement a reference recorded.
+pub type RefMove {
+    before: object.Id,
+    after: object.Id,
+    // The name, address and date, as a commit writes them.
+    who: Bytes,
+    seconds: u64,
+    message: Bytes,
+}
+
+type LogRow {
+    start: u64,
+    // Where the name, the message and the line begin and end.
+    dated: u64,
+    message: u64,
+    end: u64,
+    seconds: u64,
+}
+
+/// The movements in one log, oldest first. Lines that Git cannot read are left out.
+pub opaque type Reflog {
+    format: object.Format,
+    width: u64,
+    raw: Bytes,
+    rows: List[LogRow],
+}
+
+fn log_dir(repo: Repository, name: String) -> Dir {
+    if string.starts_with(name, "refs/") {
+        repo.common
+    } else {
+        repo.head
+    }
+}
+
+// Where a reference and its log are: `path` below `at` in `dir`, and `path` below `logs/` there.
+type LogPlace {
+    dir: Dir,
+    at: String,
+    path: String,
+}
+
+fn log_place(repo: Repository, name: String) -> Result[Option[LogPlace], String] waits {
+    let place = log_home(repo, name)?
+    if let Some(found) = view place && private_ref(found.path) && !names_itself(found.path) {
+        return Ok(None)
+    }
+    Ok(take place)
+}
+
+fn log_home(repo: Repository, name: String) -> Result[Option[LogPlace], String] waits {
+    if let Some(path) = string.strip_prefix(name, "main-worktree/") && private_ref(path) {
+        return Ok(Some(LogPlace(dir: repo.common, at: "", path: clone(path))))
+    }
+    if let Some(rest) = string.strip_prefix(name, "worktrees/") {
+        let Some((id, path)) = string.split_once(rest, "/") else {
+            return Ok(None)
+        }
+        if !private_ref(path) || !worktree_name(id) {
+            return Ok(None)
+        }
+        let Some(take found) = linked_record(repo, id)? else {
+            return Ok(None)
+        }
+        return Ok(Some(LogPlace(dir: found.dir, at: clone(found.at), path: clone(path))))
+    }
+    if !valid_ref("refs/\(name)") {
+        return Ok(None)
+    }
+    Ok(Some(LogPlace(
+        dir: if name == "HEAD" || per_checkout(name) {
+            repo.head
+        } else {
+            repo.common
+        },
+        at: "",
+        path: clone(name),
+    )))
+}
+
+// Two 32-byte windows cover a 40- or 64-digit id. On SHA-1 the windows
+// overlap so the last load still stops before the field separator.
+fn hex_window(raw: Bytes, at: u64) -> bool noalloc {
+    let v: Simd[u8, 32] = list.lanes(raw, at)
+    let digit = simd.lt(simd.wrapping_sub(v, simd.splat(b'0')), simd.splat(10))
+    let lower = v | simd.splat(32)
+    let letter = simd.lt(simd.wrapping_sub(lower, simd.splat(b'a')), simd.splat(6))
+    simd.bitmask(digit | letter) == 0xffffffffu64
+}
+
+// The caller supplies one complete line, excluding LF. Keep every search local
+// to it, even when a damaged field has swallowed its delimiter.
+fn log_row(raw: Bytes, start: u64, end: u64, width: u64) -> Option[LogRow] noalloc {
+    let digits = width * 2
+    if digits < 32 || digits > 64 {
+        return None
+    }
+    let mut field = start
+    for _ in 0u64 .. 2 {
+        if end - field <= digits || raw[field + digits] != b' ' {
+            return None
+        }
+        if !hex_window(raw, field) || !hex_window(raw, field + digits - 32) {
+            return None
+        }
+        field += digits + 1
+    }
+    let Some(at) = std.list.find_byte2(raw, field, end, b'>', 0) else {
+        return None
+    }
+    if raw[at] == 0 || end - at < 2 || raw[at + 1] != b' ' {
+        return None
+    }
+    let identity_end = at + 1
+    let Some((seconds, zone)) = row_clock(raw, identity_end, end) else {
+        return None
+    }
+    if end - zone < 5 || (raw[zone] != b'+' && raw[zone] != b'-') {
+        return None
+    }
+    for i in zone + 1 .. zone + 5 {
+        if !int.is_ascii_digit(raw[i]) {
+            return None
+        }
+    }
+    // A tab, when present, separates the message. Any other byte starts it.
+    let dated = zone + 5
+    let mut message = dated
+    if message < end && raw[message] == b'\t' {
+        message += 1
+    }
+    Some(LogRow(start, dated, message, end, seconds))
+}
+
+// Return the timestamp and the start of the zone. Signed spellings use
+// unsigned arithmetic, but an overflowing magnitude saturates regardless of sign.
+fn row_clock(raw: Bytes, start: u64, end: u64) -> Option[(u64, u64)] noalloc {
+    let mut at = start
+    while at < end && (int.is_ascii_whitespace(raw[at]) || raw[at] == 11) {
+        at += 1
+    }
+    if at == end {
+        return None
+    }
+    let negative = raw[at] == b'-'
+    if negative || raw[at] == b'+' {
+        at += 1
+    }
+    let first = at
+    while at < end && int.is_ascii_digit(raw[at]) {
+        at += 1
+    }
+    if at == end || raw[at] != b' ' {
+        return None
+    }
+    let max = 18446744073709551615u64
+    let seconds = match int.parse_decimal_span(raw, first, at, max) {
+        Ok(0) => return None,
+        Ok(value) => if negative {
+            int.wrapping_neg(value)
+        } else {
+            value
+        },
+        Error(_) => max,
+    }
+    Some((seconds, at + 1))
+}
+
+fn parse_log(format: object.Format, width: u64, take raw: Bytes) -> Reflog {
+    let mut rows: List[LogRow] = []
+    let mut start = 0u64
+    // Git writes whole lines, so a last line without its end was cut short.
+    while let Some(end) = std.list.find_byte(raw, start, list.len(raw), b'\n') {
+        if let Some(row) = log_row(raw, start, end, width) {
+            list.push(mut rows, row)
+        }
+        start = end + 1
+    }
+    Reflog(format: clone(format), width, raw: take raw, rows: take rows)
+}
+
+fn log_at(
+    repo: Repository,
+    mut real: Folders,
+    place: LogPlace,
+) -> Result[Option[Reflog], String] waits {
+    let mut raw: Bytes = []
+    let path = "\(place.at)logs/\(place.path)"
+    match read_ref_file(place.dir, mut real, mut raw, path, 1073741824) {
+        Ok(()) => Ok(Some(parse_log(repo.format, repo.width, take raw))),
+        Error(Missing) => Ok(None),
+        Error(_) => Error("cannot read the log of '\(place.at)\(place.path)'"),
+    }
+}
+
+/// The log of a full reference name, or None without one.
+pub fn reflog(mut repo: Repository, name: String) -> Result[Option[Reflog], String] waits {
+    let Some(place) = log_place(repo, name)? else {
+        return Ok(None)
+    }
+    let mut real = replace(mut repo.ref_dirs, folders())
+    let found = log_at(repo, mut real, place)
+    repo.ref_dirs = take real
+    found
+}
+
+pub fn log_size(log: Reflog) -> u64 {
+    list.len(log.rows)
+}
+
+pub fn log_seconds(log: Reflog, at: u64) -> u64 {
+    log.rows[at].seconds
+}
+
+fn log_id(log: Reflog, start: u64) -> object.Id {
+    let hex = option.unwrap(string.view_utf8(list.slice(log.raw, start, start + log.width * 2)))
+    if let Some(take id) = object.parse(log.format, hex) {
+        return take id
+    }
+    let mut lower = clone(hex)
+    string.make_ascii_lower(mut lower)
+    option.unwrap(object.parse(log.format, lower))
+}
+
+pub fn log_before(log: Reflog, at: u64) -> object.Id {
+    log_id(log, log.rows[at].start)
+}
+
+pub fn log_after(log: Reflog, at: u64) -> object.Id {
+    log_id(log, log.rows[at].start + log.width * 2 + 1)
+}
+
+/// Information used when printing a reflog row.
+pub type LogDisplay {
+    /// Whether the message reaches the newline without an embedded NUL.
+    ends_in_newline: bool,
+    /// Signed decimal HHMM, including extra digits immediately following the zone.
+    zone: i64,
+}
+
+/// An absent row has no newline and a zero offset.
+pub fn log_display(log: Reflog, at: u64) -> LogDisplay noalloc {
+    if at >= list.len(log.rows) {
+        return LogDisplay(ends_in_newline: false, zone: 0)
+    }
+    let row = view log.rows[at]
+    let negative = log.raw[row.dated - 5] == b'-'
+    let bound = if negative {
+        0x8000000000000000u64
+    } else {
+        0x7fffffffffffffffu64
+    }
+    let mut magnitude = 0u64
+    for i in row.dated - 4 .. row.end {
+        let digit = log.raw[i]
+        if !int.is_ascii_digit(digit) {
+            break
+        }
+        let value = int.widen::[u8, u64](digit - b'0')
+        if magnitude > (bound - value) / 10 {
+            magnitude = bound
+            break
+        }
+        magnitude = magnitude * 10 + value
+    }
+    let low = int.narrow::[u64, i64](magnitude & 0xffffffff)
+    let signed = if negative {
+        0 - low
+    } else {
+        low
+    }
+    let zone = if signed < -2147483648 {
+        signed + 4294967296
+    } else if signed > 2147483647 {
+        signed - 4294967296
+    } else {
+        signed
+    }
+    LogDisplay(ends_in_newline: std.list.find_byte(log.raw, row.message, row.end, 0) == None, zone)
+}
+
+pub fn log_message(log: Reflog, at: u64) -> View[Bytes] in log {
+    let row = view log.rows[at]
+    let nul = std.list.find_byte(log.raw, row.message, row.end, 0)
+    list.slice(log.raw, row.message, option.unwrap_or(nul, row.end))
+}
+
+fn log_who(log: Reflog, at: u64) -> View[Bytes] in log {
+    let row = view log.rows[at]
+    list.slice(log.raw, row.start + log.width * 4 + 2, row.dated)
+}
+
+pub fn log_entry(log: Reflog, at: u64) -> RefMove {
+    RefMove(
+        before: log_before(log, at),
+        after: log_after(log, at),
+        who: clone(log_who(log, at)),
+        seconds: log.rows[at].seconds,
+        message: clone(log_message(log, at)),
+    )
+}
+
+/// The branch or commit HEAD was on before its `back`th latest checkout.
+pub fn previous_checkout(mut repo: Repository, back: u64) -> Result[Option[String], String] waits {
+    let Some(log) = reflog(mut repo, "HEAD")? else {
+        return Ok(None)
+    }
+    let mut left = back
+    let mut at = log_size(log)
+    while at > 0 {
+        at -= 1
+        let Some(text) = string.view_utf8(log_message(log, at)) else {
+            continue
+        }
+        let Some(moved) = string.strip_prefix(text, "checkout: moving from ") else {
+            continue
+        }
+        left -= 1
+        if left == 0 {
+            if let Some((name, _)) = string.split_once(moved, " to ") {
+                return Ok(Some(clone(name)))
+            }
+            return Ok(None)
+        }
+    }
+    Ok(None)
+}
+
+/// What HEAD named before, for `@{-N}`. Any other word stands for itself.
+pub fn expand_previous(mut repo: Repository, word: String) -> Result[String, String] waits {
+    let Some(rest) = string.strip_prefix(word, "@{-") else {
+        return Ok(clone(word))
+    }
+    let Some(digits) = string.strip_suffix(rest, "}") else {
+        return Ok(clone(word))
+    }
+    let back = option.unwrap_or(whole_number(digits), 0)
+    if back == 0 {
+        return Ok(clone(word))
+    }
+    Ok(option.unwrap_or(previous_checkout(mut repo, back)?, clone(word)))
+}
+
+fn whole_number(text: String) -> Option[u64] {
+    if string.is_empty(text) || string.byte_len(text) > 9 {
+        return None
+    }
+    let mut value = 0u64
+    for b in string.as_bytes(text) {
+        if b < b'0' || b > b'9' {
+            return None
+        }
+        value = value * 10 + int.widen::[u8, u64](b - b'0')
+    }
+    Some(value)
+}
+
+// Where a reference points now, and the reference that holds the value when it is symbolic.
+fn log_value(mut repo: Repository, name: String) -> Result[Option[(String, String)], String] waits {
+    let Some(LogPlace(dir, at, path)) = log_place(repo, name)? else {
+        return Ok(None)
+    }
+    if path != "HEAD" && !valid_ref(path) {
+        // A reference may also lie directly in the repository's folder.
+        let mut packed = cached_refs(mut repo)
+        let found = special_ref(repo, path, mut packed)
+        repo.packed = take packed
+        let (take target, take value) = found?
+        let Some(take hex) = take value else {
+            return Ok(None)
+        }
+        return Ok(Some((take target, take hex)))
+    }
+    let mut packed = cached_refs(mut repo)
+    let found = follow_below(repo, dir, at, path, true, mut packed)
+    repo.packed = take packed
+    let (take target, take value) = found?
+    let Some(take hex) = take value else {
+        return Ok(None)
+    }
+    Ok(Some((
+        if target == path {
+            clone(name)
+        } else {
+            take target
+        },
+        take hex,
+    )))
+}
+
+/// What kind of object a full reference name holds now, or None when it holds none.
+pub fn log_tip(mut repo: Repository, name: String) -> Result[Option[object.Kind], String] waits {
+    let Some(id) = log_target(mut repo, name)? else {
+        return Ok(None)
+    }
+    object_kind(mut repo, id)
+}
+
+/// The object a full reference name holds now.
+pub fn log_target(mut repo: Repository, name: String) -> Result[Option[object.Id], String] waits {
+    let Some((_, hex)) = log_value(mut repo, name)? else {
+        return Ok(None)
+    }
+    Ok(object.parse(repo.format, hex))
+}
+
+/// Whether a full reference name has a log, even when the reference is gone.
+pub fn has_log(mut repo: Repository, name: String) -> Result[bool, String] waits {
+    let Some(LogPlace(dir, at, path)) = log_place(repo, name)? else {
+        return Ok(false)
+    }
+    let file = "\(at)logs/\(path)"
+    match ref_stat(dir, mut repo.ref_dirs, file) {
+        Ok(Stat(kind: File, ..)) => Ok(true),
+        Ok(_) | Error(NotFound) => Ok(false),
+        Error(_) if below_file(dir, repo.ref_dirs, file) => Ok(false),
+        Error(_) => Error("cannot inspect Git reference log \(path)"),
+    }
+}
+
+/// The full name of the log that a short reference name stands for. A symbolic reference
+/// without a log of its own stands for its target.
+pub fn find_log(mut repo: Repository, name: String) -> Result[Option[String], String] waits {
+    let hears = hears(repo, name)
+    let mut first: Option[String] = None
+    for (
+        prefix,
+        suffix,
+    ) in [
+        ("", ""),
+        ("refs/", ""),
+        ("refs/tags/", ""),
+        ("refs/heads/", ""),
+        ("refs/remotes/", ""),
+        ("refs/remotes/", "/HEAD"),
+    ] {
+        let full = "\(prefix)\(name)\(suffix)"
+        let Some((target, _)) = log_value(mut repo, full)? else {
+            continue
+        }
+        let log = if has_log(mut repo, full)? {
+            take full
+        } else if target != full && has_log(mut repo, target)? {
+            clone(target)
+        } else {
+            continue
+        }
+        if option.is_some(first) {
+            if hears {
+                tell_shared(mut repo, name, false)
+            }
+            break
+        }
+        first = Some(take log)
+        if !hears {
+            break
+        }
+    }
+    Ok(take first)
+}
+
+// As find_log, where no name at all means the current branch.
+fn logged_name(mut repo: Repository, name: String) -> Result[Option[String], String] waits {
+    if string.is_empty(name) {
+        let _ = note_name(mut repo, name)
+        if let Some(take branch) = symbolic_target(mut repo, "HEAD", true)? {
+            return Ok(Some(take branch))
+        }
+        return Ok(Some("HEAD"))
+    }
+    find_log(mut repo, name)
+}
+
+// Adds the logs below `at`, by path: there may be more checkouts than open files.
+fn add_logs(
+    dir: Dir,
+    at: String,
+    prefix: String,
+    wanted: scoped fn(name: String) -> bool,
+    mut real: Folders,
+    mut names: List[String],
+) -> Result[(), String] waits {
+    let below = "\(at)logs"
+    for path in ref_files(dir, below, mut real)? {
+        let name = option.unwrap(string.strip_prefix(path, "\(below)/"))
+        if valid_ref("refs/\(name)") && wanted(name) {
+            list.push(mut names, "\(prefix)\(name)")
+        }
+    }
+    Ok(())
+}
+
+// The other checkouts, the main one first, each with the prefix of its names.
+fn other_checkouts(repo: Repository) -> Result[List[(String, LogPlace)], String] waits {
+    let mut out: List[(String, LogPlace)] = []
+    let same = fn(a: Dir, b: Dir, path: String) -> bool waits {
+        match (host.stat(a, "HEAD"), host.stat(b, path)) {
+            (Ok(x), Ok(y)) => x.inode == y.inode,
+            _ => false,
+        }
+    }
+    if !same(repo.head, repo.common, "HEAD") {
+        list.push(mut out, ("main-worktree/", LogPlace(dir: repo.common, at: "", path: "HEAD")))
+    }
+    for entry in linked_records(repo)? {
+        if !same(repo.head, entry.dir, "\(entry.at)HEAD") {
+            list.push(
+                mut out,
+                (
+                    "worktrees/\(entry.name)/",
+                    LogPlace(dir: entry.dir, at: clone(entry.at), path: "HEAD"),
+                ),
+            )
+        }
+    }
+    Ok(take out)
+}
+
+/// The HEAD of every other checkout, as names Git accepts.
+pub fn other_heads(mut repo: Repository) -> Result[List[String], String] waits {
+    let mut out: List[String] = []
+    for (prefix, _) in other_checkouts(repo)? {
+        list.push(mut out, "\(prefix)HEAD")
+    }
+    Ok(take out)
+}
+
+fn own_logs(repo: Repository, mut out: List[String]) -> Result[(), String] waits {
+    let mut own = if repo.main {
+        ref_places(repo)
+    } else {
+        folders()
+    }
+    add_logs(
+        repo.head,
+        "",
+        "",
+        scoped fn(name: String) -> bool {
+            private_ref(name) || !string.starts_with(name, "refs/")
+        },
+        mut own,
+        mut out,
+    )?
+    let mut shared = ref_places(repo)
+    add_logs(
+        repo.common,
+        "",
+        "",
+        scoped fn(name: String) -> bool {
+            string.starts_with(name, "refs/") && !private_ref(name)
+        },
+        mut shared,
+        mut out,
+    )?
+    list.sort_stable(mut out, compare_raw)
+    Ok(())
+}
+
+/// The full names that have a log in this checkout, in order.
+pub fn logged_refs(repo: Repository) -> Result[List[String], String] waits {
+    let mut out: List[String] = []
+    own_logs(repo, mut out)?
+    Ok(take out)
+}
+
+/// Every log of every checkout. Git takes the checkouts in turn, and the main one is the first.
+pub fn all_logs(repo: Repository) -> Result[List[String], String] waits {
+    let mut out: List[String] = []
+    let others = other_checkouts(repo)?
+    let private = scoped fn(name: String) -> bool {
+        private_ref(name)
+    }
+    for (prefix, place) in others {
+        if prefix == "main-worktree/" {
+            let mut real = checkout_places(repo, place.at)
+            add_logs(place.dir, place.at, prefix, private, mut real, mut out)?
+        }
+    }
+    let mut own: List[String] = []
+    own_logs(repo, mut own)?
+    for name in own {
+        list.push(mut out, clone(name))
+    }
+    for (prefix, place) in others {
+        if prefix != "main-worktree/" {
+            let mut real = checkout_places(repo, place.at)
+            add_logs(place.dir, place.at, prefix, private, mut real, mut out)?
+        }
+    }
+    Ok(take out)
+}

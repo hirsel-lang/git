@@ -1,0 +1,963 @@
+// A line of history that must slide left, two columns a lane, until it stands on its goal.
+type Strand: key {
+    at: u64,
+    goal: u64,
+}
+
+// What the row under a merge needs to know about it.
+type Fork: key {
+    lane: u64,
+    parents: u64,
+    lanes: u64,
+    /// The first parent already has a lane on the left.
+    left: bool,
+    /// The last parent already has the next lane on the right.
+    right: bool,
+    /// The second parent already has the lane just before this one.
+    near: bool,
+    /// How far the lanes on the right move in total, and how far they moved above the merge.
+    shift: u64,
+    opened: u64,
+}
+
+const NONE: u64 = 0xffffffffffffffff
+
+const PLAIN: u32 = 0xffffffff
+
+// One line of the drawing, and which color each of its cells has.
+type Row {
+    cells: Bytes,
+    inks: List[u32],
+}
+
+/// Draws the lines of history beside commits that arrive children first.
+pkg opaque type Graph {
+    lines: Lines,
+    // The row being drawn and the lists that go with it, kept for their storage.
+    row: Row,
+    room: Room,
+}
+
+type Room {
+    // The lane each parent already has, and the lane below that each lane and each parent leads to.
+    held: List[Option[u64]],
+    goals: List[u64],
+    met: List[u64],
+    lanes: List[git.object.Id],
+    inks: List[u32],
+    strands: List[Strand],
+}
+
+type Lines {
+    // The colors in turn, or none for a plain drawing.
+    palette: List[String],
+    // How often a color was taken: once for each parent of a merge or of a new tip.
+    turn: u32,
+    lanes: List[git.object.Id],
+    // The color of each lane, of each lane in the row above, and of each parent drawn there.
+    inks: List[u32],
+    past: List[u32],
+    merged: List[u32],
+    strands: List[Strand],
+    width: u64,
+    fork: Option[Fork],
+    // Columns of the row above where a line moved half a lane, by direction.
+    slid: List[u64],
+    leant: List[u64],
+    // The first column right of the merge in the row above.
+    joined: u64,
+    // Goals reached in the row above, and the strand that ran flat in it.
+    rested: List[u64],
+    closing: bool,
+    flat: Option[Strand],
+    // The last output has no newline yet.
+    open: bool,
+    skipped: bool,
+    // A NUL at the start of a line parts two entries, and no lines go before it.
+    bare: bool,
+    // Whether any strand in `strands` still has `at != goal`.
+    moving: bool,
+    // Reusable scratch buffers to avoid per-commit allocations.
+    taken_goal: List[u64],
+    next_strands: List[Strand],
+    next_slid: List[u64],
+    next_leant: List[u64],
+    next_rested: List[u64],
+}
+
+pkg fn graph(take palette: List[String], bare: bool) -> Graph {
+    let lines = Lines(
+        palette: take palette,
+        turn: 0,
+        lanes: [],
+        inks: [],
+        past: [],
+        merged: [],
+        strands: [],
+        width: 0,
+        fork: None,
+        slid: [],
+        leant: [],
+        joined: NONE,
+        rested: [],
+        closing: false,
+        flat: None,
+        open: false,
+        skipped: false,
+        bare,
+        moving: false,
+        taken_goal: [],
+        next_strands: [],
+        next_slid: [],
+        next_leant: [],
+        next_rested: [],
+    )
+    Graph(
+        lines: take lines,
+        row: Row(cells: [], inks: []),
+        room: Room(held: [], goals: [], met: [], lanes: [], inks: [], strands: []),
+    )
+}
+
+fn clear_row(mut row: Row) {
+    list.clear(mut row.cells)
+    list.clear(mut row.inks)
+}
+
+fn clear_row_sized(mut row: Row, width: u64) {
+    list.clear(mut row.cells)
+    list.fill(mut row.cells, width, b' ')
+    list.clear(mut row.inks)
+}
+
+fn put(mut row: Row, at: u64, c: u8, ink: u32) {
+    while list.len(row.cells) <= at {
+        list.push(mut row.cells, b' ')
+    }
+    row.cells[at] = c
+    if ink != PLAIN {
+        while list.len(row.inks) <= at {
+            list.push(mut row.inks, PLAIN)
+        }
+    }
+    if at < list.len(row.inks) {
+        row.inks[at] = ink
+    }
+}
+
+fn pad(mut row: Row, width: u64) {
+    while list.len(row.cells) < width {
+        list.push(mut row.cells, b' ')
+    }
+}
+
+fn free(row: Row, at: u64) -> bool {
+    at >= list.len(row.cells) || row.cells[at] == b' '
+}
+
+fn append_row(g: Lines, mut out: Bytes, row: Row) {
+    if list.is_empty(row.inks) {
+        list.append(mut out, row.cells)
+        return
+    }
+    let count: u32 = int.narrow(list.len(g.palette))
+    for i in 0u64 .. list.len(row.cells) {
+        let ink = option.unwrap_or(option.copied(list.get(row.inks, i)), PLAIN)
+        if ink == PLAIN {
+            list.push(mut out, row.cells[i])
+        } else {
+            let code = view g.palette[int.widen(ink % count)]
+            support_color.tint(mut out, code, [row.cells[i]])
+        }
+    }
+}
+
+// A line wears the color of the lane it leads to.
+fn ink_of(g: Lines, goal: u64) -> u32 {
+    g.inks[goal / 2]
+}
+
+// Puts the strands in order of their columns and drops the repeated ones.
+fn arrange(mut strands: List[Strand]) {
+    let n = list.len(strands)
+    for i in 1u64 .. n {
+        let key = strands[i]
+        let mut j = i
+        while j > 0 {
+            let prev = strands[j - 1]
+            if prev.at < key.at || prev.at == key.at && prev.goal <= key.goal {
+                break
+            }
+            strands[j] = prev
+            j -= 1
+        }
+        strands[j] = key
+    }
+    let mut kept = 0u64
+    for i in 0u64 .. n {
+        if kept == 0 || strands[i] != strands[kept - 1] {
+            strands[kept] = strands[i]
+            kept += 1
+        }
+    }
+    list.truncate(mut strands, kept)
+}
+
+fn pending(g: Lines) -> bool {
+    option.is_some(g.fork) || g.moving
+}
+
+// Moves every strand that is not yet on its goal one step to the left.
+fn slide(mut g: Lines, mut row: Row) {
+    clear_row_sized(mut row, g.width)
+    let mut taken = replace(mut g.taken_goal, [])
+    list.clear(mut taken)
+    list.fill(mut taken, g.width, NONE)
+    let mut next = replace(mut g.next_strands, [])
+    list.clear(mut next)
+    let mut slid = replace(mut g.next_slid, [])
+    list.clear(mut slid)
+    let mut rested = replace(mut g.next_rested, [])
+    list.clear(mut rested)
+    let mut closing = false
+    let mut flat: Option[Strand] = None
+    let mut first = true
+    let mut moving = false
+    for s in g.strands {
+        if s.at == s.goal {
+            put(mut row, s.at, b'|', ink_of(g, s.goal))
+            record_taken(mut taken, s.at, s.goal)
+            list.push(mut next, s)
+            continue
+        }
+        let mut to = s.at - 1
+        let mut met = goal_at(taken, to)
+        if met == Some(s.goal) {
+            continue
+        }
+        if option.is_some(met) {
+            to -= 1
+            met = goal_at(taken, to)
+            if met == Some(s.goal) {
+                continue
+            }
+        }
+        put(mut row, to, b'/', ink_of(g, s.goal))
+        record_taken(mut taken, to, s.goal)
+        if to % 2 == 1 {
+            list.push(mut slid, to)
+        }
+        // A far strand runs flat, but waits one row when the lanes beside it have just settled.
+        let crowded = s.at >= 5
+            && list.contains(g.rested, s.at - 3)
+            && (g.closing || list.contains(g.rested, s.at - 5))
+        if first && !crowded && run_flat(mut row, s.goal, to, ink_of(g, s.goal)) {
+            let end = Strand(at: s.goal + 2, goal: s.goal)
+            list.push(mut next, end)
+            flat = Some(end)
+            moving = true
+            first = false
+            continue
+        }
+        first = false
+        closing = closing || g.flat == Some(s)
+        if to <= s.goal + 1 {
+            list.push(mut rested, s.goal)
+            to = s.goal
+        } else {
+            moving = true
+        }
+        list.push(mut next, Strand(at: to, goal: s.goal))
+    }
+    arrange(mut next)
+    g.taken_goal = take taken
+    g.next_strands = replace(mut g.strands, take next)
+    g.moving = moving
+    g.next_slid = replace(mut g.slid, take slid)
+    list.clear(mut g.leant)
+    g.joined = NONE
+    g.next_rested = replace(mut g.rested, take rested)
+    g.closing = closing
+    g.flat = flat
+    pad(mut row, g.width)
+}
+
+fn record_taken(mut taken: List[u64], at: u64, goal: u64) {
+    while list.len(taken) <= at {
+        list.push(mut taken, NONE)
+    }
+    taken[at] = goal
+}
+
+fn goal_at(taken: List[u64], at: u64) -> Option[u64] {
+    if at < list.len(taken) && taken[at] != NONE {
+        Some(taken[at])
+    } else {
+        None
+    }
+}
+
+// Fills the way from a strand to its goal when it is far enough and nothing stands there.
+fn run_flat(mut row: Row, goal: u64, to: u64, ink: u32) -> bool {
+    if to < goal + 5 {
+        return false
+    }
+    let mut at = goal + 3
+    while at + 1 < to {
+        if !free(row, at) {
+            return false
+        }
+        at += 2
+    }
+    at = goal + 3
+    while at + 1 < to {
+        put(mut row, at, b'_', ink)
+        at += 2
+    }
+    true
+}
+
+// The row under a merge, where its parents spread out.
+fn spread(mut g: Lines, fork: Fork, mut row: Row) {
+    let p = fork.lane
+    clear_row_sized(mut row, g.width)
+    for i in 0 .. p {
+        put(mut row, 2 * i, b'|', g.past[i])
+    }
+    let leaning = fork.shift > fork.opened
+    let mut leant = replace(mut g.next_leant, [])
+    list.clear(mut leant)
+    let skipped: u64 = if fork.left {
+        1
+    } else {
+        0
+    }
+    for k in 0 .. fork.parents - skipped {
+        let at = 2 * p
+            + if k == 0 {
+                0
+            } else {
+                2 * k - 1
+            }
+        put(
+            mut row,
+            at,
+            if k == 0 {
+                b'|'
+            } else {
+                b'\\'
+            },
+            g.merged[k + skipped],
+        )
+    }
+    for i in p + 1 .. fork.lanes {
+        if leaning {
+            put(mut row, 2 * i + fork.shift - 1, b'\\', g.past[i])
+        } else {
+            put(mut row, 2 * i + fork.shift, b'|', g.past[i])
+        }
+    }
+    if !fork.right {
+        for at in 0u64 .. list.len(row.cells) {
+            if row.cells[at] == b'\\' && free(row, at + 1) {
+                list.push(mut leant, at)
+            }
+        }
+    }
+    if fork.left {
+        let mut goal = 0u64
+        let mut led = false
+        let mut rest = replace(mut g.next_strands, [])
+        list.clear(mut rest)
+        for s in g.strands {
+            // The first parent leads: another one can start in the merge's own column too.
+            if s.at == 2 * p && !led {
+                led = true
+                goal = s.goal
+            } else {
+                list.push(mut rest, s)
+            }
+        }
+        let mut to = 2 * p - 1
+        put(mut row, to, b'/', g.merged[0])
+        if run_flat(mut row, goal, to, g.merged[0]) {
+            to = goal + 2
+        }
+        if to > goal + 1 {
+            list.push(mut rest, Strand(at: to, goal))
+        }
+        g.next_strands = replace(mut g.strands, take rest)
+    }
+    arrange(mut g.strands)
+    let mut moving = false
+    for s in g.strands {
+        if s.at != s.goal {
+            moving = true
+            break
+        }
+    }
+    g.moving = moving
+    list.clear(mut g.slid)
+    g.next_leant = replace(mut g.leant, take leant)
+    g.joined = 2 * p + 1
+    pad(mut row, g.width)
+}
+
+// The next row below a commit, whether or not lines still have to settle. A plain row leaves the
+// way the lanes leaned before it to the next merge.
+fn beside_into(mut g: Lines, mut row: Row) {
+    if let Some(fork) = g.fork {
+        g.fork = None
+        spread(mut g, fork, mut row)
+        return
+    }
+    if pending(g) {
+        slide(mut g, mut row)
+        return
+    }
+    still_into(g, mut row)
+}
+
+// The lines of history as they stand.
+fn still_into(g: Lines, mut row: Row) {
+    clear_row_sized(mut row, g.width)
+    for s in g.strands {
+        put(mut row, s.at, b'|', ink_of(g, s.goal))
+    }
+    pad(mut row, g.width)
+}
+
+// Nothing moved in the last row.
+fn rest(mut g: Lines) {
+    list.clear(mut g.slid)
+    list.clear(mut g.leant)
+    g.joined = NONE
+    list.clear(mut g.rested)
+    g.closing = false
+    g.flat = None
+}
+
+fn place(lanes: List[git.object.Id], id: git.object.Id) -> Option[u64] {
+    for i in 0u64 .. list.len(lanes) {
+        if lanes[i] == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// The lanes around a commit, or around the rows that make room above a merge of many parents.
+fn across_into(g: Lines, fork: Fork, goals: List[u64], moved: u64, last: bool, mut row: Row) {
+    clear_row_sized(mut row, g.width)
+    for i in 0 .. fork.lanes {
+        if i < fork.lane {
+            put(mut row, 2 * i, b'|', g.inks[i])
+        } else if i > fork.lane {
+            let at = 2 * i
+            let beside = if fork.opened > 0 {
+                at - 1 >= g.joined
+            } else {
+                list.contains(g.leant, at - 1)
+            }
+            let still = moved == 0 && (fork.shift == 0 && fork.opened == 0 || !beside)
+                || last && moved > 0 && fork.shift <= fork.opened
+            let mut c = if still {
+                b'|'
+            } else {
+                b'\\'
+            }
+            if last && fork.shift == 0 && list.contains(g.slid, at + 1) {
+                if goals[i] < i {
+                    c = b'/'
+                }
+            }
+            put(mut row, at + moved, c, g.inks[i])
+        }
+    }
+}
+
+/// The modes of a combined change, or what follows the first piece of each line of a
+/// porcelain word difference.
+pkg type Apart: key = Nothing | Modes | Pieces
+
+/// Draws one commit with its text beside the lines. Every parent given is drawn as a line.
+/// A gap parts two entries: a newline draws an empty line, and a NUL stands alone.
+/// The end is a newline or NUL that closes the text, and the lines after it start below every line
+/// of history that still had to move.
+/// `apart` says which lines after the end Git leaves its own lines off.
+pkg fn draw(
+    mut g: Graph,
+    mut out: Bytes,
+    id: git.object.Id,
+    parents: List[git.object.Id],
+    mark: u8,
+    gap: Option[u8],
+    text: Bytes,
+    end: Option[u8],
+    more: Bytes,
+    programs: List[(u64, u64)],
+    apart: Apart,
+) -> List[(u64, u64)] {
+    draw_row(mut g.lines, mut g.row, mut g.room, mut out, id, parents, mark, gap)
+    write_text(mut g.lines, mut g.row, mut out, text)
+    settle(mut g.lines, mut g.row, mut out)
+    if let Some(c) = end {
+        if !g.lines.open {
+            still_into(g.lines, mut g.row)
+            append_row(g.lines, mut out, g.row)
+        }
+        list.push(mut out, c)
+        g.lines.open = false
+    }
+    let unfinished = g.lines.open && end == None && !list.is_empty(more)
+    if unfinished {
+        // Git starts the first row under an unfinished message on the same line.
+        g.lines.open = false
+    }
+    let mut found: List[(u64, u64)] = []
+    let mut at = 0u64
+    for (from, to) in programs {
+        write_more(mut g, mut out, list.slice(more, at, from), apart)
+        let start = list.len(out)
+        list.append(mut out, list.slice(more, from, to))
+        list.push(mut found, (start, list.len(out)))
+        at = to
+    }
+    write_more(mut g, mut out, list.slice(more, at, list.len(more)), apart)
+    g.lines.open = g.lines.open || unfinished
+    take found
+}
+
+fn write_more(mut g: Graph, mut out: Bytes, more: Bytes, apart: Apart) {
+    let mut at = 0u64
+    if apart != Nothing {
+        let mut start = 0u64
+        let mut hunk = false
+        let mut fresh = false
+        while let Some(stop) = std.list.find_byte(more, start, list.len(more), b'\n') {
+            let line = uncolored(list.slice(more, start, stop + 1))
+            let bare = if apart == Modes {
+                list.starts_with(line, b"mode ")
+            } else if list.starts_with(line, b"@@") {
+                hunk = true
+                fresh = true
+                false
+            } else if list.starts_with(line, b"diff --") {
+                hunk = false
+                false
+            } else {
+                let within = !fresh
+                fresh = line[0] == b'~'
+                hunk && within
+            }
+            if bare {
+                write_text(mut g.lines, mut g.row, mut out, list.slice(more, at, start))
+                list.append(mut out, list.slice(more, start, stop + 1))
+                at = stop + 1
+            }
+            start = stop + 1
+        }
+    }
+    if at < list.len(more) {
+        write_text(mut g.lines, mut g.row, mut out, list.slice(more, at, list.len(more)))
+    }
+}
+
+fn uncolored(line: Bytes) -> View[Bytes] in line {
+    let mut at = 0u64
+    while at < list.len(line) && line[at] == 0x1b {
+        at = option.unwrap_or(std.list.find_byte(line, at, list.len(line), b'm'), at) + 1
+    }
+    list.slice(line, at, list.len(line))
+}
+
+/// Draws one commit without text. Lines that still have to move turn into dots.
+pkg fn draw_alone(
+    mut g: Graph,
+    mut out: Bytes,
+    id: git.object.Id,
+    parents: List[git.object.Id],
+    mark: u8,
+) {
+    draw_row(mut g.lines, mut g.row, mut g.room, mut out, id, parents, mark, None)
+    if pending(g.lines) {
+        let mut unseen: Bytes = []
+        g.lines.open = false
+        settle(mut g.lines, mut g.row, mut unseen)
+        rest(mut g.lines)
+        g.lines.skipped = true
+    }
+}
+
+fn forked_with(g: Lines, p: u64, parents: List[git.object.Id], first_place: Option[u64]) -> Fork {
+    let held = list.len(g.lanes)
+    let n = list.len(parents)
+    let count = order.max(held, p + 1)
+    let left = n > 1 && option.unwrap_or(first_place, NONE) < p
+    let taken: u64 = if left {
+        1
+    } else {
+        0
+    }
+    let right = n > 1 + taken && p + 1 < count && g.lanes[p + 1] == parents[n - 1]
+    let near = left && n > 2 && parents[1] == g.lanes[p - 1]
+    let mut spare = 1 + taken
+    if right || near {
+        spare += 1
+    }
+    Fork(
+        lane: p,
+        parents: n,
+        lanes: count,
+        left,
+        right,
+        near,
+        shift: if n > 1 {
+            2 * (n - spare)
+        } else {
+            0
+        },
+        opened: if n > 2 + taken {
+            2 * (n - 2 - taken)
+        } else {
+            0
+        },
+    )
+}
+
+fn forked(g: Lines, id: git.object.Id, parents: List[git.object.Id]) -> Fork {
+    let held = list.len(g.lanes)
+    let p = option.unwrap_or(place(g.lanes, id), held)
+    let first_place = if list.len(parents) > 1 {
+        place(g.lanes, parents[0])
+    } else {
+        None
+    }
+    forked_with(g, p, parents, first_place)
+}
+
+/// How many columns the lines beside a commit take.
+pkg fn columns(g: Graph, id: git.object.Id, parents: List[git.object.Id]) -> u64 {
+    let fork = forked(g.lines, id, parents)
+    2 * fork.lanes + fork.shift
+}
+
+fn draw_row(
+    mut g: Lines,
+    mut row: Row,
+    mut room: Room,
+    mut out: Bytes,
+    id: git.object.Id,
+    parents: List[git.object.Id],
+    mark: u8,
+    parted: Option[u8],
+) {
+    let mut gap = option.is_some(parted)
+    if parted == Some(0u8) {
+        list.push(mut out, 0)
+        g.open = false
+        gap = false
+    }
+    let colored = !list.is_empty(g.palette)
+    let found = place(g.lanes, id)
+    // Fast path for a straight, uncolored, non-merge commit whose parent is not already in a lane.
+    // Because shift == 0, opened == 0, and goals[i] == i for all i != p, neither slid nor leant
+    // affects this row.
+    let mut checked_first = false
+    let mut first_found: Option[u64] = None
+    if !colored && !g.skipped && !g.moving && option.is_none(g.fork) && list.len(parents) == 1 {
+        if let Some(p) = found {
+            first_found = place(g.lanes, parents[0])
+            checked_first = true
+            let count = list.len(g.lanes)
+            if option.is_none(first_found) && list.len(g.strands) == count {
+                g.lanes[p] = clone(parents[0])
+                g.width = 2 * count
+                if gap {
+                    if g.open {
+                        list.push(mut out, b'\n')
+                    } else {
+                        for _ in 0 .. count {
+                            list.push(mut out, b'|')
+                            list.push(mut out, b' ')
+                        }
+                        list.push(mut out, b'\n')
+                        rest(mut g)
+                    }
+                    g.open = false
+                }
+                for i in 0 .. count {
+                    list.push(
+                        mut out,
+                        if i == p {
+                            mark
+                        } else {
+                            b'|'
+                        },
+                    )
+                    list.push(mut out, b' ')
+                }
+                rest(mut g)
+                g.open = true
+                return
+            }
+        }
+    }
+    let fresh = option.is_none(found)
+    let p_lane = option.unwrap_or(found, list.len(g.lanes))
+    if fresh {
+        list.push(mut g.lanes, clone(id))
+        list.push(
+            mut g.inks,
+            if colored {
+                g.turn
+            } else {
+                PLAIN
+            },
+        )
+    }
+    list.clear(mut room.held)
+    if checked_first {
+        list.push(mut room.held, first_found)
+    } else {
+        for q in parents {
+            list.push(mut room.held, place(g.lanes, q))
+        }
+    }
+    let first_place = if list.is_empty(room.held) {
+        None
+    } else {
+        room.held[0]
+    }
+    let fork = forked_with(g, p_lane, parents, first_place)
+    let p = fork.lane
+    let n = fork.parents
+    let count = fork.lanes
+    let left = fork.left
+    let right = fork.right
+    let near = fork.near
+    let taken: u64 = if left {
+        1
+    } else {
+        0
+    }
+    list.clear(mut room.lanes)
+    list.clear(mut room.inks)
+    list.clear(mut g.merged)
+    // The lane below that each lane leads to, and each parent. All lanes hold different commits.
+    list.clear(mut room.goals)
+    for _ in 0 .. count {
+        list.push(mut room.goals, NONE)
+    }
+    list.clear(mut room.met)
+    for i in 0 .. count {
+        if i != p {
+            if room.goals[i] == NONE {
+                room.goals[i] = list.len(room.lanes)
+                list.push(mut room.lanes, clone(g.lanes[i]))
+                list.push(mut room.inks, g.inks[i])
+            }
+            continue
+        }
+        for j in 0 .. n {
+            if n > 1 || fresh {
+                g.turn += 1
+            }
+            let mut goal = NONE
+            if let Some(lane) = room.held[j] {
+                goal = room.goals[lane]
+            } else {
+                for k in 0 .. j {
+                    if parents[k] == parents[j] {
+                        goal = room.met[k]
+                        break
+                    }
+                }
+            }
+            if goal == NONE {
+                goal = list.len(room.lanes)
+                list.push(mut room.lanes, clone(parents[j]))
+                list.push(
+                    mut room.inks,
+                    if let Some(lane) = room.held[j] {
+                        room.goals[lane] = goal
+                        g.inks[lane]
+                    } else if colored {
+                        g.turn - 1
+                    } else {
+                        PLAIN
+                    },
+                )
+            }
+            list.push(mut room.met, goal)
+            list.push(mut g.merged, room.inks[goal])
+        }
+    }
+    g.width = 2 * count + fork.shift
+    if gap && (g.open || !g.skipped) {
+        if g.open {
+            list.push(mut out, b'\n')
+        } else {
+            // The rows that make room above a merge of many parents already set it apart.
+            if fork.opened == 0 || p + 1 >= count {
+                if fork.left && n > 2 && option.is_none(g.fork) && !pending(g) {
+                    let extra = 2 * (n - 2) - 1
+                    clear_row(mut row)
+                    for s in g.strands {
+                        let at = if s.at > 2 * p {
+                            s.at + extra
+                        } else {
+                            s.at
+                        }
+                        put(mut row, at, b'|', ink_of(g, s.goal))
+                    }
+                    let before = if fresh {
+                        count - 1
+                    } else {
+                        count
+                    }
+                    pad(mut row, order.max(2 * before + extra, g.width))
+                } else {
+                    beside_into(mut g, mut row)
+                }
+                append_row(g, mut out, row)
+                list.push(mut out, b'\n')
+                rest(mut g)
+            }
+        }
+        g.open = false
+    }
+    if g.skipped {
+        clear_row(mut row)
+        list.append(mut row.cells, b"...")
+        pad(mut row, g.width)
+        append_row(g, mut out, row)
+        list.push(mut out, b'\n')
+        g.skipped = false
+        list.clear(mut g.slid)
+        list.clear(mut g.leant)
+        g.joined = NONE
+    }
+    if p + 1 < count {
+        for k in 0 .. fork.opened {
+            across_into(g, fork, room.goals, k, false, mut row)
+            put(mut row, 2 * p, b'|', g.inks[p])
+            pad(mut row, g.width)
+            append_row(g, mut out, row)
+            list.push(mut out, b'\n')
+        }
+    }
+    across_into(g, fork, room.goals, fork.opened, true, mut row)
+    put(mut row, 2 * p, mark, PLAIN)
+    for k in 1 .. fork.opened + 1 {
+        let c = if k == fork.opened {
+            b'.'
+        } else {
+            b'-'
+        }
+        put(mut row, 2 * p + k, c, g.merged[(k - 1) / 2 + 2 + taken])
+    }
+    pad(mut row, g.width)
+    if row.cells[list.len(row.cells) - 1] != b' ' {
+        list.push(mut row.cells, b' ')
+    }
+    append_row(g, mut out, row)
+    list.clear(mut room.strands)
+    let mut moving = false
+    for i in 0 .. count {
+        if i != p {
+            let goal = 2 * room.goals[i]
+            let at = 2 * i
+                + if i > p {
+                    fork.shift
+                } else {
+                    0
+                }
+            if at != goal {
+                moving = true
+            }
+            list.push(mut room.strands, Strand(at, goal))
+            continue
+        }
+        for j in 0 .. n {
+            if right && !near && j == n - 1 || near && j == 1 {
+                continue
+            }
+            let mut at = 2 * (p + j)
+            if left && j > 0 {
+                at -= 2
+            }
+            if near && j > 0 {
+                at -= 2
+            }
+            let goal = 2 * room.met[j]
+            if at != goal {
+                moving = true
+            }
+            list.push(mut room.strands, Strand(at, goal))
+        }
+    }
+    let strands = replace(mut room.strands, [])
+    room.strands = replace(mut g.strands, take strands)
+    g.moving = moving
+    let lanes = replace(mut room.lanes, [])
+    room.lanes = replace(mut g.lanes, take lanes)
+    let inks = replace(mut room.inks, [])
+    room.inks = replace(mut g.past, replace(mut g.inks, take inks))
+    rest(mut g)
+    g.fork = if n > 1 {
+        Some(fork)
+    } else {
+        None
+    }
+    g.open = true
+}
+
+// The first line continues the row of the commit, and every later one gets its own row.
+fn write_text(mut g: Lines, mut row: Row, mut out: Bytes, text: Bytes) {
+    let size = list.len(text)
+    let mut at = 0u64
+    while at < size {
+        // A NUL alone at the start of a line ends it like a newline.
+        let alone = text[at] == 0
+        if !g.open && !(alone && g.bare) {
+            beside_into(mut g, mut row)
+            append_row(g, mut out, row)
+        }
+        let stop = if alone {
+            at + 1
+        } else {
+            order.min(support_pretty.line_end(text, at) + 1, size)
+        }
+        list.append(mut out, list.slice(text, at, stop))
+        at = stop
+        g.open = !alone && text[at - 1] != b'\n'
+    }
+}
+
+fn settle(mut g: Lines, mut row: Row, mut out: Bytes) {
+    while pending(g) {
+        beside_into(mut g, mut row)
+        if g.open {
+            list.push(mut out, b'\n')
+        }
+        append_row(g, mut out, row)
+        if !g.open {
+            list.push(mut out, b'\n')
+        }
+    }
+}
+
+/// Marks the current output line closed after raw unprefixed lines were appended.
+pkg fn close(mut g: Graph) {
+    g.lines.open = false
+}
+
+/// Follows a commit that prints nothing. The next one drawn is announced by dots.
+pkg fn skip(mut g: Graph, id: git.object.Id, parents: List[git.object.Id]) {
+    let open = g.lines.open
+    let mut unseen: Bytes = []
+    let _ = draw(mut g, mut unseen, id, parents, b'*', None, b"\n", None, [], [], Nothing)
+    g.lines.open = open
+    g.lines.skipped = true
+}

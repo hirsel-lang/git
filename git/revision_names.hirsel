@@ -1,0 +1,416 @@
+pub type NamingRules {
+    tags: bool,
+    wanted: List[String],
+    unwanted: List[String],
+}
+
+pub type NamingTargets = Commits(List[object.Id]) | Everything
+
+type NameStart {
+    pos: u64,
+    label: String,
+    priority: u64,
+    date: i64,
+    annotated: bool,
+}
+
+type NameStem {
+    label: String,
+    priority: u64,
+    travel: u64,
+    annotated: bool,
+}
+
+type NameRun: key {
+    stem: u64,
+    back: u64,
+}
+
+pub opaque type RevisionNames {
+    history: History,
+    exact: Map[object.Id, String],
+    stems: List[NameStem],
+    rows: List[NameRun],
+    cursor: u64,
+}
+
+fn name_pattern(patterns: List[String], full: String) -> Option[u64] {
+    if list.is_empty(patterns) {
+        return None
+    }
+    let mut at = 0u64
+    loop {
+        let rest = string.slice(full, at, string.byte_len(full))
+        for pattern in patterns {
+            if glob.matches(raw_bytes(pattern), raw_bytes(rest), false, false) {
+                return Some(at)
+            }
+        }
+        let Some(slash) = string.find(full, at, "/") else {
+            return None
+        }
+        at = slash + 1
+    }
+}
+
+fn name_label(rules: NamingRules, full: String, all: Map[String, ()]) -> Option[String] {
+    let tag = string.starts_with(full, "refs/tags/")
+    if rules.tags && !tag || option.is_some(name_pattern(rules.unwanted, full)) {
+        return None
+    }
+    let found = name_pattern(rules.wanted, full)
+    if found == None && !list.is_empty(rules.wanted) {
+        return None
+    }
+    let short = option.unwrap(string.strip_prefix(full, "refs/"))
+    let suffix = option.unwrap_or(found, 0) > 0
+    if let Some(head) = string.strip_prefix(short, "heads/") {
+        if suffix && map.contains(all, "refs/tags/\(head)") {
+            return Some(clone(short))
+        }
+        return Some(clone(head))
+    }
+    if suffix {
+        if let Some(name) = string.strip_prefix(short, "tags/") {
+            return Some(clone(name))
+        }
+        if let Some(
+            remote,
+        ) = string.strip_prefix(
+            short,
+            "remotes/",
+        ) && !map.contains(all, "refs/heads/\(remote)")
+            && !map.contains(all, "refs/tags/\(remote)") {
+            return Some(clone(remote))
+        }
+    }
+    Some(clone(short))
+}
+
+fn prepare_name_layer(mut layer: Layer, width: u64, lookups: u64) waits {
+    if !layer.table.whole && lookups * TABLE_PART >= layer.count * width {
+        let _ = read_table(mut layer.table, mut layer.file)
+    }
+}
+
+fn name_starts(
+    mut repo: Repository,
+    mut names: RevisionNames,
+    rules: NamingRules,
+    everyone: bool,
+) -> Result[List[NameStart], String] waits {
+    let refs = readable_refs(mut repo, AllRefs, None, "", false, [])?
+    if everyone || list.is_empty(rules.wanted) {
+        let width = names.history.graph.width
+        for i in 0u64 .. list.len(names.history.graph.layers) {
+            prepare_name_layer(mut names.history.graph.layers[i], width, list.len(refs.entries))
+        }
+    }
+    let mut all: Map[String, ()] = map.new()
+    if !list.is_empty(rules.wanted) {
+        for entry in refs.entries {
+            map.insert(mut all, clone(entry.name), ())
+        }
+    }
+    let mut starts: List[NameStart] = []
+    for entry in refs.entries {
+        let label = name_label(rules, entry.name, all)
+        if label == None && !everyone {
+            continue
+        }
+        let mut made: Option[i64] = None
+        let pos = ref_destination(mut repo, mut names.history, entry.id, mut made)?
+        if (made != None || pos == None) && !map.contains(names.exact, entry.id) {
+            if let Some(text) = view label {
+                map.insert(mut names.exact, clone(entry.id), clone(text))
+            }
+        }
+        let Some(at) = pos else {
+            continue
+        }
+        let priority = if label == None {
+            2u64
+        } else if string.starts_with(entry.name, "refs/tags/") {
+            0u64
+        } else {
+            1u64
+        }
+        let date = if let Some(t) = made {
+            t
+        } else if at < names.history.graph.count {
+            int.narrow::[u64, i64](graph_date(mut names.history.graph, at)?)
+        } else {
+            int.narrow::[u64, i64](names.history.dates[at - names.history.graph.count])
+        }
+        list.push(
+            mut starts,
+            NameStart(
+                pos: at,
+                label: option.unwrap_or(take label, ""),
+                priority,
+                date,
+                annotated: made != None,
+            ),
+        )
+    }
+    list.sort_stable(
+        mut starts,
+        fn(a: NameStart, b: NameStart) -> Order {
+            if a.priority == b.priority {
+                order.compare(a.date, b.date)
+            } else {
+                order.compare(a.priority, b.priority)
+            }
+        },
+    )
+    Ok(take starts)
+}
+
+fn name_limits(
+    mut repo: Repository,
+    mut history: History,
+    targets: NamingTargets,
+) -> Result[(u64, u64), String] waits {
+    let Commits(ids) = view targets else {
+        return Ok((0, 0))
+    }
+    let mut level = ABOVE
+    let mut earliest = ABOVE
+    for id in ids {
+        let Some(pos) = history_ref(mut repo, mut history, id)? else {
+            continue
+        }
+        if pos < history.graph.count {
+            level = order.min(level, history_level(mut history, pos)?)
+        } else {
+            earliest = order.min(earliest, history.dates[pos - history.graph.count])
+        }
+    }
+    if level != ABOVE {
+        return Ok((level, 0))
+    }
+    Ok((level, earliest - order.min(earliest, 86400)))
+}
+
+const SIDE_STEP: u64 = 65535
+
+fn name_distance(stem: NameStem, back: u64) -> u64 noalloc {
+    if stem.travel == 0 && back == 0 {
+        return 0
+    }
+    // A turn counts only when the path continues beyond the merge parent.
+    if back == 0 {
+        stem.travel - SIDE_STEP + 1
+    } else {
+        stem.travel + back + 1
+    }
+}
+
+fn improves_name(names: RevisionNames, old: NameRun, stem: u64, back: u64) -> bool noalloc {
+    if old.stem == 0 {
+        return true
+    }
+    let a = view names.stems[stem]
+    let b = view names.stems[old.stem]
+    a.priority == b.priority
+        && a.priority != 2
+        && name_distance(a, back) < name_distance(b, old.back)
+}
+
+fn run_text(stem: NameStem, back: u64) -> String {
+    if back == 0 {
+        clone(stem.label)
+    } else {
+        "\(stem.label)~\(back)"
+    }
+}
+
+fn claim_name(mut names: RevisionNames, pos: u64, stem: u64, back: u64) -> bool {
+    while pos >= list.len(names.rows) {
+        list.push(mut names.rows, NameRun(stem: 0, back: 0))
+    }
+    if !improves_name(names, names.rows[pos], stem, back) {
+        return false
+    }
+    names.rows[pos] = NameRun(stem, back)
+    true
+}
+
+fn extend_names(
+    mut repo: Repository,
+    mut names: RevisionNames,
+    starts: List[NameStart],
+    level: u64,
+    date: u64,
+) -> Result[(), String] waits {
+    let mut parents: List[u64] = []
+    let mut todo: List[(u64, u64)] = []
+    for root in starts {
+        let index = list.len(names.stems)
+        list.push(
+            mut names.stems,
+            NameStem(
+                label: clone(root.label),
+                priority: root.priority,
+                travel: 0,
+                annotated: root.annotated,
+            ),
+        )
+        if !claim_name(mut names, root.pos, index, 0) {
+            continue
+        }
+        list.push(mut todo, (root.pos, index))
+        while let Some((start, stem)) = list.pop(mut todo) {
+            if names.rows[start].stem != stem {
+                continue
+            }
+            let mut pos = start
+            let mut back = 0u64
+            loop {
+                let eligible = if pos < names.history.graph.count {
+                    level != ABOVE
+                        && (graph_row(mut names.history.graph, pos, mut parents)? >> 34) >= level
+                } else {
+                    missing_parents(mut repo, mut names.history, pos, mut parents)?
+                    names.history.dates[pos - names.history.graph.count] >= date
+                }
+                if !eligible {
+                    names.rows[pos] = NameRun(stem: 0, back: 0)
+                    break
+                }
+                if list.len(parents) > 1 {
+                    let prefix = run_text(names.stems[stem], back)
+                    let travel = names.stems[stem].travel + back + SIDE_STEP
+                    // A first-parent path can rejoin a sibling before we visit it.
+                    let first = list.len(todo)
+                    for n in 2u64 .. list.len(parents) + 1 {
+                        let branch = list.len(names.stems)
+                        list.push(
+                            mut names.stems,
+                            NameStem(
+                                label: "\(prefix)^\(n)",
+                                priority: root.priority,
+                                travel,
+                                annotated: false,
+                            ),
+                        )
+                        if claim_name(mut names, parents[n - 1], branch, 0) {
+                            list.push(mut todo, (parents[n - 1], branch))
+                        } else {
+                            let _ = list.pop(mut names.stems)
+                        }
+                    }
+                    let mut a = first
+                    let mut b = list.len(todo)
+                    while a + 1 < b {
+                        b -= 1
+                        list.swap(mut todo, a, b)
+                        a += 1
+                    }
+                }
+                if list.is_empty(parents) {
+                    break
+                }
+                pos = parents[0]
+                back += 1
+                if !claim_name(mut names, pos, stem, back) {
+                    break
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Names commits reachable from eligible refs. Commits selects a bounded search for
+/// the supplied IDs. Everything also records unnamed commits reachable from other refs.
+pub fn revision_names(
+    mut repo: Repository,
+    rules: NamingRules,
+    targets: NamingTargets,
+) -> Result[RevisionNames, String] waits {
+    let mut history = open_history(mut repo)?
+    let (level, date) = name_limits(mut repo, mut history, targets)?
+    let rows = if level == ABOVE {
+        []
+    } else {
+        list.filled(history_size(history), NameRun(stem: 0, back: 0))
+    }
+    let mut names = RevisionNames(
+        history: take history,
+        exact: map.new(),
+        rows: take rows,
+        cursor: 0,
+        stems: [NameStem(label: "", priority: 2, travel: 0, annotated: false)],
+    )
+    let everyone = if let Everything = targets {
+        true
+    } else {
+        false
+    }
+    let starts = name_starts(mut repo, mut names, rules, everyone)?
+    extend_names(mut repo, mut names, starts, level, date)?
+    Ok(take names)
+}
+
+fn row_label(names: RevisionNames, pos: u64) -> Option[String] {
+    if pos >= list.len(names.rows) || names.rows[pos].stem == 0 {
+        return None
+    }
+    let run = names.rows[pos]
+    let stem = view names.stems[run.stem]
+    if stem.priority == 2 {
+        return None
+    }
+    if run.back == 0 && stem.annotated {
+        return Some("\(stem.label)^0")
+    }
+    Some(run_text(stem, run.back))
+}
+
+/// A tag object, tree or blob has a name only at an exact ref. Looking up
+/// a commit can read a commit-graph page and propagate a read or format error.
+pub fn revision_name(
+    mut names: RevisionNames,
+    id: object.Id,
+) -> Result[Option[String], String] waits {
+    if let Some(text) = map.get(names.exact, id) {
+        return Ok(Some(clone(text)))
+    }
+    if object.size(id) != names.history.graph.width {
+        return Ok(None)
+    }
+    if let Some(at) = history_find(names.history, id) {
+        return Ok(row_label(names, at))
+    }
+    let raw = object.raw_bytes(id)
+    let Some(
+        pos,
+    ) = position(
+        mut names.history.graph,
+        list.slice(inline.as_list(raw), 0, object.size(id)),
+    )? else {
+        return Ok(None)
+    }
+    Ok(row_label(names, pos))
+}
+
+/// Visits reached commits once in commit-graph row order, then discovery order
+/// outside the graph. Reading a graph ID can wait for I/O or fail on a bad page.
+pub fn next_revision_name(
+    mut names: RevisionNames,
+) -> Result[Option[(object.Id, Option[String])], String] waits {
+    while names.cursor < list.len(names.rows) {
+        let pos = names.cursor
+        names.cursor += 1
+        if names.rows[pos].stem != 0 {
+            let id = if pos < names.history.graph.count {
+                graph_name(mut names.history.graph, pos)?
+            } else {
+                history_missing_id(names.history, pos - names.history.graph.count)
+            }
+            return Ok(Some((take id, row_label(names, pos))))
+        }
+    }
+    Ok(None)
+}

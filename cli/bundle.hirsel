@@ -1,0 +1,815 @@
+const USAGE: String =
+    "usage: git bundle create [-q | --quiet | --progress]\n                         [--version=<version>] <file> <git-rev-list-args>\n   or: git bundle verify [-q | --quiet] <file>\n   or: git bundle list-heads <file> [<refname>...]\n   or: git bundle unbundle [--progress] <file> [<refname>...]\n\n"
+
+const CREATE_USAGE: String =
+    "usage: git bundle create [-q | --quiet | --progress]\n                         [--version=<version>] <file> <git-rev-list-args>\n\n    -q, --[no-]quiet      print less\n    --[no-]progress       show progress even if stderr is not a terminal\n    --[no-]version <n>    write this version of the bundle format\n\n"
+
+const VERIFY_USAGE: String =
+    "usage: git bundle verify [-q | --quiet] <file>\n\n    -q, --[no-]quiet      print less\n\n"
+
+const LIST_USAGE: String = "usage: git bundle list-heads <file> [<refname>...]\n\n"
+
+const UNBUNDLE_USAGE: String =
+    "usage: git bundle unbundle [--progress] <file> [<refname>...]\n\n    --[no-]progress       show progress even if stderr is not a terminal\n\n"
+
+/// Adds the next part of a file to an empty chunk, or nothing at its end.
+pkg fn next_part(mut file: HostFile, mut chunk: Bytes) -> Result[(), String] waits {
+    let _ = host.read(mut file, mut chunk) ?=> |_| "cannot read the bundle"
+    Ok(())
+}
+
+/// The bundle a path names, or none if it names something else.
+pkg fn near(
+    grant: Dir,
+    cwd: String,
+    path: String,
+) -> Result[Option[(git.repository.Bundle, HostFile)], String] waits {
+    if string.contains(path, "://") {
+        return Ok(None)
+    }
+    let Ok(at) = support_location.granted(cwd, path) else {
+        return Ok(None)
+    }
+    let Ok(Stat(kind: File, ..)) = host.stat(grant, at) else {
+        return Ok(None)
+    }
+    let Ok(take opened) = host.open(grant, at, Read) else {
+        return Ok(None)
+    }
+    let mut file = take opened
+    let found = git.repository.read_bundle(
+        scoped fn(mut chunk: Bytes) -> Result[(), String] waits {
+            next_part(mut file, mut chunk)
+        },
+    )
+    match take found {
+        Ok(take bundle) => Ok(Some((take bundle, take file))),
+        Error(NotBundle) => Ok(None),
+        Error(BadBundle(why)) => Error(clone(why)),
+    }
+}
+
+/// What a bundle offers to a fetch or a clone, in the order stock Git takes it.
+pkg fn offers(bundle: git.repository.Bundle) -> List[git.protocol.Ref] {
+    let mut out: List[git.protocol.Ref] = []
+    for (name, id) in git.repository.bundle_refs(bundle) {
+        list.push(
+            mut out,
+            git.protocol.Ref(name: clone(name), id: clone(id), peeled: None, target: None),
+        )
+    }
+    list.reverse(mut out)
+    take out
+}
+
+fn unmet[T](
+    mut diagnostics: support_errors.Diagnostics,
+    why: git.repository.Unmet,
+) -> Result[T, String] {
+    match why {
+        Lacks(ids) => {
+            let mut text = "error: Repository lacks these prerequisite commits:\n"
+            for id in ids {
+                string.push(mut text, "error: \(git.object.hex(id)) \n")
+            }
+            support_errors.stop(mut diagnostics, 1, text)
+        },
+        Unconnected => support_errors.stop(
+            mut diagnostics,
+            1,
+            "error: some prerequisite commits exist in the object store, but are not connected to the repository's history\n",
+        ),
+        Refused(text) => support_errors.stop(mut diagnostics, 1, "error: \(text)\n"),
+    }
+}
+
+/// Stores a bundle's objects for a fetch or a clone of these refs.
+pkg fn receive(
+    mut repo: git.repository.Repository,
+    bundle: git.repository.Bundle,
+    mut file: HostFile,
+    wants: List[git.object.Id],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let stored = git.repository.unbundle(
+        mut repo,
+        bundle,
+        scoped fn(mut chunk: Bytes) -> Result[(), String] waits {
+            next_part(mut file, mut chunk)
+        },
+    )
+    if let Error(why) = stored {
+        return unmet(mut diagnostics, why)
+    }
+    git.repository.check_connected(mut repo, wants)
+}
+
+fn heads(bundle: git.repository.Bundle, filter: List[String]) -> Bytes {
+    let mut out: Bytes = []
+    for (name, id) in git.repository.bundle_refs(bundle) {
+        if list.is_empty(filter) || list.contains(filter, name) {
+            list.append(mut out, git.repository.raw_bytes("\(git.object.hex(id)) \(name)\n"))
+        }
+    }
+    take out
+}
+
+/// Where the user is.
+pkg type Here {
+    // The folder that paths start from.
+    cwd: String,
+    // The same folder below the top of the worktree, or `.`.
+    prefix: String,
+}
+
+// Stock Git moves to the top of the worktree and says how it reaches the file from there.
+fn shown(here: Here, path: String) -> String {
+    if here.prefix == "." || path == "-" || std.host_path.is_absolute(path) {
+        return clone(path)
+    }
+    "\(here.prefix)/\(path)"
+}
+
+// Opens a bundle, or standard input for `-`, and gives it to `work` with a reader of its pack.
+fn with_bundle(
+    grant: Dir,
+    here: Here,
+    path: String,
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut diagnostics: support_errors.Diagnostics,
+    work: scoped fn(
+        git.repository.Bundle,
+        scoped fn(mut Bytes) -> Result[(), String] waits,
+        mut support_errors.Diagnostics,
+    ) -> Result[Bytes, String] waits,
+) -> Result[Bytes, String] waits {
+    let mut file: Option[HostFile] = None
+    if path == "/dev/null" {
+        return support_errors.stop(
+            mut diagnostics,
+            1, "error: '\(path)' does not look like a v2 or v3 bundle file\n",
+        )
+    }
+    if path != "-" && !support_input.is_standard(path) {
+        let at = support_location.physical(grant, here.cwd, path)?
+        let Ok(take opened) = host.open(grant, at, Read) else {
+            return support_errors.stop(
+                mut diagnostics,
+                1, "error: could not open '\(shown(here, path))'\n",
+            )
+        }
+        file = Some(take opened)
+    }
+    support_input.with_input(
+        streams,
+        input,
+        scoped fn(
+            piped: scoped fn(mut Bytes) -> Result[(), String] waits,
+        ) -> Result[Bytes, String] waits {
+            let next = scoped fn(mut chunk: Bytes) -> Result[(), String] waits {
+                if let Some(mut opened) = file {
+                    return next_part(mut opened, mut chunk)
+                }
+                piped(mut chunk)
+            }
+            match git.repository.read_bundle(next) {
+                Ok(bundle) => work(bundle, next, mut diagnostics),
+                Error(
+                    NotBundle,
+                ) => support_errors.stop(
+                    mut diagnostics,
+                    1, "error: '\(shown(here, path))' does not look like a v2 or v3 bundle file\n",
+                ),
+                Error(BadBundle(why)) => support_errors.stop(mut diagnostics, 1, "error: \(why)\n"),
+            }
+        },
+    )
+}
+
+fn unknown(word: String) -> String {
+    if let Some(name) = string.strip_prefix(word, "--") {
+        return "unknown option `\(name)'"
+    }
+    "unknown switch `\(string.slice(word, 1, 2))'"
+}
+
+// Options that come before the file, and the file's place among the words.
+fn leading(
+    words: List[String],
+    switches: List[String],
+    usage: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(List[String], u64), String] {
+    let mut found: List[String] = []
+    let mut i = 2u64
+    while i < list.len(words) && words[i] != "-" && string.starts_with(words[i], "-") {
+        let word = view words[i]
+        if word == "--" {
+            i += 1
+            break
+        }
+        if !list.contains(switches, word) {
+            return support_errors.stop(mut diagnostics, 129, "error: \(unknown(word))\n\(usage)")
+        }
+        list.push(mut found, clone(word))
+        i += 1
+    }
+    if i >= list.len(words) {
+        return no_file(usage, mut diagnostics)
+    }
+    Ok((take found, i))
+}
+
+fn no_file[T](usage: String, mut diagnostics: support_errors.Diagnostics) -> Result[T, String] {
+    support_errors.stop(mut diagnostics, 129, "fatal: need a <file> argument\n\n\(usage)")
+}
+
+pkg fn list_heads(
+    grant: Dir,
+    here: Here,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let (_, i) = leading(words, [], LIST_USAGE, mut diagnostics)?
+    let selected = list.slice(words, i + 1, list.len(words))
+    with_bundle(
+        grant,
+        here,
+        words[i],
+        input,
+        streams,
+        mut diagnostics,
+        scoped fn(
+            bundle: git.repository.Bundle,
+            _next: scoped fn(mut Bytes) -> Result[(), String] waits,
+            mut _diagnostics: support_errors.Diagnostics,
+        ) -> Result[Bytes, String] waits {
+            Ok(heads(bundle, selected))
+        },
+    )
+}
+
+fn details(bundle: git.repository.Bundle) -> Bytes {
+    let count = list.len(git.repository.bundle_refs(bundle))
+    let mut out = string.into_bytes(
+        if count == 1 {
+            "The bundle contains this ref:\n"
+        } else {
+            "The bundle contains these \(count) refs:\n"
+        },
+    )
+    list.append(mut out, heads(bundle, []))
+    let needs = git.repository.bundle_needs(bundle)
+    let count = list.len(needs)
+    let mut text = if count == 0 {
+        "The bundle records a complete history.\n"
+    } else if count == 1 {
+        "The bundle requires this ref:\n"
+    } else {
+        "The bundle requires these \(count) refs:\n"
+    }
+    for id in needs {
+        string.push(mut text, "\(git.object.hex(id)) \n")
+    }
+    let hash = if git.repository.bundle_format(bundle) == Sha1 {
+        "sha1"
+    } else {
+        "sha256"
+    }
+    string.push(mut text, "The bundle uses this hash algorithm: \(hash)\n")
+    if let Some(filter) = git.repository.bundle_filter(bundle) {
+        string.push(mut text, "The bundle uses this filter: \(filter)\n")
+    }
+    list.append(mut out, string.as_bytes(text))
+    take out
+}
+
+fn verify(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    here: Here,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let (
+        options,
+        i,
+    ) = leading(words, ["-q", "--quiet", "--no-quiet"], VERIFY_USAGE, mut diagnostics)?
+    let quiet = !list.is_empty(options) && options[list.len(options) - 1] != "--no-quiet"
+    let path = view words[i]
+    with_bundle(
+        grant,
+        here,
+        path,
+        input,
+        streams,
+        mut diagnostics,
+        scoped fn(
+            bundle: git.repository.Bundle,
+            _next: scoped fn(mut Bytes) -> Result[(), String] waits,
+            mut diagnostics: support_errors.Diagnostics,
+        ) -> Result[Bytes, String] waits {
+            let mut out: Bytes = if quiet {
+                []
+            } else {
+                details(bundle)
+            }
+            if let Error(why) = git.repository.check_needs(mut repo, bundle) {
+                if quiet {
+                    return support_errors.stop(mut diagnostics, 1, "")
+                }
+                if let Unconnected = why {
+                    diagnostics.output = take out
+                }
+                return unmet(mut diagnostics, why)
+            }
+            diagnostics.plain = Some("\(shown(here, path)) is okay")
+            Ok(take out)
+        },
+    )
+}
+
+fn unbundle(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    here: Here,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let (_, i) = leading(words, ["--progress", "--no-progress"], UNBUNDLE_USAGE, mut diagnostics)?
+    let selected = list.slice(words, i + 1, list.len(words))
+    with_bundle(
+        grant,
+        here,
+        words[i],
+        input,
+        streams,
+        mut diagnostics,
+        scoped fn(
+            bundle: git.repository.Bundle,
+            next: scoped fn(mut Bytes) -> Result[(), String] waits,
+            mut diagnostics: support_errors.Diagnostics,
+        ) -> Result[Bytes, String] waits {
+            if let Error(why) = git.repository.unbundle(mut repo, bundle, next) {
+                return unmet(mut diagnostics, why)
+            }
+            Ok(heads(bundle, selected))
+        },
+    )
+}
+
+// A ref that a word of the command line names.
+type Named {
+    // As the user wrote it, or as the option that found it shows it.
+    shown: String,
+    name: String,
+    id: git.object.Id,
+}
+
+type Marks {
+    tips: u64,
+    others: u64,
+    refs: u64,
+}
+
+fn marks(q: support_select.Query) -> Marks {
+    Marks(tips: list.len(q.tips), others: list.len(q.others), refs: list.len(q.refs))
+}
+
+fn add_word(
+    mut repo: git.repository.Repository,
+    mut chosen: List[Named],
+    word: String,
+) -> Result[(), String] waits {
+    let mut name = clone(word)
+    if word == "" || word == "HEAD" {
+        name = "HEAD"
+    } else {
+        let Ok(names) = git.repository.ref_names(mut repo, word) else {
+            return Ok(())
+        }
+        // Stock Git also passes over a name that several refs share.
+        if list.len(names) != 1 || !string.starts_with(names[0], "refs/") {
+            return Ok(())
+        }
+        name = clone(names[0])
+    }
+    if let Ok(take id) = git.repository.resolve_detailed(mut repo, name) {
+        list.push(mut chosen, Named(shown: clone(word), name: take name, id: take id))
+    }
+    Ok(())
+}
+
+// Notes the refs that the last word added to the query.
+fn note(
+    mut repo: git.repository.Repository,
+    q: support_select.Query,
+    since: Marks,
+    word: String,
+    mut chosen: List[Named],
+) -> Result[(), String] waits {
+    if list.len(q.refs) > since.refs {
+        if q.excluding {
+            return Ok(())
+        }
+        let mut under = ""
+        for (
+            option,
+            space,
+        ) in [
+            ("--branches", "refs/heads/"),
+            ("--tags", "refs/tags/"),
+            ("--remotes", "refs/remotes/"),
+        ] {
+            if string.starts_with(word, option) {
+                under = clone(space)
+            }
+        }
+        for i in since.refs .. list.len(q.refs) {
+            let (id, full) = view q.refs[i]
+            let mut name = clone(full)
+            if under != "" {
+                let names = git.repository.ref_names(mut repo, full)?
+                if list.len(names) == 1 {
+                    name = clone(names[0])
+                }
+            }
+            let shown = if let Some(short) = string.strip_prefix(full, under) {
+                clone(short)
+            } else {
+                clone(full)
+            }
+            list.push(mut chosen, Named(shown: take shown, name: take name, id: clone(id)))
+        }
+        return Ok(())
+    }
+    if list.len(q.tips) == since.tips && list.len(q.others) > since.others {
+        return add_word(mut repo, mut chosen, word)
+    }
+    for i in since.tips .. list.len(q.tips) {
+        if !q.tips[i].exclude {
+            add_word(mut repo, mut chosen, q.names[q.tips[i].source])?
+        }
+    }
+    Ok(())
+}
+
+// The commits that were walked, and those outside that they build on.
+type Walked {
+    shown: Map[git.object.Id, ()],
+    // Every commit is included, and `shown` is empty.
+    whole: bool,
+    needs: List[git.object.Id],
+}
+
+fn walked(
+    mut repo: git.repository.Repository,
+    mut q: support_select.Query,
+) -> Result[Walked, String] waits {
+    let mut out = Walked(shown: map.new(), whole: false, needs: [])
+    if list.is_empty(q.tips) {
+        return Ok(take out)
+    }
+    let mut run = support_select.open(mut repo, mut q, false, true)?
+    out
+        .whole = support_select.unfiltered(q, run)
+        && q.limit == None
+        && git.repository.selects_everything(q.roots)
+    for tip in q.tips {
+        out.whole = out.whole && !tip.exclude
+    }
+    if out.whole {
+        return Ok(take out)
+    }
+    // The walk itself follows fewer parents than a commit has in these cases.
+    let partly = q.first || !git.repository.selects_everything(q.roots)
+    let edge = git.repository.shallow_edge(repo)?
+    let mut met: Map[git.object.Id, ()] = map.new()
+    let mut parents: List[git.object.Id] = []
+    while let Some(row) = support_select.next(mut repo, mut run)? {
+        map.insert(mut out.shown, clone(row.id), ())
+        let mut above = clone(row.parents)
+        if partly {
+            above = if map.contains(edge, row.id) {
+                []
+            } else {
+                let body = git.repository.read(mut repo, row.id)?.body
+                support_select.listed_parents(repo, body)?
+            }
+        }
+        for id in above {
+            if !map.contains(met, id) {
+                map.insert(mut met, clone(id), ())
+                list.push(mut parents, clone(id))
+            }
+        }
+    }
+    for id in parents {
+        if !map.contains(out.shown, id) {
+            list.push(mut out.needs, clone(id))
+        }
+    }
+    Ok(take out)
+}
+
+fn count_of(waiting: Map[git.object.Id, u64], id: git.object.Id) -> Option[u64] {
+    if let Some(n) = map.get(waiting, id) {
+        return Some(clone(n))
+    }
+    None
+}
+
+// Puts the needed commits in the order stock Git lists them, each with its subject. Among
+// themselves children come before parents.
+fn ordered(
+    mut repo: git.repository.Repository,
+    needs: List[git.object.Id],
+) -> Result[List[(git.object.Id, Bytes)], String] waits {
+    let mut waiting: Map[git.object.Id, u64] = map.new()
+    for id in needs {
+        map.insert(mut waiting, clone(id), 0)
+    }
+    let mut known: Map[git.object.Id, (List[git.object.Id], Bytes)] = map.new()
+    for id in needs {
+        let body = git.repository.read(mut repo, id)?.body
+        let start = option.unwrap_or(list.find_slice(body, b"\n\n"), list.len(body) - 2) + 2
+        let title = support_pretty.subject(list.slice(body, start, list.len(body)))
+        let parents = support_select.listed_parents(repo, body)?
+        for parent in parents {
+            let n = count_of(waiting, parent)
+            if let Some(n) = n {
+                map.insert(mut waiting, clone(parent), n + 1)
+            }
+        }
+        map.insert(mut known, clone(id), (take parents, take title))
+    }
+    let mut stack: List[git.object.Id] = []
+    for id in needs {
+        if map.get(waiting, id) == Some(0u64) {
+            list.push(mut stack, clone(id))
+        }
+    }
+    let mut out: List[(git.object.Id, Bytes)] = []
+    while let Some(take id) = list.pop(mut stack) {
+        let Some((parents, title)) = map.get(known, id) else {
+            continue
+        }
+        for parent in parents {
+            let n = count_of(waiting, parent)
+            if let Some(n) = n {
+                map.insert(mut waiting, clone(parent), n - 1)
+                if n == 1 {
+                    list.push(mut stack, clone(parent))
+                }
+            }
+        }
+        list.push(mut out, (take id, clone(title)))
+    }
+    Ok(take out)
+}
+
+fn excluded(
+    mut repo: git.repository.Repository,
+    q: support_select.Query,
+    id: git.object.Id,
+) -> Result[bool, String] waits {
+    let hex = git.object.hex(id)
+    for tip in q.tips {
+        if tip.exclude && git.repository.is_ancestor(mut repo, hex, git.object.hex(tip.id))? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn planned(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    prefix: String,
+    words: List[String],
+    version: u64,
+    input: Bytes,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[git.repository.BundleHead, String] waits {
+    let mut q = support_select.query(prefix, get)?
+    // `core.disambiguate` does not count here.
+    q.wanted = AnyObject
+    let mut chosen: List[Named] = []
+    let mut filters: List[String] = []
+    // A bundle shows nothing, so what `log` would show is read and left.
+    let mut unseen = cmd_log.display(git.dates.utc(0), true, false)
+    let mut i = 0u64
+    while i < list.len(words) {
+        let since = marks(q)
+        let word = view words[i]
+        if let Some(spec) = string.strip_prefix(word, "--filter=") {
+            list.push(mut filters, clone(spec))
+            let _ = git.repository.parse_filter(spec)?
+            i += 1
+            continue
+        }
+        if word == "--no-filter" {
+            list.clear(mut filters)
+            i += 1
+            continue
+        }
+        if word == "--stdin" {
+            let (lines, paths) = support_select.tip_words(input)?
+            let mut at = 0u64
+            while at < list.len(lines) {
+                let since = marks(q)
+                let line = clone(lines[at])
+                support_select.tip_word(mut repo, d, mut q, lines, paths, mut at)?
+                note(mut repo, q, since, line, mut chosen)?
+            }
+            i += 1
+            continue
+        }
+        if !support_select.option_word(mut repo, mut q, words, mut i)? {
+            if !string.starts_with(word, "--decorate")
+                && cmd_log.display_word(mut unseen, words, mut i, mut diagnostics)? {
+                continue
+            }
+            if string.starts_with(word, "-") && word != "--" {
+                return support_errors.stop(
+                    mut diagnostics,
+                    1, "error: unrecognized argument: \(word)\n",
+                )
+            }
+            support_select.plain_word(mut repo, d, mut q, words, mut i)?
+        }
+        note(mut repo, q, since, word, mut chosen)?
+    }
+    let mut refs: List[(String, git.object.Id)] = []
+    let mut kept: Map[String, ()] = map.new()
+    let mut needs: List[(git.object.Id, Bytes)] = []
+    if !list.is_empty(chosen) {
+        let found = walked(mut repo, mut q)?
+        for row in chosen {
+            if !found.whole
+                && !map.contains(found.shown, row.id)
+                && git.repository.read(mut repo, row.id)?.kind == Commit {
+                if !list.contains(found.needs, row.id) && !excluded(mut repo, q, row.id)? {
+                    support_errors.show(
+                        mut diagnostics, "warning: ref '\(row.shown)' is excluded by the rev-list options\n",
+                    )
+                }
+                continue
+            }
+            if !map.contains(kept, row.name) {
+                map.insert(mut kept, clone(row.name), ())
+                list.push(mut refs, (clone(row.name), clone(row.id)))
+            }
+        }
+        needs = ordered(mut repo, found.needs)?
+    }
+    if list.is_empty(refs) {
+        return Error("Refusing to create empty bundle.")
+    }
+    let filter = if list.is_empty(filters) {
+        None
+    } else {
+        Some(git.repository.combined_filter(filters)?)
+    }
+    Ok(git.repository.BundleHead(version, refs: take refs, needs: take needs, filter))
+}
+
+fn create(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    here: Here,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut version = 0u64
+    let mut i = 2u64
+    while i < list.len(words) && words[i] != "-" && string.starts_with(words[i], "-") {
+        let word = view words[i]
+        i += 1
+        let mut number: Option[String] = None
+        if word == "--version" {
+            if i == list.len(words) {
+                return support_flags.usage_error(
+                    mut diagnostics,
+                    "option `version' requires a value",
+                )
+            }
+            number = Some(clone(words[i]))
+            i += 1
+        } else if let Some(text) = string.strip_prefix(word, "--version=") {
+            number = Some(clone(text))
+        } else if !list.contains(
+            [
+                "-q",
+                "--quiet",
+                "--no-quiet",
+                "--progress",
+                "--no-progress",
+                "--all-progress",
+                "--no-all-progress",
+                "--all-progress-implied",
+                "--no-all-progress-implied",
+            ],
+            word,
+        ) {
+            return support_errors.stop(
+                mut diagnostics,
+                129, "error: \(unknown(word))\n\(CREATE_USAGE)",
+            )
+        }
+        if let Some(text) = number {
+            version = match text {
+                "2" => 2,
+                "3" => 3,
+                _ => return Error("unsupported bundle version \(text)"),
+            }
+        }
+    }
+    if i >= list.len(words) {
+        return no_file(CREATE_USAGE, mut diagnostics)
+    }
+    let path = view words[i]
+    let rest = list.slice(words, i + 1, list.len(words))
+    let head = planned(mut repo, d, here.prefix, rest, version, input, get, mut diagnostics)?
+    if path == "-" {
+        let mut out: Bytes = []
+        git.repository.create_bundle(
+            mut repo,
+            head,
+            scoped fn(part: Bytes) -> Result[(), String] waits {
+                if let Some((_, sink)) = streams {
+                    stdout.write_bytes(sink, part) ?=> |_| "cannot write the bundle"
+                } else {
+                    list.append(mut out, part)
+                }
+                Ok(())
+            },
+        )?
+        return Ok(take out)
+    }
+    let at = support_location.physical(grant, here.cwd, path)?
+    let mut out = match git.repository.open_output(grant, at) {
+        Ok(take out) => take out,
+        Error(why) => {
+            let full = if std.host_path.is_absolute(path) {
+                clone(path)
+            } else {
+                support_config.joined(support_location.top(here.cwd), path)
+            }
+            let text = match why {
+                Exists => support_errors.lock_held(full),
+                NotFound => "Unable to create '\(full).lock': No such file or directory\n",
+                Denied => "Unable to create '\(full).lock': Permission denied\n",
+                _ => "Unable to create '\(full).lock'\n",
+            }
+            return support_errors.stop(mut diagnostics, 128, "fatal: \(text)")
+        },
+    }
+    let written = git.repository.create_bundle(
+        mut repo,
+        head,
+        scoped fn(part: Bytes) -> Result[(), String] waits {
+            host.write(mut out.lock.file, part) ?=> |_| "cannot write '\(path)'"
+            Ok(())
+        },
+    )
+    git.repository.close_output(take out, take written)?
+    Ok([])
+}
+
+pkg fn bundle(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    here: Here,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if list.len(words) < 2 {
+        return support_errors.stop(mut diagnostics, 129, "error: need a subcommand\n\(USAGE)")
+    }
+    match words[1] {
+        "create" => create(mut repo, grant, d, here, words, input, streams, get, mut diagnostics),
+        "verify" => verify(mut repo, grant, here, words, input, streams, mut diagnostics),
+        "unbundle" => unbundle(mut repo, grant, here, words, input, streams, mut diagnostics),
+        other => support_errors.stop(
+            mut diagnostics,
+            129, "error: unknown subcommand: `\(other)'\n\(USAGE)",
+        ),
+    }
+}

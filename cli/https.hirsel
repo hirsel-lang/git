@@ -1,0 +1,362 @@
+type Globals {
+    // Where the program was started, before any `-C`.
+    start: String,
+    cwd: String,
+    trust: Trust,
+    user: Option[String],
+    origin: Option[String],
+    // The `-C` and `-c` options as given, which local commands read again.
+    moves: List[String],
+    first: u64,
+}
+
+fn globals(argv: Args, root: Dir, vars: Env) -> Result[Globals, String] waits {
+    let mut origin: Option[String] = None
+    let start = support_location.initial_dir(root)?
+    let mut cwd = clone(start)
+    let mut moves: List[String] = []
+    let mut at = 0u64
+    let mut trust: Trust = System
+    let mut user: Option[String] = None
+    while at + 1 < args.len(argv) {
+        let word = option.unwrap(args.get(argv, at))
+        let path = option.unwrap(args.get(argv, at + 1))
+        if word == "-C" {
+            cwd = support_location.change_dir(root, cwd, path)?
+            list.push(mut moves, clone(word))
+            list.push(mut moves, clone(path))
+        } else if word == "-c" {
+            list.push(mut moves, clone(word))
+            list.push(mut moves, clone(path))
+        } else if word == "--origin" && origin == None {
+            origin = Some(clone(path))
+        } else if word == "--ca-file" {
+            let mut raw: Bytes = []
+            let mut file = string.new()
+            if std.host_path.is_absolute(path) {
+                file = support_location.within_root(path)?
+            } else {
+                std.host_path.join(mut file, cwd, path)
+            }
+            std.file.read_bounded(root, mut raw, file, 1048576)
+                ?=> |_| "cannot read Git trust roots"
+            trust = Roots(take raw)
+        } else if word == "--basic" && user == None {
+            if string.is_empty(path) || string.contains(path, ":") || string.byte_len(path) > 1023 {
+                return Error("invalid Basic username")
+            }
+            for b in string.as_bytes(path) {
+                if b < 32u8 || b == 127u8 {
+                    return Error("invalid Basic username")
+                }
+            }
+            user = Some(clone(path))
+        } else if word == "--bearer" && user == None {
+            user = Some("")
+            at += 1
+            continue
+        } else {
+            break
+        }
+        at += 2
+    }
+    Ok(Globals(
+        start: take start,
+        cwd: take cwd,
+        trust: take trust,
+        user: take user,
+        origin: take origin,
+        moves: take moves,
+        first: at,
+    ))
+}
+
+pub fn main(
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    process: Process,
+    commands: HostExec,
+    d: Dir,
+    vars: Env,
+) -> Result[(), Exit] waits {
+    let launch = support_stopping.Launch(
+        argv,
+        input,
+        out,
+        err,
+        clock,
+        random,
+        tasks,
+        net,
+        d,
+        ssh_dir: None,
+        vars,
+    )
+    support_stopping.run(
+        take launch,
+        support_hook_runs.Starter(host: commands, clock, out, run: support_hook_runs.run),
+        process,
+        run_hosted,
+    )
+}
+
+pkg fn run_plain(
+    launch: support_stopping.Launch,
+    _: (),
+    events: Sender[support_stopping.Event],
+) -> Result[(), Exit] waits {
+    run_with(
+        launch,
+        None,
+        None,
+        None,
+        (),
+        events,
+        scoped fn(
+            _: (),
+            mut repo: git.repository.Repository,
+            err: Stderr,
+            tasks: Tasks,
+            mut errands: List[Task[()]],
+        ) waits {},
+    )
+}
+
+pkg fn run_hosted(
+    launch: support_stopping.Launch,
+    starter: support_hook_runs.Starter,
+    events: Sender[support_stopping.Event],
+) -> Result[(), Exit] waits {
+    let (ask, calls) = channel.new::[support_programs.Request](1)
+    let mut worker = task.spawn(
+        launch.tasks,
+        bytes 1048576,
+        (starter.host, launch.tasks, take calls, channel.sender(events)),
+        support_programs.serve,
+    )
+    let (drivers, requests) = channel.new::[git.repository.DriverRequest](1)
+    let (direct_diff, direct) = channel.new::[()](1)
+    let conversions = task.spawn(
+        launch.tasks,
+        bytes 1048576,
+        (starter.host, launch.tasks, take requests, launch.d, launch.vars, launch.err, take direct),
+        support_programs.drivers,
+    )
+    let (send, jobs) = channel.new::[support_programs.Filter](1)
+    let mut filters = task.spawn(
+        launch.tasks,
+        bytes 1048576,
+        (starter.host, launch.tasks, take jobs),
+        support_programs.filters,
+    )
+    let result = run_with(
+        launch,
+        Some(support_programs.Host(
+            pack: support_programs.pack_starter(starter.host, launch.tasks),
+            err: launch.err,
+            ask: take ask,
+            drivers: take drivers,
+            direct_diff: take direct_diff,
+        )),
+        Some(take send),
+        Some(transport.Launcher(host: starter.host, run: transport.launch)),
+        starter,
+        events,
+        scoped fn(
+            ready: support_hook_runs.Starter,
+            mut repo: git.repository.Repository,
+            err: Stderr,
+            tasks: Tasks,
+            mut errands: List[Task[()]],
+        ) waits {
+            if let Some(take errand) = support_hook_runs.attach(mut repo, ready, err, tasks) {
+                list.push(
+                    mut errands,
+                    task.spawn(
+                        tasks,
+                        bytes support_hook_runs.budget(errand),
+                        take errand,
+                        ready.run,
+                    ),
+                )
+            }
+        },
+    )
+    let _ = task.join(take conversions)
+    task.cancel(mut filters)
+    task.cancel(mut worker)
+    take result
+}
+
+fn run_with[H](
+    launch: support_stopping.Launch,
+    programs: Option[support_programs.Host],
+    runner: Option[Sender[support_programs.Filter]],
+    launcher: Option[transport.Launcher],
+    extra: H,
+    events: Sender[support_stopping.Event],
+    attach_hooks: scoped fn(
+        H,
+        mut git.repository.Repository,
+        Stderr,
+        Tasks,
+        mut List[Task[()]],
+    ) waits,
+) -> Result[(), Exit] waits {
+    let support_stopping.Launch(
+        argv,
+        input,
+        out,
+        err,
+        clock,
+        random,
+        tasks,
+        net,
+        d,
+        ssh_dir,
+        vars,
+    ) = launch
+    let given = match globals(argv, d, vars) {
+        Ok(take value) => value,
+        Error(why) => {
+            let _ = stderr.write_line(err, "fatal: \(why)")
+            return Error(Exit(status: 128))
+        },
+    }
+    let mut words: List[String] = list.with_capacity(args.len(argv))
+    for word in given.moves {
+        list.push(mut words, clone(word))
+    }
+    let first = list.len(words)
+    for i in given.first .. args.len(argv) {
+        list.push(mut words, clone(option.unwrap(args.get(argv, i))))
+    }
+    if first < list.len(words) && words[first] == "daemon" {
+        if given.user != None
+            || given.origin != None
+            || network.private_roots(given.trust)
+            || list.contains(given.moves, "-c") {
+            let _ = stderr.write_line(err, "fatal: daemon does not support -c or HTTPS options")
+            return Error(Exit(status: 128))
+        }
+        let mut status = 128u8
+        if let Error(
+            why,
+        ) = cmd_daemon.run(
+            support_programs.for_pack(programs),
+            d,
+            given.cwd,
+            list.slice(words, first, list.len(words)),
+            net,
+            clock,
+            tasks,
+            vars,
+            err,
+            input,
+            out,
+            mut status,
+        ) {
+            if !string.is_empty(why) {
+                let _ = stderr.write_line(err, "fatal: \(why)")
+            }
+            return Error(Exit(status))
+        }
+        return Ok(())
+    }
+    let routine = support_identity.routine_variables(vars)
+    let access = signing.access(d, ssh_dir, routine, Some(net), clock, random)
+    let outside = network.outside(
+        net,
+        clock,
+        tasks,
+        input,
+        err,
+        clone(given.trust),
+        given.user,
+        given.origin,
+        access,
+        vars,
+        launcher,
+    )
+    let mut errands: List[Task[()]] = []
+    let done = main.local(
+        programs,
+        take words,
+        input,
+        out,
+        err,
+        clock,
+        d,
+        given.start,
+        vars,
+        routine,
+        signing.hosted(access, runner),
+        events,
+        tasks,
+        scoped fn(
+            place: network.Place,
+            call: network.Call,
+            work: scoped fn(
+                scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+                bool,
+            ) -> Result[(), String] waits,
+        ) -> Result[(), String] waits {
+            network.serve(outside, place, call, work)
+        },
+        scoped fn(
+            mut repo: git.repository.Repository,
+            grant: Dir,
+            d: Dir,
+            cwd: String,
+            root: String,
+            by: Option[network.Rules],
+        ) waits {
+            if let Some(
+                take errand,
+            ) = support_promised.attach(err, mut repo, grant, cwd, root, by) {
+                list.push(
+                    mut errands,
+                    task.spawn(
+                        tasks,
+                        bytes support_promised.ERRAND_BYTES,
+                        Fetching(outside: clone(outside), errand: take errand),
+                        fetch_promised,
+                    ),
+                )
+            }
+            attach_hooks(extra, mut repo, err, tasks, mut errands)
+        },
+    )
+    for take errand in errands {
+        let mut one = errand
+        task.cancel(mut one)
+    }
+    take done
+}
+
+type Fetching: send {
+    outside: network.Outside,
+    errand: support_promised.Errand,
+}
+
+fn fetch_promised(take job: Fetching) waits {
+    support_promised.run(
+        job.errand,
+        scoped fn(
+            place: network.Place,
+            call: network.Call,
+            work: scoped fn(
+                scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+                bool,
+            ) -> Result[(), String] waits,
+        ) -> Result[(), String] waits {
+            network.serve(job.outside, place, call, work)
+        },
+    )
+}

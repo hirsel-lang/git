@@ -1,0 +1,1620 @@
+pub type PickKind: key = CherryPick | Revert
+
+/// The choices a stopped sequence keeps for its remaining steps.
+pub type PickOptions {
+    no_commit: bool,
+    edit: Option[bool],
+    allow_empty: bool,
+    allow_empty_message: bool,
+    drop_redundant: bool,
+    keep_redundant: bool,
+    signoff: bool,
+    record_origin: bool,
+    forward: bool,
+    mainline: Option[u64],
+    strategy: Option[String],
+    sign: Option[String],
+    merge_options: List[String],
+    cleanup: Option[String],
+    // Whether replayed resolutions are staged, over what the configuration says.
+    stage_replayed: Option[bool],
+}
+
+pub type PickRequest {
+    kind: PickKind,
+    commits: List[object.Id],
+    // Whether .git/sequencer tracks the steps, and whether it already does.
+    sequence: bool,
+    resumed: bool,
+    options: PickOptions,
+    rules: MergeRules,
+    // Reverts name their commit in the reference format.
+    reference: bool,
+    author: Signature,
+    committer: Signature,
+    // Whether the CLI wants to open an editor for each clean pick/revert step.
+    interactive_edit: bool,
+}
+
+pub type PickNote =
+    Merging(String)
+    | Cautioned(String)
+    | Made(object.Id)
+    | Dropped(object.Id, String)
+    // A step ended the open merge, and what became of the changes that merge set aside.
+    | Returned(Result[AutostashEnd, String])
+
+pub type PickEnd =
+    Finished
+    | InProgress(PickKind)
+    | Unmerged(List[(object.Path, object.Id)])
+    | StagedChanges
+    | Conflicting(object.Id, String)
+    | Editing(object.Id, String)
+    | Emptied
+    | Unnamed
+    // Applied and ready to commit, but the commit could not be written.
+    | Uncommitted(String)
+    | Blocked(List[Block])
+    // The merge strategy could not begin on this commit, and which files kept it from that.
+    | Unmergeable(object.Id, String, List[Block])
+    | Failed(String)
+
+pub type PickOutcome {
+    notes: List[PickNote],
+    end: PickEnd,
+}
+
+/// What .git/sequencer holds.
+pub type Sequence {
+    kind: PickKind,
+    commits: List[object.Id],
+    options: PickOptions,
+}
+
+type PickStep {
+    id: object.Id,
+    // The tree and commit reached. A stop leaves the commit where it was.
+    root: object.Id,
+    head: Option[object.Id],
+    action: Option[String],
+    notes: List[PickNote],
+    merged: bool,
+    // Whether a strategy other than ort merged it, which records no AUTO_MERGE.
+    foreign: bool,
+    draft: String,
+    conflicts: List[index.Entry],
+    // Whether its commit ends the merge that was open.
+    closes: bool,
+    end: PickEnd,
+}
+
+fn last_conflicts(steps: List[PickStep]) -> List[index.Entry] {
+    match list.last(steps) {
+        Some(step) => clone(step.conflicts),
+        None => [],
+    }
+}
+
+pub fn pick_options() -> PickOptions {
+    PickOptions(
+        no_commit: false,
+        edit: None,
+        allow_empty: false,
+        allow_empty_message: false,
+        drop_redundant: false,
+        keep_redundant: false,
+        signoff: false,
+        record_origin: false,
+        forward: false,
+        mainline: None,
+        strategy: None,
+        sign: None,
+        merge_options: [],
+        cleanup: None,
+        stage_replayed: None,
+    )
+}
+
+fn command_name(kind: PickKind) -> String {
+    match kind {
+        CherryPick => "cherry-pick",
+        Revert => "revert",
+    }
+}
+
+fn merge_open(repo: Repository) -> bool waits {
+    result.is_ok(host.stat(repo.head, "MERGE_HEAD"))
+}
+
+fn merge_state() -> List[String] {
+    ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG", "AUTO_MERGE"]
+}
+
+// The commits a merge in progress brings in.
+fn open_sides(repo: Repository) -> Result[List[object.Id], String] waits {
+    if !merge_open(repo) {
+        return Ok([])
+    }
+    match pending(repo)? {
+        PendingMerge(ids) => Ok(clone(ids)),
+        _ => Ok([]),
+    }
+}
+
+// Whether a line is the title Git gives a merge: `Merge branch 'a' of URL into b` and the like.
+fn is_merge_title(line: String) -> bool {
+    if !string.starts_with(line, "Merge ") {
+        return false
+    }
+    let plain: List[
+        String,
+    ] = ["branch", "branches", "tag", "tags", "commit", "commits", "remote-tracking", "and"]
+    let mut quoted = false
+    let mut names = false
+    let mut at = string.byte_len("Merge ")
+    while let Some((piece, next)) = string.next_split(line, at, " ") {
+        at = next
+        let word = match string.strip_suffix(piece, ",") {
+            Some(bare) => bare,
+            None => piece,
+        }
+        if names {
+            names = false
+        } else if word == "of" || word == "into" {
+            names = true
+        } else if string.starts_with(word, "'") && string.ends_with(word, "'") {
+            quoted = true
+        } else if !list.contains(plain, word) {
+            return false
+        }
+    }
+    quoted && !names
+}
+
+// Whether the message of the open merge holds words that a commit in between would lose.
+fn has_own_message(repo: Repository) -> Result[bool, String] waits {
+    let Some(raw) = text(repo.head, "MERGE_MSG")? else {
+        return Ok(false)
+    }
+    let mark = comment_prefix(repo)
+    let mut titled = false
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if string.is_empty(string.trim_ascii(line)) || string.starts_with(line, mark) {
+            continue
+        }
+        if titled || !is_merge_title(line) {
+            return Ok(true)
+        }
+        titled = true
+    }
+    Ok(false)
+}
+
+/// Applies or reverts commits in order, committing each. `clean` turns a prepared message into
+/// the committed one.
+pub fn pick(
+    base: Repository,
+    worktree: Dir,
+    request: PickRequest,
+    clean: scoped fn(String) -> String,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+) -> Result[PickOutcome, String] waits {
+    let mut merging = !request.options.no_commit && merge_open(base)
+    let step_by_step = merging
+        || list.len(request.commits) > 1
+            && !request.options.no_commit
+            && starts_hooks(
+                base,
+                command_name(request.kind),
+                ["post-commit", "reference-transaction"],
+            )?
+    if !step_by_step || list.is_empty(request.commits) {
+        return pick_batch(base, worktree, request, None, clean, sign)
+    }
+    let mut all_notes: List[PickNote] = []
+    let mut repo = reopen(base, worktree)?
+    let mut i = 0u64
+    let total = list.len(request.commits)
+    while i < total {
+        let mut slice_req = clone(request)
+        slice_req.commits = clone(list.slice(request.commits, i, total))
+        slice_req.resumed = request.resumed || i > 0
+        let outcome = pick_batch(repo, worktree, slice_req, Some(1), clean, sign)?
+        for note in outcome.notes {
+            list.push(mut all_notes, clone(note))
+        }
+        if merging && !merge_open(base) {
+            merging = false
+            let mut after = reopen(base, worktree)?
+            let file = "MERGE_AUTOSTASH"
+            let end = restore_autostash(mut after, worktree, file, "", request.committer)
+            match view end {
+                Ok(NoAutostash) | Error(_) => (),
+                Ok(_) => host.remove(after.head, file) ?=> |_| "cannot remove Git \(file)",
+            }
+            list.push(mut all_notes, Returned(take end))
+        }
+        match outcome.end {
+            Finished => {
+                i += 1
+                if i < total {
+                    repo = reopen(base, worktree)?
+                }
+            },
+            other => return Ok(PickOutcome(notes: take all_notes, end: clone(other))),
+        }
+    }
+    Ok(PickOutcome(notes: take all_notes, end: Finished))
+}
+
+fn pick_batch(
+    base: Repository,
+    worktree: Dir,
+    request: PickRequest,
+    max_steps: Option[u64],
+    clean: scoped fn(String) -> String,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+) -> Result[PickOutcome, String] waits {
+    let who = if request.options.no_commit {
+        ""
+    } else {
+        signature_line(request.committer)?
+    }
+    with_worktree(
+        base,
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            mut index_file: Option[lockfile.Lock],
+        ) -> Result[PickOutcome, String] waits {
+            check_or_start(repo, command_name(request.kind), ["reference-transaction"])?
+            logs_as(mut repo, request.committer, "reset", "")
+            // A pick that may only move the branch forward is checked at its first commit.
+            if !request.options.no_commit && !request.options.forward {
+                check_or_start(repo, command_name(request.kind), commit_hooks(false, false))?
+            }
+            let running = result.is_ok(host.stat(repo.head, "sequencer"))
+            if running && request.sequence && !request.resumed {
+                let mut kind = request.kind
+                if let Ok(Some(found)) = sequence(mut repo) {
+                    kind = found.kind
+                }
+                return Ok(PickOutcome(notes: [], end: InProgress(kind)))
+            }
+            let pick = scoped fn(
+                mut repo: Repository,
+                at: Position,
+            ) -> Result[(PickRun, Option[object.Id]), String] waits {
+                check_logs(repo, at)?
+                if request.sequence && !request.resumed {
+                    if let Error(take why) = begin_sequence(mut repo, at, request) {
+                        let _ = std.dir.remove_all(repo.head, "sequencer")
+                        return Error(take why)
+                    }
+                }
+                let mut changing = false
+                let run = match pick_at(
+                    mut repo,
+                    worktree,
+                    mut index_file,
+                    at,
+                    request,
+                    max_steps,
+                    who,
+                    mut changing,
+                    clean,
+                    sign,
+                ) {
+                    Ok(take run) => take run,
+                    Error(take why) => {
+                        if request.sequence && !request.resumed && !changing {
+                            std.dir.remove_all(repo.head, "sequencer")
+                                ?=> |_| "\(why)\ncannot remove Git sequencer state"
+                        }
+                        return Error(take why)
+                    },
+                }
+                let next = if run.head == at.tip {
+                    None
+                } else {
+                    clone(run.head)
+                }
+                Ok((take run, take next))
+            }
+            // Without a commit no ref moves, so another command may hold HEAD.
+            let run = if request.options.no_commit {
+                let at = head_position(mut repo)?
+                let (take run, _) = pick(mut repo, at)?
+                run
+            } else {
+                with_head(mut repo, pick)?
+            }
+            if run.closed {
+                remove_merge_ref(mut repo, merge_state())?
+            }
+            for note in run.outcome.notes {
+                if let Made(_) = note {
+                    let place = hook_place(repo)
+                    let _ = run_hook(mut repo, command_name(request.kind), PostCommit, place)?
+                }
+            }
+            record_progress(mut repo, request, run, running || request.sequence)?
+            let PickRun(outcome: take outcome, ..) = take run
+            Ok(take outcome)
+        },
+    )
+}
+
+/// Commits the staged tree after an interactive `cherry-pick -e` or `revert -e` edit without
+/// re-running `pre-commit`, `prepare-commit-msg`, or `commit-msg`.
+pub fn commit_edited_pick(
+    base: Repository,
+    worktree: Dir,
+    kind: PickKind,
+    message: String,
+    author_line: Option[String],
+    author: Signature,
+    committer: Signature,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+) -> Result[object.Id, String] waits {
+    let command = command_name(kind)
+    let by = match author_line {
+        Some(line) => clone(line),
+        None => signature_line(author)?,
+    }
+    let who = signature_line(committer)?
+    with_worktree(
+        base,
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            mut index_file: Option[lockfile.Lock],
+        ) -> Result[object.Id, String] waits {
+            check_or_start(repo, command, ["reference-transaction"])?
+            let sides = open_sides(repo)?
+            let tree = write_tree(mut repo, None, false)?
+            let next_action = Some(log_action(repo, command))
+            let saved_action = replace(mut repo.log_action, take next_action)
+            let saved_extra = replace(mut repo.hook_extra, author_hook_env(by))
+            let made = with_head(
+                mut repo,
+                scoped fn(
+                    mut repo: Repository,
+                    at: Position,
+                ) -> Result[(object.Id, Option[object.Id]), String] waits {
+                    check_logs(repo, at)?
+                    let mut parents: List[object.Id] = []
+                    if let Some(tip) = at.tip {
+                        list.push(mut parents, clone(tip))
+                    }
+                    for side in sides {
+                        list.push(mut parents, clone(side))
+                    }
+                    let made = write_signed_commit(mut repo, tree, parents, by, who, message, sign)?
+                    let prepared = head_lines(repo, at, made)?
+                    transaction_hook(mut repo, Prepared, prepared)?
+                    let mut line = "\(log_action(repo, command)):"
+                    log_subject(mut line, message)
+                    let note = trim_end(line)
+                    let old = match at.tip {
+                        Some(id) => object.hex(id),
+                        None => zero_id(repo),
+                    }
+                    let row = log_line(old, object.hex(made), who, note)
+                    record_through(mut repo, clone(at.branch), row)?
+                    if let Some(branch) = at.branch {
+                        record_movement(mut repo, branch, row)?
+                    }
+                    Ok((clone(made), Some(take made)))
+                },
+            )
+            if let Error(take why) = made {
+                repo.log_action = take saved_action
+                repo.hook_extra = take saved_extra
+                return Error(take why)
+            }
+            let made = result.unwrap(take made)
+            let head_ref = match kind {
+                CherryPick => "CHERRY_PICK_HEAD",
+                Revert => "REVERT_HEAD",
+            }
+            let cleared = if text(repo.head, head_ref)? != None {
+                clear_refs(mut repo, [clone(head_ref)], [head_ref, "MERGE_MSG"])
+            } else {
+                remove_state(repo, [head_ref, "MERGE_MSG"])
+            }
+            let merged_cleared = match take cleared {
+                Ok(()) => remove_merge_ref(
+                    mut repo,
+                    if list.is_empty(sides) {
+                        ["AUTO_MERGE"]
+                    } else {
+                        merge_state()
+                    },
+                ),
+                Error(take why) => Error(take why),
+            }
+            repo.log_action = take saved_action
+            repo.hook_extra = take saved_extra
+            merged_cleared?
+            let place = commit_hook_place(
+                repo,
+                Some(log_action(repo, command)),
+                true,
+                author_hook_env(by),
+            )
+            let _ = run_hook(mut repo, command, PostCommit, place)?
+            Ok(take made)
+        },
+    )
+}
+
+type PickRun {
+    outcome: PickOutcome,
+    head: Option[object.Id],
+    // The first step still to do, or the number of steps.
+    next: u64,
+    last: Option[PickStep],
+    merged: Option[object.Id],
+    // Whether a step ended the open merge.
+    closed: bool,
+}
+
+// Whether every staged path is a submodule whose settings leave out all its changes.
+fn only_hidden(
+    mut repo: Repository,
+    rows: List[index.Entry],
+    root: Option[object.Id],
+    staged: List[Block],
+) -> Result[bool, String] waits {
+    for change in staged {
+        if let Some(at) = find_row(rows, change.path) && rows[at].mode != Submodule {
+            return Ok(false)
+        }
+        if let Some(root) = root {
+            let Some(path) = object.path(change.path) else {
+                return Ok(false)
+            }
+            if let Some(old) = lookup(mut repo, root, path)? && old.mode != Submodule {
+                return Ok(false)
+            }
+        }
+    }
+    for change in staged {
+        if !is_hidden_module(mut repo, change.path)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn pick_at(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index_file: Option[lockfile.Lock],
+    at: Position,
+    request: PickRequest,
+    max_steps: Option[u64],
+    who: String,
+    mut changing: bool,
+    clean: scoped fn(String) -> String,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+) -> Result[PickRun, String] waits {
+    let refused = fn(tip: Option[object.Id], end: PickEnd) -> PickRun {
+        PickRun(
+            outcome: PickOutcome(notes: [], end: clone(end)),
+            head: clone(tip),
+            next: 0,
+            last: None,
+            merged: None,
+            closed: false,
+        )
+    }
+    let input = index_data(mut repo)?
+    let rows = rows_to_edit(repo, input)?
+    check_rows(rows)?
+    let mut unmerged: List[(object.Path, object.Id)] = []
+    for row in rows {
+        if row.stage != 0 {
+            list.push(mut unmerged, (clone(row.path), clone(row.id)))
+        }
+    }
+    if !list.is_empty(unmerged) {
+        return Ok(refused(at.tip, Unmerged(take unmerged)))
+    }
+    let mut from: Option[object.Id] = None
+    if let Some(tip) = at.tip {
+        from = Some(clone(pinned(mut repo, tip)?.tree))
+    }
+    let staged = staged_paths(mut repo, rows, from, input)?
+    let mut hidden: List[(object.Path, Option[Leaf])] = []
+    if request.options.no_commit {
+        let known = folder_trees(repo, input)
+        from = Some(write_rows(mut repo, clone(rows), None, false, known)?)
+    }
+    if (!request.options.no_commit || request.resumed) && !list.is_empty(staged) {
+        if !only_hidden(mut repo, rows, from, staged)? {
+            return Ok(refused(at.tip, StagedChanges))
+        }
+        // Git does not see these submodules change, and commits them with the first picked change.
+        for change in staged {
+            let path = option.unwrap(object.path(change.path))
+            let leaf = match find_row(rows, change.path) {
+                Some(at) => Some(Leaf(mode: Submodule, id: clone(rows[at].id))),
+                None => None,
+            }
+            list.push(mut hidden, (take path, take leaf))
+        }
+    }
+    let sides = if request.options.no_commit {
+        []
+    } else {
+        open_sides(repo)?
+    }
+    if !list.is_empty(sides) && has_own_message(repo)? {
+        return Error(
+            "cannot \(command_name(request.kind)): it would lose the message written for the open merge (MERGE_MSG)",
+        )
+    }
+    let mut work = work_files(repo, worktree, "", rows)
+    let mut start = if let Some(root) = from {
+        clone(root)
+    } else {
+        write_entries(mut repo, [])?
+    }
+    if !list.is_empty(hidden) {
+        let known = folder_trees(repo, input)
+        from = Some(write_rows(mut repo, clone(rows), None, false, known)?)
+    }
+    let mut steps: List[PickStep] = []
+    let mut end: PickEnd = Finished
+    let mut root = clone(start)
+    let mut tip = clone(at.tip)
+    let fixed = clone(repo.attributes.tree)
+    let known = staged_attributes(mut repo)?
+    for id in request.commits {
+        if let Some(limit) = max_steps && list.len(steps) >= limit {
+            break
+        }
+        // The worktree does not follow each step, so its attributes come from the commit.
+        if fixed == None && !list.is_empty(steps) {
+            attributes_as_checked_out(mut repo, root, known)
+        }
+        let dirty = if request.options.no_commit && is_foreign(request) {
+            paths_since(mut repo, at.tip, root)?
+        } else {
+            []
+        }
+        let held = if list.is_empty(steps) {
+            clone(hidden)
+        } else {
+            []
+        }
+        match pick_step(
+            mut repo,
+            id,
+            tip,
+            root,
+            request,
+            who,
+            sides,
+            dirty,
+            held,
+            None,
+            clean,
+            sign,
+        ) {
+            Error(take why) => {
+                let from = details_of(mut repo, id)?
+                // Any other step that cannot be taken stops the command before it changes anything,
+                // for going on would pass that step over.
+                let kept = unpermitted(why) && request.sequence
+                if !kept && result.is_ok(pick_parent(from, "", request.options.mainline)) {
+                    return Error(take why)
+                }
+                end = Failed(take why)
+                break
+            },
+            Ok(take step) => {
+                if let Blocked(_) = step.end {
+                    end = clone(step.end)
+                    break
+                }
+                root = clone(step.root)
+                tip = clone(step.head)
+                end = clone(step.end)
+                list.push(mut steps, take step)
+            },
+        }
+        match end {
+            Finished => (),
+            _ => break,
+        }
+    }
+    attributes_from_tree(mut repo, fixed)
+    // What was staged of hidden submodules stays staged until a step commits it.
+    if !list.is_empty(hidden) && tip == at.tip && root == start {
+        start = clone(option.unwrap(clone(from)))
+        root = clone(start)
+    }
+    let mut plan = carry_plan(
+        mut work,
+        mut repo,
+        rows,
+        from,
+        Some(clone(root)),
+        false,
+        last_conflicts(steps),
+    )?
+    let mut cautions: List[PickNote] = []
+    if !list.is_empty(plan.blocked) {
+        // Keep the steps before the first one that would lose local changes.
+        for i in 0u64 .. list.len(steps) {
+            let to = Some(clone(steps[i].root))
+            let trial = carry_plan(
+                mut work,
+                mut repo,
+                rows,
+                from,
+                to,
+                false,
+                last_conflicts(list.slice(steps, 0, i + 1)),
+            )?
+            if !list.is_empty(trial.blocked) {
+                end = Blocked(clone(trial.blocked))
+                for note in steps[i].notes {
+                    if let Cautioned(_) = note {
+                        list.push(mut cautions, clone(note))
+                    }
+                }
+                list.truncate(mut steps, i)
+                if is_foreign(request) {
+                    let (head, tree) = match list.last(steps) {
+                        Some(step) => (clone(step.head), clone(step.root)),
+                        None => (clone(at.tip), clone(start)),
+                    }
+                    let id = view request.commits[i]
+                    let step = pick_step(
+                        mut repo,
+                        id,
+                        head,
+                        tree,
+                        request,
+                        who,
+                        sides,
+                        [],
+                        [],
+                        Some(clone(trial.blocked)),
+                        clean,
+                        sign,
+                    )?
+                    end = clone(step.end)
+                    cautions = []
+                    list.push(mut steps, take step)
+                }
+                break
+            }
+        }
+        root = if let Some(step) = list.last(steps) {
+            clone(step.root)
+        } else if let Some(root) = view from && !list.is_empty(hidden) {
+            clone(root)
+        } else {
+            clone(start)
+        }
+        if list.is_empty(steps) {
+            start = clone(root)
+        }
+        plan = carry_plan(
+            mut work,
+            mut repo,
+            rows,
+            from,
+            Some(clone(root)),
+            false,
+            last_conflicts(steps),
+        )?
+    }
+    let mut run = PickRun(
+        outcome: PickOutcome(notes: [], end: take end),
+        head: clone(at.tip),
+        next: list.len(steps),
+        last: None,
+        merged: None,
+        closed: false,
+    )
+    let mut moves: List[(object.Id, String)] = []
+    for step in steps {
+        for note in step.notes {
+            list.push(mut run.outcome.notes, clone(note))
+        }
+        if step.closes {
+            run.closed = true
+            run.merged = None
+        } else if step.merged && !step.foreign {
+            run.merged = Some(clone(step.root))
+        }
+        if let (Some(action), Some(next)) = (view step.action, view step.head) {
+            list.push(mut moves, (clone(next), clone(action)))
+        }
+        run.head = clone(step.head)
+    }
+    for note in cautions {
+        list.push(mut run.outcome.notes, clone(note))
+    }
+    let mut passed: List[object.Id] = []
+    for step in steps {
+        list.push(mut passed, clone(step.root))
+    }
+    let last = list.pop(mut steps)
+    let mut conflicts: List[index.Entry] = []
+    if let Some(step) = last {
+        conflicts = clone(step.conflicts)
+        match step.end {
+            Finished => (),
+            _ => {
+                run.next -= 1
+            },
+        }
+    }
+    rewrite_passed(mut work, mut repo, rows, from, passed, mut plan)?
+    if root != start || !list.is_empty(conflicts) || at.tip == None || !list.is_empty(plan.edits) {
+        let mut published = false
+        let wrote = publish_commit_work(
+            mut work,
+            mut repo,
+            mut plan,
+            mut index_file,
+            input,
+            conflicts,
+            mut published,
+        )
+        changing = published
+        wrote?
+    }
+    run.last = take last
+    log_moves(mut repo, at, moves, who)?
+    Ok(take run)
+}
+
+fn is_foreign(request: PickRequest) -> bool {
+    request.kind == CherryPick && is_foreign_strategy(request.options.strategy)
+}
+
+// The paths where a tree differs from a commit's.
+fn paths_since(
+    mut repo: Repository,
+    tip: Option[object.Id],
+    root: object.Id,
+) -> Result[List[object.Path], String] waits {
+    let from = if let Some(id) = tip {
+        clone(pinned(mut repo, id)?.tree)
+    } else {
+        write_entries(mut repo, [])?
+    }
+    let mut out: List[object.Path] = []
+    for row in tree_changes(mut repo, from, root, whole_tree())? {
+        list.push(mut out, clone(row.path))
+    }
+    Ok(take out)
+}
+
+// `sides` are the commits an open merge brings in. `dirty` is what is staged already, which only ort works around. `blocked` names the files that
+// would lose changes, once that is known.
+fn pick_step(
+    mut repo: Repository,
+    id: object.Id,
+    head: Option[object.Id],
+    root: object.Id,
+    request: PickRequest,
+    who: String,
+    sides: List[object.Id],
+    dirty: List[object.Path],
+    hidden: List[(object.Path, Option[Leaf])],
+    blocked: Option[List[Block]],
+    clean: scoped fn(String) -> String,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+) -> Result[PickStep, String] waits {
+    let options = view request.options
+    repo.mended = []
+    let from = details_of(mut repo, id)?
+    let name = object.hex(id)
+    let parent = pick_parent(from, name, options.mainline)?
+    let command = command_name(request.kind)
+    let mut step = PickStep(
+        id: clone(id),
+        root: clone(root),
+        head: clone(head),
+        action: None,
+        notes: [],
+        merged: false,
+        foreign: is_foreign(request),
+        draft: "",
+        conflicts: [],
+        closes: false,
+        end: Finished,
+    )
+    if options.forward && request.kind == CherryPick && parent == head {
+        step.root = clone(from.tree)
+        step.head = Some(clone(id))
+        step.action = Some("cherry-pick: fast-forward")
+        return Ok(take step)
+    }
+    let subject = first_line(from.message)
+    let picking = request.kind == CherryPick
+    let strategy = if picking {
+        clone(options.strategy)
+    } else {
+        None
+    }
+    let mut change = merge_change(mut repo, from, parent, root, picking, request.rules, strategy)?
+    if !list.is_empty(dirty) {
+        change.failed = true
+        change.said = []
+        if strategy == Some("resolve") {
+            change
+                .said = [
+                "Error: Your local changes to the following files would be overwritten by merge",
+            ]
+            for path in dirty {
+                list.push(mut change.said, "    \(shown_path(path))")
+            }
+        }
+    }
+    let stuck = change.failed || option.is_some(blocked)
+    let mut empty = change.merged.clean && !options.no_commit && change.merged.root == root
+    if !stuck && !list.is_empty(hidden) {
+        let mut lost: List[Block] = []
+        for (path, leaf) in hidden {
+            let now = lookup(mut repo, change.merged.root, path)?
+            // A step may take away a submodule that has left the index already.
+            let settled = now == None && leaf == None
+            if !settled && now != lookup(mut repo, root, path)? {
+                block(mut lost, object.path_bytes(path), StagedChange)
+            }
+        }
+        if !list.is_empty(lost) {
+            step.end = Blocked(take lost)
+            return Ok(take step)
+        }
+        empty = false
+        if let Some(
+            whole,
+        ) = edit_tree(mut repo, Some(clone(change.merged.root)), hidden, [], 0, 0)? {
+            change.merged.root = whole
+        }
+    }
+    let merged = view change.merged
+    let other = view change.other
+    step.merged = true
+    if option.is_none(blocked) {
+        for text in merged.warnings {
+            list.push(mut step.notes, Cautioned(clone(text)))
+        }
+        for text in change.said {
+            list.push(mut step.notes, Merging(clone(text)))
+        }
+    }
+    let mut message = if picking {
+        kept_message(from.message)
+    } else {
+        revert_message(mut repo, from, subject, parent, request.reference)?
+    }
+    if options.record_origin {
+        message = with_trailer(message, "(cherry picked from commit \(name))")
+    }
+    if options.signoff {
+        if string.is_empty(message) {
+            message = "\n"
+        }
+        message = signed_off(message, request.committer)
+    }
+    step.draft = clone(message)
+    if stuck {
+        step.end = Unmergeable(clone(id), take subject, option.unwrap_or(blocked, []))
+        return Ok(take step)
+    }
+    step.root = clone(merged.root)
+    if !merged.clean && step.foreign {
+        step.conflicts = clone(merged.conflicts)
+        step.end = Conflicting(clone(id), take subject)
+        return Ok(take step)
+    }
+    if !merged.clean {
+        step.conflicts = clone(merged.conflicts)
+        let mode = match view options.cleanup {
+            Some(word) => Some(clone(word)),
+            None => config_value(repo, "commit.cleanup"),
+        }
+        let scissors = mode == Some("scissors")
+        step.draft = conflict_message(message, merged.conflicts, scissors, comment_prefix(repo))?
+        step.end = Conflicting(clone(id), take subject)
+        return Ok(take step)
+    }
+    if options.no_commit {
+        return Ok(take step)
+    }
+    let merging = !list.is_empty(sides)
+    step.closes = merging && options.edit == Some(true)
+    if empty && !options.keep_redundant {
+        let expected = other == from.tree
+        if !expected && options.drop_redundant {
+            step.closes = false
+            list.push(mut step.notes, Dropped(clone(id), take subject))
+            return Ok(take step)
+        }
+        if !expected || !options.allow_empty {
+            // With a merge open there is something to commit: the merge itself.
+            if !merging {
+                step.end = Emptied
+                return Ok(take step)
+            }
+            step.closes = true
+        }
+    }
+    if options.forward {
+        check_or_start(repo, command, commit_hooks(false, false))?
+    }
+    if request.interactive_edit && options.edit == Some(true) {
+        let tree = if replaces_objects(mut repo) {
+            let saved = index_data(mut repo)?
+            let known = folder_trees(repo, saved)
+            index_tree(mut repo, merged.root, known)?
+        } else {
+            clone(merged.root)
+        }
+        step.root = clone(tree)
+        step.draft = clone(message)
+        step.closes = false
+        step.end = Editing(clone(id), take message)
+        return Ok(take step)
+    }
+    let watched = starts_hooks(repo, "update Git references", ["reference-transaction"])?
+        || starts_hooks(repo, command, commit_hooks(false, false))?
+    if watched && !step.foreign {
+        write_hooked_ref(mut repo, "AUTO_MERGE", object.hex(merged.root))?
+    }
+    if watched && picking {
+        write_hooked_ref(mut repo, "CHERRY_PICK_HEAD", object.hex(id))?
+    }
+    let draft = hook_message(mut repo, command, message, Given, false)?
+    let text = clean(draft)
+    if string.is_empty(text) && options.edit == Some(true) && !options.allow_empty_message {
+        step.closes = false
+        step.end = Unnamed
+        return Ok(take step)
+    }
+    let mut parents: List[object.Id] = []
+    if let Some(tip) = head {
+        list.push(mut parents, clone(tip))
+    }
+    if step.closes {
+        for side in sides {
+            list.push(mut parents, clone(side))
+        }
+    }
+    let author = if picking && !step.closes {
+        clone(from.author)
+    } else {
+        signature_line(request.author)?
+    }
+    let tree = if replaces_objects(mut repo) {
+        let saved = index_data(mut repo)?
+        let known = folder_trees(repo, saved)
+        index_tree(mut repo, merged.root, known)?
+    } else {
+        clone(merged.root)
+    }
+    step.root = clone(tree)
+    let made = match write_signed_commit(mut repo, tree, parents, author, who, text, sign) {
+        Ok(take made) => take made,
+        Error(take why) => {
+            step.closes = false
+            step.end = Uncommitted(take why)
+            return Ok(take step)
+        },
+    }
+    let mut line = "\(log_action(repo, command)):"
+    log_subject(mut line, text)
+    step.action = Some(clone(trim_end(line)))
+    step.draft = take text
+    list.push(mut step.notes, Made(clone(made)))
+    step.head = Some(take made)
+    Ok(take step)
+}
+
+type MergedChange {
+    merged: MergeTree,
+    // The tree the commit was made from.
+    other: object.Id,
+    // What the strategy reports on standard output.
+    said: List[String],
+    // Whether the strategy gave up without merging anything.
+    failed: bool,
+}
+
+/// Whether Git runs a strategy as a program of its own instead of merging with ort.
+fn is_foreign_strategy(strategy: Option[String]) -> bool {
+    match strategy {
+        None | Some("ort") | Some("recursive") => false,
+        _ => true,
+    }
+}
+
+// Merges the change a commit made, or its reverse, into a tree.
+fn merge_change(
+    mut repo: Repository,
+    from: CommitDetails,
+    parent: Option[object.Id],
+    root: object.Id,
+    picking: bool,
+    rules: MergeRules,
+    strategy: Option[String],
+) -> Result[MergedChange, String] waits {
+    let label = "\(abbreviate(mut repo, from.id)?) (\(first_line(from.message)))"
+    let mut before = "(empty tree)"
+    let other = if let Some(above) = parent {
+        before = "parent of \(label)"
+        clone(pinned(mut repo, above)?.tree)
+    } else {
+        write_entries(mut repo, [])?
+    }
+    let (base, theirs) = if picking {
+        (view other, view from.tree)
+    } else {
+        (view from.tree, view other)
+    }
+    let names = SideNames(
+        base: if picking {
+            clone(before)
+        } else {
+            clone(label)
+        },
+        ours: "HEAD",
+        theirs: if picking {
+            clone(label)
+        } else {
+            clone(before)
+        },
+    )
+    if !is_foreign_strategy(strategy) {
+        let merged = merge_roots(mut repo, base, root, theirs, names, rules, 0)?
+        let mut said: List[String] = []
+        for note in merged.messages {
+            list.push(mut said, clone(note.text))
+        }
+        return Ok(MergedChange(
+            merged: take merged,
+            other: clone(other),
+            said: take said,
+            failed: false,
+        ))
+    }
+    let mut out = MergedChange(
+        merged: MergeTree(
+            root: clone(root),
+            conflicts: [],
+            clean: true,
+            messages: [],
+            warnings: [],
+        ),
+        other: clone(other),
+        said: [],
+        // An octopus takes no base to merge from.
+        failed: strategy == Some("octopus"),
+    )
+    if strategy == Some("resolve") {
+        let done = merge_paths(
+            mut repo,
+            [clone(base)],
+            root,
+            theirs,
+            names,
+            plain_rules(rules.text),
+        )?
+        out.said = ["Trying simple merge."]
+        if done.met {
+            list.push(mut out.said, "Simple merge failed, trying Automatic merge.")
+        }
+        for text in done.messages {
+            list.push(mut out.said, clone(text))
+        }
+        out.merged.root = clone(done.root)
+        out.merged.clean = list.is_empty(done.conflicts)
+        out.merged.conflicts = clone(done.conflicts)
+        out.merged.warnings = clone(done.alarms)
+    }
+    Ok(take out)
+}
+
+fn pick_parent(
+    from: CommitDetails,
+    name: String,
+    mainline: Option[u64],
+) -> Result[Option[object.Id], String] {
+    let count = list.len(from.parents)
+    if mainline == None && count > 1 {
+        return Error("commit \(name) is a merge but no -m option was given.")
+    }
+    let n = option.unwrap_or(mainline, 1)
+    if n > std.order.max(count, 1) {
+        return Error("commit \(name) does not have parent \(n)")
+    }
+    if count == 0 {
+        return Ok(None)
+    }
+    Ok(Some(clone(from.parents[n - 1])))
+}
+
+fn kept_message(message: String) -> String {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(message, at) {
+        if !string.is_empty(trim_end(line)) {
+            break
+        }
+        at = next
+    }
+    clone(string.slice(message, at, string.byte_len(message)))
+}
+
+// The first line with text, spaces included.
+fn first_line(message: String) -> String {
+    if let Some((line, _)) = string.next_line(kept_message(message), 0) {
+        return clone(line)
+    }
+    ""
+}
+
+fn revert_message(
+    mut repo: Repository,
+    from: CommitDetails,
+    subject: String,
+    parent: Option[object.Id],
+    reference: bool,
+) -> Result[String, String] waits {
+    let mut out = string.new()
+    if reference {
+        out = "\(comment_prefix(repo)) *** SAY WHY WE ARE REVERTING ON THE TITLE LINE ***"
+    } else if let Some(
+        rest,
+    ) = string.strip_prefix(subject, "Revert \"") && !string.starts_with(rest, "Revert \"") {
+        out = "Reapply \"\(rest)"
+    } else {
+        out = "Revert \"\(subject)\""
+    }
+    string.push(mut out, "\n\nThis reverts commit \(revert_name(mut repo, from.id, reference)?)")
+    if let Some(above) = parent && list.len(from.parents) > 1 {
+        string.push(
+            mut out, ", reversing\nchanges made to \(revert_name(mut repo, above, reference)?)",
+        )
+    }
+    string.push(mut out, ".\n")
+    Ok(take out)
+}
+
+fn revert_name(
+    mut repo: Repository,
+    id: object.Id,
+    reference: bool,
+) -> Result[String, String] waits {
+    if !reference {
+        return Ok(object.hex(id))
+    }
+    let row = details_of(mut repo, id)?
+    Ok("\(abbreviate(mut repo, id)?) (\(title(row.message)), \(short_date(row.author)?))")
+}
+
+fn short_date(author: String) -> Result[String, String] {
+    let (_, _, date) = person_fields(author)?
+    let Some((stamp, zone)) = string.split_once(date, " ") else {
+        return Error("invalid Git date")
+    }
+    let seconds = int.parse::[i64](stamp) ?=> |_| "invalid Git date"
+    let tens = string.byte_len(zone) - order.min(string.byte_len(zone), 2)
+    let hours = int.parse::[i64](string.slice(zone, 1, tens)) ?=> |_| "invalid Git date"
+    let minutes = int.parse::[i64](string.slice(zone, tens, tens + 2)) ?=> |_| "invalid Git date"
+    let mut offset = hours * 3600 + minutes * 60
+    if string.starts_with(zone, "-") {
+        offset = -offset
+    }
+    let Some(time) = std.time.from_unix(seconds + offset, 0) else {
+        return Error("invalid Git date")
+    }
+    let Some(civil) = std.time.civil(time, 0) else {
+        return Error("invalid Git date")
+    }
+    let day = std.time.date_of(civil)
+    let mut out = "\(std.time.year(day))"
+    for part in [std.time.month(day), std.time.day(day)] {
+        string.push(
+            mut out,
+            if part < 10 {
+                "-0\(part)"
+            } else {
+                "-\(part)"
+            },
+        )
+    }
+    Ok(take out)
+}
+
+fn put_state(repo: Repository, name: String, body: String) -> Result[(), String] waits {
+    swap_file(repo.head, name, raw_bytes(body)) ?=> |_| "cannot write Git \(name)"
+    Ok(())
+}
+
+fn tip_line(tip: Option[object.Id]) -> String {
+    if let Some(id) = tip {
+        "\(object.hex(id))\n"
+    } else {
+        ""
+    }
+}
+
+fn todo_text(
+    mut repo: Repository,
+    kind: PickKind,
+    commits: List[object.Id],
+    from: u64,
+) -> Result[String, String] waits {
+    let word = match kind {
+        CherryPick => "pick",
+        Revert => "revert",
+    }
+    let mut out = string.new()
+    for i in from .. list.len(commits) {
+        let row = details_of(mut repo, commits[i])?
+        string.push(
+            mut out, "\(word) \(abbreviate(mut repo, commits[i])?) \(first_line(row.message))\n",
+        )
+    }
+    Ok(take out)
+}
+
+// The state never claims a step HEAD lacks. It is complete before the first change, and its
+// progress is recorded only once HEAD has moved.
+fn begin_sequence(
+    mut repo: Repository,
+    at: Position,
+    request: PickRequest,
+) -> Result[(), String] waits {
+    let todo = todo_text(mut repo, request.kind, request.commits, 0)?
+    host.mkdir(repo.head, "sequencer") ?=> |_| "cannot create Git sequencer state"
+    let mut first = tip_line(at.tip)
+    if at.tip == None {
+        first = "\(zero_id(repo))\n"
+    }
+    put_state(repo, "sequencer/head", first)?
+    put_state(repo, "sequencer/abort-safety", tip_line(at.tip))?
+    let options = options_text(request.options)
+    if !string.is_empty(options) {
+        put_state(repo, "sequencer/opts", options)?
+    }
+    put_state(repo, "sequencer/todo", todo)
+}
+
+fn record_progress(
+    mut repo: Repository,
+    request: PickRequest,
+    run: PickRun,
+    tracked: bool,
+) -> Result[(), String] waits {
+    match run.outcome.end {
+        StagedChanges | Unmerged(_) if request.resumed => return Ok(()),
+        _ => (),
+    }
+    let options = view request.options
+    let count = list.len(request.commits)
+    if tracked && result.is_ok(host.stat(repo.head, "sequencer")) {
+        if request.sequence && run.next == count {
+            std.dir.remove_all(repo.head, "sequencer") ?=> |_| "cannot remove Git sequencer state"
+        } else {
+            if request.sequence && (run.next > 0 || request.resumed) {
+                let todo = todo_text(mut repo, request.kind, request.commits, run.next)?
+                put_state(repo, "sequencer/todo", todo)?
+            }
+            put_state(repo, "sequencer/abort-safety", tip_line(run.head))?
+        }
+    }
+    let Some(step) = run.last else {
+        return Ok(())
+    }
+    let stopped = match step.end {
+        Finished => false,
+        _ => true,
+    }
+    let edited = options.edit == Some(true) && !options.no_commit
+    if !stopped && !options.no_commit {
+        // A revert stopped earlier stays unfinished, as in Git.
+        clear_refs(mut repo, ["CHERRY_PICK_HEAD"], ["CHERRY_PICK_HEAD", "MERGE_MSG"])?
+        if edited && step.merged {
+            put_state(repo, "COMMIT_EDITMSG", step.draft)?
+            return remove_merge_ref(mut repo, ["AUTO_MERGE"])
+        }
+        if let Some(Dropped(..)) = list.last(step.notes) {
+            return remove_merge_ref(mut repo, ["AUTO_MERGE"])
+        }
+    }
+    if let Some(root) = run.merged {
+        if stopped || options.no_commit {
+            write_hooked_ref(mut repo, "AUTO_MERGE", object.hex(root))?
+        } else {
+            write_pseudoref(repo, "AUTO_MERGE", object.hex(root))?
+        }
+    }
+    if !stopped && !options.no_commit {
+        return Ok(())
+    }
+    // The commit that ends a stopped cherry-pick reads its source again and warns then.
+    if options.no_commit || request.kind != CherryPick {
+        warn_of_mended(repo, step.draft)
+    }
+    put_state(repo, "MERGE_MSG", step.draft)?
+    let mut marked = match step.end {
+        Conflicting(..) | Unnamed => true,
+        // Git records a revert only once its commit fails for another reason.
+        Uncommitted(why) => request.kind == CherryPick || !unpermitted(why),
+        Editing(..) => request.kind == CherryPick,
+        Emptied => {
+            put_state(repo, "COMMIT_EDITMSG", step.draft)?
+            request.kind == CherryPick
+        },
+        _ => false,
+    }
+    if options.no_commit {
+        marked = request.kind == Revert
+    }
+    if marked {
+        let name = match request.kind {
+            CherryPick => "CHERRY_PICK_HEAD",
+            Revert => "REVERT_HEAD",
+        }
+        write_hooked_ref(mut repo, name, object.hex(step.id))?
+    }
+    Ok(())
+}
+
+fn options_text(options: PickOptions) -> String {
+    let mut out = string.new()
+    let mut rows: List[(String, String)] = []
+    if options.no_commit {
+        list.push(mut rows, ("no-commit", "true"))
+    }
+    if let Some(edit) = options.edit {
+        list.push(
+            mut rows,
+            (
+                "edit",
+                if edit {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+        )
+    }
+    for (
+        name,
+        on,
+    ) in [
+        ("allow-empty", options.allow_empty),
+        ("allow-empty-message", options.allow_empty_message),
+        ("drop-redundant-commits", options.drop_redundant),
+        ("keep-redundant-commits", options.keep_redundant),
+        ("signoff", options.signoff),
+        ("record-origin", options.record_origin),
+        ("allow-ff", options.forward),
+    ] {
+        if on {
+            list.push(mut rows, (clone(name), "true"))
+        }
+    }
+    if let Some(n) = options.mainline {
+        list.push(mut rows, ("mainline", "\(n)"))
+    }
+    if let Some(name) = options.strategy {
+        list.push(mut rows, ("strategy", clone(name)))
+    }
+    if let Some(key) = options.sign {
+        list.push(mut rows, ("gpg-sign", clone(key)))
+    }
+    for word in options.merge_options {
+        list.push(mut rows, ("strategy-option", clone(word)))
+    }
+    if let Some(on) = options.stage_replayed {
+        list.push(mut rows, ("allow-rerere-auto", "\(on)"))
+    }
+    if let Some(mode) = options.cleanup {
+        list.push(mut rows, ("default-msg-cleanup", clone(mode)))
+    }
+    for (name, value) in rows {
+        if string.is_empty(out) {
+            string.push(mut out, "[options]\n")
+        }
+        string.push(mut out, "\t\(name) = \(value)\n")
+    }
+    take out
+}
+
+fn read_options(raw: String) -> Result[PickOptions, String] {
+    let mut out = pick_options()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let row = string.trim_ascii(line)
+        if string.is_empty(row) || row == "[options]" {
+            continue
+        }
+        let Some((left, right)) = string.split_once(row, "=") else {
+            return Error("invalid Git sequencer/opts")
+        }
+        let name = string.trim_ascii(left)
+        let value = string.trim_ascii(right)
+        let on = value == "true"
+        match name {
+            "no-commit" => {
+                out.no_commit = on
+            },
+            "edit" => {
+                out.edit = Some(on)
+            },
+            "allow-empty" => {
+                out.allow_empty = on
+            },
+            "allow-empty-message" => {
+                out.allow_empty_message = on
+            },
+            "drop-redundant-commits" => {
+                out.drop_redundant = on
+            },
+            "keep-redundant-commits" => {
+                out.keep_redundant = on
+            },
+            "signoff" => {
+                out.signoff = on
+            },
+            "record-origin" => {
+                out.record_origin = on
+            },
+            "allow-ff" => {
+                out.forward = on
+            },
+            "mainline" => {
+                let n = int.parse::[u64](value) ?=> |_| "invalid Git sequencer/opts"
+                if n == 0 {
+                    return Error("invalid Git sequencer/opts")
+                }
+                out.mainline = Some(n)
+            },
+            "strategy" => {
+                out.strategy = Some(clone(value))
+            },
+            "gpg-sign" => {
+                out.sign = Some(clone(value))
+            },
+            "strategy-option" => list.push(mut out.merge_options, clone(value)),
+            "allow-rerere-auto" => {
+                out.stage_replayed = Some(on)
+            },
+            "default-msg-cleanup" => {
+                out.cleanup = Some(clone(value))
+            },
+            _ => return Error("unsupported Git sequencer option '\(name)'"),
+        }
+    }
+    Ok(take out)
+}
+
+/// The sequence in progress, whichever client began it.
+pub fn sequence(mut repo: Repository) -> Result[Option[Sequence], String] waits {
+    if result.is_err(host.stat(repo.head, "sequencer")) {
+        return Ok(None)
+    }
+    let raw = option.unwrap_or(sequencer_file(repo, "sequencer/todo")?, "")
+    let mut kind: Option[PickKind] = None
+    let mut commits: List[object.Id] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let row = string.trim_ascii(line)
+        if string.is_empty(row) || string.starts_with(row, "#") {
+            continue
+        }
+        let Some((word, rest)) = string.split_once(row, " ") else {
+            return Error("invalid Git sequencer/todo")
+        }
+        let found: PickKind = match word {
+            "pick" | "p" => CherryPick,
+            "revert" => Revert,
+            _ => return Error("invalid Git sequencer/todo"),
+        }
+        if option.unwrap_or(kind, found) != found {
+            return Error(
+                if found == Revert {
+                    "cannot revert during a cherry-pick."
+                } else {
+                    "cannot cherry-pick during a revert."
+                },
+            )
+        }
+        kind = Some(found)
+        let name = if let Some((short, _)) = string.split_once(rest, " ") {
+            short
+        } else {
+            rest
+        }
+        list.push(mut commits, clone(revision(mut repo, name)?.id))
+    }
+    let options = if let Some(text) = sequencer_file(repo, "sequencer/opts")? {
+        read_options(text)?
+    } else {
+        pick_options()
+    }
+    Ok(Some(Sequence(
+        kind: option.unwrap_or(kind, CherryPick),
+        commits: take commits,
+        options: take options,
+    )))
+}
+
+fn sequencer_file(repo: Repository, name: String) -> Result[Option[String], String] waits {
+    let mut raw: Bytes = []
+    match std.file.read_bounded(repo.head, mut raw, name, 268435456) {
+        Ok(()) => Ok(Some(raw_text(raw))),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(_) => Error("cannot read Git \(name)"),
+    }
+}
+
+/// Whether HEAD is where the sequence last left it.
+pub fn sequence_settled(mut repo: Repository) -> Result[bool, String] waits {
+    let safety = text(repo.head, "sequencer/abort-safety")?
+    let current = head(mut repo)?
+    let mut now = string.new()
+    if let Some(tip) = current {
+        now = object.hex(tip.id)
+    }
+    Ok(option.unwrap_or(safety, "") == now)
+}
+
+/// The commit a sequence began from. None when it began on a branch without commits.
+pub fn sequence_start(mut repo: Repository) -> Result[Option[Revision], String] waits {
+    if text(repo.head, "sequencer/head")? == Some(zero_id(repo)) {
+        return Ok(None)
+    }
+    let start = state_id(repo, "sequencer/head")?
+    Ok(Some(pinned(mut repo, start)?))
+}
+
+/// Forgets a sequence or a stopped step, leaving HEAD, the index and the worktree alone.
+pub fn quit_sequence(base: Repository, worktree: Dir) -> Result[(), String] waits {
+    with_idle_index(
+        base,
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            mut index: Option[lockfile.Lock],
+        ) -> Result[(), String] waits {
+            check_or_start(repo, "update Git references", ["reference-transaction"])?
+            if result.is_ok(host.stat(repo.head, "sequencer")) {
+                std.dir.remove_all(repo.head, "sequencer")
+                    ?=> |_| "cannot remove Git sequencer state"
+            }
+            remove_merge_ref(
+                mut repo,
+                [
+                    "CHERRY_PICK_HEAD",
+                    "REVERT_HEAD",
+                    "MERGE_RR",
+                    "MERGE_HEAD",
+                    "MERGE_MODE",
+                    "MERGE_MSG",
+                    "AUTO_MERGE",
+                ],
+            )
+        },
+    )
+}

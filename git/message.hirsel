@@ -1,0 +1,762 @@
+pub type CommitDetails {
+    id: object.Id,
+    tree: object.Id,
+    parents: List[object.Id],
+    author: String,
+    committer: String,
+    message: String,
+}
+
+pub fn commit_details(mut repo: Repository, name: String) -> Result[CommitDetails, String] waits {
+    let (take id, take obj) = commit(mut repo, name)?
+    details(mut repo, take id, take obj)
+}
+
+fn details_of(mut repo: Repository, id: object.Id) -> Result[CommitDetails, String] waits {
+    let obj = read_walked(mut repo, id)?
+    if obj.kind != Commit {
+        return Error("expected a Git commit")
+    }
+    details(mut repo, object.hex(id), take obj)
+}
+
+fn encoding_label(raw: Bytes) -> Option[String] {
+    let mut at = 0u64
+    while at < list.len(raw) && raw[at] != b'\n' {
+        let end = option.unwrap_or(std.list.find_byte(raw, at, list.len(raw), b'\n'), list.len(raw))
+        let line = list.slice(raw, at, end)
+        if list.starts_with(line, b"encoding ") {
+            return Some(string.lossy_utf8(list.slice(line, 9, list.len(line))))
+        }
+        at = end + 1
+    }
+    None
+}
+
+// Whether text reads the same in every character set that extends ASCII. Shift JIS and Johab
+// change `\\` and `~`, HZ and ISO-2022 switch sets with `~` and escape, and the named families
+// are not extensions of ASCII.
+fn reads_as_ascii(raw: Bytes, label: String) -> bool {
+    for family in ["utf", "ucs", "iso646", "ibm", "ebcdic", "tcvn"] {
+        if string.starts_with(label, family) {
+            return false
+        }
+    }
+    for byte in raw {
+        if byte >= 128 || byte == b'\\' || byte == b'~' || byte == 27 {
+            return false
+        }
+    }
+    true
+}
+
+// How many bytes the character at `at` takes, or 0 where Git sees no UTF-8 character. Git counts
+// the noncharacters as invalid too.
+fn character_width(raw: Bytes, at: u64) -> u64 {
+    let lead = raw[at]
+    let width = if lead < 128 {
+        1u64
+    } else if lead < 224 {
+        2u64
+    } else if lead < 240 {
+        3u64
+    } else {
+        4u64
+    }
+    if at + width > list.len(raw) {
+        return 0
+    }
+    let Some(text) = string.view_utf8(list.slice(raw, at, at + width)) else {
+        return 0
+    }
+    let Some((c, _)) = string.next_scalar(text, 0) else {
+        return 0
+    }
+    let scalar = char.to_u32(c)
+    if (scalar & 0xfffe) == 0xfffe || scalar >= 0xfdd0 && scalar <= 0xfdef {
+        return 0
+    }
+    width
+}
+
+fn decode_non_wide(raw: Bytes, label: String) -> Option[Bytes] {
+    let enc = encoding.lookup(label)?
+    if encoding.is_wide(enc) {
+        return None
+    }
+    encoding.decode(enc, raw)
+}
+
+fn encode_non_wide(utf8: Bytes, label: String) -> Option[Bytes] {
+    let enc = encoding.lookup(label)?
+    if encoding.is_wide(enc) {
+        return None
+    }
+    encoding.encode(enc, utf8)
+}
+
+// A commit in the encoding that new ones are written in, as `raw_text`. One that cannot be
+// converted stays as it is.
+fn encoded_text(raw: Bytes, target: String) -> String {
+    let label = option.unwrap_or(encoding_label(raw), "UTF-8")
+    let same = string.eq_ignore_ascii_case(label, target)
+    let found = if same || encoding.is_utf8(label) {
+        None
+    } else {
+        decode_non_wide(raw, label)
+    }
+    if same || option.is_none(found) && !encoding.is_utf8(label) {
+        return raw_text(raw)
+    }
+    let text = option.unwrap_or(found, clone(raw))
+    raw_text(option.unwrap_or(encode_non_wide(text, target), clone(raw)))
+}
+
+// A commit as UTF-8, or in the encoding of new commits if that is another, as `raw_text`. Bytes
+// that belong to no known character set are read as Latin-1, as Git does when it writes them, and
+// those lines are kept in `mended` for the warning.
+fn commit_text(mut repo: Repository, raw: Bytes) -> Result[String, String] {
+    if let Some(target) = commit_encoding(repo) {
+        return Ok(encoded_text(raw, target))
+    }
+    if let Some(label) = encoding_label(raw) {
+        if !encoding.is_utf8(label) {
+            if let Some(enc) = encoding.lookup(label) {
+                if !encoding.is_wide(enc) {
+                    if let Some(text) = encoding.decode(enc, raw) {
+                        if let Some(found) = string.view_utf8(text) {
+                            return Ok(as_raw(clone(found)))
+                        }
+                    }
+                } else {
+                    return Error("unsupported commit encoding \(label)")
+                }
+            } else {
+                let mut word = clone(string.trim_ascii(label))
+                string.make_ascii_lower(mut word)
+                if !reads_as_ascii(raw, word) {
+                    return Error("unsupported commit encoding \(label)")
+                }
+            }
+        }
+    }
+    let mut out: String = string.with_capacity(list.len(raw))
+    let mut start = 0u64
+    let mut repaired = false
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let width = character_width(raw, at)
+        if width == 0 {
+            string.push_char(mut out, option.unwrap(char.from_u32(int.widen::[u8, u32](raw[at]))))
+            repaired = true
+            at += 1
+        } else {
+            string.push(mut out, option.unwrap(string.view_utf8(list.slice(raw, at, at + width))))
+            at += width
+        }
+        if repaired && (at == list.len(raw) || raw[at] == b'\n') {
+            mend(mut repo, string.slice(out, start, string.byte_len(out)))
+            repaired = false
+        }
+        if at < list.len(raw) && raw[at] == b'\n' {
+            start = string.byte_len(out) + 1
+        }
+    }
+    Ok(as_raw(take out))
+}
+
+fn mend(mut repo: Repository, line: String) {
+    let mut text = clone(string.trim_ascii(line))
+    // The date of a rewritten commit's author can change.
+    if string.starts_with(text, "author ") {
+        let next = match string.rsplit_once(text, "> ") {
+            Some((who, _)) => Some(clone(who)),
+            None => None,
+        }
+        if let Some(who) = take next {
+            text = who
+        }
+    }
+    if !list.contains(repo.mended, text) {
+        list.push(mut repo.mended, take text)
+    }
+}
+
+// Warns as Git does when text about to be written holds a repaired line.
+fn warn_of_mended(repo: Repository, text: String) waits {
+    for line in repo.mended {
+        if string.contains(text, line) {
+            say(
+                repo,
+                "Warning: commit message did not conform to UTF-8.\nCorrect the message and amend the commit, or set i18n.commitEncoding\nto the encoding that this project uses.",
+                b"",
+                "",
+            )
+            return
+        }
+    }
+}
+
+fn details(
+    mut repo: Repository,
+    take id: String,
+    take obj: Object,
+) -> Result[CommitDetails, String] {
+    let raw = commit_text(mut repo, obj.body)?
+    let mut parents: List[object.Id] = []
+    let mut root: Option[object.Id] = None
+    let mut author: Option[String] = None
+    let mut committer = string.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if string.is_empty(line) {
+            break
+        }
+        if let Some(value) = string.strip_prefix(line, "tree ") {
+            root = object.parse(repo.format, value)
+        } else if let Some(value) = string.strip_prefix(line, "parent ") {
+            let Some(take parent) = object.parse(repo.format, value) else {
+                return Error("invalid Git parent")
+            }
+            list.push(mut parents, take parent)
+        } else if let Some(value) = string.strip_prefix(line, "author ") {
+            author = Some(clone(value))
+        } else if let Some(value) = string.strip_prefix(line, "committer ") {
+            committer = clone(value)
+        }
+    }
+    let Some(take tree) = take root else {
+        return Error("invalid Git tree")
+    }
+    let Some(take who) = take author else {
+        return Error("missing Git author record")
+    }
+    check_person(who)?
+    Ok(CommitDetails(
+        id: option.unwrap(object.parse(repo.format, id)),
+        tree: take tree,
+        parents: take parents,
+        author: take who,
+        committer: take committer,
+        message: clone(string.slice(raw, at, string.byte_len(raw))),
+    ))
+}
+
+/// Splits an author or committer record into name, email and date.
+pub fn person_fields(raw: String) -> Result[(String, String, String), String] {
+    if let Some((name, rest)) = string.split_once(raw, "<") {
+        if let Some((email, date)) = string.rsplit_once(rest, "> ") {
+            return Ok((clone(string.trim_ascii(name)), clone(email), clone(date)))
+        }
+    }
+    Error("invalid Git identity")
+}
+
+fn check_person(raw: String) -> Result[(), String] {
+    let (_, _, date) = person_fields(raw)?
+    let Some((_, zone)) = string.split_once(date, " ") else {
+        return Error("invalid Git date")
+    }
+    if string.contains(raw, "\0") || string.byte_len(zone) < 5 {
+        return Error("invalid Git identity")
+    }
+    Ok(())
+}
+
+pub fn person_line(person: Signature) -> Result[String, String] {
+    signature_line(person)
+}
+
+/// The first paragraph joined into one line.
+pub fn title(message: String) -> String {
+    let mut out = string.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(message, at) {
+        at = next
+        let text = trim_end(line)
+        if string.is_empty(text) {
+            if string.is_empty(out) {
+                continue
+            }
+            break
+        }
+        if !string.is_empty(out) {
+            string.push(mut out, " ")
+        }
+        string.push(mut out, text)
+    }
+    take out
+}
+
+fn trim_end(line: String) -> View[String] in line {
+    let raw = string.as_bytes(line)
+    let mut end = list.len(raw)
+    while end > 0 && list.contains(b" \t\r\n", raw[end - 1]) {
+        end -= 1
+    }
+    string.slice(line, 0, end)
+}
+
+/// Returns the exclusive byte offset for trailer recognition. An empty mark
+/// disables comment and scissors recognition. Set divider to stop at a patch.
+pub fn trailer_end(text: String, mark: String, divider: bool) -> u64 {
+    let octets = string.as_bytes(text)
+    let mut end = trailer_limit(octets, mark, divider)
+    let mut paths = 0u64
+    while end > 0 {
+        let stop = if octets[end - 1] == b'\n' {
+            end - 1
+        } else {
+            end
+        }
+        let start = line_start(octets, stop)
+        if start == 0 {
+            break
+        }
+        let row = string.slice(text, start, stop)
+        if !string.is_empty(row) && (string.is_empty(mark) || !string.starts_with(row, mark)) {
+            if stop < end && row == "Conflicts:" {
+                paths = 0
+            } else if octets[start] == b'\t' {
+                if paths == 0 {
+                    paths = end
+                }
+            } else {
+                break
+            }
+        }
+        end = start
+    }
+    if paths == 0 {
+        end
+    } else {
+        paths
+    }
+}
+
+fn line_start(octets: Bytes, stop: u64) -> u64 {
+    let mut at = stop
+    while at >= 8 {
+        let word: u64 = list.word_le(octets, at - 8)
+        if int.zero_byte_marks(word ^ 0x0a0a0a0a0a0a0a0a) != 0 {
+            break
+        }
+        at -= 8
+    }
+    while at > 0 && octets[at - 1] != b'\n' {
+        at -= 1
+    }
+    at
+}
+
+fn trailer_limit(octets: Bytes, mark: String, divider: bool) -> u64 {
+    let n = list.len(octets)
+    let comments = !string.is_empty(mark) && string.find(mark, 0, "\n") == None
+    if !comments && !divider {
+        return n
+    }
+    let first = if comments {
+        string.as_bytes(mark)[0]
+    } else {
+        b'-'
+    }
+    let mut at = 0u64
+    while let Some(i) = list.find_byte2(octets, at, n, first, b'-') {
+        at = option.unwrap_or(list.find_byte(octets, i, n, b'\n'), n)
+        if at < n {
+            at += 1
+        }
+        if i > 0 && octets[i - 1] != b'\n' {
+            continue
+        }
+        if divider && list.starts_with_at(octets, i, b"---") {
+            if i + 3 == n || octets[i + 3] == b'\n' || trailer_space(octets[i + 3]) {
+                return i
+            }
+        }
+        if comments && list.starts_with_at(octets, i, string.as_bytes(mark)) {
+            let scissors = b" ------------------------ >8 ------------------------"
+            let cut = i + string.byte_len(mark)
+            if list.starts_with_at(octets, cut, scissors) {
+                let after = cut + list.len(scissors)
+                if after == n || octets[after] == b'\n' {
+                    return i
+                }
+            }
+        }
+    }
+    n
+}
+
+fn trailer_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r'
+}
+
+fn trailer_blank(row: String) -> bool {
+    for b in string.as_bytes(row) {
+        if !trailer_space(b) {
+            return false
+        }
+    }
+    true
+}
+
+fn field_width(row: String, separators: String) -> u64 {
+    let octets = string.as_bytes(row)
+    let mut padding = false
+    for i in 0u64 .. string.byte_len(row) {
+        let b = octets[i]
+        for sep in string.as_bytes(separators) {
+            if b == sep {
+                return i
+            }
+        }
+        if trailer_space(b) {
+            if i == 0 {
+                return 0
+            }
+            padding = true
+        } else if padding || !(int.is_ascii_alnum(b) || b == b'-') {
+            return 0
+        }
+    }
+    0
+}
+
+fn label_matches(a: String, b: String, count: u64) -> bool {
+    if count > string.byte_len(b) {
+        return false
+    }
+    let left = string.as_bytes(a)
+    let right = string.as_bytes(b)
+    for i in 0u64 .. count {
+        if int.to_ascii_lower(left[i]) != int.to_ascii_lower(right[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the first byte offset of the trailer paragraph before the exclusive
+/// byte offset end. None means no trailer paragraph, including an invalid end.
+/// An empty mark disables comments. Empty separators leave only generated
+/// rows as fields. Empty labels add no configured names for mixed paragraphs.
+pub fn trailer_start(
+    text: String,
+    end: u64,
+    mark: String,
+    separators: String,
+    labels: List[String],
+) -> Option[u64] {
+    let octets = string.as_bytes(text)
+    let n = string.byte_len(text)
+    if end > n || (end < n && octets[end] >= 128 && octets[end] < 192) {
+        return None
+    }
+    let mut limit = end
+    let mut start = end
+    let mut content = false
+    while start > 0 {
+        let after = start
+        if octets[start - 1] == b'\n' {
+            start -= 1
+        }
+        let stop = start
+        start = line_start(octets, stop)
+        let row = string.slice(text, start, stop)
+        if !string.is_empty(mark) && string.starts_with(row, mark) {
+            continue
+        }
+        if trailer_blank(row) {
+            if content {
+                if accepts_trailers(string.slice(text, after, limit), mark, separators, labels) {
+                    return Some(after)
+                }
+                return None
+            }
+            limit = start
+        } else {
+            content = true
+        }
+    }
+    None
+}
+
+fn accepts_trailers(
+    paragraph: String,
+    mark: String,
+    separators: String,
+    labels: List[String],
+) -> bool {
+    let mut at = 0u64
+    let mut fields = 0u64
+    let mut prose = 0u64
+    let mut known = false
+    let mut folding = false
+    while let Some((row, next)) = string.next_line(paragraph, at) {
+        at = next
+        if !string.is_empty(mark) && string.starts_with(row, mark) {
+            folding = false
+            continue
+        }
+        if folding && !string.is_empty(row) && trailer_space(string.as_bytes(row)[0]) {
+            continue
+        }
+        if string.starts_with(row, "Signed-off-by: ")
+            || string.starts_with(row, "(cherry picked from commit ") {
+            known = true
+            folding = true
+        } else {
+            let cut = field_width(row, separators)
+            folding = cut > 0
+            if folding && !known {
+                for label in labels {
+                    if label_matches(row, label, cut) {
+                        known = true
+                        break
+                    }
+                }
+            }
+        }
+        if folding {
+            fields += 1
+        } else {
+            prose += 1
+        }
+    }
+    fields > 0 && (prose == 0 || known && prose <= fields * 3)
+}
+
+fn footer_range(message: String) -> (Option[u64], u64) {
+    let end = trailer_end(message, "#", false)
+    (trailer_start(message, end, "#", ":", []), end)
+}
+
+pub fn has_trailers(message: String) -> bool {
+    let (begin, _) = footer_range(message)
+    option.is_some(begin)
+}
+
+fn last_signer(text: String, start: u64, end: u64, wanted: String) -> bool {
+    let mut at = start
+    let mut matched = false
+    while at < end {
+        let stop = option.unwrap_or(string.find(text, at, "\n"), end)
+        let row = string.slice(text, at, stop)
+        if !matched || !(string.starts_with(row, " ") || string.starts_with(row, "\t")) {
+            matched = row == wanted
+        }
+        at = stop + 1
+    }
+    matched
+}
+
+fn add_footer_row(message: String, line: String, sign: bool) -> String {
+    let mut out = clone(message)
+    if !string.is_empty(out) && !string.ends_with(out, "\n") {
+        string.push(mut out, "\n")
+    }
+    let (begin, end) = footer_range(out)
+    if sign {
+        if let Some(start) = begin {
+            if last_signer(out, start, end, line) {
+                return take out
+            }
+        }
+    }
+    // As in Git, only a sign-off makes do with an empty line that is there already.
+    if option.is_none(begin) && (!sign || !string.is_empty(out) && !string.ends_with(out, "\n\n")) {
+        string.push(mut out, "\n")
+    }
+    string.push(mut out, line)
+    string.push(mut out, "\n")
+    take out
+}
+
+pub fn with_trailer(message: String, line: String) -> String {
+    add_footer_row(message, line, false)
+}
+
+pub fn signed_off(message: String, person: Signature) -> String {
+    add_footer_row(message, "Signed-off-by: \(person.name) <\(person.email)>", true)
+}
+
+/// Whether sign-offs are all a message says, which Git counts as saying nothing.
+pub fn only_sign_offs(message: String) -> bool {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(message, at) {
+        at = next
+        if !string.is_empty(trim_end(line)) && !string.starts_with(line, "Signed-off-by: ") {
+            return false
+        }
+    }
+    true
+}
+
+// The first line's words, each after one space.
+fn log_subject(mut line: String, message: String) {
+    if let Some((subject, _)) = string.next_line(message, 0) {
+        let raw = string.as_bytes(subject)
+        let mut start = 0u64
+        for i in 0u64 .. list.len(raw) + 1 {
+            if i == list.len(raw) || list.contains(b" \t\r", raw[i]) {
+                if i > start {
+                    string.push(mut line, " ")
+                    string.push(mut line, string.slice(subject, start, i))
+                }
+                start = i + 1
+            }
+        }
+    }
+    string.push(mut line, "\n")
+}
+
+fn quoted_author(value: String) -> String {
+    let mut out = "'"
+    let mut start = 0u64
+    let raw = string.as_bytes(value)
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == 39u8 || raw[i] == 33u8 {
+            string.push(mut out, string.slice(value, start, i))
+            string.push(
+                mut out,
+                if raw[i] == 39u8 {
+                    "'\\''"
+                } else {
+                    "'\\!'"
+                },
+            )
+            start = i + 1
+        }
+    }
+    string.push(mut out, string.slice(value, start, string.byte_len(value)))
+    string.push(mut out, "'")
+    take out
+}
+
+fn author_script(raw: String) -> Result[String, String] {
+    let Some((name, rest)) = string.split_once(raw, " <") else {
+        return Error("invalid Git author")
+    }
+    let Some((email, date)) = string.split_once(rest, "> ") else {
+        return Error("invalid Git email")
+    }
+    let Some((seconds, zone)) = string.split_once(date, " ") else {
+        return Error("invalid Git date")
+    }
+    let person = Signature(
+        name: clone(name),
+        email: clone(email),
+        seconds: int.parse::[u64](seconds) ?=> |_| "invalid Git date",
+        zone: clone(zone),
+        incomplete: None,
+        undated: None,
+    )
+    if signature_line(person)? != raw {
+        return Error("invalid Git identity")
+    }
+    Ok(
+        "GIT_AUTHOR_NAME=\(quoted_author(name))\nGIT_AUTHOR_EMAIL=\(quoted_author(email))\nGIT_AUTHOR_DATE='@\(date)'\n",
+    )
+}
+
+/// Drops trailing space, blank lines at both ends and repeated blank lines.
+pub fn cleaned_message(raw: String) -> String {
+    let mut message = string.new()
+    let mut at = 0u64
+    let mut blank = false
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let data = string.as_bytes(line)
+        let mut end = list.len(data)
+        while end > 0 && list.contains(b" \t\r", data[end - 1]) {
+            end -= 1
+        }
+        if end == 0 {
+            blank = !string.is_empty(message)
+            continue
+        }
+        if blank {
+            string.push(mut message, "\n")
+            blank = false
+        }
+        string.push(mut message, string.slice(line, 0, end))
+        string.push(mut message, "\n")
+    }
+    take message
+}
+
+/// Prepends `mark` and a space (or just `mark` for empty lines) to each line.
+pub fn comment_lines(raw: String, mark: String) -> String {
+    if string.is_empty(raw) {
+        return ""
+    }
+    let mut out = string.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        string.push(mut out, mark)
+        if !string.is_empty(line) {
+            string.push(mut out, " ")
+            string.push(mut out, line)
+        }
+        string.push(mut out, "\n")
+    }
+    take out
+}
+
+fn comment_prefix(repo: Repository) -> String {
+    result.unwrap(message_comment_mark(repository_settings(repo), []))
+}
+
+/// Selects the comment prefix before editing a commit. Fails if automatic
+/// selection would treat part of the message as a comment for every choice.
+pub fn message_comment_mark(found: settings.Settings, text: Bytes) -> Result[String, String] {
+    let mut i = list.len(found.rows)
+    while i > 0 {
+        i -= 1
+        let row = found.rows[i]
+        if row.key == "core.commentchar" || row.key == "core.commentstring" {
+            if let Some(value) = row.value {
+                if string.eq_ignore_ascii_case(value, "auto") {
+                    return unused_mark(text)
+                }
+                return Ok(clone(value))
+            }
+            break
+        }
+    }
+    Ok("#")
+}
+
+fn unused_mark(text: Bytes) -> Result[String, String] {
+    // A final block of hash comments following the first line is already
+    // commentary. CR starts a candidate, but only LF delimits that block.
+    let mut end = list.len(text)
+    while end > 0 {
+        let mut start = end
+        while start > 0 && text[start - 1] != b'\n' {
+            start -= 1
+        }
+        if start == 0 || (start < end && text[start] != b'#') {
+            break
+        }
+        end = start - 1
+    }
+    let mut used: Inline[bool, 256] = [false; 256]
+    let mut first = true
+    for i in 0u64 .. end {
+        let byte = text[i]
+        if first {
+            used[int.widen(byte)] = true
+        }
+        first = byte == b'\n' || byte == b'\r'
+    }
+    for mark in ["#", ";", "@", "!", "$", "%", "^", "&", "|", ":"] {
+        if !used[int.widen(string.as_bytes(mark)[0])] {
+            return Ok(clone(mark))
+        }
+    }
+    Error("unable to select a comment character that is not used\nin the current commit message")
+}

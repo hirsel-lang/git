@@ -1,0 +1,397 @@
+// Which objects `refs/replace` puts others in place of. Names stay as they are: only content that
+// is read under a replaced name comes from the other object.
+type Replacing = Never | Unread(String) | Swapped(Map[object.Id, object.Id])
+
+/// Lets reads see the content that references below `base` put in place of an object's own. They
+/// are read with the first object. What repacks, prunes, sends or receives objects never sees it.
+pub fn use_replacements(mut repo: Repository, base: String) {
+    repo.replaced = Unread(clone(base))
+}
+
+/// Reads every object as it was stored again.
+pub fn ignore_replacements(mut repo: Repository) {
+    repo.replaced = Never
+}
+
+// Does work that must see the objects themselves: anything that decides what a pack holds, or
+// which objects may be deleted.
+fn on_originals[T](
+    mut repo: Repository,
+    work: scoped fn(mut repo: Repository) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    let held = replace(mut repo.replaced, Never)
+    if let Never = view held {
+        return work(mut repo)
+    }
+    // What is remembered of objects read one way does not hold for the other.
+    let recent = replace(mut repo.recent, nothing_recent())
+    drop_ring_bases(mut repo.held)
+    let trail = replace(mut repo.trail, None)
+    if let Swapped(_) = view held {
+        repo.graph = None
+    }
+    let outcome = work(mut repo)
+    repo.replaced = take held
+    repo.recent = take recent
+    drop_ring_bases(mut repo.held)
+    repo.trail = take trail
+    take outcome
+}
+
+// Primes the index's TREE cache-tree extension to match `root` (and records the original tree IDs
+// when replacements are active, so a commit does not make a replacement permanent). Reuses valid
+// subtrees already present in `raw` when replacements are off, and treats folded sparse directory
+// rows as single-entry leaves without reading their subtrees.
+fn name_trees(
+    mut repo: Repository,
+    take raw: Bytes,
+    root: object.Id,
+) -> Result[Bytes, String] waits {
+    let replacing = replaces_objects(mut repo)
+    let top = tree_below(mut repo, root)?
+    let mut folded_dirs: Map[Bytes, ()] = map.new()
+    if index.ends_folded(repo.format, raw) {
+        if let Ok(rows) = index.recorded(repo.format, raw) {
+            for row in rows {
+                if row.mode == Directory {
+                    map.insert(mut folded_dirs, clone(object.path_bytes(row.path)), ())
+                }
+            }
+        }
+    }
+    if !replacing
+        && map.is_empty(folded_dirs)
+        && index.recorded_root(repo.format, raw) == Some(clone(top)) {
+        return Ok(take raw)
+    }
+    let (tree_raw, spans) = if !replacing && map.is_empty(folded_dirs) {
+        index.cached_tree_spans(repo.format, raw)
+    } else {
+        ([], map.new())
+    }
+    let mut body: Bytes = []
+    let _ = put_tree_names(mut repo, top, [], [], folded_dirs, tree_raw, spans, mut body, 0)?
+    Ok(index.with_trees(repo.format, raw, body))
+}
+
+// Returns how many index rows are below the folder.
+fn put_tree_names(
+    mut repo: Repository,
+    id: object.Id,
+    name: Bytes,
+    full_path: Bytes,
+    folded_dirs: Map[Bytes, ()],
+    tree_raw: Bytes,
+    spans: Map[Bytes, (object.Id, u64, u64, u64)],
+    mut out: Bytes,
+    depth: u64,
+) -> Result[u64, String] waits {
+    if depth > 128 {
+        return Error("Git tree nesting limit")
+    }
+    if !list.is_empty(full_path) && map.contains(folded_dirs, full_path) {
+        list.append(mut out, name)
+        list.push(mut out, 0)
+        list.append(mut out, b"1 0\n")
+        list.append(mut out, list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)))
+        return Ok(1)
+    }
+    if !list.is_empty(full_path) {
+        if let Some((held_id, count, from, to)) = map.get(spans, full_path) && held_id == id {
+            list.append(mut out, list.slice(tree_raw, from, to))
+            return Ok(count)
+        }
+    }
+    let Object(kind, body: take body) = load_id(mut repo, id)?
+    if kind != Tree {
+        return Error("expected a tree")
+    }
+    let mut folders: List[tree.Entry] = []
+    let mut count = 0u64
+    for take entry in tree.decode(repo.format, body) ?=> |_| "invalid Git tree" {
+        if entry.mode == Directory {
+            list.push(mut folders, take entry)
+        } else {
+            count += 1
+        }
+    }
+    // The index lists folders by the length of their names first.
+    list.sort_stable(
+        mut folders,
+        fn(a: tree.Entry, b: tree.Entry) -> Order {
+            if list.len(a.name) == list.len(b.name) {
+                list.compare_bytes(a.name, b.name)
+            } else {
+                order.compare(list.len(a.name), list.len(b.name))
+            }
+        },
+    )
+    let mut below: Bytes = []
+    for entry in folders {
+        let mut child_path = clone(full_path)
+        if !list.is_empty(child_path) {
+            list.push(mut child_path, b'/')
+        }
+        list.append(mut child_path, entry.name)
+        count += put_tree_names(
+            mut repo,
+            entry.id,
+            entry.name,
+            child_path,
+            folded_dirs,
+            tree_raw,
+            spans,
+            mut below,
+            depth + 1,
+        )?
+    }
+    list.append(mut out, name)
+    list.push(mut out, 0)
+    list.append(mut out, string.as_bytes("\(count) \(list.len(folders))\n"))
+    list.append(mut out, list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)))
+    list.append(mut out, below)
+    Ok(count)
+}
+
+// The tree that a commit, a tag or a tree stands for.
+fn tree_below(mut repo: Repository, start: object.Id) -> Result[object.Id, String] waits {
+    let mut id = clone(start)
+    loop {
+        let obj = load_id(mut repo, id)?
+        let line = match obj.kind {
+            Tree => return Ok(take id),
+            Commit => "tree ",
+            Tag => "object ",
+            Blob => return Error("expected a tree"),
+        }
+        let Some(take next) = object.parse(repo.format, field(obj.body, line, 1)?) else {
+            return Error("invalid Git object")
+        }
+        id = take next
+    }
+}
+
+fn read_replacements(mut repo: Repository, base: String) -> Result[(), String] waits {
+    let root: String = if string.is_empty(base) {
+        "refs"
+    } else if let Some(name) = string.strip_suffix(base, "/") {
+        clone(name)
+    } else {
+        clone(base)
+    }
+    let every = scoped fn(_: String) -> bool {
+        true
+    }
+    let mut packed = cached_refs(mut repo)
+    let mut loose = LooseRefs(found: [], warnings: [], broken: [])
+    scan_loose(repo, repo.common, root, every, mut packed, mut loose)?
+    let mut entries: List[NamedRef] = []
+    if let Some(rows) = rows_below(repo, root, mut packed)? {
+        wanted_rows(repo, rows, root, every, 0xffffffffffffffff, mut entries)
+    } else if let Rows(rows) = view packed {
+        wanted_rows(repo, rows, root, every, 0xffffffffffffffff, mut entries)
+    }
+    repo.packed = take packed
+    let mut found: Map[String, Option[object.Id]] = map.new()
+    for row in entries {
+        map.insert(mut found, clone(row.name), Some(clone(row.id)))
+    }
+    for row in loose.found {
+        let id = if let Some(value) = view row.value {
+            Some(clone(value.id))
+        } else {
+            None
+        }
+        map.insert(mut found, clone(row.name), take id)
+    }
+    let mut names: List[String] = []
+    for (name, _) in found {
+        list.push(mut names, clone(name))
+    }
+    list.sort_ordered(mut names)
+    let nothing = option.unwrap(object.from_bytes(repo.format, list.filled(repo.width, 0u8)))
+    let mut rows: Map[object.Id, object.Id] = map.new()
+    for name in names {
+        let last = if let Some((_, end)) = string.rsplit_once(name, "/") {
+            clone(end)
+        } else {
+            clone(name)
+        }
+        let Some(take id) = object.parse(repo.format, last) else {
+            let mut shown = clone(name)
+            if let Some(rest) = string.strip_prefix(name, "\(root)/") && !string.is_empty(base) {
+                shown = clone(rest)
+            }
+            say(repo, "warning: bad replace ref name: \(shown)", b"", "")
+            continue
+        }
+        if map.contains(rows, id) {
+            return Error("duplicate replace ref: \(name)")
+        }
+        // A reference that cannot be read still hides the object.
+        let other = if let Some(Some(id)) = map.get(found, name) {
+            clone(id)
+        } else {
+            clone(nothing)
+        }
+        map.insert(mut rows, take id, take other)
+    }
+    repo.replaced = if map.is_empty(rows) {
+        Never
+    } else {
+        Swapped(take rows)
+    }
+    Ok(())
+}
+
+fn settle_replacements(mut repo: Repository) -> Result[(), String] waits {
+    let base = if let Unread(base) = view repo.replaced {
+        clone(base)
+    } else {
+        return Ok(())
+    }
+    read_replacements(mut repo, base)
+}
+
+fn replacement(mut repo: Repository, id: object.Id) -> Result[Option[object.Id], String] waits {
+    settle_replacements(mut repo)?
+    let Swapped(rows) = view repo.replaced else {
+        return Ok(None)
+    }
+    let mut current = clone(id)
+    let mut links = 0u64
+    while let Some(next) = map.get(rows, current) {
+        if links == 4 {
+            return Error("replace depth too high for object \(object.hex(id))")
+        }
+        current = clone(next)
+        links += 1
+    }
+    Ok(
+        if links == 0 {
+            None
+        } else {
+            Some(take current)
+        },
+    )
+}
+
+fn unfound(id: object.Id, other: object.Id) -> String {
+    "replacement \(object.hex(other)) not found for \(object.hex(id))"
+}
+
+// Whether any object is replaced. The commit-graph then does not tell what history looks like.
+fn replaces_objects(mut repo: Repository) -> bool waits {
+    if let Error(_) = settle_replacements(mut repo) {
+        return true
+    }
+    match repo.replaced {
+        Never => false,
+        _ => true,
+    }
+}
+
+/// The objects that are read with other content.
+pub fn replaced_objects(mut repo: Repository) -> Result[List[object.Id], String] waits {
+    settle_replacements(mut repo)?
+    let mut out: List[object.Id] = []
+    if let Swapped(rows) = view repo.replaced {
+        for (id, _) in rows {
+            list.push(mut out, clone(id))
+        }
+    }
+    Ok(take out)
+}
+
+// Whether two trees have the same files as they are read. Only replacements can make that so for
+// trees of different names.
+fn reads_alike(
+    mut repo: Repository,
+    left: object.Id,
+    right: object.Id,
+) -> Result[bool, String] waits {
+    if left == right {
+        return Ok(true)
+    }
+    if !replaces_objects(mut repo) {
+        return Ok(false)
+    }
+    let mut todo: List[(object.Id, object.Id)] = [(clone(left), clone(right))]
+    while let Some((take a, take b)) = list.pop(mut todo) {
+        if a == b {
+            continue
+        }
+        let one = load_id(mut repo, a)?
+        let two = load_id(mut repo, b)?
+        let ours = tree.decode(repo.format, one.body) ?=> |_| "invalid Git tree"
+        let theirs = tree.decode(repo.format, two.body) ?=> |_| "invalid Git tree"
+        if list.len(ours) != list.len(theirs) {
+            return Ok(false)
+        }
+        for i in 0u64 .. list.len(ours) {
+            let x = view ours[i]
+            let y = view theirs[i]
+            if x.mode != y.mode || x.name != y.name || x.id != y.id && x.mode != Directory {
+                return Ok(false)
+            }
+            list.push(mut todo, (clone(x.id), clone(y.id)))
+        }
+    }
+    Ok(true)
+}
+
+// Rewrites `root` as writing it from an index with `known` cached trees would: a folder whose
+// original ID is recorded in `known` keeps that ID; any other replaced folder takes the ID of
+// what is read in its place.
+fn index_tree(
+    mut repo: Repository,
+    root: object.Id,
+    known: Map[Bytes, object.Id],
+) -> Result[object.Id, String] waits {
+    if !replaces_objects(mut repo) {
+        return Ok(clone(root))
+    }
+    index_tree_at(mut repo, root, [], known, 0)
+}
+
+fn index_tree_at(
+    mut repo: Repository,
+    id: object.Id,
+    prefix: Bytes,
+    known: Map[Bytes, object.Id],
+    depth: u64,
+) -> Result[object.Id, String] waits {
+    if depth > 128 {
+        return Error("Git tree nesting limit")
+    }
+    let replaced = option.is_some(replacement(mut repo, id)?)
+    let obj = load_id(mut repo, id)?
+    if obj.kind != Tree {
+        return Error("expected a tree")
+    }
+    let mut entries = tree.decode(repo.format, obj.body) ?=> |_| "invalid Git tree"
+    let mut changed = replaced
+    for i in 0u64 .. list.len(entries) {
+        if entries[i].mode != Directory {
+            continue
+        }
+        let mut child = clone(prefix)
+        if !list.is_empty(child) {
+            list.push(mut child, b'/')
+        }
+        list.append(mut child, entries[i].name)
+        if let Some(kept) = map.get(known, child) && kept == entries[i].id {
+            continue
+        }
+        let next = index_tree_at(mut repo, clone(entries[i].id), child, known, depth + 1)?
+        if next != entries[i].id {
+            entries[i].id = take next
+            changed = true
+        }
+    }
+    if !changed {
+        return Ok(clone(id))
+    }
+    let body = tree.encode(repo.format, entries) ?=> |_| "invalid Git tree"
+    write_cached(mut repo, Tree, body)
+}

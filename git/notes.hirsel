@@ -1,0 +1,1411 @@
+/// The notes one reference holds. A folder of its tree is read once something in it is needed.
+pub opaque type Notes {
+    // What the reference named when it was read.
+    tip: Option[object.Id],
+    // The objects with a note. Each has its blob in the same row of `blobs`.
+    names: NameSet,
+    blobs: Bytes,
+    // Rows whose note is gone are not live.
+    live: List[bool],
+    // Text put together from several notes and not stored yet, by object.
+    texts: Map[object.Id, Bytes],
+    // Folders not read yet, by the object ID bytes that lead to them.
+    folders: Map[Bytes, object.Id],
+    // How many unread folders there are at each depth.
+    depths: List[u64],
+    // Entries that are no notes, with their full paths.
+    others: List[(Bytes, tree.Entry)],
+}
+
+type Note {
+    id: object.Id,
+    // Text put together from several notes and not stored yet.
+    text: Option[Bytes],
+}
+
+/// How two notes for one object become one.
+pub type NotesJoin: key = Concatenate | SortLines
+
+/// How a merge settles notes that both sides changed. `ByHand` leaves them to be edited.
+pub type NotesStrategy: key = ByHand | KeepLocal | TakeRemote | Joined(NotesJoin)
+
+pub type NotesClash: key = BothChanged | BothAdded | LocalDeleted | RemoteDeleted
+
+/// A note both sides of a merge changed. `text` is what to edit.
+pub type NotesConflict {
+    id: object.Id,
+    clash: NotesClash,
+    binary: bool,
+    text: Bytes,
+}
+
+pub type NotesMerge {
+    bases: List[object.Id],
+    local: Option[object.Id],
+    remote: Option[object.Id],
+    end: NotesEnd,
+}
+
+pub type NotesEnd = UpToDate | Forward | Combined(NotesResult)
+
+pub type NotesResult {
+    notes: Notes,
+    // Whether the notes differ from the local ones.
+    changed: bool,
+    // What the strategy settled.
+    settled: List[object.Id],
+    conflicts: List[NotesConflict],
+}
+
+/// A merge that waits for its conflicts to be edited.
+pub type PendingNotes {
+    name: String,
+    partial: object.Id,
+    parents: List[object.Id],
+    message: String,
+}
+
+pub fn empty_notes(format: object.Format) -> Notes {
+    Notes(
+        tip: None,
+        names: new_names(object.width(format)),
+        blobs: [],
+        live: [],
+        texts: map.new(),
+        folders: map.new(),
+        depths: [],
+        others: [],
+    )
+}
+
+fn put_note(mut notes: Notes, id: object.Id, take note: Note) {
+    let stored = object.raw_bytes(note.id)
+    let raw = list.slice(inline.as_list(stored), 0, object.size(note.id))
+    let (
+        row,
+        added,
+    ) = add_name(
+        mut notes.names,
+        list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+    )
+    if added {
+        list.append(mut notes.blobs, raw)
+        list.push(mut notes.live, true)
+    } else {
+        let start = row * list.len(raw)
+        for i in 0u64 .. list.len(raw) {
+            notes.blobs[start + i] = raw[i]
+        }
+        notes.live[row] = true
+    }
+    if let Some(text) = note.text {
+        map.insert(mut notes.texts, clone(id), clone(text))
+    } else if !added {
+        let _ = map.remove(mut notes.texts, id)
+    }
+}
+
+// Whether there was one.
+fn drop_note(mut notes: Notes, id: object.Id) -> bool {
+    let Ok(
+        row,
+    ) = probe(
+        notes.names,
+        list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+    ) else {
+        return false
+    }
+    let _ = map.remove(mut notes.texts, id)
+    replace(mut notes.live[row], false)
+}
+
+fn blob_at(notes: Notes, row: u64) -> View[Bytes] in notes noalloc {
+    let width = notes.names.width
+    list.slice(notes.blobs, row * width, (row + 1) * width)
+}
+
+fn id_from(raw: Bytes) -> object.Id {
+    let format: object.Format = if list.len(raw) == 20 {
+        Sha1
+    } else {
+        Sha256
+    }
+    option.unwrap(object.from_bytes(format, raw))
+}
+
+/// The reference behind `name`, which may be symbolic, and the object it holds. There is no such
+/// reference if symbolic ones only lead to each other.
+pub fn notes_ref(
+    mut repo: Repository,
+    name: String,
+) -> Result[(Option[String], Option[object.Id]), String] waits {
+    let target = match symbolic_target(mut repo, name, true) {
+        Ok(Some(take target)) => take target,
+        Ok(None) => clone(name),
+        Error(why) if why == REF_LOOP => return Ok((None, None)),
+        Error(take why) => return Error(take why),
+    }
+    let id = direct(repo, target)?
+    Ok((Some(take target), take id))
+}
+
+/// What a name in a setting or a variable leads to. `lost` is a symbolic reference on the way that
+/// leads to no object.
+pub type NotesPlace {
+    tip: Option[object.Id],
+    lost: Option[String],
+}
+
+/// Looks up notes the way Git does everywhere but in `--ref` and `--notes`: as a revision. So
+/// `notes/x` finds refs/notes/x, while `x` can only be a branch, a tag or the like.
+pub fn named_notes(mut repo: Repository, name: String) -> Result[NotesPlace, String] waits {
+    if string.is_empty(name) {
+        return Ok(NotesPlace(tip: None, lost: None))
+    }
+    if string.starts_with(name, "refs/") && valid_ref(name) {
+        let (target, take id) = notes_ref(mut repo, name)?
+        let lost = if option.is_none(id) && target != Some(clone(name)) {
+            Some(clone(name))
+        } else {
+            None
+        }
+        return Ok(NotesPlace(tip: take id, lost: take lost))
+    }
+    // The caller also tells of a name that several refs share.
+    let telling = clone(repo.telling)
+    repo.telling = None
+    let found = resolve_detailed(mut repo, name)
+    repo.telling = take telling
+    match found {
+        Ok(take id) => return Ok(NotesPlace(tip: Some(take id), lost: None)),
+        Error(Fatal(take why)) => return Error(take why),
+        Error(_) => {},
+    }
+    for prefix in ["refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+        let full = "\(prefix)\(name)"
+        if dangling_ref(mut repo, full)? {
+            // The caller warns about it, so the lookup's own note goes.
+            let mut kept: List[String] = []
+            for note in take_notes(mut repo) {
+                if note != "ignoring dangling symref \(full)" {
+                    list.push(mut kept, clone(note))
+                }
+            }
+            return_notes(mut repo, take kept)
+            return Ok(NotesPlace(tip: None, lost: Some(take full)))
+        }
+    }
+    Ok(NotesPlace(tip: None, lost: None))
+}
+
+/// Whether notes can be written under `name`: it is the full name of a reference, and not only
+/// something that leads to one.
+pub fn names_one_ref(name: String) -> bool {
+    if string.starts_with(name, "refs/") {
+        return valid_ref(name)
+    }
+    for byte in string.as_bytes(name) {
+        if !(byte >= b'A' && byte <= b'Z' || byte == b'_' || byte == b'-') {
+            return false
+        }
+    }
+    true
+}
+
+/// The pattern in a name with wildcards. Git puts `refs/` before one that lacks it.
+pub fn notes_pattern(name: String) -> Option[String] {
+    if !string.contains(name, "*") && !string.contains(name, "?") && !string.contains(name, "[") {
+        None
+    } else if string.starts_with(name, "refs/") {
+        Some(clone(name))
+    } else {
+        Some("refs/\(name)")
+    }
+}
+
+/// Whether `name` is a symbolic reference that leads to no object.
+pub fn dangling_ref(mut repo: Repository, name: String) -> Result[bool, String] waits {
+    if !valid_ref(name) {
+        return Ok(false)
+    }
+    let (target, id) = notes_ref(mut repo, name)?
+    Ok(option.is_none(id) && target != Some(clone(name)))
+}
+
+/// Opens the notes of a reference. One that does not exist holds none.
+pub fn open_notes(mut repo: Repository, name: String) -> Result[Notes, String] waits {
+    let (_, id) = notes_ref(mut repo, name)?
+    let Some(tip) = id else {
+        return Ok(empty_notes(repo.format))
+    }
+    notes_at(mut repo, tip)
+}
+
+/// Opens the notes in a commit or tree.
+pub fn notes_at(mut repo: Repository, tip: object.Id) -> Result[Notes, String] waits {
+    let mut notes = empty_notes(repo.format)
+    notes.tip = Some(clone(tip))
+    let mut root = clone(tip)
+    let obj = load_id(mut repo, tip)?
+    if obj.kind != Tree {
+        root = clone(revision(mut repo, object.hex(tip))?.tree)
+    }
+    read_folder(mut repo, mut notes, [], root)?
+    Ok(take notes)
+}
+
+/// The commit or tree the notes came from.
+pub fn notes_tip(notes: Notes) -> Option[object.Id] {
+    clone(notes.tip)
+}
+
+fn folder_path(prefix: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    for byte in prefix {
+        list.append(mut out, string.as_bytes(std.hex.encode([byte])))
+        list.push(mut out, b'/')
+    }
+    take out
+}
+
+fn add_folder(mut notes: Notes, take prefix: Bytes, id: object.Id) {
+    let depth = list.len(prefix)
+    while list.len(notes.depths) <= depth {
+        list.push(mut notes.depths, 0)
+    }
+    if !map.contains(notes.folders, prefix) {
+        notes.depths[depth] += 1
+    }
+    map.insert(mut notes.folders, take prefix, clone(id))
+}
+
+fn take_folder(mut notes: Notes, prefix: Bytes) -> Option[object.Id] {
+    let found = map.remove(mut notes.folders, prefix)
+    if option.is_some(found) {
+        notes.depths[list.len(prefix)] -= 1
+    }
+    take found
+}
+
+fn read_folder(
+    mut repo: Repository,
+    mut notes: Notes,
+    prefix: Bytes,
+    id: object.Id,
+) -> Result[(), String] waits {
+    let obj = load_id(mut repo, id)?
+    if obj.kind != Tree {
+        return Error("expected a Git tree of notes")
+    }
+    let body = view obj.body
+    let width = object.width(repo.format)
+    let depth = list.len(prefix)
+    let mut raw = clone(prefix)
+    let mut at = 0u64
+    while at < list.len(body) {
+        let Some(row) = tree.row_at(body, at, width) else {
+            return Error("malformed Git tree of notes")
+        }
+        at = tree.row_end(row)
+        let name = tree.row_name(body, row)
+        list.truncate(mut raw, depth)
+        if std.hex.decode(mut raw, name)
+            && list.len(raw) == width
+            && list.slice(body, row.start, row.name) == b"100644 " {
+            let blob = list.slice(body, row.id, row.end)
+            if uncovered(notes, depth) {
+                let (_, added) = add_name(mut notes.names, raw)
+                if added {
+                    list.append(mut notes.blobs, blob)
+                    list.push(mut notes.live, true)
+                    continue
+                }
+            }
+            add_found(mut repo, mut notes, id_from(raw), id_from(blob))?
+            continue
+        }
+        let (
+            mode,
+            take id,
+        ) = tree.row_version(repo.format, body, row) ?=> |_| "malformed Git tree of notes"
+        if list.len(raw) == depth + 1 && mode == Directory && depth + 1 < width {
+            add_folder(mut notes, clone(raw), id)
+            continue
+        }
+        if depth < list.len(raw)
+            && list.len(raw) == width
+            && list.contains([tree.Executable, tree.GroupWritable], mode) {
+            add_found(mut repo, mut notes, id_from(raw), id)?
+            continue
+        }
+        let mut path = folder_path(prefix)
+        list.append(mut path, name)
+        list.push(mut notes.others, (take path, tree.Entry(mode, name: clone(name), id: take id)))
+    }
+    Ok(())
+}
+
+// Whether every folder deeper than this one has been read.
+fn uncovered(notes: Notes, depth: u64) -> bool noalloc {
+    for n in depth + 1 .. list.len(notes.depths) {
+        if notes.depths[n] > 0 {
+            return false
+        }
+    }
+    true
+}
+
+// Reads the folders that can hold a note for `id`.
+fn uncover(mut repo: Repository, mut notes: Notes, id: object.Id) -> Result[(), String] waits {
+    let stored = object.raw_bytes(id)
+    let raw = list.slice(inline.as_list(stored), 0, object.size(id))
+    let mut n = 1u64
+    while n < list.len(notes.depths) {
+        if notes.depths[n] > 0 {
+            let prefix = clone(list.slice(raw, 0, n))
+            if let Some(folder) = take_folder(mut notes, prefix) {
+                read_folder(mut repo, mut notes, prefix, folder)?
+            }
+        }
+        n += 1
+    }
+    Ok(())
+}
+
+fn uncover_all(mut repo: Repository, mut notes: Notes) -> Result[(), String] waits {
+    while !map.is_empty(notes.folders) {
+        let names = unread(notes, [])
+        for prefix in names {
+            if let Some(folder) = take_folder(mut notes, prefix) {
+                read_folder(mut repo, mut notes, prefix, folder)?
+            }
+        }
+    }
+    Ok(())
+}
+
+// One object can have notes at several depths of the tree. They count as one.
+fn add_found(
+    mut repo: Repository,
+    mut notes: Notes,
+    id: object.Id,
+    blob: object.Id,
+) -> Result[(), String] waits {
+    uncover(mut repo, mut notes, id)?
+    let mut note = Note(id: clone(blob), text: None)
+    if let Some(take old) = held(notes, id) {
+        note = join_notes(mut repo, take old, take note, Concatenate)?
+    }
+    put_note(mut notes, id, take note)
+    Ok(())
+}
+
+fn note_text(mut repo: Repository, note: Note) -> Result[Bytes, String] waits {
+    if let Some(text) = note.text {
+        return Ok(clone(text))
+    }
+    let obj = load_id(mut repo, note.id)?
+    if obj.kind != Blob {
+        return Error("note \(object.hex(note.id)) is not a blob")
+    }
+    Ok(clone(obj.body))
+}
+
+fn join_notes(
+    mut repo: Repository,
+    take old: Note,
+    take new: Note,
+    join: NotesJoin,
+) -> Result[Note, String] waits {
+    if old.id == new.id {
+        return Ok(take old)
+    }
+    let first = note_text(mut repo, old)?
+    let second = note_text(mut repo, new)?
+    if list.is_empty(second) {
+        return Ok(take old)
+    }
+    if list.is_empty(first) {
+        return Ok(take new)
+    }
+    let mut out: Bytes = []
+    match join {
+        Concatenate => {
+            list.append(mut out, first)
+            if !list.ends_with(first, b"\n") {
+                list.push(mut out, b'\n')
+            }
+            list.push(mut out, b'\n')
+            list.append(mut out, second)
+        },
+        SortLines => {
+            let mut lines: List[Bytes] = []
+            for text in [first, second] {
+                let mut at = 0u64
+                while at < list.len(text) {
+                    let end = option.unwrap_or(
+                        std.list.find_byte(text, at, list.len(text), b'\n'),
+                        list.len(text),
+                    )
+                    if end > at {
+                        list.push(mut lines, clone(list.slice(text, at, end)))
+                    }
+                    at = end + 1
+                }
+            }
+            list.sort_stable(mut lines, list.compare_bytes)
+            for i in 0u64 .. list.len(lines) {
+                if i == 0 || lines[i] != lines[i - 1] {
+                    list.append(mut out, lines[i])
+                    list.push(mut out, b'\n')
+                }
+            }
+        },
+    }
+    Ok(Note(id: object.identify(repo.format, Blob, out), text: Some(take out)))
+}
+
+/// The blob that holds the note for `id`.
+pub fn note_id(
+    mut repo: Repository,
+    mut notes: Notes,
+    id: object.Id,
+) -> Result[Option[object.Id], String] waits {
+    uncover(mut repo, mut notes, id)?
+    Ok(blob_of(held(notes, id)))
+}
+
+fn held(notes: Notes, id: object.Id) -> Option[Note] {
+    let Ok(
+        row,
+    ) = probe(
+        notes.names,
+        list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+    ) else {
+        return None
+    }
+    if !notes.live[row] {
+        return None
+    }
+    let mut text: Option[Bytes] = None
+    if !map.is_empty(notes.texts) {
+        if let Some(joined) = map.get(notes.texts, id) {
+            text = Some(clone(joined))
+        }
+    }
+    Some(Note(id: id_from(blob_at(notes, row)), text: take text))
+}
+
+fn blob_of(note: Option[Note]) -> Option[object.Id] {
+    let Some(found) = note else {
+        return None
+    }
+    Some(clone(found.id))
+}
+
+/// The text of the note for `id`.
+pub fn read_note(
+    mut repo: Repository,
+    mut notes: Notes,
+    id: object.Id,
+) -> Result[Option[Bytes], String] waits {
+    uncover(mut repo, mut notes, id)?
+    let Some(found) = held(notes, id) else {
+        return Ok(None)
+    }
+    Ok(Some(note_text(mut repo, found)?))
+}
+
+/// Gives `id` a note, or takes its note away. Returns whether it had one.
+pub fn set_note(
+    mut repo: Repository,
+    mut notes: Notes,
+    id: object.Id,
+    blob: Option[object.Id],
+) -> Result[bool, String] waits {
+    uncover(mut repo, mut notes, id)?
+    let had = drop_note(mut notes, id)
+    if let Some(next) = blob {
+        put_note(mut notes, id, Note(id: clone(next), text: None))
+    }
+    Ok(had)
+}
+
+/// A line for every object with a note, in order: the blob that holds it, then the object.
+pub fn list_notes(mut repo: Repository, mut notes: Notes) -> Result[String, String] waits {
+    uncover_all(mut repo, mut notes)?
+    let rows = noted_rows(notes)
+    let mut out = string.with_capacity(list.len(rows) * (notes.names.width * 4 + 2))
+    for row in rows {
+        string.push(mut out, "\(blob_at(notes, row):x) \(name_at(notes.names, row):x)\n")
+    }
+    Ok(take out)
+}
+
+/// The objects that have a note but are gone, last to first.
+pub fn lost_objects(
+    mut repo: Repository,
+    mut notes: Notes,
+) -> Result[List[object.Id], String] waits {
+    uncover_all(mut repo, mut notes)?
+    let mut out: List[object.Id] = []
+    let mut rows = noted_rows(notes)
+    list.reverse(mut rows)
+    for row in rows {
+        let id = id_from(name_at(notes.names, row))
+        if !has(mut repo, id)? {
+            list.push(mut out, take id)
+        }
+    }
+    Ok(take out)
+}
+
+fn id_order(a: object.Id, b: object.Id) -> Order {
+    object.order(a, b)
+}
+
+fn noted_rows(notes: Notes) -> List[u64] {
+    let mut rows: List[u64] = []
+    let mut sorted = true
+    for row in 0u64 .. list.len(notes.live) {
+        if notes.live[row] {
+            if let Some(last) = list.last(rows) {
+                sorted = sorted && note_order(notes, last, row) == Less
+            }
+            list.push(mut rows, row)
+        }
+    }
+    if !sorted {
+        list.sort_stable(
+            mut rows,
+            fn(a: u64, b: u64) -> Order {
+                note_order(notes, a, b)
+            },
+        )
+    }
+    take rows
+}
+
+fn note_order(notes: Notes, a: u64, b: u64) -> Order noalloc {
+    list.compare_bytes(name_at(notes.names, a), name_at(notes.names, b))
+}
+
+fn noted(notes: Notes) -> List[object.Id] {
+    let mut ids: List[object.Id] = []
+    for row in noted_rows(notes) {
+        list.push(mut ids, id_from(name_at(notes.names, row)))
+    }
+    take ids
+}
+
+fn lay_out(
+    mut repo: Repository,
+    mut notes: Notes,
+    prefix: Bytes,
+    ids: List[object.Id],
+    folders: List[Bytes],
+    mut rows: List[(Bytes, tree.Entry)],
+) -> Result[(), String] waits {
+    let depth = list.len(prefix)
+    let mut counts = list.filled(16, 0u64)
+    for id in ids {
+        let digit: u64 = int.widen(note_byte(id, depth) >> 4)
+        counts[digit] += 1
+    }
+    for name in folders {
+        let digit: u64 = int.widen(name[depth] >> 4)
+        counts[digit] += 2
+    }
+    for count in counts {
+        if count < 2 || depth + 1 >= notes.names.width {
+            if list.is_empty(folders) {
+                lay_flat(notes, prefix, ids, mut rows)
+                return Ok(())
+            }
+            return flatten(mut repo, mut notes, prefix, mut rows)
+        }
+    }
+
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(ids) || j < list.len(folders) {
+        let mut byte = if i < list.len(ids) {
+            note_byte(ids[i], depth)
+        } else {
+            folders[j][depth]
+        }
+        if j < list.len(folders) && folders[j][depth] < byte {
+            byte = folders[j][depth]
+        }
+        let first = i
+        let other = j
+        while i < list.len(ids) && note_byte(ids[i], depth) == byte {
+            i += 1
+        }
+        while j < list.len(folders) && folders[j][depth] == byte {
+            j += 1
+        }
+        if first == i && j == other + 1 && list.len(folders[other]) == depth + 1 {
+            let name = view folders[other]
+            let mut path = folder_path(name)
+            let _ = list.pop(mut path)
+            let id = clone(option.unwrap(map.get(notes.folders, name)))
+            list.push(mut rows, (take path, tree.Entry(mode: Directory, name: [], id: take id)))
+            continue
+        }
+        let mut child = clone(prefix)
+        list.push(mut child, byte)
+        lay_out(
+            mut repo,
+            mut notes,
+            child,
+            list.slice(ids, first, i),
+            list.slice(folders, other, j),
+            mut rows,
+        )?
+    }
+    Ok(())
+}
+
+fn note_byte(id: object.Id, depth: u64) -> u8 {
+    inline.as_list(object.raw_bytes(id))[depth]
+}
+
+// Reads every folder below `prefix` and lays its notes out side by side.
+fn flatten(
+    mut repo: Repository,
+    mut notes: Notes,
+    prefix: Bytes,
+    mut rows: List[(Bytes, tree.Entry)],
+) -> Result[(), String] waits {
+    loop {
+        let mut names = unread(notes, prefix)
+        if list.is_empty(names) {
+            break
+        }
+        for name in names {
+            if let Some(folder) = take_folder(mut notes, name) {
+                read_folder(mut repo, mut notes, name, folder)?
+            }
+        }
+    }
+    let mut ids: List[object.Id] = []
+    for id in noted(notes) {
+        if list.starts_with(
+            list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+            prefix,
+        ) {
+            list.push(mut ids, clone(id))
+        }
+    }
+    lay_flat(notes, prefix, ids, mut rows)
+    Ok(())
+}
+
+fn lay_flat(
+    notes: Notes,
+    prefix: Bytes,
+    ids: List[object.Id],
+    mut rows: List[(Bytes, tree.Entry)],
+) {
+    for id in ids {
+        let stored = object.raw_bytes(id)
+        let raw = list.slice(inline.as_list(stored), 0, object.size(id))
+        let mut path = folder_path(prefix)
+        list.append(
+            mut path,
+            string.as_bytes(std.hex.encode(list.slice(raw, list.len(prefix), list.len(raw)))),
+        )
+        let blob = clone(option.unwrap(held(notes, id)).id)
+        list.push(mut rows, (take path, tree.Entry(mode: File, name: [], id: take blob)))
+    }
+}
+
+fn unread(notes: Notes, prefix: Bytes) -> List[Bytes] {
+    let mut names: List[Bytes] = []
+    for (name, _) in notes.folders {
+        if list.starts_with(name, prefix) {
+            list.push(mut names, clone(name))
+        }
+    }
+    list.sort_stable(mut names, list.compare_bytes)
+    take names
+}
+
+fn write_folder(
+    mut batch: ObjectBatch,
+    mut repo: Repository,
+    rows: List[(Bytes, tree.Entry)],
+    mut at: u64,
+    prefix: Bytes,
+) -> Result[object.Id, String] waits {
+    let start = list.len(prefix)
+    let mut entries: List[tree.Entry] = []
+    while at < list.len(rows) && list.starts_with(rows[at].0, prefix) {
+        let path = view rows[at].0
+        let end = list.len(path)
+        if let Some(slash) = std.list.find_byte(path, start, end, b'/') {
+            let name = clone(list.slice(path, start, slash))
+            let inner = clone(list.slice(path, 0, slash + 1))
+            let id = write_folder(mut batch, mut repo, rows, mut at, inner)?
+            list.push(mut entries, tree.Entry(mode: Directory, name: take name, id: take id))
+        } else {
+            let row = view rows[at].1
+            list.push(
+                mut entries,
+                tree.Entry(
+                    mode: row.mode,
+                    name: clone(list.slice(path, start, end)),
+                    id: clone(row.id),
+                ),
+            )
+            at += 1
+        }
+    }
+    let raw = tree.encode(repo.format, entries)
+        ?=> |_| "a note and another entry share a name in the Git tree of notes"
+    batch_object(mut batch, mut repo, Tree, take raw)
+}
+
+/// Stores the notes as a tree.
+pub fn write_notes(mut repo: Repository, mut notes: Notes) -> Result[object.Id, String] waits {
+    let folders = unread(notes, [])
+    let ids = noted(notes)
+    let mut rows: List[(Bytes, tree.Entry)] = []
+    lay_out(mut repo, mut notes, [], ids, folders, mut rows)?
+    for (path, entry) in notes.others {
+        list.push(mut rows, (clone(path), clone(entry)))
+    }
+    let mut batch = object_batch(repo)?
+    for (_, text) in notes.texts {
+        let _ = batch_object(mut batch, mut repo, Blob, clone(text))?
+    }
+    if !list.is_empty(notes.others) {
+        list.sort_stable(
+            mut rows,
+            fn(a: (Bytes, tree.Entry), b: (Bytes, tree.Entry)) -> Order {
+                list.compare_bytes(a.0, b.0)
+            },
+        )
+    }
+    let mut at = 0u64
+    let root = write_folder(mut batch, mut repo, rows, mut at, [])?
+    finish_batch(mut batch, mut repo)?
+    Ok(take root)
+}
+
+/// Commits the notes and moves the reference there, if it still holds what they came from.
+pub fn save_notes(
+    mut repo: Repository,
+    name: String,
+    mut notes: Notes,
+    author: String,
+    committer: Signature,
+    message: String,
+) -> Result[Option[RemoteFault], String] waits {
+    let mut parents: List[object.Id] = []
+    if let Some(tip) = notes.tip {
+        list.push(mut parents, clone(tip))
+    }
+    let root = write_notes(mut repo, mut notes)?
+    let id = notes_commit(mut repo, root, parents, author, committer, message)?
+    move_notes(mut repo, name, notes.tip, id, committer, message)
+}
+
+fn notes_commit(
+    mut repo: Repository,
+    root: object.Id,
+    parents: List[object.Id],
+    author: String,
+    committer: Signature,
+    message: String,
+) -> Result[object.Id, String] waits {
+    let by = commit_line(committer)?
+    let text = repair_commit_message(mut repo, raw_bytes(message))
+    commit_object(mut repo, root, parents, author, by, text)
+}
+
+/// Moves a notes reference from `old` to `next`, or the one it leads to if it is symbolic. The
+/// first line of `message` goes to the log of each.
+pub fn move_notes(
+    mut repo: Repository,
+    name: String,
+    old: Option[object.Id],
+    next: object.Id,
+    committer: Signature,
+    message: String,
+) -> Result[Option[RemoteFault], String] waits {
+    let (Some(take target), _) = notes_ref(mut repo, name)? else {
+        return Error(REF_LOOP)
+    }
+    let mut title = clone(message)
+    if let Some((first, _)) = string.split_once(message, "\n") {
+        title = clone(first)
+    }
+    let change = RefChange(
+        name: take target,
+        old: clone(old),
+        next: Some(clone(next)),
+        note: "notes: \(title)",
+        log: false,
+    )
+    change_through(mut repo, name, change, committer)
+}
+
+/// Merges the notes in `theirs`, which `remote` names, into those of `local` without storing anything
+/// but blobs.
+pub fn merge_notes(
+    mut repo: Repository,
+    local: String,
+    remote: String,
+    take theirs: Option[object.Id],
+    strategy: NotesStrategy,
+) -> Result[NotesMerge, String] waits {
+    let (_, take ours) = notes_ref(mut repo, local)?
+    let mut out = NotesMerge(bases: [], local: take ours, remote: take theirs, end: UpToDate)
+    let Some(from) = clone(out.remote) else {
+        return Ok(take out)
+    }
+    let Some(into) = clone(out.local) else {
+        out.end = Forward
+        return Ok(take out)
+    }
+    out.bases = merge_bases(mut repo, [object.hex(into), object.hex(from)])?
+    let mut base = empty_notes(repo.format)
+    if !list.is_empty(out.bases) {
+        if out.bases[0] == from {
+            return Ok(take out)
+        }
+        if out.bases[0] == into {
+            out.end = Forward
+            return Ok(take out)
+        }
+        base = notes_at(mut repo, out.bases[0])?
+    }
+    let names = SideNames(base: "", ours: clone(local), theirs: clone(remote))
+    let mut a = notes_at(mut repo, into)?
+    let mut b = notes_at(mut repo, from)?
+    out.end = Combined(merge_sides(mut repo, mut base, take a, mut b, strategy, names)?)
+    Ok(take out)
+}
+
+fn merge_sides(
+    mut repo: Repository,
+    mut base: Notes,
+    take into: Notes,
+    mut from: Notes,
+    strategy: NotesStrategy,
+    names: SideNames,
+) -> Result[NotesResult, String] waits {
+    let ids = changed_notes(mut repo, clone(base), clone(from))?
+    // Git leaves the folders of `into` as they are unless the merge changes a note in them.
+    let mut current = clone(into)
+    let mut out = NotesResult(notes: take into, changed: false, settled: [], conflicts: [])
+    for id in ids {
+        uncover(mut repo, mut base, id)?
+        uncover(mut repo, mut from, id)?
+        uncover(mut repo, mut current, id)?
+        let old = held(base, id)
+        let theirs = held(from, id)
+        let ours = held(current, id)
+        let was = blob_of(old)
+        let mine = blob_of(ours)
+        let next = blob_of(theirs)
+        let mut kept: Option[Note] = clone(ours)
+        if next != was && next != mine {
+            if mine == was {
+                kept = clone(theirs)
+            } else {
+                match strategy {
+                    ByHand => {
+                        list.push(mut out.conflicts, clash(mut repo, id, old, ours, theirs, names)?)
+                        kept = None
+                    },
+                    KeepLocal => (),
+                    TakeRemote => {
+                        kept = clone(theirs)
+                    },
+                    Joined(join) => {
+                        kept = match (clone(ours), clone(theirs)) {
+                            (
+                                Some(take a),
+                                Some(take b),
+                            ) => Some(join_notes(mut repo, take a, take b, join)?),
+                            (None, take only) | (take only, None) => take only,
+                        }
+                    },
+                }
+                if strategy != ByHand {
+                    list.push(mut out.settled, clone(id))
+                }
+            }
+        }
+        if blob_of(kept) == mine {
+            continue
+        }
+        out.changed = true
+        uncover(mut repo, mut out.notes, id)?
+        let _ = drop_note(mut out.notes, id)
+        if let Some(take note) = take kept {
+            put_note(mut out.notes, id, take note)
+        }
+    }
+    Ok(take out)
+}
+
+// The objects whose notes may differ, in order. Skips the folders both sides share.
+fn changed_notes(
+    mut repo: Repository,
+    take a: Notes,
+    take b: Notes,
+) -> Result[List[object.Id], String] waits {
+    let mut a = take a
+    let mut b = take b
+    while !map.is_empty(a.folders) || !map.is_empty(b.folders) {
+        for name in unread(a, []) {
+            if map.get(a.folders, name) == map.get(b.folders, name) {
+                let _ = take_folder(mut a, name)
+                let _ = take_folder(mut b, name)
+            }
+        }
+        for name in unread(a, []) {
+            if let Some(folder) = take_folder(mut a, name) {
+                read_folder(mut repo, mut a, name, folder)?
+            }
+        }
+        for name in unread(b, []) {
+            if let Some(folder) = take_folder(mut b, name) {
+                read_folder(mut repo, mut b, name, folder)?
+            }
+        }
+    }
+    let mut ids: List[object.Id] = []
+    for row in 0u64 .. list.len(a.live) {
+        let name = name_at(a.names, row)
+        if let Ok(other) = probe(b.names, name) && blob_at(b, other) == blob_at(a, row) {
+            continue
+        }
+        list.push(mut ids, id_from(name))
+    }
+    for row in 0u64 .. list.len(b.live) {
+        let name = name_at(b.names, row)
+        if !has_name(a.names, name) {
+            list.push(mut ids, id_from(name))
+        }
+    }
+    list.sort_stable(mut ids, id_order)
+    Ok(take ids)
+}
+
+fn clash(
+    mut repo: Repository,
+    id: object.Id,
+    base: Option[Note],
+    ours: Option[Note],
+    theirs: Option[Note],
+    names: SideNames,
+) -> Result[NotesConflict, String] waits {
+    let mut out = NotesConflict(id: clone(id), clash: BothChanged, binary: false, text: [])
+    match (ours, theirs) {
+        (Some(a), Some(b)) => {
+            let mut old: Bytes = []
+            if let Some(note) = base {
+                old = note_text(mut repo, note)?
+            } else {
+                out.clash = BothAdded
+            }
+            let mine = note_text(mut repo, a)?
+            let other = note_text(mut repo, b)?
+            let mut rules = text_rules()
+            rules.algorithm = Myers
+            match merge_content(
+                mut repo,
+                string.as_bytes(object.hex(id)),
+                old,
+                mine,
+                other,
+                side_labels(names),
+                rules,
+                false,
+            )? {
+                BinaryContent(_) => {
+                    out.binary = true
+                    out.text = take mine
+                },
+                Combined(take merged, _) => {
+                    out.text = take merged
+                },
+            }
+        },
+        (Some(a), None) => {
+            out.clash = RemoteDeleted
+            out.text = note_text(mut repo, a)?
+        },
+        (None, Some(b)) => {
+            out.clash = LocalDeleted
+            out.text = note_text(mut repo, b)?
+        },
+        (None, None) => (),
+    }
+    Ok(take out)
+}
+
+/// Commits a merge without conflicts on top of both sides.
+pub fn commit_notes_merge(
+    mut repo: Repository,
+    name: String,
+    merged: NotesMerge,
+    mut notes: Notes,
+    author: Signature,
+    committer: Signature,
+    message: String,
+) -> Result[Option[RemoteFault], String] waits {
+    let root = write_notes(mut repo, mut notes)?
+    let who = commit_line(author)?
+    let id = notes_commit(mut repo, root, merged_parents(merged), who, committer, message)?
+    move_notes(mut repo, name, merged.local, id, committer, message)
+}
+
+fn merged_parents(merged: NotesMerge) -> List[object.Id] {
+    let mut parents: List[object.Id] = []
+    for side in [clone(merged.local), clone(merged.remote)] {
+        if let Some(id) = side {
+            list.push(mut parents, clone(id))
+        }
+    }
+    take parents
+}
+
+const NOTES_WORKTREE: String = "NOTES_MERGE_WORKTREE"
+
+/// Whether notes from an unfinished merge are waiting to be edited.
+pub fn notes_merging(repo: Repository) -> Result[bool, String] waits {
+    Ok(!list.is_empty(waiting_notes(repo)?))
+}
+
+/// Whether the directory for notes to edit exists. It outlives the merge that made it.
+pub fn notes_worktree(repo: Repository) -> Result[bool, String] waits {
+    match host.stat(repo.head, NOTES_WORKTREE) {
+        Ok(_) => Ok(true),
+        Error(NotFound) => Ok(false),
+        Error(_) => Error("cannot inspect \(NOTES_WORKTREE)"),
+    }
+}
+
+/// The names in the directory of notes to edit.
+pub fn waiting_notes(repo: Repository) -> Result[List[String], String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    match std.dir.list(repo.head, mut entries, Some(NOTES_WORKTREE)) {
+        Ok(()) | Error(Io(NotFound)) => (),
+        Error(_) => return Error("cannot list \(NOTES_WORKTREE)"),
+    }
+    let mut names: List[String] = []
+    for entry in entries {
+        list.push(mut names, clone(entry.name))
+    }
+    list.sort_ordered(mut names)
+    Ok(take names)
+}
+
+// The worktree with an unfinished merge into `name`. `shared` is the path of the common directory.
+fn notes_merge_place(
+    repo: Repository,
+    shared: String,
+    name: String,
+) -> Result[Option[String], String] waits {
+    let line = "ref: \(name)"
+    if any_text(repo.common, "NOTES_MERGE_REF")? == Some(clone(line)) {
+        return Ok(Some(without_dot_git(shared)))
+    }
+    for record in linked_records(repo)? {
+        if !is_directory(record.kind)
+            || any_text(record.dir, "\(record.at)NOTES_MERGE_REF")? != Some(clone(line)) {
+            continue
+        }
+        let path = option.unwrap_or(any_text(record.dir, "\(record.at)gitdir")?, "")
+        return Ok(Some(recorded_path(shared, record.name, path)))
+    }
+    Ok(None)
+}
+
+/// Commits what a merge settled and leaves its conflicts to be edited. Returns the worktree that
+/// is already merging into the same reference; then this merge can only be aborted, as in Git.
+pub fn suspend_notes(
+    mut repo: Repository,
+    shared: String,
+    name: String,
+    merged: NotesMerge,
+    mut notes: Notes,
+    conflicts: List[NotesConflict],
+    author: Signature,
+    committer: Signature,
+    message: String,
+) -> Result[Option[String], String] waits {
+    let root = write_notes(mut repo, mut notes)?
+    let who = commit_line(author)?
+    let partial = notes_commit(mut repo, root, merged_parents(merged), who, committer, message)?
+    ensure_child(repo.head, NOTES_WORKTREE)?
+    let place = host.open_dir(repo.head, NOTES_WORKTREE) ?=> |_| "cannot open \(NOTES_WORKTREE)"
+    for row in conflicts {
+        swap_file(place, object.hex(row.id), row.text)
+            ?=> |_| "cannot write \(NOTES_WORKTREE)/\(object.hex(row.id))"
+    }
+    swap_file(repo.head, "NOTES_MERGE_PARTIAL", string.as_bytes("\(object.hex(partial))\n"))
+        ?=> |_| "cannot write NOTES_MERGE_PARTIAL"
+    let elsewhere = notes_merge_place(repo, shared, name)?
+    if elsewhere == None {
+        swap_file(repo.head, "NOTES_MERGE_REF", raw_bytes("ref: \(name)\n"))
+            ?=> |_| "cannot write NOTES_MERGE_REF"
+    }
+    Ok(take elsewhere)
+}
+
+pub fn pending_notes(mut repo: Repository) -> Result[Option[PendingNotes], String] waits {
+    if text(repo.head, "NOTES_MERGE_PARTIAL")? == None {
+        return Ok(None)
+    }
+    let partial = state_id(repo, "NOTES_MERGE_PARTIAL")?
+    let Some(line) = any_text(repo.head, "NOTES_MERGE_REF")? else {
+        return Error("missing Git NOTES_MERGE_REF")
+    }
+    let Some(name) = string.strip_prefix(line, "ref: ") else {
+        return Error("invalid Git NOTES_MERGE_REF")
+    }
+    if !valid_ref(name) {
+        return Error("invalid Git NOTES_MERGE_REF")
+    }
+    let obj = load_id(mut repo, partial)?
+    let body = raw_text(obj.body)
+    let Some((head, message)) = string.split_once(body, "\n\n") else {
+        return Error("invalid notes commit")
+    }
+    let mut parents: List[object.Id] = []
+    let mut at = 0u64
+    while let Some((row, next)) = string.next_line(head, at) {
+        at = next
+        if let Some(hex) = string.strip_prefix(row, "parent ") {
+            let Some(take id) = object.parse(repo.format, hex) else {
+                return Error("invalid notes commit")
+            }
+            list.push(mut parents, take id)
+        }
+    }
+    Ok(Some(PendingNotes(
+        name: clone(name),
+        partial,
+        parents: take parents,
+        message: clone(message),
+    )))
+}
+
+/// Adds the edited notes to a pending merge and commits it. Returns the commit and each edited
+/// note, or what kept the reference in place.
+pub fn finish_notes(
+    mut repo: Repository,
+    pending: PendingNotes,
+    author: Signature,
+    committer: Signature,
+    mut added: List[(object.Id, object.Id)],
+) -> Result[(object.Id, Option[RemoteFault]), String] waits {
+    let mut notes = notes_at(mut repo, pending.partial)?
+    for name in waiting_notes(repo)? {
+        let Some(take id) = object.parse(repo.format, name) else {
+            continue
+        }
+        let mut body: Bytes = []
+        let path = "\(NOTES_WORKTREE)/\(name)"
+        read_whole(repo.head, mut body, path) ?=> |why| read_error(why, path)
+        let blob = write(repo, Blob, body)?
+        let _ = set_note(mut repo, mut notes, id, Some(clone(blob)))?
+        list.push(mut added, (take id, take blob))
+    }
+    let root = write_notes(mut repo, mut notes)?
+    let who = commit_line(author)?
+    let id = notes_commit(mut repo, root, pending.parents, who, committer, pending.message)?
+    let old = if list.is_empty(pending.parents) {
+        None
+    } else {
+        Some(clone(pending.parents[0]))
+    }
+    // Only the reference that a symbolic one leads to gets a log entry here.
+    let (Some(take target), _) = notes_ref(mut repo, pending.name)? else {
+        return Error(REF_LOOP)
+    }
+    let fault = move_notes(mut repo, target, old, id, committer, pending.message)?
+    Ok((take id, take fault))
+}
+
+/// Forgets a pending merge. The directory for its notes stays, empty.
+pub fn drop_pending_notes(repo: Repository) -> Result[(), String] waits {
+    remove_state(repo, ["NOTES_MERGE_PARTIAL", "NOTES_MERGE_REF"])?
+    for name in waiting_notes(repo)? {
+        std.dir.remove_all(repo.head, "\(NOTES_WORKTREE)/\(name)")
+            ?=> |_| "cannot remove \(NOTES_WORKTREE)/\(name)"
+    }
+    Ok(())
+}
+
+/// Which notes follow a commit that a command rewrites, and what happens to notes already there.
+/// Without `join` those stay, unless `replace` is set.
+pub type NotesRewrite {
+    refs: List[String],
+    join: Option[NotesJoin],
+    replace: bool,
+    complaints: String,
+}
+
+/// The rules for `command` from the settings and the values of GIT_NOTES_REWRITE_REF and
+/// GIT_NOTES_REWRITE_MODE.
+pub fn notes_rewrite(
+    mut repo: Repository,
+    command: String,
+    names: Option[String],
+    mode: Option[String],
+) -> Result[NotesRewrite, String] waits {
+    let mut out = NotesRewrite(refs: [], join: Some(Concatenate), replace: false, complaints: "")
+    if config_switch(repo, "notes.rewrite.\(command)")? == Some(false) {
+        return Ok(take out)
+    }
+    let mut patterns: List[String] = []
+    if let Some(value) = names {
+        let mut at = 0u64
+        while let Some((part, next)) = string.next_split(value, at, ":") {
+            at = next
+            if !string.is_empty(part) {
+                list.push(mut patterns, raw_text(string.as_bytes(part)))
+            }
+        }
+    }
+    for row in repo.settings.rows {
+        if row.key == "notes.rewritemode" {
+            let value = option.unwrap_or(clone(row.value), "")
+            set_rewrite_mode(mut out, "notes.rewriteMode", value)
+        } else if row.key == "notes.rewriteref" && names == None {
+            let value = raw_text(string.as_bytes(option.unwrap_or(clone(row.value), "")))
+            if string.starts_with(value, "refs/notes/") {
+                list.push(mut patterns, take value)
+            } else {
+                string.push(
+                    mut out
+                        .complaints, "warning: Refusing to rewrite notes in \(value) (outside of refs/notes/)\n",
+                )
+            }
+        }
+    }
+    if let Some(value) = mode {
+        set_rewrite_mode(mut out, "GIT_NOTES_REWRITE_MODE", value)
+    }
+    if list.is_empty(patterns) {
+        return Ok(take out)
+    }
+    let mut known: Option[RefList] = None
+    let mut late = string.new()
+    for name in patterns {
+        let Some(pattern) = notes_pattern(name) else {
+            let place = named_notes(mut repo, name)?
+            if option.is_some(place.tip) {
+                if !list.contains(out.refs, name) {
+                    list.push(mut out.refs, clone(name))
+                }
+                continue
+            }
+            if let Some(full) = place.lost {
+                let line = "warning: ignoring dangling symref \(full)\n"
+                string.push(mut out.complaints, line)
+                string.push(mut late, line)
+            }
+            string.push(mut out.complaints, "warning: notes ref \(name) is invalid\n")
+            continue
+        }
+        if option.is_none(known) {
+            known = Some(readable_refs(mut repo, AllRefs, None, "", false, [])?)
+        }
+        if let Some(found) = view known {
+            for row in found.entries {
+                if glob.matches(raw_bytes(pattern), raw_bytes(row.name), false, false)
+                    && !list.contains(out.refs, row.name) {
+                    list.push(mut out.refs, clone(row.name))
+                }
+            }
+        }
+    }
+    string.push(mut out.complaints, late)
+    Ok(take out)
+}
+
+fn set_rewrite_mode(mut out: NotesRewrite, place: String, value: String) {
+    out.join = None
+    out.replace = false
+    let mut word = clone(value)
+    string.make_ascii_lower(mut word)
+    match word {
+        "overwrite" => {
+            out.replace = true
+        },
+        "ignore" => (),
+        "concatenate" => {
+            out.join = Some(Concatenate)
+        },
+        "cat_sort_uniq" => {
+            out.join = Some(SortLines)
+        },
+        _ => string.push(mut out.complaints, "error: Bad \(place) value: '\(value)'\n"),
+    }
+}
+
+/// Gives each rewritten commit the notes of the one it came from.
+pub fn copy_rewritten(
+    mut repo: Repository,
+    rules: NotesRewrite,
+    pairs: List[(object.Id, object.Id)],
+    author: String,
+    committer: Signature,
+    message: String,
+) -> Result[List[(String, RemoteFault)], String] waits {
+    for name in rules.refs {
+        if !names_one_ref(name) {
+            return Error("Cannot use notes ref \(name)")
+        }
+    }
+    let mut faults: List[(String, RemoteFault)] = []
+    for name in rules.refs {
+        let mut notes = open_notes(mut repo, name)?
+        let mut changed = false
+        for (from, to) in pairs {
+            changed = copy_note(mut repo, mut notes, rules, from, to)? || changed
+        }
+        if !changed {
+            continue
+        }
+        if let Some(
+            take fault,
+        ) = save_notes(mut repo, name, mut notes, author, committer, message)? {
+            list.push(mut faults, (clone(name), take fault))
+        }
+    }
+    Ok(take faults)
+}
+
+fn copy_note(
+    mut repo: Repository,
+    mut notes: Notes,
+    rules: NotesRewrite,
+    from: object.Id,
+    to: object.Id,
+) -> Result[bool, String] waits {
+    uncover(mut repo, mut notes, from)?
+    uncover(mut repo, mut notes, to)?
+    let Some(take new) = held(notes, from) else {
+        return Ok(false)
+    }
+    let mut note = clone(new)
+    if let Some(take old) = held(notes, to) {
+        if let Some(join) = rules.join {
+            note = join_notes(mut repo, take old, take new, join)?
+        } else if !rules.replace {
+            note = take old
+        }
+    }
+    put_note(mut notes, to, take note)
+    Ok(true)
+}

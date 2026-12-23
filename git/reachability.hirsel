@@ -1,0 +1,592 @@
+type Comparison {
+    history: History,
+    base: u64,
+    tips: List[Option[u64]],
+}
+
+fn comparison_tip(
+    mut repo: Repository,
+    mut history: History,
+    name: String,
+) -> Result[u64, String] waits {
+    if !string.contains(name, "^") && !string.contains(name, "~") {
+        let (
+            hex,
+            _,
+        ) = resolve_name(mut repo, name, false, AsConfigured) ?=> |why| resolution_error(why)
+        let id = option.unwrap(object.parse(repo.format, hex))
+        if let Some(pos) = history_ref(mut repo, mut history, id)? {
+            return Ok(pos)
+        }
+        return Error("expected commit")
+    }
+    let (hex, obj) = commit(mut repo, name)?
+    history_commit(repo, mut history, hex, obj)
+}
+
+fn compare_refs(
+    mut repo: Repository,
+    revision: String,
+    refs: RefList,
+) -> Result[Comparison, String] waits {
+    let name = if string.contains(revision, "^") || string.contains(revision, "~") {
+        clone(revision)
+    } else {
+        resolve(mut repo, revision)
+            ?=> |why| if why == "unknown revision" {
+                "failed to find '\(revision)'"
+            } else {
+                clone(why)
+            }
+    }
+    let mut history = open_history(mut repo)?
+    let base = comparison_tip(mut repo, mut history, name)?
+    let mut tips: List[Option[u64]] = []
+    for entry in refs.entries {
+        list.push(mut tips, history_ref(mut repo, mut history, entry.id)?)
+    }
+    Ok(Comparison(history: take history, base, tips: take tips))
+}
+
+// Each word holds one binary place across all tips. A carry advances only
+// the counters whose bit was already set.
+fn count_reachable(mut places: Inline[u64, 64], tips: u64) noalloc {
+    let mut carry = tips
+    let mut bit = 0u64
+    while carry != 0 {
+        let old = places[bit]
+        places[bit] = old ^ carry
+        carry &= old
+        bit += 1
+    }
+}
+
+fn tip_count(places: Inline[u64, 64], tip: u64, bits: u64) -> u64 noalloc {
+    let mut value = 0u64
+    for bit in 0u64 .. bits {
+        value |= ((places[bit] >> tip) & 1) << bit
+    }
+    value
+}
+
+const SCHEDULED: u64 = 1u64 << 63
+
+type Sources {
+    members: List[u64],
+    seen: List[u64],
+    shared: List[u64],
+    pending: List[(u64, u64)],
+    all: u64,
+    events: List[u64],
+    partial: u64,
+    single_cut: bool,
+    indexed: bool,
+}
+
+fn include_sources(
+    mut repo: Repository,
+    mut history: History,
+    mut search: Sources,
+    pos: u64,
+    sources: u64,
+) -> Result[(), String] waits {
+    while list.len(search.members) <= pos {
+        list.push(mut search.members, 0)
+    }
+    let old = search.members[pos]
+    let before = old & search.all
+    let after = before | sources
+    if before == after {
+        return Ok(())
+    }
+    search.members[pos] = after | SCHEDULED
+    if before == 0 {
+        list.push(mut search.seen, pos)
+    }
+    if after == search.all && sources != search.all {
+        list.push(mut search.shared, pos)
+    }
+    if old & SCHEDULED != 0 {
+        if after == search.all {
+            search.partial -= 1
+        }
+        return Ok(())
+    }
+    if after != search.all {
+        search.partial += 1
+    }
+    let rank = history_order(mut repo, mut history, pos)?
+    search.indexed = search.indexed && pos < history.graph.count
+    push_row(mut search.pending, (rank, list.len(search.events)))
+    list.push(mut search.events, pos)
+    Ok(())
+}
+
+// Every path beyond a shared commit stays shared. A newly discovered path can
+// still change membership on the near side of that cut, even at an older date.
+fn trace_sources(
+    mut repo: Repository,
+    mut history: History,
+    seeds: List[(u64, u64)],
+    all: u64,
+) -> Result[Sources, String] waits {
+    let mut search = Sources(
+        members: list.filled(history_size(history), 0u64),
+        seen: [],
+        shared: [],
+        pending: [],
+        all,
+        events: [],
+        partial: 0,
+        single_cut: true,
+        indexed: true,
+    )
+    for (pos, bits) in seeds {
+        include_sources(mut repo, mut history, mut search, pos, bits)?
+    }
+    let mut parents: List[u64] = []
+    while search.partial > 0 {
+        let index = pop_row(mut search.pending)
+        let pos = search.events[index]
+        let bits = search.members[pos] & all
+        search.members[pos] = bits
+        if bits != all {
+            search.partial -= 1
+        }
+        history_links(mut repo, mut history, pos, mut parents)?
+        search.single_cut = search.single_cut && bits != all && !list.is_empty(parents)
+        for parent in parents {
+            include_sources(mut repo, mut history, mut search, parent, bits)?
+        }
+    }
+    Ok(take search)
+}
+
+// A bypass can have reached a strict ancestor of the cut from just one side.
+// Only a graph level bounds that overlap. The order used to visit commits cannot.
+fn below_shared(
+    mut repo: Repository,
+    mut history: History,
+    search: Sources,
+    counting: bool,
+) -> Result[Map[u64, ()], String] waits {
+    let mut excluded: Map[u64, ()] = map.new()
+    if list.is_empty(search.shared)
+        || (counting && search.indexed)
+        || (list.len(search.shared) == 1 && (!counting || search.single_cut)) {
+        return Ok(take excluded)
+    }
+    let mut floor = ABOVE
+    if counting {
+        for pos in search.seen {
+            if (search.members[pos] & search.all) != search.all {
+                floor = order.min(floor, history_level(mut history, pos)?)
+            }
+        }
+    } else {
+        for pos in search.shared {
+            floor = order.min(floor, history_level(mut history, pos)?)
+        }
+    }
+    let mut todo = clone(search.shared)
+    let mut parents: List[u64] = []
+    while let Some(pos) = list.pop(mut todo) {
+        if pos < history.graph.count && history_level(mut history, pos)? < floor {
+            continue
+        }
+        history_links(mut repo, mut history, pos, mut parents)?
+        for parent in parents {
+            if !map.contains(excluded, parent) {
+                map.insert(mut excluded, parent, ())
+                list.push(mut todo, parent)
+            }
+        }
+    }
+    Ok(take excluded)
+}
+
+fn common_tips(
+    mut repo: Repository,
+    mut history: History,
+    seeds: List[(u64, u64)],
+    all: u64,
+) -> Result[List[u64], String] waits {
+    let search = trace_sources(mut repo, mut history, seeds, all)?
+    best_shared(mut repo, mut history, search)
+}
+
+fn check_base_parents(
+    mut repo: Repository,
+    mut history: History,
+    pos: u64,
+) -> Result[(), String] waits {
+    if pos >= history.graph.count {
+        let mut parents: List[u64] = []
+        missing_parents(mut repo, mut history, pos, mut parents)?
+        for parent in parents {
+            if parent >= history.graph.count {
+                read_missing(mut repo, mut history, parent - history.graph.count)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn best_shared(
+    mut repo: Repository,
+    mut history: History,
+    search: Sources,
+) -> Result[List[u64], String] waits {
+    if !search.indexed && list.len(search.seen) > 1 {
+        for pos in search.shared {
+            check_base_parents(mut repo, mut history, pos)?
+        }
+    }
+    if list.len(search.shared) <= 1 {
+        return Ok(clone(search.shared))
+    }
+    let excluded = below_shared(mut repo, mut history, search, false)?
+    let mut candidates: Map[u64, ()] = map.new()
+    for pos in search.shared {
+        map.insert(mut candidates, pos, ())
+    }
+    let mut out: List[u64] = []
+    let mut dated: List[(u64, u64)] = []
+    for pos in search.seen {
+        if !map.contains(candidates, pos) || map.contains(excluded, pos) {
+            continue
+        }
+        let date = if pos < history.graph.count {
+            graph_date(mut history.graph, pos)?
+        } else {
+            history.dates[pos - history.graph.count]
+        }
+        list.push(mut dated, (date, pos))
+    }
+    list.sort_stable(
+        mut dated,
+        fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            order.compare(b.0, a.0)
+        },
+    )
+    for (_, pos) in dated {
+        list.push(mut out, pos)
+    }
+    Ok(take out)
+}
+
+fn common_ids(mut history: History, positions: List[u64]) -> Result[List[object.Id], String] waits {
+    let mut out: List[object.Id] = []
+    for pos in positions {
+        list.push(mut out, history_id(mut history, pos)?)
+    }
+    Ok(take out)
+}
+
+pub type SideCounts: key {
+    left: u64,
+    right: u64,
+}
+
+pub type SymmetricRange {
+    bases: List[object.Id],
+    counts: Option[SideCounts],
+}
+
+type Meeting {
+    left: object.Id,
+    right: object.Id,
+    graph: Graph,
+    names: Bytes,
+    seen: List[u64],
+    shared: List[u64],
+}
+
+// Leaves what a search from `left` and `right` has read to a walk that goes the same way next.
+fn keep_meeting(
+    mut repo: Repository,
+    left: object.Id,
+    right: object.Id,
+    take history: History,
+    take search: Sources,
+) {
+    let History(graph: take graph, names: take names, ..) = take history
+    let Sources(seen: take seen, shared: take shared, ..) = take search
+    repo
+        .meeting = Some(Meeting(
+        left: clone(left),
+        right: clone(right),
+        graph: take graph,
+        names: take names,
+        seen: take seen,
+        shared: take shared,
+    ))
+}
+
+fn side_counts(search: Sources) -> Option[SideCounts] {
+    if !search.indexed {
+        return None
+    }
+    let mut left = 0u64
+    let mut right = 0u64
+    for pos in search.seen {
+        let bits = search.members[pos] & search.all
+        if bits == 1 {
+            left += 1
+        } else if bits == 2 {
+            right += 1
+        }
+    }
+    Some(SideCounts(left, right))
+}
+
+// Resolve two peeled commits. Counts are for the unfiltered symmetric difference.
+// Counts are None if any visited commit is outside the graph. The caller must
+// then walk the range itself, including checks for unreadable history.
+pub fn symmetric_range(
+    mut repo: Repository,
+    left: object.Id,
+    right: object.Id,
+) -> Result[SymmetricRange, String] waits {
+    let save = option.is_some(repo.trail)
+    let mut history = open_history(mut repo)?
+    let Some(a) = history_ref(mut repo, mut history, left)? else {
+        return Error("expected commit")
+    }
+    let Some(b) = history_ref(mut repo, mut history, right)? else {
+        return Error("expected commit")
+    }
+    learn_steps(mut repo, mut history)?
+    if save && history.graph.count == 0 && option.is_none(repo.commits) {
+        keep_commits(mut repo)
+    }
+    let search = trace_sources(mut repo, mut history, [(a, 1u64), (b, 2u64)], 3)?
+    let positions = best_shared(mut repo, mut history, search)?
+    let bases = common_ids(mut history, positions)?
+    let counts = side_counts(search)
+    if save {
+        keep_meeting(mut repo, left, right, take history, take search)
+    }
+    Ok(SymmetricRange(bases: take bases, counts))
+}
+
+/// Best ancestors shared by the first revision and the union of the others.
+pub fn merge_bases(
+    mut repo: Repository,
+    revisions: List[String],
+) -> Result[List[object.Id], String] waits {
+    if list.len(revisions) < 2 {
+        return Error("expected at least two commits")
+    }
+    let mut history = open_history(mut repo)?
+    let mut seeds: List[(u64, u64)] = []
+    for name in revisions {
+        let (hex, obj) = commit(mut repo, name)?
+        let pos = history_commit(repo, mut history, hex, obj)?
+        let side = if list.is_empty(seeds) {
+            1u64
+        } else {
+            2u64
+        }
+        list.push(mut seeds, (pos, side))
+    }
+    learn_steps(mut repo, mut history)?
+    let bases = common_tips(mut repo, mut history, seeds, 3)?
+    common_ids(mut history, bases)
+}
+
+/// Best ancestors shared by every supplied commit.
+/// The caller resolves names and peels tags to commit IDs first.
+pub fn octopus_bases(
+    mut repo: Repository,
+    ids: List[object.Id],
+) -> Result[List[object.Id], String] waits {
+    if list.is_empty(ids) {
+        return Ok([])
+    }
+    let mut history = open_history(mut repo)?
+    let mut bases: List[u64] = []
+    for i in 0u64 .. list.len(ids) {
+        let Some(pos) = history_ref(mut repo, mut history, ids[i])? else {
+            return Error("expected commit")
+        }
+        if i == 0 {
+            list.push(mut bases, pos)
+        } else {
+            let mut seeds: List[(u64, u64)] = [(pos, 1u64)]
+            for base in bases {
+                list.push(mut seeds, (base, 2u64))
+            }
+            bases = common_tips(mut repo, mut history, seeds, 3)?
+            if list.is_empty(bases) {
+                break
+            }
+        }
+    }
+    common_ids(mut history, bases)
+}
+
+pub fn ahead_behind(
+    mut repo: Repository,
+    revision: String,
+    refs: RefList,
+) -> Result[List[Option[(u64, u64)]], String] waits {
+    let mut compared = compare_refs(mut repo, revision, refs)?
+    learn_steps(mut repo, mut compared.history)?
+    let mut out: List[Option[(u64, u64)]] = []
+    let mut start = 0u64
+    while start < list.len(compared.tips) {
+        let end = order.min(start + 62, list.len(compared.tips))
+        let mut seeds: List[(u64, u64)] = [(compared.base, 1u64)]
+        let mut all = 1u64
+        for i in start .. end {
+            if let Some(pos) = compared.tips[i] {
+                let bit = 1u64 << (i - start + 1)
+                list.push(mut seeds, (pos, bit))
+                all |= bit
+            }
+        }
+        let search = trace_sources(mut repo, mut compared.history, seeds, all)?
+        let excluded = below_shared(mut repo, mut compared.history, search, true)?
+        let mut ahead: Inline[u64, 64] = [0; 64]
+        let mut behind: Inline[u64, 64] = [0; 64]
+        for pos in search.seen {
+            if map.contains(excluded, pos) {
+                continue
+            }
+            let bits = search.members[pos] & all
+            if bits & 1 == 0 {
+                count_reachable(mut ahead, bits)
+            } else {
+                count_reachable(mut behind, all ^ bits)
+            }
+        }
+        for i in start .. end {
+            let bit = i - start + 1
+            if option.is_some(compared.tips[i]) {
+                list.push(mut out, Some((tip_count(ahead, bit, 64), tip_count(behind, bit, 64))))
+            } else {
+                list.push(mut out, None)
+            }
+        }
+        start = end
+    }
+    Ok(take out)
+}
+
+fn mark_merged(
+    mut repo: Repository,
+    mut history: History,
+    base: u64,
+    tips: List[Option[u64]],
+    floor: u64,
+) -> Result[Bytes, String] waits {
+    let mut marked = marks_for(history, base)
+    let mut left = 0u64
+    for tip in tips {
+        if let Some(pos) = tip && marked[pos] == 0 {
+            marked[pos] = 2
+            left += 1
+        }
+    }
+    let mut todo: List[u64] = [base]
+    let mut parents: List[u64] = []
+    while left != 0 && !list.is_empty(todo) {
+        let pos = option.unwrap(list.pop(mut todo))
+        if pos < history.graph.count && history_level(mut history, pos)? < floor {
+            continue
+        }
+        history_links(mut repo, mut history, pos, mut parents)?
+        cover(mut marked, history)
+        for parent in parents {
+            if marked[parent] == 2 {
+                left -= 1
+            }
+            if marked[parent] != 1 {
+                marked[parent] = 1
+                list.push(mut todo, parent)
+            }
+        }
+    }
+    for tip in tips {
+        if let Some(pos) = tip && marked[pos] == 2 {
+            marked[pos] = 0
+        }
+    }
+    Ok(take marked)
+}
+
+const UNSEEN: u64 = 0xffffffffffffffff
+
+const PASSED: u64 = 0xfffffffffffffffe
+
+// Moves to the first parent, and gives any commit read on the way a distance.
+fn descend(
+    mut repo: Repository,
+    mut history: History,
+    mut distance: List[u64],
+    pos: u64,
+    mut parents: List[u64],
+) -> Result[Option[u64], String] waits {
+    history_links(mut repo, mut history, pos, mut parents)?
+    while list.len(distance) < history_size(history) {
+        list.push(mut distance, UNSEEN)
+    }
+    Ok(option.copied(list.first(parents)))
+}
+
+pub fn first_parent_base(
+    mut repo: Repository,
+    revision: String,
+    refs: RefList,
+) -> Result[Option[u64], String] waits {
+    let mut compared = compare_refs(mut repo, revision, refs)?
+    for i in 0u64 .. list.len(compared.tips) {
+        if compared.tips[i] == Some(compared.base) {
+            return Ok(Some(i))
+        }
+    }
+    let mut parents: List[u64] = []
+    let mut distance = list.filled(history_size(compared.history), UNSEEN)
+    let mut cursor = compared.base
+    let mut steps = 0u64
+    loop {
+        if distance[cursor] != UNSEEN {
+            return Error("invalid Git commit-graph generation")
+        }
+        distance[cursor] = steps
+        let Some(
+            next,
+        ) = descend(mut repo, mut compared.history, mut distance, cursor, mut parents)? else {
+            break
+        }
+        cursor = next
+        steps += 1
+    }
+    // A commit that an earlier tip passed leads to the same place, and the earlier tip wins a tie.
+    let mut best = PASSED
+    let mut selected: Option[u64] = None
+    for i in 0u64 .. list.len(compared.tips) {
+        let Some(tip) = compared.tips[i] else {
+            continue
+        }
+        cursor = tip
+        while distance[cursor] == UNSEEN {
+            distance[cursor] = PASSED
+            let Some(
+                next,
+            ) = descend(mut repo, mut compared.history, mut distance, cursor, mut parents)? else {
+                break
+            }
+            cursor = next
+        }
+        if distance[cursor] < best {
+            selected = Some(i)
+            best = distance[cursor]
+            if best == 0 {
+                break
+            }
+        }
+    }
+    Ok(take selected)
+}

@@ -1,0 +1,474 @@
+/// What `branch` and `tag` share when they change references.
+pkg type Paths {
+    // The shared Git directory.
+    shared: String,
+    // The two directories as messages about locks name them.
+    lock: String,
+    head: String,
+    checkouts: List[(git.repository.CheckedOut, String)],
+}
+
+pkg fn paths(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[Paths, String] waits {
+    let (
+        take shared,
+        take head,
+        take checkouts,
+    ) = support_ref_listing.checkout_paths(mut repo, d, cwd, get)?
+    if let Some(site) = support_site.of(get, cwd) {
+        let name = support_site.full_name(site, get)
+        return Ok(Paths(
+            lock: if site.common == site.git_dir {
+                clone(name)
+            } else {
+                clone(shared)
+            },
+            head: take name,
+            shared: take shared,
+            checkouts: take checkouts,
+        ))
+    }
+    // Git names the directory of a bare repository `.`.
+    let dot = if support_opening.missing(d, ".git") {
+        "/."
+    } else {
+        ""
+    }
+    Ok(Paths(
+        lock: "\(shared)\(dot)",
+        head: "\(head)\(dot)",
+        shared: take shared,
+        checkouts: take checkouts,
+    ))
+}
+
+/// The path of a checkout that `branch_users` named.
+pkg fn path_of(from: Paths, name: Option[String]) -> String {
+    for (checkout, path) in from.checkouts {
+        if checkout.name == name {
+            return clone(path)
+        }
+    }
+    option.unwrap_or(clone(name), "")
+}
+
+/// The path of the first checkout that keeps others off `branch`: one on it, or detached in the
+/// middle of rebasing or bisecting it. With `others`, this one does not count.
+pkg fn user_of(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    branch: String,
+    others: bool,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[Option[String], String] waits {
+    let users = git.repository.branch_users(repo, branch)?
+    if list.is_empty(users) {
+        return Ok(None)
+    }
+    let (shared, own) = support_ref_listing.own_paths(d, cwd, get)?
+    let from = paths(mut repo, d, cwd, get)?
+    for (name, _) in users {
+        // Work left behind on `branch` does not keep it in a checkout that is on another one.
+        let mut elsewhere = false
+        for (checkout, _) in from.checkouts {
+            if checkout.name == name {
+                elsewhere = option.unwrap_or(clone(checkout.branch), clone(branch)) != branch
+            }
+        }
+        if elsewhere {
+            continue
+        }
+        let place = if let Some(record) = name {
+            "\(shared)/worktrees/\(record)"
+        } else {
+            clone(shared)
+        }
+        if !others || place != own {
+            return Ok(Some(path_of(from, name)))
+        }
+    }
+    Ok(None)
+}
+
+/// What stopped a change of the reference that the user knows as `asked`.
+pkg fn fault_text(
+    repo: git.repository.Repository,
+    from: Paths,
+    asked: String,
+    fault: git.repository.RemoteFault,
+) -> String waits {
+    let name = view fault.name
+    match fault.why {
+        Locked | HeadLocked => {
+            let path = if fault.why == HeadLocked {
+                "\(from.head)/HEAD"
+            } else {
+                "\(from.lock)/\(name)"
+            }
+            let held = support_errors.lock_held(path)
+            let why = string.trim_ascii(held)
+            if name == "packed-refs" {
+                clone(why)
+            } else {
+                "cannot lock ref '\(asked)': \(why)"
+            }
+        },
+        Blocked(other) => {
+            let why = "'\(other)' exists; cannot create '\(name)'"
+            if git.repository.loose_ref(repo, other) {
+                "cannot lock ref '\(name)': \(why)"
+            } else {
+                take why
+            }
+        },
+        Moved => "cannot lock ref '\(name)': another process changed it",
+    }
+}
+
+/// Says why `ORIG_HEAD` could not be written, which stops no reset: another process holds it or a
+/// folder is in its place.
+pkg fn original_held(
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[String, String] waits {
+    if let Ok(Stat(kind: Directory, ..)) = host.stat(d, ".git/ORIG_HEAD") {
+        return Ok(
+            "update_ref failed for ref 'ORIG_HEAD': cannot lock ref 'ORIG_HEAD': there is a non-empty directory '.git/ORIG_HEAD' blocking reference 'ORIG_HEAD'\n",
+        )
+    }
+    let (_, own) = support_ref_listing.own_paths(d, cwd, get)?
+    let held = support_errors.lock_held("\(own)/ORIG_HEAD")
+    Ok("update_ref failed for ref 'ORIG_HEAD': cannot lock ref 'ORIG_HEAD': \(held)")
+}
+
+/// Ends a command that failed with `why`, in Git's own words where another process holds a lock.
+pkg fn held(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    command: String,
+    why: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    if why == "MERGE_RR locked" {
+        let (_, own) = support_ref_listing.own_paths(d, cwd, get)?
+        let text = support_errors.lock_held("\(own)/MERGE_RR")
+        let tail = if command == "gc" {
+            "fatal: failed to run rerere\n"
+        } else {
+            ""
+        }
+        return support_errors.stop(mut diagnostics, 128, "fatal: \(text)\(tail)")
+    }
+    let mut name = ""
+    if why == "Git index locked" {
+        name = "index"
+    } else if why == "cannot acquire Git packed reference lock" {
+        name = "packed-refs"
+    } else if why == "cannot lock ORIG_HEAD" {
+        name = "ORIG_HEAD"
+    } else if let Some(rest) = string.strip_prefix(why, "cannot lock ref '") {
+        if let Some(full) = string.strip_suffix(rest, "'") {
+            // A name holds no quote: with one, this is another reason that ends in a name.
+            if !string.contains(full, "'") {
+                name = clone(full)
+            }
+        }
+    }
+    if string.is_empty(name) || diagnostics.status != None {
+        return Error(clone(why))
+    }
+    if name == "ORIG_HEAD" {
+        let text = original_held(d, cwd, get)?
+        return support_errors.stop(mut diagnostics, 128, "fatal: \(text)")
+    }
+    let from = paths(mut repo, d, cwd, get)?
+    let place = if string.starts_with(name, "refs/") || name == "packed-refs" {
+        clone(from.lock)
+    } else {
+        clone(from.head)
+    }
+    let index = git.repository.index_shown(repo)
+    let mut text = support_errors.lock_held(
+        if name == "index" && index != None {
+            option.unwrap(take index)
+        } else {
+            "\(place)/\(name)"
+        },
+    )
+    if name != "index" && name != "packed-refs" {
+        // These commands move the branch through HEAD.
+        let moves = list.contains(
+            ["cherry-pick", "commit", "merge", "reset", "revert", "stash"],
+            command,
+        )
+        let asked = if moves {
+            "HEAD"
+        } else {
+            clone(name)
+        }
+        text = "cannot lock ref '\(asked)': \(text)"
+        if list.contains(["merge", "reset", "stash"], command) {
+            text = "update_ref failed for ref '\(asked)': \(text)"
+        }
+    }
+    let picks = command == "cherry-pick" || command == "revert"
+    let lead = if picks
+        || command == "stash"
+        || command == "reset" && name != "index"
+        || command == "merge" && name == "index" {
+        "error"
+    } else {
+        "fatal"
+    }
+    let tail = if picks {
+        "fatal: \(command) failed\n"
+    } else if command == "stash" && name == "index" {
+        "error: could not write index\n"
+    } else {
+        ""
+    }
+    let status = if command == "stash" || command == "reset" && name != "index" {
+        1u8
+    } else {
+        128
+    }
+    support_errors.stop(mut diagnostics, status, "\(lead): \(text)\(tail)")
+}
+
+/// Points a reference, or the one it stands for, at an object. `old` is what it holds now.
+pkg fn point(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    name: String,
+    old: Option[git.object.Id],
+    next: git.object.Id,
+    note: String,
+    log: bool,
+) -> Result[(), String] waits {
+    let target = option.unwrap_or(
+        git.repository.symbolic_target(mut repo, name, true)?,
+        clone(name),
+    )
+    let change = git.repository.RefChange(
+        name: take target,
+        old: clone(old),
+        next: Some(clone(next)),
+        note: clone(note),
+        log,
+    )
+    let who = support_identity.reflog_signature(get)?
+    if let Some(fault) = git.repository.change_through(mut repo, name, change, who)? {
+        let from = paths(mut repo, d, cwd, get)?
+        return Error(fault_text(repo, from, name, fault))
+    }
+    Ok(())
+}
+
+/// What a reference stands for, through any symbolic ones, if it exists.
+pkg fn value(
+    mut repo: git.repository.Repository,
+    name: String,
+) -> Result[Option[git.object.Id], String] waits {
+    match git.repository.reference_id(mut repo, name) {
+        Ok(Ok(take id)) => Ok(take id),
+        Ok(
+            Error(broken),
+        ) => Error(
+            "cannot lock ref '\(name)': unable to resolve reference '\(broken)': reference broken",
+        ),
+        Error(take why) => {
+            if let Ok(Some((again, by))) = git.repository.symbolic_loop(mut repo, name) {
+                return Error(
+                    "multiple updates for '\(again)' (including one via symref '\(by)') are not allowed",
+                )
+            }
+            Error(take why)
+        },
+    }
+}
+
+/// As `value`, with None for symbolic references that lead back to each other.
+pkg fn end_value(
+    mut repo: git.repository.Repository,
+    name: String,
+) -> Result[Option[git.object.Id], String] waits {
+    if git.repository.symbolic_loop(mut repo, name)? != None {
+        return Ok(None)
+    }
+    value(mut repo, name)
+}
+
+/// Deletes references together, or tells why none was.
+pkg fn delete(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    refs: List[git.repository.RawRef],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    let mut why: Option[String] = None
+    let mut seen: Map[String, ()] = map.new()
+    for ref in refs {
+        if map.contains(seen, ref.name) {
+            why = Some("multiple updates for ref '\(ref.name)' not allowed")
+            break
+        }
+        map.insert(mut seen, clone(ref.name), ())
+    }
+    if why == None {
+        let who = support_identity.reflog_signature(get)?
+        if let Error(fault) = git.repository.delete_refs(mut repo, refs, who)? {
+            let from = paths(mut repo, d, cwd, get)?
+            why = Some(fault_text(repo, from, fault.name, fault))
+        }
+    }
+    let Some(text) = why else {
+        return Ok(true)
+    }
+    string.push(mut diagnostics.stderr, undeleted(refs, text))
+    Ok(false)
+}
+
+/// Says why references that should go are all still there.
+pkg fn undeleted(refs: List[git.repository.RawRef], why: String) -> String {
+    let what = if list.len(refs) == 1 {
+        "reference \(refs[0].name)"
+    } else {
+        "references"
+    }
+    "error: could not delete \(what): \(why)\n"
+}
+
+/// Ends a command that did part of its work.
+pkg fn partly(
+    mut diagnostics: support_errors.Diagnostics,
+    take out: String,
+) -> Result[Bytes, String] {
+    list.append(mut diagnostics.output, string.as_bytes(out))
+    support_errors.stop(mut diagnostics, 1, "")
+}
+
+/// Whether the user still wants a hint.
+pkg fn advised(repo: git.repository.Repository, key: String) -> Result[bool, String] {
+    Ok(option.unwrap_or(git.repository.config_switch(repo, "advice.\(key)")?, true))
+}
+
+/// A name without what it starts with, if it does.
+pkg fn without(name: String, start: String) -> String {
+    match string.strip_prefix(name, start) {
+        Some(rest) => clone(rest),
+        None => clone(name),
+    }
+}
+
+pkg fn pseudoref_error(name: String) -> Option[String] {
+    if name == "MERGE_HEAD" || name == "FETCH_HEAD" {
+        return Some("refusing to update pseudoref '\(name)'")
+    }
+    None
+}
+
+/// Changes one reference. Returns what kept it from changing.
+pkg fn edit(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    change: git.repository.RefEdit,
+) -> Result[Option[String], String] waits {
+    if let Some(take why) = pseudoref_error(change.name) {
+        return Ok(Some(take why))
+    }
+    let who = support_identity.reflog_signature(get)?
+    let Some(fault) = git.repository.edit_ref(mut repo, change, who)? else {
+        return Ok(None)
+    }
+    Ok(Some(edit_fault(mut repo, d, cwd, get, change.name, fault)?))
+}
+
+/// What kept the reference that the user knows as `asked` from changing.
+pkg fn edit_fault(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    asked: String,
+    fault: git.repository.EditFault,
+) -> Result[String, String] waits {
+    let lock = "cannot lock ref '\(asked)': "
+    Ok(
+        match fault {
+            BadName(name) => "refusing to update ref with bad name '\(name)'",
+            FileHeld(home, path) => {
+                let from = paths(mut repo, d, cwd, get)?
+                let root = match home {
+                    Shared => clone(from.lock),
+                    Here => clone(from.head),
+                    Linked(id) => "\(from.lock)/worktrees/\(id)",
+                }
+                let held = support_errors.lock_held("\(root)/\(path)")
+                "\(lock)\(string.trim_ascii(held))"
+            },
+            PackedHeld => {
+                let from = paths(mut repo, d, cwd, get)?
+                let held = support_errors.lock_held("\(from.lock)/packed-refs")
+                clone(string.trim_ascii(held))
+            },
+            Unresolved => "\(lock)unable to resolve reference '\(asked)'",
+            Damaged => "\(lock)unable to resolve reference '\(asked)': reference broken",
+            AlreadyThere => "\(lock)reference already exists",
+            Differs(now, wanted) => "\(lock)is at \(now) but expected \(wanted)",
+            InTheWay(name, other) => {
+                let why = "'\(other)' exists; cannot create '\(name)'"
+                if git.repository.loose_ref(repo, other) {
+                    "\(lock)\(why)"
+                } else {
+                    take why
+                }
+            },
+            Twice(name, link) => {
+                "multiple updates for '\(name)' (including one via symref '\(link)') are not allowed"
+            },
+            TwiceBelow(link, name) => {
+                "multiple updates for '\(link)' (including one via its referent '\(name)') are not allowed"
+            },
+            Repeated(name) => "multiple updates for ref '\(name)' not allowed",
+            Clash(short, long, late) => {
+                let why = "cannot process '\(short)' and '\(long)' at the same time"
+                if late {
+                    "\(lock)\(why)"
+                } else {
+                    take why
+                }
+            },
+            NotLink(want) => {
+                "\(lock)expected symref with target '\(want)': but is a regular ref"
+            },
+            LinkDiffers(now, want) => {
+                "verifying symref target: '\(asked)': is at \(now) but expected \(want)"
+            },
+            DanglingLink => "\(lock)dangling symref already exists",
+            NoObject(name, id) => {
+                "cannot update ref '\(name)': trying to write ref '\(name)' with nonexistent object \(id)"
+            },
+            NotCommit(name, id) => {
+                "cannot update ref '\(name)': trying to write non-commit object \(id) to branch '\(name)'"
+            },
+            LogsBelow(name) => {
+                let root = support_errors.git_prefix(repo)
+                "cannot update the ref '\(name)': there are still logs under '\(root)logs/\(name)'"
+            },
+        },
+    )
+}

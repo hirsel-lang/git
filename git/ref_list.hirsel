@@ -1,0 +1,458 @@
+/// What the packed file says that a reference leads to once every tag is followed.
+pub type Peels = Unknown | Itself | To(object.Id)
+
+pub type NamedRef {
+    name: String,
+    id: object.Id,
+    target: Option[String],
+    kind: Option[object.Kind],
+    peels: Peels,
+}
+
+type RefValue {
+    id: object.Id,
+    target: Option[String],
+}
+
+type LooseRef {
+    name: String,
+    // None hides the packed reference of the same name.
+    value: Option[RefValue],
+}
+
+type RefFilter {
+    full: bool,
+    common: String,
+    literal: Map[String, bool],
+    children: Map[String, ()],
+}
+
+fn pattern_prefix(names: List[String]) -> String {
+    if list.is_empty(names) {
+        return ""
+    }
+    let first = view names[0]
+    let base = string.as_bytes(first)
+    let mut n = list.len(base)
+    if string.ends_with(first, "/*") {
+        n -= 1
+    }
+    for name in names {
+        let other = string.as_bytes(name)
+        let mut i = 0u64
+        while i < n && i < list.len(other) && other[i] == base[i] {
+            i += 1
+        }
+        n = i
+    }
+    clone(string.slice(first, 0, string.floor_boundary(first, n)))
+}
+
+fn ref_filter(scope: RefScope, names: List[String]) -> Result[RefFilter, String] {
+    let mut filter = RefFilter(
+        full: scope == AllRefs,
+        common: pattern_prefix(names),
+        literal: map.new(),
+        children: map.new(),
+    )
+    for name in names {
+        if scope == AllRefs {
+            let child = string.strip_suffix(name, "/*")
+            let path = if let Some(prefix) = child {
+                clone(prefix)
+            } else if let Some(prefix) = string.strip_suffix(name, "/") {
+                clone(prefix)
+            } else {
+                clone(name)
+            }
+            if path != "refs" && !valid_ref(path) {
+                return Error("unsupported reference pattern '\(name)'")
+            }
+            if option.is_some(child) {
+                map.insert(mut filter.children, take path, ())
+            } else {
+                let exact = !string.ends_with(name, "/")
+                    || option.unwrap_or(option.copied(map.get(filter.literal, path)), false)
+                map.insert(mut filter.literal, take path, exact)
+            }
+        } else {
+            map.insert(mut filter.literal, clone(name), true)
+        }
+    }
+    Ok(take filter)
+}
+
+fn ref_selected(filter: RefFilter, full: String, name: String) -> bool {
+    if !filter.full {
+        return map.len(filter.literal) == 0 || map.contains(filter.literal, name)
+    }
+    if map.len(filter.literal) == 0 && map.len(filter.children) == 0 {
+        return true
+    }
+    if map.len(filter.children) > 0 {
+        if let Some(parent) = std.path.parent(full) && map.contains(filter.children, parent) {
+            return true
+        }
+    }
+    let mut at = 0u64
+    while let Some((_, next)) = string.next_split(full, at, "/") {
+        if let Some(exact) = map.get(filter.literal, string.slice(full, 0, next - 1)) {
+            if exact || next <= string.byte_len(full) {
+                return true
+            }
+        }
+        at = next
+    }
+    false
+}
+
+// Lock files, what `refs` holds for one worktree only, and unless `root` is empty hidden names.
+fn skipped_ref(root: String, path: Bytes) -> bool {
+    let own = list.slice(path, rules.name_start(path), list.len(path))
+    root == "refs"
+        && (path == b"refs/bisect" || path == b"refs/worktree" || path == b"refs/rewritten")
+        || !string.is_empty(root) && list.starts_with(own, b".")
+        || list.ends_with(own, b".lock")
+}
+
+// The files of loose references below `root`, which need not exist, as `raw_text` gives them.
+fn ref_files(dir: Dir, root: String, mut real: Folders) -> Result[List[String], String] waits {
+    let mut found = listed_files(dir, root, root, mut real)?
+    Ok(file_names(mut found))
+}
+
+fn file_names(mut found: List[ListedFile]) -> List[String] {
+    let mut out: List[String] = list.with_capacity(list.len(found))
+    for i in 0u64 .. list.len(found) {
+        list.push(mut out, replace(mut found[i].name, ""))
+    }
+    take out
+}
+
+// As `ref_files`, with those that can be no reference, for folders of logs too.
+fn all_ref_files(dir: Dir, root: String, mut real: Folders) -> Result[List[String], String] waits {
+    let mut found = listed_files(dir, root, "", mut real)?
+    Ok(file_names(mut found))
+}
+
+type ListedFile {
+    name: String,
+    // Whether the folder says that it is a file, not a link or anything else.
+    plain: bool,
+}
+
+fn listed_files(
+    dir: Dir,
+    path: String,
+    root: String,
+    mut real: Folders,
+) -> Result[List[ListedFile], String] waits {
+    let mut out: List[ListedFile] = []
+    if let Some((to, at)) = led(real, path) {
+        let mut inside = folders()
+        add_ref_files(to, at, path, root, real.away, mut inside, 0, mut out)?
+    } else {
+        let away = clone(real.away)
+        add_ref_files(dir, path, path, root, away, mut real, 0, mut out)?
+    }
+    Ok(take out)
+}
+
+// Links to follow on the way to one reference, as many as Linux does.
+const REF_LINKS: u64 = 40
+
+// Adds the files below `at` in `dir`, whose names start with `shown`.
+fn add_ref_files(
+    dir: Dir,
+    at: String,
+    shown: String,
+    root: String,
+    away: List[Away],
+    mut real: Folders,
+    links: u64,
+    mut out: List[ListedFile],
+) -> Result[(), String] waits {
+    let mut walk = walk_below(dir, string.as_bytes(at))
+    let own = string.byte_len(at)
+    loop {
+        let kind = match walk_next(mut walk, mut real) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(()),
+            Error(NotFound) if walk.path == string.as_bytes(at) => return Ok(()),
+            Error(_) if walk.path == string.as_bytes(at) => {
+                if links < REF_LINKS {
+                    if let ToFolder(to) = link_end(dir, mut real, at) {
+                        return add_ref_files(
+                            dir,
+                            to,
+                            shown,
+                            root,
+                            away,
+                            mut real,
+                            links + 1,
+                            mut out,
+                        )
+                    }
+                }
+                return Error("cannot list '\(shown)'")
+            },
+            Error(_) => return Error("cannot list '\(raw_text(walk.path))'"),
+        }
+        let name = if at == shown {
+            raw_text(walk.path)
+        } else {
+            "\(shown)\(raw_text(list.slice(walk.path, own, list.len(walk.path))))"
+        }
+        if skipped_ref(root, string.as_bytes(name)) {
+            walk_past(mut walk)
+            continue
+        }
+        if is_directory(kind) {
+            continue
+        }
+        if let Symlink = kind {
+            let mut below: Option[(Dir, String)] = None
+            for one in away {
+                if one.from == name {
+                    below = Some((one.dir, clone(one.path)))
+                }
+            }
+            if option.is_none(below) {
+                if let ToFolder(take to) = link_end(dir, mut real, raw_text(walk.path)) {
+                    below = Some((dir, take to))
+                }
+            }
+            if let Some((to, path)) = below {
+                if links < REF_LINKS {
+                    let mut inside = folders()
+                    add_ref_files(to, path, name, root, away, mut inside, links + 1, mut out)?
+                }
+                continue
+            }
+        }
+        let plain = match kind {
+            File => true,
+            _ => false,
+        }
+        list.push(mut out, ListedFile(name: take name, plain))
+    }
+}
+
+fn loose_refs(
+    repo: Repository,
+    dir: Dir,
+    root: String,
+    prefix: String,
+    filter: RefFilter,
+    mut packed: PackedNames,
+    mut into: LooseRefs,
+) -> Result[(), String] waits {
+    let mut real = ref_places(repo)
+    for ListedFile(name: file, plain) in listed_files(dir, root, root, mut real)? {
+        let name = option.unwrap(string.strip_prefix(file, prefix))
+        if !ref_selected(filter, file, name) {
+            continue
+        }
+        let shown = if filter.full {
+            view file
+        } else {
+            view name
+        }
+        read_loose(repo, dir, file, plain, shown, mut real, mut packed, mut into)?
+    }
+    Ok(())
+}
+
+// References in name order, and the full names of the broken ones left out.
+fn references_from(
+    repo: Repository,
+    root: String,
+    filter: RefFilter,
+    mut packed: PackedNames,
+) -> Result[(List[NamedRef], List[String]), String] waits {
+    let prefix = "\(root)/"
+    let mut loose = LooseRefs(found: [], warnings: [], broken: [])
+    loose_refs(repo, repo.common, root, prefix, filter, mut packed, mut loose)?
+    if root == "refs" {
+        for private in ["refs/bisect", "refs/worktree", "refs/rewritten"] {
+            loose_refs(repo, repo.head, private, prefix, filter, mut packed, mut loose)?
+        }
+    }
+    let mut entries: List[NamedRef] = []
+    if let Some(rows) = rows_below(repo, root, mut packed)? {
+        entries = list.with_capacity(list.len(rows.entries))
+        filtered_rows(repo, rows, prefix, filter, mut entries)
+    } else if let Rows(rows) = view packed {
+        entries = list.with_capacity(list.len(rows.entries))
+        filtered_rows(repo, rows, prefix, filter, mut entries)
+    }
+    let LooseRefs(found: take found, broken: take broken, ..) = take loose
+    Ok((merge_refs(take entries, take found), take broken))
+}
+
+fn filtered_rows(
+    repo: Repository,
+    rows: PackedRefs,
+    prefix: String,
+    filter: RefFilter,
+    mut entries: List[NamedRef],
+) {
+    let start = if filter.full && !string.is_empty(filter.common) {
+        clone(filter.common)
+    } else {
+        "\(prefix)\(filter.common)"
+    }
+    for i in packed_start(rows, start) .. list.len(rows.entries) {
+        let path = packed_name(rows, i)
+        if !string.starts_with(path, start) {
+            return
+        }
+        let Some(name) = string.strip_prefix(path, prefix) else {
+            return
+        }
+        if !private_ref(path) && ref_selected(filter, path, name) {
+            let shown = if filter.full {
+                clone(path)
+            } else {
+                clone(name)
+            }
+            list.push(mut entries, packed_ref(repo, rows, i, take shown))
+        }
+    }
+}
+
+fn packed_ref(repo: Repository, rows: PackedRefs, i: u64, take name: String) -> NamedRef {
+    NamedRef(
+        name: take name,
+        id: option.unwrap(object.parse(repo.format, packed_hex(rows, repo.width, i))),
+        target: None,
+        kind: None,
+        peels: row_peels(repo, rows, i),
+    )
+}
+
+fn sort_names(mut refs: List[NamedRef]) {
+    for i in 1u64 .. list.len(refs) {
+        if order.compare(refs[i - 1].name, refs[i].name) == Greater {
+            list.sort_stable(
+                mut refs,
+                fn(a: NamedRef, b: NamedRef) -> Order {
+                    order.compare(a.name, b.name)
+                },
+            )
+            return
+        }
+    }
+}
+
+fn moved_ref(mut from: NamedRef) -> NamedRef {
+    NamedRef(
+        name: replace(mut from.name, ""),
+        id: clone(from.id),
+        target: replace(mut from.target, None),
+        kind: replace(mut from.kind, None),
+        peels: replace(mut from.peels, Unknown),
+    )
+}
+
+// Joins packed references with the loose ones that replace or hide them, in the order of the bytes
+// that their names stand for.
+fn merge_refs(take packed: List[NamedRef], take loose: List[LooseRef]) -> List[NamedRef] {
+    let mut out = merge_texts(take packed, take loose)
+    let mut odd = false
+    for entry in out {
+        odd = odd || holds_strays(string.as_bytes(entry.name))
+    }
+    if odd {
+        list.sort_stable(
+            mut out,
+            fn(a: NamedRef, b: NamedRef) -> Order {
+                compare_raw(a.name, b.name)
+            },
+        )
+    }
+    take out
+}
+
+fn merge_texts(take packed: List[NamedRef], take loose: List[LooseRef]) -> List[NamedRef] {
+    let mut rows = take packed
+    sort_names(mut rows)
+    if list.is_empty(loose) {
+        return take rows
+    }
+    let mut files = take loose
+    list.sort_stable(
+        mut files,
+        fn(a: LooseRef, b: LooseRef) -> Order {
+            order.compare(a.name, b.name)
+        },
+    )
+    let mut out: List[NamedRef] = list.with_capacity(list.len(rows) + list.len(files))
+    let mut at = 0u64
+    for take file in files {
+        while at < list.len(rows) && order.compare(rows[at].name, file.name) == Less {
+            list.push(mut out, moved_ref(mut rows[at]))
+            at += 1
+        }
+        if at < list.len(rows) && rows[at].name == file.name {
+            at += 1
+        }
+        let LooseRef(name: take name, value: take value) = take file
+        if let Some(RefValue(id: take id, target: take target)) = take value {
+            list.push(
+                mut out,
+                NamedRef(
+                    name: take name,
+                    id: take id,
+                    target: take target,
+                    kind: None,
+                    peels: Unknown,
+                ),
+            )
+        }
+    }
+    while at < list.len(rows) {
+        list.push(mut out, moved_ref(mut rows[at]))
+        at += 1
+    }
+    take out
+}
+
+pub fn ref_source(
+    mut repo: Repository,
+    revision: String,
+) -> Result[(object.Id, Option[String]), String] waits {
+    let raw = string.as_bytes(revision)
+    let mut at = 0u64
+    let mut depth = 0u64
+    while at < list.len(raw)
+        && (depth > 0 || raw[at] != b'^' && raw[at] != b'~' && raw[at] != b':') {
+        if raw[at] == b'{' {
+            depth += 1
+        } else if raw[at] == b'}' && depth > 0 {
+            depth -= 1
+        }
+        at += 1
+    }
+    if at == 0 {
+        return Ok((resolve_object(mut repo, revision)?, None))
+    }
+    let base = string.slice(revision, 0, at)
+    let (
+        hex,
+        ambiguous,
+    ) = resolve_name(mut repo, base, true, AsConfigured) ?=> |why| resolution_error(why)
+    let id = if at == list.len(raw) {
+        option.unwrap(object.parse(repo.format, hex))
+    } else {
+        resolve_object(mut repo, "\(hex)\(string.slice(revision, at, list.len(raw)))")?
+    }
+    Ok((
+        take id,
+        if ambiguous {
+            Some(clone(base))
+        } else {
+            None
+        },
+    ))
+}

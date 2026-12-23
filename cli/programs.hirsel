@@ -1,0 +1,1102 @@
+pkg type Host {
+    pack: PackStarter,
+    err: Stderr,
+    ask: Sender[Request],
+    drivers: Sender[git.repository.DriverRequest],
+    direct_diff: Sender[()],
+}
+
+pkg type Call: send {
+    name: String,
+    cwd: String,
+    file: Option[String],
+    set: List[(String, Bytes)],
+    input: Option[Receiver[Bytes]],
+    answer: Sender[Result[(), String]],
+}
+
+pkg type Page {
+    send: Sender[Bytes],
+    answer: Receiver[Result[(), String]],
+}
+
+pkg fn another(h: Option[Host]) -> Option[Host] {
+    if let Some(one) = view h {
+        return Some(Host(
+            pack: one.pack,
+            err: one.err,
+            ask: channel.sender(one.ask),
+            drivers: channel.sender(one.drivers),
+            direct_diff: channel.sender(one.direct_diff),
+        ))
+    }
+    None
+}
+
+pkg fn serve(
+    take work: (HostExec, Tasks, Receiver[Request], Sender[support_stopping.Event]),
+) waits {
+    let mut paging: Option[Task[()]] = None
+    while let Ok(take call) = channel.receive(work.2) {
+        match take call {
+            Interactive(take page) => {
+                if option.is_some(page.input) {
+                    paging = Some(task.spawn(
+                        work.1,
+                        bytes 262144,
+                        (work.0, take page, channel.sender(work.3)),
+                        pump,
+                    ))
+                } else {
+                    let _ = channel.send(page.answer, run(work.0, page, work.3))
+                }
+            },
+            Command(take job) => {
+                let _ = channel.send(job.answer, execute(work.0, work.1, job))
+            },
+            Pipe(take job) => {
+                let _ = channel.send(
+                    job.answer,
+                    pipe_run(work.0, work.1, job.cwd, job.name, [], job.input),
+                )
+            },
+        }
+    }
+    if let Some(take running) = take paging {
+        let _ = task.join(take running)
+    }
+}
+
+fn pump(take work: (HostExec, Call, Sender[support_stopping.Event])) waits {
+    let _ = channel.send(work.1.answer, run(work.0, work.1, work.2))
+}
+
+pkg type Request: send = Interactive(Call) | Command(Job) | Pipe(Piped)
+
+type Piped: send {
+    name: String,
+    cwd: String,
+    input: Bytes,
+    answer: Sender[Result[(Completion, Bytes), String]],
+}
+
+type Output: send = Show | Collect | Suppress | Relay(Sender[Bytes])
+
+type Job: send {
+    name: String,
+    args: List[Bytes],
+    set: List[(String, Bytes)],
+    remove: List[String],
+    cwd: String,
+    search_only: bool,
+    output: Output,
+    input: Option[Bytes],
+    answer: Sender[Result[(Completion, Bytes), String]],
+}
+
+pkg type Completion: send = Missing | Status(u8) | Signal(u8)
+
+// A git-NAME lookup must never interpret characters in NAME as shell syntax.
+fn execute(h: HostExec, tasks: Tasks, job: Job) -> Result[(Completion, Bytes), String] waits {
+    let command = HostCommand(
+        args: clone(job.args),
+        inherit_env: true,
+        set: clone(job.set),
+        remove: clone(job.remove),
+        cwd: clone(job.cwd),
+        stdin: if option.is_some(job.input) {
+            Pipe
+        } else {
+            Inherited
+        },
+        stdout: match job.output {
+            Show => Inherited,
+            Collect | Relay(_) => Pipe,
+            Suppress => Null,
+        },
+        stderr: if let Suppress = view job.output {
+            Null
+        } else {
+            Inherited
+        },
+        foreground: if let Relay(_) = view job.output {
+            false
+        } else {
+            option.is_none(job.input)
+        },
+    )
+    match spawn_program(h, job.name, take command, job.search_only) {
+        Error(Other(2)) => Ok((Missing, [])),
+        Error(Denied) | Error(Other(13)) => Error("cannot run \(job.name): Permission denied"),
+        Error(_) => Error("cannot run \(job.name)"),
+        Ok(Spawned(take child, take writer, take pipe, _)) => {
+            let mut one = take child
+            let mut feeder: Option[Task[bool]] = None
+            if let Some(take w) = writer {
+                if let Some(raw_in) = view job.input {
+                    feeder = Some(task.spawn(tasks, bytes 65536, (take w, clone(raw_in)), feed))
+                }
+            }
+            let mut out: Bytes = []
+            if let Some(take source) = pipe {
+                let mut from = take source
+                let mut part: Bytes = list.with_capacity(4096)
+                loop {
+                    list.clear(mut part)
+                    match host.recv_bounded(mut from, mut part, 4096, Never) {
+                        Ok(0) | Error(_) => break,
+                        Ok(_) => if let Relay(send) = view job.output {
+                            if result.is_err(channel.send(send, clone(part))) {
+                                break
+                            }
+                        } else {
+                            list.append(mut out, part)
+                        },
+                    }
+                }
+            }
+            let status = exec.wait(mut one, Never)
+            if let Some(take f) = feeder {
+                let mut f = take f
+                task.cancel(mut f)
+                let _ = task.join(take f)
+            }
+            match status {
+                Ok(Exited(code)) => Ok((Status(code), take out)),
+                Ok(Signalled(n)) => Ok((Signal(n), take out)),
+                Error(_) => Error("cannot wait for \(job.name)"),
+            }
+        },
+    }
+}
+
+/// Whether a path from `cwd` leads to a file that can be run.
+pkg fn executable_file(grant: Dir, cwd: String, abs_path: String) -> bool waits {
+    let Ok(rel) = support_location.granted(cwd, abs_path) else {
+        return false
+    }
+    let Ok(real) = support_config.resolve(grant, rel) else {
+        return false
+    }
+    let Ok(Stat(kind: File, ..)) = host.stat(grant, real) else {
+        return false
+    }
+    let Ok(take opened) = host.open(grant, real, Read) else {
+        return false
+    }
+    let mut f = take opened
+    match host.classify_executable(mut f) {
+        Ok(true) => true,
+        _ => false,
+    }
+}
+
+pkg fn environment(
+    overrides: List[(String, Option[String])],
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[List[(String, Bytes)], String] {
+    let mut set: List[(String, Bytes)] = []
+    if let Some(text) = support_hook_runs.handed_on(overrides, get)? {
+        list.push(mut set, ("GIT_CONFIG_PARAMETERS", clone(string.as_bytes(text))))
+    }
+    Ok(take set)
+}
+
+pkg fn prefix(path: String) -> (String, Bytes) {
+    (
+        "GIT_PREFIX",
+        if path == "." || string.is_empty(path) {
+            []
+        } else {
+            git.repository.raw_bytes("\(path)/")
+        },
+    )
+}
+
+pkg fn invoke(
+    programs: Option[Host],
+    cwd: String,
+    name: String,
+    args: List[String],
+    take set: List[(String, Bytes)],
+    remove: List[String],
+    search_only: bool,
+) -> Result[Completion, String] waits {
+    let (ran, _) = ask(programs, cwd, name, args, take set, remove, search_only, Show, None)?
+    Ok(ran)
+}
+
+pkg fn run_command(
+    d: support_errors.Diagnostics,
+    cwd: String,
+    name: String,
+    args: List[String],
+    take set: List[(String, Bytes)],
+    search_only: bool,
+) -> Result[Completion, String] waits {
+    let mut vars = take set
+    if d.paginate == Some(false) {
+        list.push(mut vars, ("GIT_PAGER", b"cat"))
+    }
+    let output: Output = if let Some(page) = view d.page {
+        list.push(mut vars, ("GIT_PAGER_IN_USE", b"true"))
+        Relay(channel.sender(page.send))
+    } else {
+        Show
+    }
+    let (ran, _) = ask(d.programs, cwd, name, args, take vars, [], search_only, take output, None)?
+    Ok(ran)
+}
+
+pkg fn invoke_quietly(
+    programs: Option[Host],
+    cwd: String,
+    name: String,
+    args: List[String],
+    take set: List[(String, Bytes)],
+) -> Result[Completion, String] waits {
+    let (ran, _) = ask(programs, cwd, name, args, take set, [], true, Suppress, None)?
+    Ok(ran)
+}
+
+pkg fn invoke_captured(
+    programs: Option[Host],
+    cwd: String,
+    name: String,
+    args: List[String],
+    take set: List[(String, Bytes)],
+    remove: List[String],
+    search_only: bool,
+    take input: Option[Bytes],
+) -> Result[(Completion, Bytes), String] waits {
+    ask(programs, cwd, name, args, take set, remove, search_only, Collect, take input)
+}
+
+/// Pipes `input` through a configured command (interpreting shell syntax as Git does) and captures
+/// its standard output, leaving standard error attached.
+pkg fn pipe(
+    programs: Option[Host],
+    cwd: String,
+    name: String,
+    take input: Bytes,
+) -> Result[(Completion, Bytes), String] waits {
+    let Some(h) = view programs else {
+        return Error("unsupported program '\(name)'")
+    }
+    let (answer, done) = channel.new::[Result[(Completion, Bytes), String]](1)
+    let job = Piped(
+        name: clone(name),
+        cwd: support_location.top(cwd),
+        input: take input,
+        answer: take answer,
+    )
+    let _ = channel.send(h.ask, Pipe(take job))
+    let reply = channel.receive(done) ?=> |_| "cannot start '\(name)'"
+    take reply
+}
+
+fn pipe_run(
+    h: HostExec,
+    tasks: Tasks,
+    cwd: String,
+    name: String,
+    args: List[Bytes],
+    input: Bytes,
+) -> Result[(Completion, Bytes), String] waits {
+    let command = HostCommand(
+        args: clone(args),
+        inherit_env: true,
+        set: [],
+        remove: [],
+        cwd: clone(cwd),
+        stdin: Pipe,
+        stdout: Pipe,
+        stderr: Inherited,
+        foreground: false,
+    )
+    match spawn_program(h, name, take command, false) {
+        Error(Other(2)) => Ok((Missing, [])),
+        Error(Denied) | Error(Other(13)) => Error("cannot run \(name): Permission denied"),
+        Error(_) => Error("cannot run \(name)"),
+        Ok(Spawned(take child, take writer, take reader, _)) => {
+            let mut one = take child
+            let Some(take w) = writer else {
+                return Error("missing program input")
+            }
+            let Some(take r) = reader else {
+                return Error("missing program output")
+            }
+            let sending = task.spawn(tasks, bytes 65536, (take w, clone(input)), feed)
+            let out = drain(take r)
+            let status = exec.wait(mut one, Never)
+            let _ = task.join(take sending)
+            match status {
+                Ok(Exited(code)) => Ok((Status(code), out?)),
+                Ok(Signalled(n)) => Ok((Signal(n), out?)),
+                Error(_) => Error("cannot wait for \(name)"),
+            }
+        },
+    }
+}
+
+/// Runs a configured command and hands over what it prints.
+pkg fn output(
+    programs: Option[Host],
+    cwd: String,
+    name: String,
+    args: List[String],
+) -> Result[(Completion, Bytes), String] waits {
+    ask(programs, cwd, name, args, [], [], false, Collect, None)
+}
+
+fn ask(
+    programs: Option[Host],
+    cwd: String,
+    name: String,
+    args: List[String],
+    take set: List[(String, Bytes)],
+    remove: List[String],
+    search_only: bool,
+    take output: Output,
+    take input: Option[Bytes],
+) -> Result[(Completion, Bytes), String] waits {
+    let Some(h) = view programs else {
+        return Error("unsupported program '\(name)'")
+    }
+    let mut raw: List[Bytes] = []
+    for arg in args {
+        list.push(mut raw, git.repository.raw_bytes(arg))
+    }
+    let (answer, done) = channel.new::[Result[(Completion, Bytes), String]](1)
+    let job = Job(
+        name: clone(name),
+        args: take raw,
+        set: take set,
+        remove: clone(remove),
+        cwd: support_location.top(cwd),
+        search_only,
+        output: take output,
+        input: take input,
+        answer: take answer,
+    )
+    let _ = channel.send(h.ask, Command(take job))
+    let reply = channel.receive(done) ?=> |_| "cannot start '\(name)'"
+    take reply
+}
+
+fn run(
+    h: HostExec,
+    call: Call,
+    events: Sender[support_stopping.Event],
+) -> Result[(), String] waits {
+    let mut args: List[Bytes] = []
+    if let Some(path) = call.file {
+        list.push(mut args, clone(string.as_bytes(path)))
+    }
+    let command = HostCommand(
+        args: take args,
+        inherit_env: true,
+        set: clone(call.set),
+        remove: if option.is_some(call.input) {
+            ["GIT_PAGER_IN_USE"]
+        } else {
+            []
+        },
+        cwd: clone(call.cwd),
+        stdin: if option.is_some(call.input) {
+            Pipe
+        } else {
+            Inherited
+        },
+        stdout: Inherited,
+        stderr: Inherited,
+        foreground: true,
+    )
+    let Spawned(
+        take child,
+        take writer,
+        _,
+        _,
+    ) = launch(h, call.name, take command)
+        ?=> |why| if option.is_some(call.input) {
+            "\(why)\nfatal: unable to execute pager '\(call.name)'"
+        } else {
+            "\(why)\nerror: unable to start editor '\(call.name)'"
+        }
+    let mut one = take child
+    if let Some(input) = view call.input {
+        let _ = channel.send(call.answer, Ok(()))
+        let mut broken = false
+        if let Some(take pipe) = writer {
+            let mut out = take pipe
+            while let Ok(take raw) = channel.receive(input) {
+                if result.is_err(std.net.send_all(mut out, [], raw, Never)) {
+                    broken = true
+                    break
+                }
+            }
+        }
+        let _ = exec.wait(mut one, Never)
+        if broken {
+            return Error("broken pipe")
+        }
+        return Ok(())
+    }
+    match exec.wait(mut one, Never) {
+        Ok(Exited(0)) => Ok(()),
+        Ok(Signalled(n)) if n == 2 || n == 3 => interrupted(events, 128 + n),
+        Ok(Exited(code)) if code == 130 || code == 131 => interrupted(events, code),
+        Ok(
+            Signalled(n),
+        ) if support_hook_runs.report_signal(
+            n,
+        ) => Error(
+            "\(call.name) died of signal \(n)\nerror: there was a problem with the editor '\(call.name)'",
+        ),
+        _ => Error("there was a problem with the editor '\(call.name)'"),
+    }
+}
+
+fn interrupted(events: Sender[support_stopping.Event], status: u8) -> Result[(), String] waits {
+    let _ = channel.send(events, Stopped(status))
+    Error("editor interrupted")
+}
+
+pkg type Mode: key = Literal | Interpret | Script
+
+pkg fn start(
+    h: HostExec,
+    name: String,
+    command: HostCommand,
+    mode: Mode,
+) -> Result[Spawned, ExecError] waits {
+    if mode == Script {
+        return exec.host_shell(h, name, command)
+    }
+    let mut path = false
+    let mut interpret = false
+    for c in string.as_bytes(name) {
+        if c == b'/' {
+            path = true
+        } else if mode == Interpret {
+            match c {
+                b'\t'
+                    | b'\n'
+                    | b' '
+                    | b'"'
+                    | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b';'
+                    | b'<'
+                    | b'='
+                    | b'>'
+                    | b'?'
+                    | b'['
+                    | b'\\'
+                    | b'\x60'
+                    | b'|'
+                    | b'~' => {
+                    interpret = true
+                    break
+                },
+                _ => {},
+            }
+        }
+    }
+    if interpret {
+        let mut shell = clone(command)
+        let script = if list.is_empty(command.args) {
+            clone(name)
+        } else {
+            "\(name) \"$@\""
+        }
+        list.insert(mut shell.args, 0, clone(string.as_bytes(name)))
+        return exec.host_shell(h, script, shell)
+    }
+    if path {
+        exec.host_path(h, name, command)
+    } else {
+        exec.host_search(h, name, command)
+    }
+}
+
+fn spawn_program(
+    h: HostExec,
+    name: String,
+    take command: HostCommand,
+    search_only: bool,
+) -> Result[Spawned, ExecError] waits {
+    let mut call = take command
+    let mode: Mode = if search_only {
+        Literal
+    } else {
+        Interpret
+    }
+    let mut result = start(h, name, call, mode)
+    if let Error(Other(25)) = result && call.foreground {
+        call.foreground = false
+        result = start(h, name, call, mode)
+    }
+    if let Error(Other(8)) = result {
+        // A script that names no interpreter. A shell reads it by itself.
+        list.insert(mut call.args, 0, clone(string.as_bytes(name)))
+        result = exec.host_shell(h, "exec \"$0\" \"$@\"", call)
+    }
+    take result
+}
+
+fn launch(h: HostExec, name: String, take command: HostCommand) -> Result[Spawned, String] waits {
+    if string.is_empty(name) {
+        return Error("cannot run : No such file or directory")
+    }
+    Ok(
+        spawn_program(h, name, take command, false)
+            ?=> |why| match why {
+                Other(2) => "cannot run \(name): No such file or directory",
+                Denied | Other(13) => "cannot run \(name): Permission denied",
+                _ => "cannot run \(name)",
+            },
+    )
+}
+
+pkg fn edit_file(
+    programs: Option[Host],
+    found: git.settings.Settings,
+    get: scoped fn(name: String) -> Result[String, String],
+    cwd: String,
+    path: String,
+    override_name: Option[String],
+    index: Option[String],
+) -> Result[(), String] waits {
+    let picked = if option.is_some(override_name) {
+        clone(override_name)
+    } else {
+        cmd_var.editor(found, get) ?=> |why| clone(why.why)
+    }
+    let Some(name) = picked else {
+        return Error("Terminal is dumb, but EDITOR unset")
+    }
+    if name == ":" {
+        return Ok(())
+    }
+    let Some(h) = view programs else {
+        return Error("starting an editor is unsupported")
+    }
+    let mut set: List[(String, Bytes)] = []
+    if let Some(file) = index {
+        list.push(mut set, ("GIT_INDEX_FILE", clone(string.as_bytes(file))))
+    }
+    let (answer, done) = channel.new::[Result[(), String]](1)
+    let call = Call(
+        name: clone(name),
+        cwd: clone(cwd),
+        set: take set,
+        file: Some(clone(path)),
+        input: None,
+        answer: take answer,
+    )
+    let hint = stderr.is_terminal(h.err)
+        && (git.settings.flag(found, "advice.waitingforeditor", true) ?=> |why| clone(why.why))
+    let screen = result.unwrap_or(get("TERM"), "dumb") != "dumb"
+    if hint {
+        let _ = stderr.write(h.err, "hint: Save the file and close the editor to go on... ")
+        let _ = stderr.write(
+            h.err,
+            if screen {
+                " "
+            } else {
+                "\n"
+            },
+        )
+    }
+    let _ = channel.send(h.ask, Interactive(take call))
+    let result = channel.receive(done) ?=> |_| "cannot start editor"
+    if hint && screen {
+        let _ = stderr.write(h.err, "\r\u{1b}[K")
+    }
+    take result
+}
+
+pkg fn draft(
+    repo: git.repository.Repository,
+    d: Dir,
+    file: String,
+    raw: Bytes,
+    get: scoped fn(name: String) -> Result[String, String],
+    diagnostics: support_errors.Diagnostics,
+) -> Result[Bytes, String] waits {
+    let cwd = support_location.top(diagnostics.cwd)
+    let dir = cmd_notes.git_place(d, diagnostics.cwd, get)
+    let mut full = string.new()
+    std.host_path.join(mut full, cwd, dir)
+    let path = support_config.joined(full, file)
+    let (dir_handle, _) = git.repository.directories(repo)
+    git.repository.swap_file(dir_handle, file, raw) ?=> |_| "cannot write \(file)"
+    edit_file(
+        diagnostics.programs,
+        git.repository.repository_settings(repo),
+        get,
+        cwd,
+        path,
+        None,
+        None,
+    )?
+    let mut next: Bytes = []
+    git.repository.read_whole(dir_handle, mut next, file) ?=> |_| "cannot read \(file)"
+    if file != "EDIT_DESCRIPTION" {
+        let _ = host.remove(dir_handle, file)
+    }
+    Ok(take next)
+}
+
+fn automatic(words: List[String]) -> bool {
+    match words[0] {
+        "diff"
+            | "log"
+            | "show"
+            | "grep"
+            | "blame"
+            | "annotate"
+            | "shortlog"
+            | "range-diff"
+            | "whatchanged" => true,
+        "reflog" => list.len(words) == 1
+            || !list.contains(["delete", "expire", "exists", "drop"], words[1]),
+        "config" => list.len(words) > 1
+            && (
+                list.contains(["list", "get"], words[1])
+                    || list.contains(words, "--list")
+                    || list.contains(words, "-l")
+                    || list.contains(words, "--get-all")
+                    || list.contains(words, "--get-regexp")
+                    || list.contains(words, "--get-urlmatch")
+            ),
+        "branch"
+            | "tag" => !list.contains(words, "--show-current")
+            && !support_ref_listing.may_change(words),
+        "stash" => list.contains(words, "list") || list.contains(words, "show"),
+        _ => false,
+    }
+}
+
+pkg const DEFAULT_PAGER: String = "pager"
+
+/// The pager that the environment and the settings name.
+pkg fn pager(
+    found: git.settings.Settings,
+    preferred: Option[String],
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[String, String] {
+    if let Ok(value) = get("GIT_PAGER") {
+        return Ok(clone(value))
+    }
+    if let Some(value) = preferred {
+        return Ok(clone(value))
+    }
+    if let Some(row) = git.settings.last(found, "core.pager") {
+        if row.value == None && !string.starts_with(git.settings.origin(found, row), "file:") {
+            return Error(
+                "error: missing value for 'core.pager'\nfatal: unable to parse command-line config",
+            )
+        }
+        let value = git.settings.given(found, row)
+            ?=> |p| "error: \(option.unwrap_or(clone(p.detail), ""))\nfatal: \(p.why)"
+        return Ok(clone(value))
+    }
+    Ok(result.unwrap_or(get("PAGER"), DEFAULT_PAGER))
+}
+
+pkg fn choose(
+    found: git.settings.Settings,
+    call: support_command_line.Invocation,
+    get: scoped fn(name: String) -> Result[String, String],
+    place: support_site.Found,
+    expanded: bool,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    if option.is_some(diagnostics.page) {
+        return Ok(!(git.settings.flag(found, "color.pager", true) ?=> |why| clone(why.why)))
+    }
+    let words = view call.words
+    let cmd = view words[0]
+    let builtin = support_setting_rules.listed(support_command_line.BUILTINS, cmd)
+    let forced = diagnostics.paginate == Some(true)
+    if diagnostics.paginate == Some(false) {
+        return Ok(false)
+    }
+    if cmd == "whatchanged" {
+        if let Some(row) = git.settings.last(found, "alias.whatchanged") {
+            if !forced || !string.starts_with(option.unwrap_or(clone(row.value), ""), "!") {
+                return Ok(false)
+            }
+        }
+    }
+    let mut preferred: Option[String] = None
+    if !forced {
+        let auto = automatic(words)
+        if cmd == "rev-parse"
+            || cmd == "version"
+            || list.contains(["config", "branch", "tag"], cmd) && !auto {
+            return Ok(false)
+        }
+        if let Some(row) = git.settings.last(found, "pager.\(cmd)") {
+            match git.repository.config_flag(row.value) {
+                Some(false) => {
+                    diagnostics.paginate = Some(false)
+                    return Ok(false)
+                },
+                Some(true) => (),
+                None => {
+                    preferred = clone(row.value)
+                },
+            }
+        } else if !auto {
+            return Ok(false)
+        }
+    }
+    diagnostics.preferred_pager = clone(preferred)
+    let Some(out) = diagnostics.out else {
+        return Ok(false)
+    }
+    if !stdout.is_terminal(out) {
+        return Ok(false)
+    }
+    let name = pager(found, preferred, get)?
+    if name == "cat" || string.is_empty(name) {
+        return Ok(false)
+    }
+    if option.is_none(diagnostics.programs) {
+        return Error("starting a pager is unsupported")
+    }
+    let mut set = environment(call.overrides, get)?
+    let early = !builtin
+        || cmd == "rev-parse"
+        || cmd == "version"
+        || (cmd == "diff" || expanded) && forced
+    let cwd = if early {
+        clone(call.cwd)
+    } else {
+        list.push(mut set, prefix(place.prefix))
+        clone(place.root)
+    }
+    if result.is_err(get("LESS")) {
+        list.push(mut set, ("LESS", b"FRX"))
+    }
+    if result.is_err(get("LV")) {
+        list.push(mut set, ("LV", b"-c"))
+    }
+    let (answer, done) = channel.new::[Result[(), String]](1)
+    let (send, input) = channel.new::[Bytes](1)
+    diagnostics
+        .pending_page = Some(Call(
+        name: take name,
+        cwd: support_location.top(cwd),
+        set: take set,
+        file: None,
+        input: Some(take input),
+        answer: take answer,
+    ))
+    diagnostics.page = Some(Page(send: take send, answer: take done))
+    diagnostics.out = None
+    if !builtin
+        || list.contains(
+            ["log", "whatchanged", "show", "reflog", "rev-list", "blame", "annotate", "bisect"],
+            words[0],
+        )
+        || cmd == "stash" && (forced || git.settings.last(found, "pager.stash") != None) {
+        open_page(mut diagnostics)?
+    }
+    Ok(!(git.settings.flag(found, "color.pager", true) ?=> |why| clone(why.why)))
+}
+
+pkg fn discard_pending(mut d: support_errors.Diagnostics) {
+    if option.is_some(d.pending_page) {
+        d.pending_page = None
+        d.page = None
+    }
+}
+
+pkg fn open_page(mut d: support_errors.Diagnostics) -> Result[(), String] waits {
+    let Some(take call) = replace(mut d.pending_page, None) else {
+        return Ok(())
+    }
+    let result = start_page(d, take call)
+    if let Error(why) = result {
+        d.page = None
+        return support_errors.stop(mut d, 128, "error: \(why)\n")
+    }
+    Ok(())
+}
+
+fn start_page(d: support_errors.Diagnostics, take call: Call) -> Result[(), String] waits {
+    let (Some(h), Some(page)) = (view d.programs, view d.page) else {
+        return Error("cannot start pager")
+    }
+    let _ = channel.send(h.ask, Interactive(take call))
+    let reply = channel.receive(page.answer) ?=> |_| "cannot start pager"
+    take reply
+}
+
+fn close_input(take page: Page) -> Receiver[Result[(), String]] {
+    let Page(send: _, answer: take answer) = page
+    take answer
+}
+
+pkg fn finish_page(take page: Page) -> bool waits {
+    let done = close_input(take page)
+    result.is_ok(result.unwrap_or(channel.receive(done), Error("cannot wait for pager")))
+}
+
+pkg fn write(page: Page, data: Bytes) -> Result[(), String] waits {
+    let _ = channel.send(page.send, clone(data)) ?=> |_| "broken pipe"
+    Ok(())
+}
+
+pkg type Captured: send {
+    success: bool,
+    out: Bytes,
+    err: Bytes,
+}
+
+pkg type Filter: send {
+    cwd: String,
+    name: String,
+    args: List[String],
+    input: Bytes,
+    answer: Sender[Result[Captured, String]],
+}
+
+fn feed(take input: (WriteHalf, Bytes)) -> bool waits {
+    let (take w, take data) = input
+    let mut writer = take w
+    result.is_ok(std.net.send_all(mut writer, [], data, Never))
+}
+
+fn drain(take pipe: ReadHalf) -> Result[Bytes, String] waits {
+    let mut reader = take pipe
+    let mut chunk: Bytes = list.with_capacity(8192)
+    let mut raw: Bytes = []
+    loop {
+        list.clear(mut chunk)
+        match host.recv_bounded(mut reader, mut chunk, 8192, Never) {
+            Ok(0) => return Ok(take raw),
+            Ok(_) => list.append(mut raw, chunk),
+            Error(_) => return Error("cannot read program output"),
+        }
+    }
+}
+
+// The pager may still be consuming output when the next signature needs checking.
+pkg fn filters(take work: (HostExec, Tasks, Receiver[Filter])) waits {
+    while let Ok(take job) = channel.receive(work.2) {
+        let _ = channel.send(
+            job.answer,
+            capture(work.0, work.1, job.cwd, job.name, job.args, job.input),
+        )
+    }
+}
+
+fn capture(
+    host: HostExec,
+    tasks: Tasks,
+    cwd: String,
+    name: String,
+    args: List[String],
+    input: Bytes,
+) -> Result[Captured, String] waits {
+    let mut raw: List[Bytes] = []
+    for arg in args {
+        list.push(mut raw, git.repository.raw_bytes(arg))
+    }
+    let command = HostCommand(
+        args: take raw,
+        inherit_env: true,
+        set: [],
+        remove: [],
+        cwd: clone(cwd),
+        stdin: Pipe,
+        stdout: Pipe,
+        stderr: Pipe,
+        foreground: false,
+    )
+    let Spawned(
+        mut child,
+        take writer,
+        take stdout_pipe,
+        take stderr_pipe,
+    ) = spawn_program(host, name, take command, true) ?=> |_| "cannot run \(name)"
+    let Some(take w) = writer else {
+        return Error("missing program input")
+    }
+    let Some(take r) = stdout_pipe else {
+        return Error("missing program output")
+    }
+    let Some(take e) = stderr_pipe else {
+        return Error("missing program diagnostics")
+    }
+    let sending = task.spawn(tasks, bytes 65536, (take w, clone(input)), feed)
+    let reading = task.spawn(tasks, bytes 65536, take e, drain)
+    let out = drain(take r)
+    let status = exec.wait(mut child, Never)
+    let sent = task.join(take sending) ?=> |_| "cannot feed \(name)"
+    let err = task.join(take reading) ?=> |_| "cannot read \(name) diagnostics"
+    let success = match status {
+        Ok(Exited(0)) => sent,
+        Ok(_) => false,
+        Error(_) => return Error("cannot wait for \(name)"),
+    }
+    Ok(Captured(success, out: out?, err: err?))
+}
+
+// The typed launcher stays on the client side of the repository interface.
+type PackHost: send {
+    host: HostExec,
+    tasks: Tasks,
+}
+
+pkg type PackStarter: send {
+    source: PackHost,
+    run: fn(
+        PackHost,
+        String,
+        u64,
+        git.repository.PackHook,
+        scoped fn(git.repository.PackPiece) -> Result[(), String] waits,
+    ) -> Result[bool, String] waits,
+}
+
+pkg fn pack_starter(host: HostExec, tasks: Tasks) -> PackStarter {
+    PackStarter(source: PackHost(host, tasks), run: stream_pack)
+}
+
+pkg fn for_pack(programs: Option[Host]) -> Option[PackStarter] {
+    if let Some(h) = view programs {
+        return Some(h.pack)
+    }
+    None
+}
+
+fn read_pack_pipe(take work: (ReadHalf, bool, Sender[git.repository.PackPiece])) -> bool waits {
+    let (take pipe, progress, take send) = take work
+    let mut reader = take pipe
+    loop {
+        let mut data: Bytes = list.with_capacity(65536)
+        match host.recv_bounded(mut reader, mut data, 65536, Never) {
+            Error(_) => return false,
+            Ok(0) => return true,
+            Ok(_) => (),
+        }
+        let piece = if progress {
+            git.repository.Progress(take data)
+        } else {
+            git.repository.Pack(take data)
+        }
+        if result.is_err(channel.send(send, take piece)) {
+            return false
+        }
+    }
+}
+
+pkg fn run_pack(
+    starter: Option[PackStarter],
+    cwd: String,
+    version: u64,
+    request: git.repository.PackHook,
+    send: scoped fn(git.repository.PackPiece) -> Result[(), String] waits,
+) -> Result[bool, String] waits {
+    let Some(h) = starter else {
+        return Error("unsupported uploadpack.packObjectsHook")
+    }
+    h.run(h.source, cwd, version, request, send)
+}
+
+fn stream_pack(
+    source: PackHost,
+    cwd: String,
+    version: u64,
+    request: git.repository.PackHook,
+    send: scoped fn(git.repository.PackPiece) -> Result[(), String] waits,
+) -> Result[bool, String] waits {
+    let PackHost(host, tasks) = source
+    let mut args: List[Bytes] = []
+    for arg in request.args {
+        list.push(mut args, git.repository.raw_bytes(arg))
+    }
+    let mut set: List[(String, Bytes)] = [("GIT_DIR", b".")]
+    if version != 0 {
+        list.push(mut set, ("GIT_PROTOCOL", git.repository.raw_bytes("version=\(version)")))
+    }
+    let command = HostCommand(
+        args: take args,
+        inherit_env: true,
+        set: take set,
+        remove: [],
+        cwd: clone(cwd),
+        stdin: Pipe,
+        stdout: Pipe,
+        stderr: Pipe,
+        foreground: false,
+    )
+    let Spawned(
+        mut child,
+        take writer,
+        take out,
+        take err,
+    ) = launch(host, request.command, take command)
+        ?=> |why| {
+            if let Some(rest) = string.strip_prefix(why, "cannot run \(request.command): ") {
+                "cannot exec '\(request.command)': \(rest)"
+            } else {
+                clone(why)
+            }
+        }
+    let Some(take input) = writer else {
+        return Error("missing pack input")
+    }
+    let Some(take output) = out else {
+        return Error("missing pack output")
+    }
+    let Some(take progress) = err else {
+        return Error("missing pack diagnostics")
+    }
+    // Drain both outputs while writing revisions. A full channel blocks both readers.
+    let (pieces, stream) = channel.new::[git.repository.PackPiece](1)
+    let writing = task.spawn(tasks, bytes 65536, (take input, clone(request.input)), feed)
+    let reading = task.spawn(
+        tasks,
+        bytes 262144,
+        (take output, false, channel.sender(pieces)),
+        read_pack_pipe,
+    )
+    let errors = task.spawn(tasks, bytes 262144, (take progress, true, take pieces), read_pack_pipe)
+    while let Ok(take piece) = channel.receive(stream) {
+        if let Error(take why) = send(piece) {
+            let _ = exec.signal(mut child, SigKill)
+            let _ = std.task.cancel_join(take writing)
+            let _ = std.task.cancel_join(take reading)
+            let _ = std.task.cancel_join(take errors)
+            let _ = exec.wait(mut child, Never)
+            return Error(take why)
+        }
+    }
+    let stdout_ok = task.join(take reading)
+    let stderr_ok = task.join(take errors)
+    let status = exec.wait(mut child, Never)
+    // An early exit may close stdin. Its status decides whether the output is usable.
+    let _ = task.join(take writing)
+    let success = match status {
+        Ok(Exited(0)) => true,
+        _ => false,
+    }
+    Ok(
+        success
+            && result.unwrap_or(take stdout_ok, false)
+            && result.unwrap_or(take stderr_ok, false),
+    )
+}

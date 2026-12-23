@@ -1,0 +1,1123 @@
+/// Incremental packs reachable loose objects. The others combine every pack without a
+/// .keep file and differ in what they do with unreachable objects: Combine drops them,
+/// Retain packs them with the rest, Loosen writes them loose and Cruft packs them apart.
+/// A factor makes Incremental take every loose object, reachable or not, and merge small packs.
+pub type RepackMode: key = Incremental | Combine | Retain | Loosen | Cruft
+
+pub type Repacking {
+    mode: RepackMode,
+    remove: bool,
+    // Leave out what a repository this one borrows from has.
+    local: bool,
+    reuse: Reuse,
+    factor: u64,
+    // Loosen and Cruft drop unreachable packed objects no newer than this.
+    expire: Option[i64],
+    // Write bitmaps. Without a choice the settings decide, and then whether the repository is bare.
+    maps: Option[bool],
+    // Copy what packs with a .keep file hold as well, which is the default if bitmaps are asked for.
+    kept: Option[bool],
+    effort: Effort,
+    // The file names of packs to leave as they are. New packs do without what these hold.
+    staying: List[String],
+    /// The most bytes in one cruft pack. None goes by the limit for all packs, `effort.size`. An
+    /// object that is larger by itself still gets a pack, of its own.
+    cruft_size: Option[u64],
+    /// Cruft leaves cruft packs of at least this many bytes as they are, unless old objects are to
+    /// go. None combines all of them.
+    cruft_below: Option[u64],
+    sift: Option[Sifting],
+    /// Where Cruft puts a pack of the objects that `expire` lets go, if it removes anything.
+    expired: Option[ExpiredPack],
+}
+
+/// Where a pack of expired objects goes.
+pub type ExpiredPack {
+    folder: Dir,
+    /// The start of the pack's name, before its hash.
+    prefix: String,
+}
+
+/// Leaves objects out of the main pack, never what references, reflogs and the index name
+/// themselves. Unless the mode is Incremental, what the replaced packs hold and no other new pack
+/// does goes into a pack of its own.
+pub type Sifting {
+    filter: Filter,
+    /// The folder and the start of the name for that pack, if it isn't to be in the repository.
+    /// Its objects are then missing from the repository.
+    aside: Option[(Dir, String)],
+}
+
+/// The usual way to repack a repository: remove what is replaced and leave borrowed objects alone.
+pub fn repacking(mode: RepackMode) -> Repacking {
+    Repacking(
+        mode,
+        remove: true,
+        local: true,
+        reuse: All,
+        factor: 0,
+        expire: None,
+        maps: None,
+        kept: None,
+        effort: usual_effort(),
+        staying: [],
+        cruft_size: None,
+        cruft_below: None,
+        sift: None,
+        expired: None,
+    )
+}
+
+/// Why packs have no bitmaps although they were wanted: a pack lacks something that a commit in it
+/// reaches, or the objects take several packs.
+pub type Unmapped: key = Gaps | Split
+
+pub type Repacked: key {
+    // False when there was nothing to pack.
+    packed: bool,
+    /// Several packs count only when bitmaps were asked for, not when they come by default.
+    unmapped: Option[Unmapped],
+}
+
+fn is_staying(plan: Repacking, stem: String) -> bool {
+    list.contains(plan.staying, "\(std.path.name(stem)).pack")
+}
+
+type PackGroup {
+    held: LocalPack,
+    promised: bool,
+    kept: bool,
+    // A cruft pack that stays, though what is reachable now is copied from it.
+    frozen: bool,
+    pack: (u64, u64, i64),
+    index: (u64, u64, i64),
+}
+
+// Nothing when another run removed the file.
+fn pack_version(repo: Repository, path: String) -> Result[Option[(u64, u64, i64)], String] waits {
+    let (dir, at) = own_place(repo, path)
+    let info = match host.stat(dir, at) {
+        Ok(found) => found,
+        Error(NotFound) => return Ok(None),
+        Error(_) => return Error("cannot inspect \(path)"),
+    }
+    let File = info.kind else {
+        return Error("unexpected pack file type")
+    }
+    Ok(Some((info.inode, info.size, info.modified_ns)))
+}
+
+fn select_groups(
+    repo: Repository,
+    plan: Repacking,
+    all: bool,
+    with_kept: bool,
+) -> Result[List[PackGroup], String] waits {
+    let factor = plan.factor
+    let mut groups: List[PackGroup] = []
+    let mut promises: List[PackGroup] = []
+    let scan_trust: Trust = if factor > 0 {
+        Appending
+    } else {
+        Verified
+    }
+    for stem in pack_stems(repo)? {
+        let kept = own_exists(repo, "\(stem).keep")
+        if kept && !with_kept || is_staying(plan, stem) {
+            continue
+        }
+        let promised = from_promisor(repo, stem)
+        let Some(pack) = pack_version(repo, "\(stem).pack")? else {
+            continue
+        }
+        let Some(index) = pack_version(repo, "\(stem).idx")? else {
+            continue
+        }
+        let Some(take held) = local_pack_with(repo, stem, scan_trust)? else {
+            continue
+        }
+        if held.has_times && !all {
+            continue
+        }
+        let mut frozen = false
+        if let Some(size) = plan.cruft_below && plan.mode == Cruft && plan.expire == None {
+            frozen = held.has_times && pack.1 >= size
+        }
+        let group = PackGroup(held: take held, promised, kept, frozen, pack, index)
+        if promised {
+            list.push(mut promises, take group)
+        } else {
+            list.push(mut groups, take group)
+        }
+    }
+    if factor > 0 {
+        roll_up(mut groups, factor)
+        roll_up(mut promises, factor)
+    }
+    while let Some(take group) = list.pop(mut promises) {
+        list.push(mut groups, take group)
+    }
+    if factor > 0 {
+        let mut g = 0u64
+        while g < list.len(groups) {
+            if let Some((take idx, _)) = open_pack_index(repo, groups[g].held.stem, Verified)? {
+                groups[g].held.idx = take idx
+                g += 1
+            } else {
+                let _ = list.remove(mut groups, g)
+            }
+        }
+    }
+    Ok(take groups)
+}
+
+// Leaves the fewest small packs whose merger makes each pack at least `factor` times the size of
+// the next smaller one. Loose objects go along without counting.
+fn roll_up(mut groups: List[PackGroup], factor: u64) {
+    list.sort_stable(
+        mut groups,
+        fn(a: PackGroup, b: PackGroup) -> Order {
+            order.compare(a.held.count, b.held.count)
+        },
+    )
+    let mut cut = 0u64
+    for i in 1u64 .. list.len(groups) {
+        if groups[i].held.count / factor < groups[i - 1].held.count {
+            cut = i + 1
+        }
+    }
+    let mut total = 0u64
+    for i in 0u64 .. list.len(groups) {
+        if i >= cut {
+            if groups[i].held.count / factor >= total {
+                break
+            }
+            cut = i + 1
+        }
+        total += groups[i].held.count
+    }
+    while list.len(groups) > cut {
+        let _ = list.pop(mut groups)
+    }
+}
+
+// Which groups to look through.
+type GroupPart: key = Promised | Usual | Thawed | Frozen
+
+fn is_part(group: PackGroup, part: GroupPart) -> bool {
+    match part {
+        Promised => group.promised,
+        Usual => !group.promised,
+        Thawed => !group.promised && !group.frozen,
+        Frozen => !group.promised && group.frozen,
+    }
+}
+
+// Streams the entries of some of the groups. Forgets a group whose pack another run removed or
+// changed, so this run neither copies nor removes it.
+fn each_group_entry(
+    mut groups: List[PackGroup],
+    part: GroupPart,
+    visit: scoped fn(Bytes, i64) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut g = 0u64
+    while g < list.len(groups) {
+        if is_part(groups[g], part) && !each_pack_entry(mut groups[g].held, visit)? {
+            let _ = list.remove(mut groups, g)
+        } else {
+            g += 1
+        }
+    }
+    Ok(())
+}
+
+// Collects the unreachable objects the plan still holds on to, with their latest times,
+// into a compact PackSet + parallel timestamp list. If the plan wants a pack of them, those that are
+// too old go to `aged`, with their times in `ages`.
+fn unreachable_set(
+    mut repo: Repository,
+    files: List[LooseFile],
+    mut groups: List[PackGroup],
+    plan: Repacking,
+    mut lent: LentPacks,
+    mut live: Marks,
+    mut naming: RecentAnswer,
+    mut aged: PackSet,
+    mut ages: List[i64],
+) -> Result[(PackSet, List[i64]), String] waits {
+    let mut set = new_set(repo.width)
+    let mut times: List[i64] = []
+    let mut most = list.len(files)
+    for group in groups {
+        if !group.promised {
+            most += group.held.count
+        }
+    }
+    let live_count = list.len(live.kinds)
+    let est = if most > live_count {
+        most - live_count
+    } else {
+        most
+    }
+    widen_set(mut set, est)
+    list.reserve(mut times, est)
+    // What a pack that stays has, with the time it has there. Only a later time needs a new pack.
+    let mut resting = new_set(repo.width)
+    let mut rested: List[i64] = []
+    each_group_entry(
+        mut groups,
+        Frozen,
+        scoped fn(name: Bytes, until: i64) -> Result[(), String] waits {
+            let time = seconds(until)
+            let (row, added) = add_entry(mut resting, name)?
+            if added {
+                list.push(mut rested, time)
+            } else {
+                rested[row] = order.max(rested[row], time)
+            }
+            Ok(())
+        },
+    )?
+    let rests = scoped fn(name: Bytes, time: i64) -> bool {
+        if let Some(row) = find_entry(resting, name) {
+            rested[row] >= time
+        } else {
+            false
+        }
+    }
+    for file in files {
+        let raw = object.raw_bytes(file.id)
+        let name = list.slice(inline.as_list(raw), 0, object.size(file.id))
+        if has_name(live.names, name) {
+            continue
+        }
+        let time = seconds(file.modified)
+        if rests(name, time) {
+            continue
+        }
+        let (row, added) = add_entry(mut set, name)?
+        if added {
+            list.push(mut times, time)
+        } else if times[row] < time {
+            times[row] = time
+        }
+    }
+    // Loosening drops only what is packed.
+    let safe = if plan.mode == Loosen && !naming.early {
+        list.len(set.entries)
+    } else {
+        0
+    }
+    each_group_entry(
+        mut groups,
+        Thawed,
+        scoped fn(name: Bytes, until: i64) -> Result[(), String] waits {
+            if has_name(live.names, name) {
+                return Ok(())
+            }
+            let time = seconds(until)
+            if rests(name, time) {
+                return Ok(())
+            }
+            let (row, added) = add_entry(mut set, name)?
+            if added {
+                list.push(mut times, time)
+            } else if times[row] < time {
+                times[row] = time
+            }
+            Ok(())
+        },
+    )?
+    let mut keep_mask: Bytes = []
+    let mut filtering = false
+    let n = list.len(set.entries)
+    if !list.is_empty(repo.lenders) && n > 0 {
+        filtering = true
+        keep_mask = list.filled(n, 1u8)
+        for row in 0u64 .. n {
+            let elsewhere = if plan.local || plan.mode == Loosen {
+                let id = entry_oid(set, row)
+                is_lent(mut repo, mut lent, id)?
+            } else {
+                lent_packed(mut repo, mut lent, entry_name(set, row))?
+            }
+            if elsewhere {
+                keep_mask[row] = 0
+            }
+        }
+    }
+    if let Some(cutoff) = plan.expire && n > 0 {
+        let recent = scoped fn(row: u64) -> bool {
+            (!filtering || keep_mask[row] != 0) && times[row] > cutoff
+        }
+        if list.any(
+            times,
+            scoped fn(time: i64) -> bool {
+                time > cutoff
+            },
+        ) {
+            note_kinds(mut repo, mut set)?
+            mark_recent(mut repo, set, recent, mut live)?
+        }
+        let mut named = new_set(repo.width)
+        if list.any(
+            list.slice(times, safe, n),
+            scoped fn(time: i64) -> bool {
+                time <= cutoff
+            },
+        ) {
+            ask_named(repo, mut naming)?
+            named = mark_named(mut repo, naming, mut live)?
+        }
+        let any_named = !list.is_empty(named.entries)
+        let spared = order.min(cutoff, repo.now.now)
+        if !filtering {
+            filtering = true
+            keep_mask = list.filled(n, 1u8)
+        }
+        for row in 0u64 .. n {
+            if keep_mask[row] == 0 || times[row] > cutoff {
+                continue
+            }
+            let name = entry_name(set, row)
+            if has_name(live.names, name) || any_named && option.is_some(find_entry(named, name)) {
+                times[row] = order.max(times[row], spared)
+            } else {
+                keep_mask[row] = 0
+                if option.is_some(plan.expired) {
+                    let _ = add_entry(mut aged, name)?
+                    list.push(mut ages, times[row])
+                }
+            }
+        }
+    }
+    if filtering {
+        let mut kept = 0u64
+        for row in 0u64 .. n {
+            if keep_mask[row] != 0 {
+                kept += 1
+            }
+        }
+        if kept < n {
+            let mut next_set = new_set(repo.width)
+            let mut next_times: List[i64] = list.with_capacity(kept)
+            widen_set(mut next_set, kept)
+            for row in 0u64 .. n {
+                if keep_mask[row] != 0 {
+                    let _ = add_entry(mut next_set, entry_name(set, row))?
+                    list.push(mut next_times, times[row])
+                }
+            }
+            set = take next_set
+            times = take next_times
+        }
+    }
+    Ok((take set, take times))
+}
+
+// Fails when something reachable is neither in the set nor stored anywhere else, unless a remote
+// promised it or the filter leaves it out, which adds its name to `gone`. True when the set has
+// everything reachable.
+fn check_held(
+    mut repo: Repository,
+    live: Marks,
+    set: PackSet,
+    sieve: Option[Sieve],
+    mut gone: NameSet,
+) -> Result[bool, String] waits {
+    let mut whole = true
+    let mut lost: List[object.Id] = []
+    let partial = is_partial(repo)
+    for row in 0u64 .. list.len(live.kinds) {
+        if option.is_none(find_entry(set, name_at(live.names, row))) {
+            whole = false
+            let id = row_id(live, repo.format, row)
+            if !has_now(mut repo, id)? {
+                if let Some(
+                    sieve,
+                ) = view sieve && !sieve_keeps(sieve, id, code_kind(live.kinds[row]), Some(0)) {
+                    let _ = add_name(mut gone, name_at(live.names, row))
+                    continue
+                }
+                if !partial {
+                    return Error("unable to read \(object.hex(id))")
+                }
+                list.push(mut lost, take id)
+            }
+        }
+    }
+    check_promised(mut repo, lost)?
+    Ok(whole)
+}
+
+fn has_kept_packs(repo: Repository) -> Result[bool, String] waits {
+    for stem in pack_stems(repo)? {
+        if own_exists(repo, "\(stem).keep") {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// The choice about bitmaps, or else what the settings say.
+fn asked_maps(repo: Repository, choice: Option[bool]) -> Result[Option[bool], String] {
+    let mut asked: Option[bool] = None
+    // One is the older name of the other, so the last of either counts.
+    for entry in repo.settings.rows {
+        if entry.key == "repack.writebitmaps" || entry.key == "pack.writebitmaps" {
+            let Some(flag) = config_flag(entry.value) else {
+                let text = option.unwrap_or(clone(entry.value), "")
+                return Error("bad boolean config value '\(text)' for '\(entry.key)'")
+            }
+            asked = Some(flag)
+        }
+    }
+    if option.is_some(choice) {
+        asked = choice
+    }
+    Ok(asked)
+}
+
+/// Whether a multi-pack index written after a repack gets bitmaps, given the caller's choice. The
+/// packs get none then.
+pub fn maps_all_packs(repo: Repository, choice: Option[bool]) -> Result[bool, String] waits {
+    // Bitmaps know nothing of cut history, and would be wrong once more of it arrives.
+    Ok(asked_maps(repo, choice)? == Some(true) && map.is_empty(shallow_roots(repo)?))
+}
+
+// Whether to write bitmaps, and whether to copy what kept packs hold.
+fn map_plan(repo: Repository, plan: Repacking) -> Result[(bool, bool), String] waits {
+    let asked = asked_maps(repo, plan.maps)?
+    let all = plan.mode != Incremental
+    if !all && asked == Some(true) {
+        return Error(
+            "Incremental repacks are incompatible with bitmap indexes.  Use\n--no-write-bitmap-index or disable the pack.writeBitmaps configuration.",
+        )
+    }
+    let mut kept = plan.kept
+    if kept == None {
+        kept = config_switch(repo, "repack.packkeptobjects")?
+    }
+    let with_kept = option.unwrap_or(kept, asked == Some(true))
+    // Bitmaps know nothing of cut history, and would be wrong once more of it arrives.
+    let mut wanted = all && !is_partial(repo) && map.is_empty(shallow_roots(repo)?)
+    if asked == None {
+        wanted = wanted
+            && config_flag(config_value(repo, "core.bare")) == Some(true)
+            && (with_kept || !has_kept_packs(repo)?)
+    } else {
+        wanted = wanted && asked == Some(true)
+    }
+    Ok((wanted, with_kept))
+}
+
+type KeptPacks {
+    packs: List[LocalPack],
+    files: List[Option[HostFile]],
+}
+
+// The packs that stay beside the new ones, whose objects new packs do without.
+fn kept_packs(
+    repo: Repository,
+    plan: Repacking,
+    with_kept: bool,
+) -> Result[KeptPacks, String] waits {
+    let mut kept = KeptPacks(packs: [], files: [])
+    for stem in pack_stems(repo)? {
+        if !is_staying(plan, stem) && (with_kept || !own_exists(repo, "\(stem).keep")) {
+            continue
+        }
+        // Objects that nothing reaches can leave a cruft pack at any time.
+        if let Some(take pack) = local_pack(repo, stem)? && !pack.has_times {
+            list.push(mut kept.packs, take pack)
+            list.push(mut kept.files, None)
+        }
+    }
+    Ok(take kept)
+}
+
+fn name_id(format: object.Format, name: Bytes) -> object.Id {
+    option.unwrap(object.from_bytes(format, name))
+}
+
+fn is_kept(mut kept: KeptPacks, id: object.Id) -> Result[bool, String] waits {
+    for k in 0u64 .. list.len(kept.packs) {
+        if option.is_some(pack_row(mut kept.packs[k], mut kept.files[k], id)?) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// Adds what is reachable and only borrowed, so that the repository can do without its lenders.
+// Unless `all` is set, what a lender has in a pack stays there.
+fn add_borrowed(
+    mut repo: Repository,
+    live: Marks,
+    promised: PackSet,
+    all: bool,
+    mut kept: KeptPacks,
+    mut set: PackSet,
+) -> Result[(), String] waits {
+    for row in 0u64 .. list.len(live.kinds) {
+        let name = name_at(live.names, row)
+        if option.is_some(find_entry(set, name)) || option.is_some(find_entry(promised, name)) {
+            continue
+        }
+        let id = row_id(live, repo.format, row)
+        let here = if all {
+            is_kept(mut kept, id)?
+        } else {
+            result.is_ok(locate(mut repo, id))
+        }
+        if !here && has_now(mut repo, id)? {
+            let _ = add_entry(mut set, name)?
+        }
+    }
+    Ok(())
+}
+
+fn repack_sieve(mut repo: Repository, live: Marks, filter: Filter) -> Result[Sieve, String] waits {
+    let mut commits: List[object.Id] = []
+    for row in 0u64 .. list.len(live.kinds) {
+        if live.kinds[row] == 1 {
+            let id = row_id(live, repo.format, row)
+            if has_now(mut repo, id)? {
+                list.push(mut commits, take id)
+            }
+        }
+    }
+    let wants = pack_tips(mut repo, true, true, false)?
+    let staged = pack_tips(mut repo, false, false, true)?
+    make_sieve(mut repo, commits, wants, staged, filter)
+}
+
+// Drops from a set the reachable objects that the filter leaves out, except for those in `spared`,
+// and adds the names dropped to `gone`.
+fn sift_set(
+    mut repo: Repository,
+    live: Marks,
+    sieve: Sieve,
+    spared: NameSet,
+    mut set: PackSet,
+    mut gone: NameSet,
+) -> Result[(), String] waits {
+    let sized = weighs(sieve.filter)
+    let mut kept = new_set(repo.width)
+    for row in 0u64 .. list.len(set.entries) {
+        let name = entry_name(set, row)
+        let known = find_name(live.names, name)
+        if option.is_none(known) || has_name(spared, name) {
+            let _ = add_entry(mut kept, name)?
+            continue
+        }
+        let id = entry_oid(set, row)
+        let kind = code_kind(live.kinds[option.unwrap(known)])
+        let size = if sized && kind == Blob {
+            unverified_header(mut repo, id)?.1
+        } else {
+            0
+        }
+        if sieve_keeps(sieve, id, kind, Some(size)) {
+            let _ = add_entry(mut kept, name)?
+        } else {
+            let _ = add_name(mut gone, name)
+        }
+    }
+    set = take kept
+    Ok(())
+}
+
+// Gives the entries of a set the paths and ages that the walk noted, if it noted any.
+fn name_set(live: Marks, mut set: PackSet) {
+    let Some(traces) = view live.traces else {
+        return
+    }
+    let mut known = 0u64
+    for row in 0u64 .. list.len(set.entries) {
+        let Some(at) = find_name(live.names, entry_name(set, row)) else {
+            continue
+        }
+        let mut e = entry(set, row)
+        e.hint = int.narrow(traces[at] >> 32)
+        e.out = traces[at] & 0xffffffff
+        put_entry(mut set, row, e)
+        known += 1
+    }
+    set.named = known == list.len(set.entries)
+}
+
+fn repack_locked(
+    mut repo: Repository,
+    plan: Repacking,
+    mut naming: RecentAnswer,
+) -> Result[Repacked, String] waits {
+    let (wanted, with_kept) = map_plan(repo, plan)?
+    let chosen = asked_maps(repo, plan.maps)? == Some(true)
+    let all = plan.mode != Incremental
+    let geometric = !all && plan.factor > 0
+    let files = local_loose(repo)?
+    // Both lists come before the look at what is in use. What someone stores and refers to after
+    // that is not in them, so this run leaves it alone.
+    let mut groups = if all || geometric {
+        select_groups(repo, plan, all, with_kept)?
+    } else {
+        []
+    }
+    let mut live = if geometric {
+        no_marks(repo.width)
+    } else {
+        let blank = if may_part(repo, all && plan.effort.islands) {
+            traced_marks(repo.width)
+        } else {
+            no_marks(repo.width)
+        }
+        mark_reachable(mut repo, [], take blank)?
+    }
+    let mut set = new_set(repo.width)
+    open_indexes(mut repo) ?=> |fault| load_error(fault)
+    let mut lent = no_lent_packs()
+    // What they hold stays out of the new packs, even if another pack or a file has it as well.
+    let mut kept = if all {
+        kept_packs(repo, plan, with_kept)?
+    } else {
+        KeptPacks(packs: [], files: [])
+    }
+    let sparing = !list.is_empty(kept.packs)
+    for file in files {
+        if (geometric || plan.mode == Retain || marked(live, file.id))
+            && (all || result.is_err(locate(mut repo, file.id)))
+            && !(plan.local && is_lent(mut repo, mut lent, file.id)?)
+            && !(sparing && is_kept(mut kept, file.id)?) {
+            let _ = add_entry(
+                mut set,
+                list.slice(inline.as_list(object.raw_bytes(file.id)), 0, object.size(file.id)),
+            )?
+        }
+    }
+    // What a remote promised stays in packs of its own, so that gaps in it can be told from loss.
+    let mut promised = new_set(repo.width)
+    let mut most = list.len(set.entries)
+    let mut promised_most = 0u64
+    let live_count = list.len(live.kinds)
+    for g in 0u64 .. list.len(groups) {
+        if groups[g].promised {
+            promised_most += groups[g].held.count
+        } else {
+            most += groups[g].held.count
+        }
+    }
+    if promised_most > 0 {
+        widen_set(mut promised, promised_most)
+        each_group_entry(
+            mut groups,
+            Promised,
+            scoped fn(name: Bytes, _: i64) -> Result[(), String] waits {
+                if !(sparing && is_kept(mut kept, name_id(repo.format, name))?) {
+                    let _ = add_entry(mut promised, name)?
+                }
+                Ok(())
+            },
+        )?
+    }
+    let need_live_only = all && plan.mode != Retain
+    let est = if need_live_only {
+        order.min(most, list.len(set.entries) + live_count)
+    } else {
+        most
+    }
+    if !need_live_only || live_count > 0 {
+        widen_set(mut set, est)
+        each_group_entry(
+            mut groups,
+            Usual,
+            scoped fn(name: Bytes, _: i64) -> Result[(), String] waits {
+                if (promised_most == 0 || option.is_none(find_entry(promised, name)))
+                    && (!need_live_only || has_name(live.names, name))
+                    && !(all && plan.local && lent_name(mut repo, mut lent, name)?)
+                    && !(sparing && is_kept(mut kept, name_id(repo.format, name))?) {
+                    let _ = add_entry(mut set, name)?
+                }
+                Ok(())
+            },
+        )?
+    }
+    let sorts = all && option.is_some(plan.sift)
+    // Keeping everything the repository has goes before the filter.
+    let mut own = new_names(repo.width)
+    if sorts && plan.mode == Retain {
+        note_names(set, mut own)
+    }
+    if !plan.local && !geometric && !list.is_empty(repo.lenders) {
+        add_borrowed(mut repo, live, promised, all, mut kept, mut set)?
+    }
+    // Kept packs stay as they are, whether or not their objects were copied.
+    let mut staying: List[PackGroup] = []
+    let mut g = 0u64
+    while g < list.len(groups) {
+        if groups[g].kept {
+            list.push(mut staying, list.remove(mut groups, g))
+        } else {
+            g += 1
+        }
+    }
+    if !sorts {
+        list.clear(mut staying)
+    }
+    if !sorts {
+        kept = KeptPacks(packs: [], files: [])
+    }
+    let mut rules = pack_rules(repo, plan.reuse, plan.effort)?
+    rules.offsets = option.unwrap_or(config_switch(repo, "repack.usedeltabaseoffset")?, true)
+    rules.islands = rules.islands && !geometric
+    if wanted {
+        hint_as_usual(repo, mut rules)
+    }
+    let unused_rules = if plan.mode == Cruft {
+        cruft_rules(repo, plan, rules)?
+    } else {
+        clone(rules)
+    }
+    let mut split = false
+    let mut mapped = wanted
+    let mut unmarked = false
+    let mut stems: List[String] = []
+    let mut aside_count = 0u64
+    let sieve = if let Some(sift) = view plan.sift && !geometric {
+        Some(repack_sieve(mut repo, live, sift.filter)?)
+    } else {
+        None
+    }
+    let mut gone = new_names(repo.width)
+    if all && !(list.is_empty(set.entries) && list.is_empty(promised.entries)) {
+        mapped = check_held(mut repo, live, set, sieve, mut gone)? && mapped
+    }
+    // The pack of what is left takes the unreachable objects too, unless it is kept elsewhere.
+    let elsewhere = if let Some(sift) = view plan.sift {
+        option.is_some(sift.aside)
+    } else {
+        false
+    }
+    if let Some(sieve) = view sieve {
+        let broken = wanted && name_count(gone) > 0
+        sift_set(mut repo, live, sieve, own, mut set, mut gone)?
+        let apart = chosen && !list.is_empty(promised.entries)
+        // Bitmaps need everything that the pack's commits reach.
+        if !sparing && (broken || apart || (mapped || chosen) && name_count(gone) > 0) {
+            let name = if name_count(gone) > 0 {
+                name_at(gone, 0)
+            } else {
+                entry_name(promised, 0)
+            }
+            let hex = object.hex(name_id(repo.format, name))
+            say(
+                repo,
+                "warning: Failed to write bitmap index. Packfile doesn't have full closure (object ",
+                string.as_bytes(hex),
+                " is missing)",
+            )
+            return Error("failed to write bitmap index")
+        }
+        if plan.mode == Cruft || plan.mode == Loosen && elsewhere {
+            // What the filter leaves out goes with the unreachable objects.
+            let mut rest = no_marks(repo.width)
+            for row in 0u64 .. list.len(live.kinds) {
+                let name = name_at(live.names, row)
+                if !has_name(gone, name) {
+                    let _ = mark_name(mut rest, name, live.kinds[row])?
+                }
+            }
+            live = take rest
+        }
+    }
+    if rules.alike == ByName {
+        name_set(live, mut set)
+    }
+    let need_dropped = plan.mode == Cruft
+        || plan.mode == Loosen && plan.remove && (!sorts || elsewhere)
+    // A command that fails has to leave everything as it was, so it runs before anything is written.
+    let mut settled: Option[(PackSet, List[i64])] = None
+    let mut aged = new_set(repo.width)
+    let mut ages: List[i64] = []
+    let sets_aside = plan.mode == Cruft && plan.remove && option.is_some(plan.expired)
+    if need_dropped && (sorts || sets_aside || !list.is_empty(config_values(repo, RECENT_HOOK))) {
+        settled = Some(
+            unreachable_set(
+                mut repo,
+                files,
+                mut groups,
+                plan,
+                mut lent,
+                mut live,
+                mut naming,
+                mut aged,
+                mut ages,
+            )?,
+        )
+    }
+    if !need_dropped || option.is_some(settled) {
+        live = no_marks(repo.width)
+    }
+    if let Some(place) = view plan.expired && sets_aside && !list.is_empty(aged.entries) {
+        // One pack, however large.
+        let mut whole = clone(unused_rules)
+        whole.size = 0
+        let to = Some((place.folder, clone(place.prefix)))
+        let _ = store_pack(mut repo, mut aged, whole, Some(take ages), None, to, mut unmarked)?
+        ages = []
+    }
+    aged = new_set(repo.width)
+    if let Some(sift) = view plan.sift && sorts {
+        // First of all, because a folder elsewhere may turn out not to take it. Nothing the old
+        // packs hold may be lost with them, reachable or not.
+        let mut named = new_names(repo.width)
+        note_names(set, mut named)
+        note_names(promised, mut named)
+        if let Some((early, _)) = view settled && plan.mode == Cruft {
+            note_names(early, mut named)
+        }
+        let mut left = new_set(repo.width)
+        let add = scoped fn(name: Bytes, _: i64) -> Result[(), String] waits {
+            if !has_name(named, name)
+                && !(plan.local && lent_name(mut repo, mut lent, name)?)
+                && !(sparing && is_kept(mut kept, name_id(repo.format, name))?) {
+                let _ = add_entry(mut left, name)?
+            }
+            Ok(())
+        }
+        each_group_entry(mut groups, Thawed, add)?
+        each_group_entry(mut staying, Thawed, add)?
+        list.clear(mut staying)
+        kept = KeptPacks(packs: [], files: [])
+        let names = store_pack(mut repo, mut left, rules, None, None, sift.aside, mut unmarked)?
+        if !elsewhere {
+            add_stems(repo, names, mut stems)
+        }
+        aside_count = list.len(stems)
+    }
+    if !list.is_empty(promised.entries) {
+        let names = store_pack(mut repo, mut promised, rules, None, Some(""), None, mut unmarked)?
+        add_stems(repo, names, mut stems)
+    }
+    promised = new_set(repo.width)
+    if !list.is_empty(set.entries) {
+        let whole = mapped
+        let names = store_pack(mut repo, mut set, rules, None, None, None, mut mapped)?
+        split = whole && list.len(names) > 1
+        add_stems(repo, names, mut stems)
+    }
+    set = new_set(repo.width)
+    if need_dropped {
+        let (mut dropped, times) = match take settled {
+            Some(take early) => take early,
+            None => unreachable_set(
+                mut repo,
+                files,
+                mut groups,
+                plan,
+                mut lent,
+                mut live,
+                mut naming,
+                mut aged,
+                mut ages,
+            )?,
+        }
+        live = no_marks(repo.width)
+        if plan.mode == Cruft && !list.is_empty(dropped.entries) {
+            let names = store_pack(
+                mut repo,
+                mut dropped,
+                unused_rules,
+                Some(times),
+                None,
+                None,
+                mut unmarked,
+            )?
+            add_stems(repo, names, mut stems)
+        }
+        if plan.mode == Loosen {
+            for row in 0u64 .. list.len(dropped.entries) {
+                let id = entry_oid(dropped, row)
+                let Error(NotFound) = host.stat(repo.store, "\(repo.base)\(loose_path(id))") else {
+                    continue
+                }
+                let obj = read(mut repo, id)?
+                if write_cached(mut repo, obj.kind, obj.body)? != id {
+                    return Error("cannot loosen packed object")
+                }
+            }
+        }
+    }
+    if plan.remove {
+        // The names of the new packs must be on disk before the old ones go.
+        if repo.hardens.pack {
+            if let Some(sift) = view plan.sift {
+                if let Some((aside, _)) = view sift.aside {
+                    sync_names(aside)?
+                }
+            }
+            if let Some(place) = view plan.expired && sets_aside {
+                sync_names(place.folder)?
+            }
+            if !list.is_empty(stems) {
+                sync_names(new_pack_dir(mut repo)?)?
+            }
+        }
+        remove_replaced(repo, groups, stems, geometric)?
+        repo.indexes = None
+        let _ = drop_duplicates(mut repo, files, stems, false)?
+        drop_empty_fans(repo)?
+    }
+    let packed = list.len(stems) > aside_count
+    let mut unmapped: Option[Unmapped] = None
+    if packed && wanted && !mapped {
+        if !split {
+            unmapped = Some(Gaps)
+        } else if chosen {
+            unmapped = Some(Split)
+        }
+    }
+    Ok(Repacked(packed, unmapped))
+}
+
+// Not every file system can sync a folder.
+fn sync_names(dir: Dir) -> Result[(), String] waits {
+    match host.sync_dir(dir) {
+        Ok(()) | Error(Other(22 | 45 | 95)) => Ok(()),
+        Error(_) => Error("cannot sync the folder of the new packs"),
+    }
+}
+
+fn note_names(set: PackSet, mut names: NameSet) {
+    for row in 0u64 .. list.len(set.entries) {
+        let _ = add_name(mut names, entry_name(set, row))
+    }
+}
+
+fn add_stems(repo: Repository, names: List[String], mut stems: List[String]) {
+    for name in names {
+        list.push(mut stems, "\(repo.base)pack/pack-\(name)")
+    }
+}
+
+// The end of a pack's file name that is as long as a hash.
+fn hash_part(repo: Repository, stem: String) -> Option[String] {
+    let name = std.path.name(stem)
+    let end = string.byte_len(name)
+    let digits = 2 * repo.width
+    if end < digits || !string.is_boundary(name, end - digits) {
+        return None
+    }
+    Some(clone(string.slice(name, end - digits, end)))
+}
+
+// Whether the new packs hold everything that this one does.
+fn fully_repacked(repo: Repository, stem: String, fresh: NameSet) -> Result[bool, String] waits {
+    let Some(names) = pack_names(repo, stem)? else {
+        return Ok(false)
+    }
+    for row in 0u64 .. list.len(names) / repo.width {
+        if !has_name(fresh, list.slice(names, row * repo.width, (row + 1) * repo.width)) {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn remove_replaced(
+    repo: Repository,
+    groups: List[PackGroup],
+    stems: List[String],
+    geometric: bool,
+) -> Result[(), String] waits {
+    // A multi-pack index over retired packs would name objects it can no longer find.
+    if !list.is_empty(groups) {
+        let (dir, at) = own_entry(repo, midx_path(repo))
+        match host.remove(dir, at) {
+            Ok(()) => drop_index_parts(repo, "")?,
+            Error(NotFound) => (),
+            Error(_) => return Error("cannot remove \(midx_path(repo))"),
+        }
+    }
+    if !own_exists(repo, "\(midx_path(repo)).d") {
+        let mut written: List[String] = []
+        for stem in stems {
+            if let Some(take part) = hash_part(repo, stem) {
+                list.push(mut written, take part)
+            }
+        }
+        let mut fresh: Option[NameSet] = None
+        for group in groups {
+            if group.frozen || list.contains(stems, group.held.stem) {
+                continue
+            }
+            if !geometric {
+                let Some(part) = hash_part(repo, group.held.stem) else {
+                    continue
+                }
+                if list.contains(written, part) {
+                    continue
+                }
+                // Someone else named this pack, so it goes only if nothing is lost with it.
+                if !oid(repo.width, part) {
+                    if option.is_none(fresh) {
+                        let mut names = new_names(repo.width)
+                        for stem in stems {
+                            if let Some(raw) = pack_names(repo, stem)? {
+                                for row in 0u64 .. list.len(raw) / repo.width {
+                                    let _ = add_name(
+                                        mut names,
+                                        list.slice(raw, row * repo.width, (row + 1) * repo.width),
+                                    )
+                                }
+                            }
+                        }
+                        fresh = Some(take names)
+                    }
+                    if let Some(
+                        names,
+                    ) = view fresh && !fully_repacked(repo, group.held.stem, names)? {
+                        continue
+                    }
+                }
+            }
+            if own_exists(repo, "\(group.held.stem).keep") {
+                continue
+            }
+            // A client that writes an object again only renews its pack, and another run may have
+            // made the same pack anew. What it wrote may be unreachable still, so the pack stays
+            // for the next run.
+            if pack_version(repo, "\(group.held.stem).pack")? != Some(group.pack)
+                || pack_version(repo, "\(group.held.stem).idx")? != Some(group.index) {
+                continue
+            }
+            for ext in ["idx", "rev", "bitmap", "mtimes", "pack", "promisor"] {
+                let (dir, at) = own_entry(repo, "\(group.held.stem).\(ext)")
+                match host.remove(dir, at) {
+                    Ok(()) | Error(NotFound) => (),
+                    Error(_) => return Error("cannot remove old pack file"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn repack(mut repo: Repository, plan: Repacking) -> Result[Repacked, String] waits {
+    let mut naming = RecentAnswer(ids: None, early: false)
+    repack_naming(mut repo, plan, mut naming)
+}
+
+fn repack_naming(
+    mut repo: Repository,
+    plan: Repacking,
+    mut naming: RecentAnswer,
+) -> Result[Repacked, String] waits {
+    check_packs(repo)?
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[Repacked, String] waits {
+            repack_locked(mut repo, plan, mut naming)
+        },
+    )
+}

@@ -1,0 +1,339 @@
+/// What to check and what to say.
+pub type FsckPlan {
+    strict: bool,
+    // Whether to follow links only, without checking the objects.
+    connectivity: bool,
+    references: bool,
+    full: bool,
+    logs: bool,
+    // Whether the index counts even when `heads` replaces the usual starting points.
+    cache: bool,
+    unreachable: bool,
+    dangling: bool,
+    root: bool,
+    tags: bool,
+    lost_found: bool,
+    name_objects: bool,
+    // Whether the report names each thing as it is checked.
+    verbose: bool,
+    // Whether the report tells how far the check is. `verbose` turns this off.
+    progress: bool,
+    heads: List[String],
+    // Where the user finds the shared Git directory.
+    place: String,
+    // What the files hold that `fsck.skipList` names.
+    skipped: List[Bytes],
+}
+
+/// A check of everything, which says what is dangling. `place` is where the user finds the shared
+/// Git directory.
+pub fn fsck_plan(place: String) -> FsckPlan {
+    FsckPlan(
+        strict: false,
+        connectivity: false,
+        references: true,
+        full: true,
+        logs: true,
+        cache: false,
+        unreachable: false,
+        dangling: true,
+        root: false,
+        tags: false,
+        lost_found: false,
+        name_objects: false,
+        verbose: false,
+        progress: false,
+        heads: [],
+        place: clone(place),
+        skipped: [],
+    )
+}
+
+// `promised` is filled once something is missing.
+fn is_promised(
+    mut repo: Repository,
+    mut promised: Option[Map[object.Id, ()]],
+    id: object.Id,
+) -> Result[bool, String] waits {
+    if !is_partial(repo) {
+        return Ok(false)
+    }
+    let names = match replace(mut promised, None) {
+        Some(take known) => take known,
+        None => promised_names(mut repo)?,
+    }
+    let found = map.contains(names, id)
+    promised = Some(take names)
+    Ok(found)
+}
+
+fn strict_tree_links(
+    format: object.Format,
+    body: Bytes,
+    receiving: bool,
+) -> Result[List[Link], String] {
+    let width = object.width(format)
+    let mut children: List[Link] = list.with_capacity(list.len(body) / (width + 24))
+    let mut prior: Option[RawEntry] = None
+    let mut starts: List[(u64, u64)] = []
+    let mut at = 0u64
+    let mut invalid = false
+    let mut dot_git = false
+    while at < list.len(body) {
+        let e = raw_entry(body, at, width) ?=> |_| "invalid Git tree"
+        at = e.end
+        let name = list.slice(body, e.name, e.id - 1)
+        // Receive policy already checked order and modes when requested. A skip list
+        // never permits path traversal or bypasses object connectivity.
+        let (duplicate, unsorted) = if receiving {
+            (false, false)
+        } else {
+            tree_position(body, e, mut prior, mut starts)
+        }
+        if duplicate || std.list.find_byte(name, 0, list.len(name), b'/') != None {
+            return Error("invalid Git tree")
+        }
+        invalid = invalid
+            || !receiving && (unsorted || e.padded || !allowed_mode(e.mode, false))
+            || name == b"."
+            || name == b".."
+        if list.len(name) == 4 && matches_lower(name, 0, ".git") {
+            dot_git = true
+        }
+        if let Some(kind) = entry_kind(e.mode) {
+            let Some(take id) = object.from_bytes(format, list.slice(body, e.id, e.end)) else {
+                return Error("invalid Git tree")
+            }
+            list.push(mut children, Link(id: take id, expected: Some(kind)))
+        }
+    }
+    if invalid {
+        return Error("invalid or unsorted Git tree")
+    }
+    if dot_git {
+        return Error("invalid .git tree entry")
+    }
+    Ok(take children)
+}
+
+// Checks one object by itself and returns the objects it needs.
+fn checked_links(
+    format: object.Format,
+    id: object.Id,
+    obj: Object,
+    shallow: Map[String, ()],
+    receiving: bool,
+) -> Result[List[Link], String] {
+    if obj.kind == Tree {
+        return strict_tree_links(format, obj.body, receiving)
+    }
+    let mut children: List[Link] = []
+    links(format, obj, mut children)?
+    match obj.kind {
+        Commit => {
+            if !list.starts_with(obj.body, b"tree ") {
+                return Error("invalid commit header")
+            }
+            let _ = field(obj.body, "author ", 1)?
+            check_date(obj)?
+            if map.contains(shallow, object.hex(id)) {
+                while list.len(children) > 1 {
+                    let _ = list.pop(mut children)
+                }
+            }
+        },
+        Tag => {
+            let _ = field(obj.body, "tag ", 1)?
+        },
+        Blob | Tree => (),
+    }
+    Ok(take children)
+}
+
+/// Checks only the reference database consistency, as `git refs verify` does.
+pub fn verify_refs(
+    mut repo: Repository,
+    strict: bool,
+    verbose: bool,
+    place: String,
+) -> Result[FsckReport, settings.Failure] waits {
+    let mut plan = fsck_plan(place)
+    plan.strict = strict
+    plan.verbose = verbose
+    let mut run = new_run(new_log(repo, strict, [])?, repo.width, take plan)
+    let checked = match checkout_bases(repo) {
+        Ok(bases) => check_all_refs(repo, mut run, bases),
+        Error(take why) => Error(take why),
+    }
+    if let Error(why) = checked {
+        run.log.report.fatal = Some(clone(why))
+        run.log.report.status = 128
+    }
+    Ok(replace(mut run.log.report, FsckReport(out: [], err: [], status: 0, fatal: None)))
+}
+
+fn new_run(take log: FsckLog, width: u64, take plan: FsckPlan) -> FsckRun {
+    FsckRun(
+        log: take log,
+        graph: new_graph(width),
+        plan: take plan,
+        stores: [],
+        packs: [],
+        shallow: map.new(),
+        promised: None,
+        unusable: [],
+        asked: [],
+        met: map.new(),
+        listed: [],
+        packed: 0,
+        seen: 0,
+        later: [],
+        heads: 0,
+    )
+}
+
+/// Checks the whole repository. Damage ends up in the report, and only a setting Git refuses is an
+/// error. `put` gets the start of a report that grows long, and the report returned is the rest.
+pub fn fsck(
+    mut repo: Repository,
+    plan: FsckPlan,
+    put: scoped fn(err: Bytes, out: Bytes) -> Result[(), String] waits,
+) -> Result[FsckReport, settings.Failure] waits {
+    let mut run = new_run(new_log(repo, plan.strict, plan.skipped)?, repo.width, clone(plan))
+    run.plan.progress = plan.progress && !plan.verbose
+    run.plan.full = plan.full || plan.connectivity
+    let store = option.unwrap_or(clone(repo.store_name), "\(plan.place)/objects")
+    list.push(mut run.stores, take store)
+    for path in repo.lenders {
+        list.push(mut run.stores, clone(path))
+    }
+    report_unlent(mut repo)
+    let indexes = replace(mut repo.indexes, None)
+    let trust = replace(mut repo.trust, Verified)
+    list.clear(mut repo.held)
+    if let Error(why) = check_all(mut repo, mut run, put) {
+        run.log.report.fatal = Some(clone(why))
+        run.log.report.status = 128
+    }
+    list.clear(mut repo.held)
+    repo.indexes = take indexes
+    repo.scans += 1
+    repo.trust = trust
+    Ok(replace(mut run.log.report, FsckReport(out: [], err: [], status: 0, fatal: None)))
+}
+
+fn check_all(
+    mut repo: Repository,
+    mut run: FsckRun,
+    put: scoped fn(err: Bytes, out: Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    run.shallow = shallow_roots(repo)?
+    open_packs(mut repo, mut run)?
+    let by_date = clone(run.asked)
+    let mut bases = checkout_bases(repo)?
+    if run.plan.references {
+        say_checking(mut run, "ref database")
+    }
+    let refs = check_all_refs(repo, mut run, bases)?
+    if run.plan.references {
+        whole_task(mut run, "Checking ref database", 1, 1)
+    }
+    let chosen = !list.is_empty(run.plan.heads)
+    if !chosen {
+        add_ref_roots(mut repo, mut run, refs, bases[0].name)?
+        add_other_heads(mut repo, mut run, refs, bases)?
+    } else {
+        add_chosen_roots(mut repo, mut run)?
+    }
+    for store in 0u64 .. list.len(repo.databases) {
+        check_loose_files(mut repo, mut run, store)?
+    }
+    if run.plan.full {
+        check_all_packs(mut repo, mut run)?
+    }
+    if !list.is_empty(run.unusable) && !run.plan.connectivity {
+        for i in 0u64 .. list.len(run.graph.todo) {
+            if run.graph.kinds[run.graph.todo[i]] == TREE {
+                let id = id_at_row(repo, run.graph, run.graph.todo[i])
+                look_for(mut repo, mut run, id, 1)?
+            }
+        }
+    }
+    // Git looks up where it starts from once more after it has read the objects.
+    for i in 0u64 .. list.len(run.graph.todo) {
+        place_row(mut run.graph, run.graph.todo[i])
+    }
+    // From here on Git goes from the main checkout to the others, wherever it runs.
+    let own = clone(bases[0].name)
+    list.sort_stable(
+        mut bases,
+        fn(a: CheckoutBase, b: CheckoutBase) -> Order {
+            compare_raw(a.name, b.name)
+        },
+    )
+    if !chosen && run.plan.logs {
+        for base in bases {
+            add_log_roots(mut repo, mut run, base, bases[0], own)?
+        }
+    }
+    if run.heads == 0 {
+        report_line(mut run.log, "notice: No default references")
+        run.plan.unreachable = false
+    }
+    if !chosen || run.plan.cache {
+        for base in bases {
+            add_index_roots(mut repo, mut run, base, own)?
+        }
+    }
+    list.append(mut run.log.report.err, run.later)
+    // Here Git goes back to asking the packs by their dates.
+    run.asked = by_date
+    check_special_files(mut repo, mut run)?
+    check_bitmaps(repo, mut run)?
+    walk_links(mut repo, mut run)?
+    report_rows(mut repo, mut run, put)?
+    check_graph(mut repo, mut run)?
+    check_pack_table(repo, mut run)
+}
+
+// Checks each pack, or only lists what it holds when just links matter.
+fn check_all_packs(mut repo: Repository, mut run: FsckRun) -> Result[(), String] waits {
+    if !list.is_empty(run.unusable) && run.plan.connectivity {
+        list.push(mut run.listed, NO_BOOK)
+    }
+    let mut gauge = new_gauge("Checking objects", run.packed)
+    for n in 0u64 .. list.len(run.packs) {
+        note_unusable(mut repo, mut run, n)?
+        if run.plan.connectivity {
+            note_packed(mut repo, mut run, n)?
+            continue
+        }
+        let status = replace(mut run.log.report.status, 0)
+        check_whole_pack(mut repo, mut run, mut gauge, n)?
+        gauge_to(mut run, mut gauge, run.seen)
+        // Git counts what is wrong with an object in a pack against the pack.
+        if run.log.report.status & BAD_OBJECT != 0 {
+            run.log.report.status ^= BAD_OBJECT
+            run.log.report.status |= BAD_PACK
+        }
+        run.log.report.status |= status
+    }
+    note_unusable(mut repo, mut run, list.len(run.packs))?
+    // Unusable packs alone show no progress.
+    if !run.plan.connectivity && !list.is_empty(run.packs) {
+        gauge_end(mut run, mut gauge, run.seen)
+    }
+    Ok(())
+}
+
+fn check_date(obj: Object) -> Result[(), String] {
+    let committer = field(obj.body, "committer ", 1)?
+    let Some((before_zone, _)) = string.rsplit_once(committer, " ") else {
+        return Error("missing Git committer timezone")
+    }
+    let Some((_, stamp)) = string.rsplit_once(before_zone, " ") else {
+        return Error("missing Git commit date")
+    }
+    let _ = int.parse::[u64](stamp) ?=> |_| "invalid Git commit date"
+    Ok(())
+}

@@ -1,0 +1,1215 @@
+pub type StashFiles: key = Tracked | Untracked | Everything
+
+/// Where a new stash is recorded before anything leaves the worktree.
+pub type StashPlace: key = Listed | InFile(String) | Nowhere
+
+pub type StashRequest {
+    spec: Pathspec,
+    files: StashFiles,
+    keep_index: bool,
+    /// Save only what is staged.
+    staged_only: bool,
+    /// None describes the commit HEAD is on.
+    message: Option[String],
+    place: StashPlace,
+    here: String,
+}
+
+pub type NewStash {
+    id: object.Id,
+    title: String,
+    // Repositories inside the worktree, which stay where they are.
+    nested: List[String],
+    // Why staged changes could not be taken out of some files. Nothing was changed.
+    overlapping: List[String],
+    // What went wrong after the stash was recorded.
+    failed: Option[StashFailure],
+    // Whether another process kept `ORIG_HEAD` from being written.
+    held: bool,
+}
+
+/// `Stopped` tells what kept the worktree from being cleaned. `NoFile` is the first path word that
+/// matches no file, for which Git leaves the worktree as it was. `NotKnown` holds the words that
+/// match only untracked files, which Git cannot put back into the kept index; the worktree is clean.
+pub type StashFailure = Stopped(String) | NoFile(String) | NotKnown(List[String])
+
+/// `Announced` names a file added with intent to add, which a stash cannot hold.
+pub type StashEnd =
+    Saved(NewStash)
+    | NothingToSave
+    // As before, for a stash recorded nowhere, but the times recorded for some file are out of date.
+    | NothingButTimes
+    // Only unstaged changes, where the staged ones were asked for.
+    | NothingStaged
+    | NoCommit
+    | Unresolved(List[String])
+    | Unmatched(List[String])
+    | Announced(String)
+    | InTheWay(List[Block])
+    // Why a file could not be stored, and whether it is an untracked one.
+    | Refused(String, bool)
+
+// A file or link as it is on disk, with the blob it holds.
+type OnDisk {
+    seen: Seen,
+    mode: tree.Mode,
+    id: object.Id,
+}
+
+type StashWork {
+    // The rows of the worktree commit, and the index that is left behind.
+    saved: List[index.Entry],
+    left: List[index.Entry],
+    // Rows the edits write. Merged text is written but `left` holds what HEAD has.
+    plan: WorkPlan,
+    loose: List[index.Entry],
+    nested: List[String],
+    // Submodules whose folders Git tries to remove, though the index still names them.
+    staying: List[Bytes],
+    vacated: List[Bytes],
+    overlapping: List[String],
+    // Tracked files that cannot be looked at, with the reason.
+    shut: List[(Bytes, String)],
+    changed: bool,
+    // Whether anything but a submodule changed.
+    seen: bool,
+    unstaged: bool,
+    // Whether the index holds old times for a file that has not changed.
+    dated: bool,
+    // What the repository says about its submodules, once one was looked at.
+    modules: Option[Submodules],
+}
+
+fn unmerged_names(rows: List[index.Entry]) -> Result[List[String], String] {
+    let mut out: List[String] = []
+    for row in rows {
+        if row.stage != 0 {
+            let name = string.lossy_utf8(object.path_bytes(row.path))
+            if list.is_empty(out) || out[list.len(out) - 1] != name {
+                list.push(mut out, clone(name))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn save_file(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut batch: ObjectBatch,
+    rows: List[index.Entry],
+    name: Bytes,
+    seen: Seen,
+    mut refused: Option[String],
+) -> Result[OnDisk, String] waits {
+    let old = index_blob(rows, name)
+    let mut found = match read_work(mut work, mut repo, name, seen, None, old, true, Enforce) {
+        Ok(take found) => take found,
+        Error(take why) => {
+            refused = Some(clone(why))
+            return Error(take why)
+        },
+    }
+    let id = clone(found.id)
+    if let Some(take short) = replace(mut found.body, None) {
+        let _ = batch_object(mut batch, mut repo, Blob, take short)?
+    } else {
+        store_blobs(mut repo, work.root, [new_blob(name, take found)])?
+    }
+    Ok(OnDisk(seen: clone(seen), mode: seen.mode, id: take id))
+}
+
+// Lists untracked files, and the directories that hold nothing tracked, parents first.
+fn save_untracked(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut batch: ObjectBatch,
+    rows: List[index.Entry],
+    request: StashRequest,
+    mut out: StashWork,
+    mut refused: Option[String],
+) -> Result[(), String] waits {
+    let mut known = no_paths(repo)
+    if known.fold {
+        for row in rows {
+            track(mut known, object.path_bytes(row.path))
+        }
+    }
+    let mut scan = walk_below(work.root, [])
+    while let Some(kind) = walk_listed(mut repo, mut scan, mut work.dirs.real)? {
+        let name = clone(scan.path)
+        if ends_in_dot_git(repo, name) {
+            walk_past(mut scan)
+            continue
+        }
+        let raw = view name
+        if is_directory(kind) {
+            if !may_select_below(request.spec, raw)
+                || follows_attributes(request.spec)
+                    && !has_rows_below(rows, name)
+                    && !walk_enters(mut repo, request.spec, raw)? {
+                walk_past(mut scan)
+                continue
+            }
+            if let Some(at) = find_row(rows, name) && rows[at].mode == Submodule {
+                walk_past(mut scan)
+                continue
+            }
+            if has_rows_below(rows, name) {
+                continue
+            }
+            if spelled(known.dirs, known.fold, name) != None {
+                map.insert(mut work.kept, clone(name), ())
+                continue
+            }
+            if request.files != Everything
+                && is_ignored(mut work.ignores, mut repo, work.root, name, true)? {
+                walk_past(mut scan)
+                continue
+            }
+            if holds_repository(work.root, mut work.dirs.real, name)? {
+                walk_past(mut scan)
+                let mut inside = clone(name)
+                list.push(mut inside, b'/')
+                if find_row(rows, name) == None
+                    && path_matches(mut repo, request.spec, raw, true)?
+                    && path_matches(mut repo, request.spec, inside, true)? {
+                    list.push(mut out.nested, string.lossy_utf8(name))
+                }
+                continue
+            }
+            if list.is_empty(request.spec.items) {
+                list.push(mut out.vacated, clone(name))
+            }
+            continue
+        }
+        if let Other = kind {
+            continue
+        }
+        if find_row(rows, raw) != None
+            || spelled(known.files, known.fold, name) != None
+            || !path_matches(mut repo, request.spec, raw, false)? {
+            continue
+        }
+        if request.files != Everything
+            && is_ignored(mut work.ignores, mut repo, work.root, name, false)? {
+            continue
+        }
+        let Some(path) = object.path(raw) else {
+            return Error("invalid worktree path")
+        }
+        let Some(seen) = observe(mut work, name, tree.File)? else {
+            continue
+        }
+        let kept = save_file(mut work, mut repo, mut batch, rows, name, seen, mut refused)?
+        list.push(mut out.loose, new_row(repo, path, kept.mode, kept.id)?)
+        if find_row(out.saved, raw) == None {
+            list.push(
+                mut out.plan.edits,
+                WorkEdit(path: clone(name), guard: Recorded(kept.seen), target: None),
+            )
+        }
+    }
+    list.sort_stable(
+        mut out.loose,
+        fn(a: index.Entry, b: index.Entry) -> Order {
+            list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+        },
+    )
+    Ok(())
+}
+
+// Takes a staged change out of a file that also has unstaged ones. None when they overlap.
+fn without_staged(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut batch: ObjectBatch,
+    row: index.Entry,
+    head: Option[tree.Entry],
+    seen: Seen,
+) -> Result[Option[index.Entry], String] waits {
+    let Some(before) = head else {
+        return Ok(None)
+    }
+    if !regular_mode(seen.mode) || !regular_mode(row.mode) || !regular_mode(before.mode) {
+        return Ok(None)
+    }
+    let staged = blob(mut repo, row.id)?
+    let old = blob(mut repo, before.id)?
+    let name = object.path_bytes(row.path)
+    let mut found = read_work(
+        mut work,
+        mut repo,
+        name,
+        seen,
+        None,
+        Some(clone(row.id)),
+        true,
+        Quiet,
+    )?
+    let now = if let Some(take body) = replace(mut found.body, None) {
+        take body
+    } else {
+        let Some(
+            (_, take body),
+        ) = read_path(work.root, mut work.dirs.real, name, None, false)? else {
+            return Error("file '\(string.lossy_utf8(name))' changed while it was read")
+        }
+        if object.identify(repo.format, Blob, body) != found.id {
+            return Error("file '\(string.lossy_utf8(name))' changed while it was read")
+        }
+        take body
+    }
+    if is_binary(staged) || is_binary(old) || is_binary(now) {
+        return Ok(None)
+    }
+    let names = SideNames(base: "", ours: "", theirs: "")
+    let (take text, conflicts) = merge_text(staged, now, old, names, text_rules())?
+    if conflicts > 0 {
+        return Ok(None)
+    }
+    let mode = if seen.mode == row.mode {
+        before.mode
+    } else {
+        seen.mode
+    }
+    let id = batch_object(mut batch, mut repo, Blob, take text)?
+    Ok(Some(new_row(repo, row.path, mode, id)?))
+}
+
+// The `ignore` setting of the submodule at `path` itself. A `.gitmodules` that cannot be read has
+// none, so that a stash stays possible.
+fn own_ignore(
+    mut repo: Repository,
+    mut known: Option[Submodules],
+    path: Bytes,
+) -> Result[Option[ModuleIgnore], String] waits {
+    if option.is_none(known) {
+        let none = Submodules(rows: [], warnings: [])
+        known = Some(option.unwrap_or(result.ok(repository_modules(mut repo)), none))
+    }
+    match known {
+        Some(all) => module_ignore(repo.settings, all, tree.name_text(path)?),
+        None => Ok(None),
+    }
+}
+
+// Whether the submodule's folder holds a change that its own setting `ignore` does not leave out.
+fn module_moved(state: ModuleState, recorded: object.Id, ignore: ModuleIgnore) -> bool {
+    match ignore {
+        All => false,
+        Dirty => state.head != recorded,
+        Untracked => state.head != recorded || state.modified,
+        Nothing => state.head != recorded || state.modified || state.untracked,
+    }
+}
+
+// What a stash of only the submodule's commit would not bring back.
+fn module_loss(
+    mut work: WorkFiles,
+    name: String,
+    recorded: object.Id,
+    inside: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[Option[String], String] waits {
+    if let Some(place) = kept_inside(work.root, name)? {
+        return Ok(Some("the repository in '\(place)'"))
+    }
+    match inside(name, recorded)? {
+        Some(state) => Ok(
+            if state.modified || state.untracked {
+                Some("modified or untracked files in it")
+            } else if state.head != recorded {
+                Some("the commit that it has checked out")
+            } else {
+                None
+            },
+        ),
+        None => Ok(Some("the files in it")),
+    }
+}
+
+fn stash_row(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut batch: ObjectBatch,
+    rows: List[index.Entry],
+    at: Option[u64],
+    head: Option[tree.Entry],
+    path: object.Path,
+    request: StashRequest,
+    mut out: StashWork,
+    mut refused: Option[String],
+    inside: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[(), String] waits {
+    let name = object.path_bytes(path)
+    let mut staged = true
+    if let Some(i) = at {
+        if let Some(entry) = head {
+            staged = !same_blob(rows[i], entry.mode, entry.id)
+        }
+    }
+    let selected = path_matches(mut repo, request.spec, object.path_bytes(path), false)?
+    let mut module = false
+    let mut after: Option[(tree.Mode, object.Id)] = None
+    if let Some(i) = at {
+        module = rows[i].mode == Submodule
+        after = Some((rows[i].mode, clone(rows[i].id)))
+    }
+    let mut before: Option[(tree.Mode, object.Id)] = None
+    if let Some(entry) = head {
+        before = Some((entry.mode, clone(entry.id)))
+    }
+    let was_module = if let Some((Submodule, _)) = before {
+        true
+    } else {
+        false
+    }
+    // Git looks past the changes of a submodule unless a setting of its own says which to see.
+    let own = if selected && (module || was_module) {
+        own_ignore(mut repo, mut out.modules, name)?
+    } else {
+        None
+    }
+    let blind = own == Some(All)
+    let shown = staged && (!module_change(before, after) || own != None && !blind)
+    let partial = request.staged_only || !selects_everything(request.spec)
+    // What is staged of a submodule that is ignored altogether stays, or goes only along with other
+    // staged changes.
+    let unseen = blind && staged && partial && was_module && (module || at == None)
+    // A stash of named paths then stages that submodule as its folder has it.
+    let restages = blind && partial && !request.staged_only && !request.keep_index
+    let mut state: Option[ModuleState] = None
+    let mut moved = false
+    if let Some(i) = at && module && own != None && !rows[i].skip_worktree {
+        if !blind || restages {
+            state = inside(tree.name_text(name)?, rows[i].id)?
+        }
+        if let (Some(now), Some(ignore)) = (state, own) {
+            moved = module_moved(now, rows[i].id, ignore)
+        }
+    }
+    if at == None && unseen {
+        out.changed = out.changed || !request.staged_only
+        if restages
+            && request.files != Tracked
+            && holds_repository(work.root, mut work.dirs.real, name)? {
+            if let Some(entry) = head {
+                if let Some(now) = inside(tree.name_text(name)?, entry.id)? {
+                    list.push(mut out.left, new_row(repo, path, Submodule, now.head)?)
+                }
+            }
+        }
+        return Ok(())
+    }
+    if !selected || request.staged_only && !staged {
+        if let Some(i) = at {
+            if moved {
+                out.unstaged = true
+            } else if selected && (!module || own != None && !blind) && !out.unstaged {
+                out.unstaged = match row_state(mut work, mut repo, rows, i) {
+                    Ok(Differs(_, _)) | Ok(Gone) => !rows[i].skip_worktree,
+                    _ => false,
+                }
+            }
+            list.push(mut out.saved, clone(rows[i]))
+            list.push(mut out.left, clone(rows[i]))
+        }
+        return Ok(())
+    }
+    let mut disk: Option[OnDisk] = None
+    let mut differs = false
+    let mut shut = false
+    if let Some(i) = at {
+        let state = row_state(mut work, mut repo, rows, i)
+        if let Some(why) = row_barred(mut work, name, state) {
+            say(repo, "", name, ": \(why)")
+            list.push(mut out.shut, (clone(name), take why))
+            shut = true
+        } else {
+            match state? {
+                Same(seen) => {
+                    out.dated = out.dated || !module && retimed(work.times, rows[i].stat, seen)
+                    disk = Some(OnDisk(seen, mode: rows[i].mode, id: clone(rows[i].id)))
+                },
+                Differs(_, seen) => {
+                    differs = true
+                    disk = Some(
+                        if request.staged_only {
+                            OnDisk(seen: clone(seen), mode: seen.mode, id: clone(rows[i].id))
+                        } else {
+                            save_file(mut work, mut repo, mut batch, rows, name, seen, mut refused)?
+                        },
+                    )
+                },
+                Gone => {
+                    differs = true
+                },
+            }
+        }
+    } else if let Some(entry) = head {
+        if let Some(seen) = observe(mut work, name, entry.mode)? {
+            disk = Some(save_file(mut work, mut repo, mut batch, rows, name, seen, mut refused)?)
+            differs = true
+        }
+    }
+    let skipped = match at {
+        Some(i) => rows[i].skip_worktree,
+        None => outside_sparse(repo, object.path_bytes(path)),
+    }
+    if option.is_none(disk) && !skipped && !shut && !request.staged_only {
+        // Its folder is a link now, so what stands there is another file.
+        if let Linked = above(work.root, mut work.dirs.real, name)? {
+            list.push(mut out.shut, (clone(name), ""))
+            out.changed = true
+            out.seen = true
+            return Ok(())
+        }
+    }
+    if option.is_none(disk) && (skipped || shut) {
+        // Out of reach, so only what is staged can differ.
+        out.changed = out.changed || staged
+        out.seen = out.seen || shown
+        if let Some(i) = at {
+            list.push(mut out.saved, clone(rows[i]))
+        }
+        if let Some(i) = at && (request.keep_index || !staged) {
+            list.push(mut out.left, clone(rows[i]))
+        } else if let Some(entry) = head && !(at == None && request.keep_index) {
+            let mut next = new_row(repo, path, entry.mode, entry.id)?
+            next.skip_worktree = skipped
+            list.push(mut out.left, take next)
+        }
+        return Ok(())
+    }
+    if staged && !(unseen && request.staged_only) || differs || moved {
+        out.changed = true
+    }
+    if shown || moved || differs && (!module || own != None && !blind) {
+        out.seen = true
+    }
+    let folder = option.is_none(disk) && real_folder(mut work, name)?
+    // What the worktree commit holds.
+    if request.staged_only {
+        if let Some(i) = at {
+            list.push(mut out.saved, clone(rows[i]))
+        }
+    } else if let Some(now) = disk {
+        if let Some(i) = at && !differs {
+            list.push(mut out.saved, clone(rows[i]))
+        } else {
+            list.push(mut out.saved, new_row(repo, path, now.mode, now.id)?)
+        }
+    } else if let Some(i) = at && (head == None || blind || folder) {
+        // Like Git, a new file that was staged and then deleted is saved as staged, and so is
+        // a file that a folder replaced.
+        list.push(mut out.saved, clone(rows[i]))
+    }
+    // What stays behind.
+    let mut target: Option[index.Entry] = None
+    if restages && module {
+        if let Some(now) = state {
+            target = Some(new_row(repo, path, Submodule, now.head)?)
+        } else if option.is_some(disk) {
+            target = Some(clone(rows[option.unwrap(at)]))
+        }
+    } else if !request.staged_only && (unseen || request.keep_index) {
+        if let Some(i) = at {
+            target = Some(clone(rows[i]))
+        }
+    } else if let Some(entry) = head {
+        target = Some(
+            if let Some(i) = at && !staged {
+                clone(rows[i])
+            } else {
+                new_row(repo, path, entry.mode, entry.id)?
+            },
+        )
+    }
+    if let Some(now) = view disk && now.mode == Submodule {
+        // The repository in the folder stays, whichever commit the index names.
+        if let Some(next) = view target {
+            if next.mode != Submodule && request.place != Nowhere {
+                let shown = tree.name_text(name)?
+                let subject = "cannot stash the submodule '\(shown)', which replaced a file"
+                if !has_no_entries(work.root, shown) {
+                    if request.staged_only || !selects_everything(request.spec) {
+                        return Error("\(subject), without all other changes")
+                    }
+                    if let Some(loss) = module_loss(mut work, shown, now.id, inside)? {
+                        return Error("\(subject): \(loss) would be lost")
+                    }
+                }
+                list.push(
+                    mut out.plan.edits,
+                    WorkEdit(
+                        path: clone(name),
+                        guard: Anything,
+                        target: Some(list.len(out.plan.rows)),
+                    ),
+                )
+                list.push(mut out.plan.rows, clone(next))
+            } else {
+                // With paths, Git compares the folder's own commit instead of the staged one.
+                let leaves = if request.staged_only {
+                    staged && !blind
+                } else if let Some(entry) = head {
+                    partial
+                        && !blind
+                        && nested_head(work.root, mut work.dirs.real, name, entry.id, inside)?
+                            != None
+                } else {
+                    !partial || !blind
+                }
+                if leaves && !has_no_entries(work.root, tree.name_text(name)?) {
+                    list.push(mut out.staying, clone(name))
+                }
+            }
+            list.push(mut out.left, clone(next))
+        } else {
+            list.push(mut out.plan.edits, WorkEdit(path: clone(name), guard: Module, target: None))
+        }
+        return Ok(())
+    }
+    if let Some(next) = view target && next.mode == Submodule && at == None {
+        // A submodule taken out of the index alone comes back to it, around its repository.
+        let around = look(work.root, mut work.dirs.real, name)?
+        if let Some(found) = around && is_directory(found.kind) {
+            // Files of the stash may be all that the folder holds. It stays without them.
+            list.push(
+                mut out.plan.edits,
+                WorkEdit(path: clone(name), guard: Vacant, target: Some(list.len(out.plan.rows))),
+            )
+            list.push(mut out.plan.rows, clone(next))
+            list.push(mut out.left, clone(next))
+            return Ok(())
+        }
+    }
+    if request.staged_only && differs && module {
+        return Error("cannot stash the submodule '\(string.lossy_utf8(name))'")
+    }
+    if request.staged_only && differs {
+        let mut merged: Option[index.Entry] = None
+        if let Some(i) = at {
+            if let Some(now) = view disk {
+                merged = without_staged(mut work, mut repo, mut batch, rows[i], head, now.seen)?
+            }
+        }
+        if let Some(text) = merged {
+            list.push(
+                mut out.plan.edits,
+                WorkEdit(
+                    path: clone(name),
+                    guard: Recorded(option.unwrap(take disk).seen),
+                    target: Some(list.len(out.plan.rows)),
+                ),
+            )
+            list.push(mut out.plan.rows, clone(text))
+        } else {
+            list.push(
+                mut out.overlapping,
+                if at == None {
+                    "\(string.lossy_utf8(name)): already exists in working directory"
+                } else if folder {
+                    "\(string.lossy_utf8(name)): wrong type"
+                } else {
+                    "\(string.lossy_utf8(name)): patch does not apply"
+                },
+            )
+        }
+        if let Some(next) = target {
+            list.push(mut out.left, clone(next))
+        }
+        return Ok(())
+    }
+    let mut guard: Guard = Vacant
+    if let Some(now) = disk {
+        guard = Recorded(clone(now.seen))
+        // A change that conversion takes away again still leaves a file to write anew.
+        let odd = if let Some(i) = at {
+            differs && same_blob(rows[i], now.mode, now.id)
+        } else {
+            false
+        }
+        if let Some(next) = view target && !odd && same_blob(next, now.mode, now.id) {
+            let mut kept = clone(next)
+            record(mut kept, now.seen)
+            list.push(mut out.left, take kept)
+            return Ok(())
+        }
+    } else if target == None {
+        return Ok(())
+    } else if request.place != Nowhere
+        && real_folder(mut work, name)?
+        && holds_repository(work.root, mut work.dirs.real, name)? {
+        let shown = string.lossy_utf8(name)
+        return Error("cannot stash '\(shown)': the repository that replaced it would be lost")
+    } else if request.files == Tracked {
+        check_vacant(mut work, mut repo, rows, name, false, mut out.plan.blocked)?
+    }
+    let mut slot: Option[u64] = None
+    if let Some(next) = target && outside_sparse(repo, object.path_bytes(path)) {
+        let mut hidden = clone(next)
+        hidden.skip_worktree = true
+        list.push(mut out.left, take hidden)
+    } else if let Some(next) = target {
+        slot = Some(list.len(out.plan.rows))
+        list.push(mut out.plan.rows, clone(next))
+        list.push(mut out.left, clone(next))
+    }
+    list.push(mut out.plan.edits, WorkEdit(path: clone(name), guard, target: slot))
+    Ok(())
+}
+
+fn stash_rows(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    mut batch: ObjectBatch,
+    rows: List[index.Entry],
+    files: List[(object.Path, tree.Entry)],
+    request: StashRequest,
+    mut refused: Option[String],
+    mut untracked: bool,
+    inside: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[StashWork, String] waits {
+    let mut out = StashWork(
+        saved: [],
+        left: [],
+        plan: empty_plan(),
+        loose: [],
+        nested: [],
+        staying: [],
+        vacated: [],
+        overlapping: [],
+        shut: [],
+        changed: false,
+        seen: false,
+        unstaged: false,
+        dated: false,
+        modules: None,
+    )
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(rows) || j < list.len(files) {
+        let side = if i == list.len(rows) {
+            Greater
+        } else if j == list.len(files) {
+            Less
+        } else {
+            list.compare_bytes(object.path_bytes(rows[i].path), object.path_bytes(files[j].0))
+        }
+        let mut at: Option[u64] = None
+        let mut head: Option[tree.Entry] = None
+        let path = if side == Greater {
+            clone(files[j].0)
+        } else {
+            clone(rows[i].path)
+        }
+        if side != Greater {
+            at = Some(i)
+            i += 1
+        }
+        if side != Less {
+            head = Some(clone(files[j].1))
+            j += 1
+        }
+        stash_row(
+            mut work,
+            mut repo,
+            mut batch,
+            rows,
+            at,
+            head,
+            path,
+            request,
+            mut out,
+            mut refused,
+            inside,
+        )?
+    }
+    if request.files != Tracked {
+        untracked = true
+        save_untracked(mut work, mut repo, mut batch, rows, request, mut out, mut refused)?
+        out.changed = out.changed || !list.is_empty(out.loose) || !list.is_empty(out.nested)
+        out.seen = out.seen || !list.is_empty(out.loose) || !list.is_empty(out.nested)
+    }
+    Ok(take out)
+}
+
+/// Saves local changes as a stash and takes them out of the worktree and index. The stash is
+/// recorded first, so whatever stops the command later leaves every change either in place or
+/// in the stash. `InFile` names a file in the Git directory for the caller's own recovery.
+/// `inside` finds the state of a submodule in the place of a file, whose folder goes only when
+/// nothing in it would be lost.
+pub fn save_stash(
+    mut repo: Repository,
+    worktree: Dir,
+    request: StashRequest,
+    author: Signature,
+    committer: Signature,
+    inside: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[StashEnd, String] waits {
+    let end = hold_worktree(
+        mut repo,
+        scoped fn(
+            mut repo: Repository,
+            mut index_file: Option[lockfile.Lock],
+        ) -> Result[StashEnd, String] waits {
+            save_at(mut repo, worktree, mut index_file, request, author, committer, inside)
+        },
+    )
+    // Git records the times of unchanged files before it looks for something to save.
+    let written = match end {
+        Ok(Unmatched(_)) => true,
+        Ok(Saved(_)) => request.place != Nowhere,
+        _ => false,
+    }
+    if !written {
+        let _ = refresh_times(mut repo, worktree)
+    }
+    take end
+}
+
+fn save_at(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index_file: Option[lockfile.Lock],
+    request: StashRequest,
+    author: Signature,
+    committer: Signature,
+    inside: scoped fn(
+        path: String,
+        recorded: object.Id,
+    ) -> Result[Option[ModuleState], String] waits,
+) -> Result[StashEnd, String] waits {
+    check_index_hook(repo)?
+    logs_as(mut repo, committer, "reset", "")
+    let input = index_data(mut repo)?
+    let rows = rows_to_edit(repo, input)?
+    check_rows(rows)?
+    match_below(mut repo, worktree, request.spec)
+    if request.files == Tracked {
+        let mut used: List[bool] = []
+        for row in rows {
+            let _ = choose_path(
+                mut repo,
+                request.spec,
+                object.path_bytes(row.path),
+                false,
+                mut used,
+            )?
+        }
+        let unknown = unmatched_rooted(request.spec, used)
+        if !list.is_empty(unknown) {
+            return Ok(Unmatched(take unknown))
+        }
+    }
+    let unmerged = unmerged_names(rows)?
+    if !list.is_empty(unmerged) {
+        return Ok(Unresolved(take unmerged))
+    }
+    let Some(tip) = head(mut repo)? else {
+        return Ok(NoCommit)
+    }
+    for row in rows {
+        if row.intent_to_add && !request.staged_only {
+            return Ok(Announced(string.lossy_utf8(object.path_bytes(row.path))))
+        }
+    }
+    let known = folder_trees(repo, input)
+    let files = files_beside(mut repo, Some(clone(tip.tree)), rows, clone(known))?
+    let mut work = work_files(repo, worktree, request.here, rows)
+    work.sizes = Reading
+    let mut batch = object_batch(repo)?
+    let mut refused: Option[String] = None
+    let mut untracked = false
+    let mut saved = match stash_rows(
+        mut work,
+        mut repo,
+        mut batch,
+        rows,
+        files,
+        request,
+        mut refused,
+        mut untracked,
+        inside,
+    ) {
+        Ok(take saved) => take saved,
+        Error(take why) => {
+            if let Some(take name) = refused {
+                return Ok(Refused(take name, untracked))
+            }
+            return Error(take why)
+        },
+    }
+    saved.changed = saved.changed && (saved.seen || saved.unstaged)
+    if !saved.changed || request.place == Nowhere {
+        index_changed(mut repo, false, false)?
+    }
+    if !saved.changed {
+        return Ok(
+            if saved.unstaged {
+                NothingStaged
+            } else if saved.dated && request.place == Nowhere {
+                NothingButTimes
+            } else {
+                NothingToSave
+            },
+        )
+    }
+    // Git cannot save a worktree without knowing what all its files hold.
+    if !request.staged_only && !list.is_empty(saved.shut) {
+        for (name, why) in saved.shut {
+            if why != "" {
+                say(repo, "", name, ": \(why)")
+            }
+        }
+        let (name, why) = view saved.shut[0]
+        let shown = string.lossy_utf8(name)
+        if why == "Permission denied" {
+            say(repo, "error: lstat(\"", name, "\"): \(why)")
+        } else {
+            say(repo, "error: '", name, "' is beyond a symbolic link")
+        }
+        return Ok(Refused("Unable to process path \(shown)", false))
+    }
+    match request.place {
+        Nowhere => (),
+        Listed
+            | InFile(
+                _,
+            ) => check_or_start(repo, "update Git references", ["reference-transaction"])?,
+    }
+    if request.place != Nowhere && !list.is_empty(saved.plan.blocked) {
+        return Ok(InTheWay(clone(saved.plan.blocked)))
+    }
+    if request.place != Nowhere {
+        check_new_hooks(repo, saved.plan, CHECKOUT_HOOKS)?
+    }
+    if request.staged_only {
+        check_shape(saved.left)?
+    }
+    let mut room: Option[lockfile.Held] = None
+    if request.place != Nowhere {
+        check_plan_room(work, repo, saved.plan)?
+        room = hold_room(repo, saved.plan)?
+    }
+    let from = commit_line(author)?
+    let who = commit_line(committer)?
+    let index_tree = batch_rows(mut batch, mut repo, rows, known)?
+    let kept = trees_for(repo, input, saved.saved)
+    let work_tree = batch_rows(mut batch, mut repo, saved.saved, kept)?
+    let mut loose_tree: Option[object.Id] = None
+    if request.files != Tracked {
+        loose_tree = Some(
+            if list.is_empty(saved.loose) {
+                write_cached(mut repo, Tree, [])?
+            } else {
+                batch_rows(mut batch, mut repo, saved.loose, map.new())?
+            },
+        )
+    }
+    finish_batch(mut batch, mut repo)?
+    let mut branch = "(no branch)"
+    if let Some(full) = symbolic_target(mut repo, "HEAD", true)? {
+        branch = if let Some(short) = string.strip_prefix(full, "refs/heads/") {
+            clone(short)
+        } else {
+            clone(full)
+        }
+    }
+    let details = commit_details(mut repo, object.hex(tip.id))?
+    let line = "\(branch): \(abbreviate(mut repo, tip.id)?) \(title(details.message))"
+    let mut parents: List[object.Id] = [clone(tip.id)]
+    list.push(
+        mut parents,
+        commit_object(mut repo, index_tree, [clone(tip.id)], from, who, "index on \(line)\n")?,
+    )
+    if let Some(root) = loose_tree {
+        list.push(
+            mut parents,
+            commit_object(mut repo, root, [], from, who, "untracked files on \(line)\n")?,
+        )
+    }
+    let named = if let Some(text) = request.message {
+        "On \(branch): \(text)"
+    } else {
+        "WIP on \(line)"
+    }
+    let id = commit_object(mut repo, work_tree, parents, from, who, named)?
+    let mut result = NewStash(
+        id: clone(id),
+        title: clone(named),
+        nested: clone(saved.nested),
+        overlapping: clone(saved.overlapping),
+        failed: None,
+        held: false,
+    )
+    match request.place {
+        Listed => record_stash(mut repo, id, named, who)?,
+        InFile(name) => {
+            let hex = "\(object.hex(id))\n"
+            if name == "rebase-merge/autostash" {
+                begin_replay(repo, "rebase-merge", [("autostash", take hex)], [])?
+            } else if name == "rebase-apply/autostash" {
+                // Only `rebasing` tells the state from that of `git am`.
+                begin_replay(repo, "rebase-apply", [("autostash", take hex), ("rebasing", "")], [])?
+            } else {
+                write_hooked_ref(mut repo, name, object.hex(id))?
+            }
+        },
+        Nowhere => return Ok(Saved(take result)),
+    }
+    if !list.is_empty(saved.overlapping) {
+        return Ok(Saved(take result))
+    }
+    let mut fresh: List[String] = []
+    if request.files != Tracked && !selects_everything(request.spec) {
+        let (take missing, take only) = lone_words(mut repo, mut work, request.spec, rows, saved)?
+        if option.is_some(missing) {
+            result.failed = Some(NoFile(option.unwrap(take missing)))
+            return Ok(Saved(take result))
+        }
+        if request.keep_index {
+            fresh = take only
+        }
+    }
+    // What was held is free for the same reservation there.
+    room = None
+    if let Error(
+        why,
+    ) = leave_changes(
+        mut repo,
+        mut work,
+        mut index_file,
+        input,
+        mut saved,
+        request,
+        who,
+        mut result.held,
+    ) {
+        result.failed = Some(Stopped(clone(why)))
+    } else if !list.is_empty(fresh) {
+        result.failed = Some(NotKnown(take fresh))
+    }
+    Ok(Saved(take result))
+}
+
+// The first including word that names nothing, and all of them that name nothing tracked.
+fn lone_words(
+    mut repo: Repository,
+    mut work: WorkFiles,
+    spec: Pathspec,
+    rows: List[index.Entry],
+    saved: StashWork,
+) -> Result[(Option[String], List[String]), String] waits {
+    let mut used: List[bool] = []
+    for row in rows {
+        let _ = choose_path(mut repo, spec, object.path_bytes(row.path), false, mut used)?
+    }
+    let tracked = clone(used)
+    for row in saved.loose {
+        let _ = choose_path(mut repo, spec, object.path_bytes(row.path), false, mut used)?
+    }
+    for name in saved.nested {
+        let _ = choose_path(mut repo, spec, string.as_bytes(name), true, mut used)?
+    }
+    let mut only: List[String] = []
+    for i in 0u64 .. list.len(spec.items) {
+        let item = view spec.items[i]
+        if item.exclude || i < list.len(tracked) && tracked[i] {
+            continue
+        }
+        if i >= list.len(used) || !used[i] {
+            // An empty folder is enough for a word without wildcards.
+            let there = item.literal == list.len(item.path)
+                && match look_at(work.root, mut work.dirs.real, item.path) {
+                    Ok(Some(_)) => true,
+                    _ => false,
+                }
+            if !there {
+                return Ok((Some(clone(item.rooted)), take only))
+            }
+        }
+        list.push(mut only, clone(item.rooted))
+    }
+    Ok((None, take only))
+}
+
+// Records what a reset to HEAD would. True means that another process holds `ORIG_HEAD`.
+fn note_reset(mut repo: Repository, who: String) -> Result[bool, String] waits {
+    let Some(tip) = head(mut repo)? else {
+        return Ok(false)
+    }
+    let hex = object.hex(tip.id)
+    let held = !note_original(repo, hex)?
+    // Git logs a reset that moves nothing only for a branch.
+    if let Some(take branch) = symbolic_target(mut repo, "HEAD", true)? {
+        let line = log_line(hex, hex, who, reset_note(repo, "HEAD"))
+        record_through(mut repo, Some(take branch), line)?
+    }
+    Ok(held)
+}
+
+// Takes the recorded changes out of the worktree, then out of the index.
+fn leave_changes(
+    mut repo: Repository,
+    mut work: WorkFiles,
+    mut index_file: Option[lockfile.Lock],
+    input: Option[(Bytes, i64)],
+    mut saved: StashWork,
+    request: StashRequest,
+    who: String,
+    mut held: bool,
+) -> Result[(), String] waits {
+    let whole = selects_everything(request.spec)
+    if whole {
+        match request.place {
+            Listed => {
+                held = note_reset(mut repo, who)?
+            },
+            _ => (),
+        }
+    }
+    let mut made: List[Option[Seen]] = []
+    change_work(mut work, mut repo, mut saved.plan, Some(clone(saved.left)), mut made)?
+    let mut stays = list.len(saved.staying)
+    while stays > 0 {
+        stays -= 1
+        let at = if whole && !request.staged_only {
+            list.len(saved.staying) - 1 - stays
+        } else {
+            stays
+        }
+        say(repo, "warning: unable to rmdir '", saved.staying[at], "': Directory not empty")
+    }
+    let mut left = list.len(saved.vacated)
+    while left > 0 {
+        left -= 1
+        let name = view saved.vacated[left]
+        let module = if let Some(row) = find_row(saved.left, name) {
+            saved.left[row].mode == Submodule
+        } else {
+            false
+        }
+        if !module && !below(work.here, name) {
+            let _ = remove_empty(work.root, mut work.dirs.real, name)
+        }
+    }
+    // Both lists are in path order.
+    let mut at = 0u64
+    for row in saved.plan.rows {
+        while at < list.len(saved.left)
+            && list.compare_bytes(
+                object.path_bytes(saved.left[at].path),
+                object.path_bytes(row.path),
+            )
+                == Less {
+            at += 1
+        }
+        if at < list.len(saved.left)
+            && saved.left[at].path == row.path
+            && same_blob(saved.left[at], row.mode, row.id) {
+            saved.left[at] = clone(row)
+        }
+    }
+    let mut raw = index.write_rows(repo.format, input, saved.left, false)?
+    if whole && !request.keep_index && !request.staged_only {
+        if let Some(tip) = head(mut repo)? {
+            raw = name_trees(mut repo, take raw, tip.tree)?
+        }
+    }
+    finish_index(mut repo, option.unwrap(replace(mut index_file, None)), Ok(Some(take raw)))?
+    if whole {
+        forget_merge(mut repo)?
+    }
+    Ok(())
+}
+
+/// Checks whether an interactive stash can start: pathspecs match tracked entries, no conflicts
+/// exist, and HEAD points to a commit. Returns None when ready.
+pub fn check_patch_stash(
+    mut repo: Repository,
+    worktree: Dir,
+    spec: Pathspec,
+) -> Result[Option[StashEnd], String] waits {
+    let input = index_data(mut repo)?
+    let rows = rows_to_edit(repo, input)?
+    check_rows(rows)?
+    match_below(mut repo, worktree, spec)
+    let mut used: List[bool] = []
+    for row in rows {
+        let _ = choose_path(mut repo, spec, object.path_bytes(row.path), false, mut used)?
+    }
+    let unknown = unmatched_rooted(spec, used)
+    if !list.is_empty(unknown) {
+        return Ok(Some(Unmatched(take unknown)))
+    }
+    let unmerged = unmerged_names(rows)?
+    if !list.is_empty(unmerged) {
+        return Ok(Some(Unresolved(take unmerged)))
+    }
+    if head(mut repo)? == None {
+        return Ok(Some(NoCommit))
+    }
+    Ok(None)
+}
+
+/// Records a stash commit whose worktree tree is `work_tree` and whose index tree is the
+/// repository's live index, then pushes it onto `refs/stash`.
+pub fn record_patch_stash(
+    mut repo: Repository,
+    work_tree: object.Id,
+    message: Option[String],
+    author: Signature,
+    committer: Signature,
+) -> Result[NewStash, String] waits {
+    let Some(tip) = head(mut repo)? else {
+        return Error("You do not have the initial commit yet")
+    }
+    check_or_start(repo, "update Git references", ["reference-transaction"])?
+    let from = commit_line(author)?
+    let who = commit_line(committer)?
+    let index_tree = write_tree(mut repo, None, false)?
+    let mut branch = "(no branch)"
+    if let Some(full) = symbolic_target(mut repo, "HEAD", true)? {
+        branch = if let Some(short) = string.strip_prefix(full, "refs/heads/") {
+            clone(short)
+        } else {
+            clone(full)
+        }
+    }
+    let details = commit_details(mut repo, object.hex(tip.id))?
+    let line = "\(branch): \(abbreviate(mut repo, tip.id)?) \(title(details.message))"
+    let mut parents: List[object.Id] = [clone(tip.id)]
+    list.push(
+        mut parents,
+        commit_object(mut repo, index_tree, [clone(tip.id)], from, who, "index on \(line)\n")?,
+    )
+    let named = if let Some(text) = message {
+        "On \(branch): \(text)"
+    } else {
+        "WIP on \(line)"
+    }
+    let id = commit_object(mut repo, work_tree, parents, from, who, named)?
+    record_stash(mut repo, id, named, who)?
+    Ok(NewStash(
+        id: clone(id),
+        title: clone(named),
+        nested: [],
+        overlapping: [],
+        failed: None,
+        held: false,
+    ))
+}

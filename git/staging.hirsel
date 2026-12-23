@@ -1,0 +1,390 @@
+// The index file as it is, which may be a sparse index.
+// Where the index is split, this is the whole one it stands for.
+fn index_file_data(mut repo: Repository) -> Result[Option[(Bytes, i64)], String] waits {
+    let Some((take raw, modified_ns, _)) = index_file_layout(mut repo)? else {
+        return Ok(None)
+    }
+    Ok(Some((take raw, modified_ns)))
+}
+
+fn index_file_layout(
+    mut repo: Repository,
+) -> Result[Option[(Bytes, i64, Option[u64])], String] waits {
+    let Some((take raw, id, modified_ns, tail)) = index_source(repo)? else {
+        repo.shared_index = None
+        return Ok(None)
+    }
+    repo.shared_index = clone(id)
+    Ok(Some((take raw, modified_ns, tail)))
+}
+
+fn index_parts(repo: Repository) -> Result[Option[(Bytes, Option[object.Id], i64)], String] waits {
+    let Some((take raw, take id, modified_ns, _)) = index_source(repo)? else {
+        return Ok(None)
+    }
+    Ok(Some((take raw, take id, modified_ns)))
+}
+
+fn index_source(
+    repo: Repository,
+) -> Result[Option[(Bytes, Option[object.Id], i64, Option[u64])], String] waits {
+    let Some((dir, name)) = index_place(repo) else {
+        return Ok(None)
+    }
+    if string.is_empty(name) {
+        return Ok(None)
+    }
+    let meta = match host.stat(dir, name) {
+        Ok(value) => value,
+        Error(NotFound) => return Ok(None),
+        Error(_) => return Error("cannot read Git index"),
+    }
+    let File = meta.kind else {
+        return Error("cannot read Git index")
+    }
+    let mut raw: Bytes = []
+    match read_whole(dir, mut raw, name) {
+        Error(Memory) => Error("not enough memory to read the Git index"),
+        Error(_) => Error("cannot read Git index"),
+        Ok(()) => {
+            let tail = index.extensions_start(repo.format, raw)
+            let Some(take id) = index.shared_id_at(repo.format, raw, tail) else {
+                return Ok(Some((take raw, None, meta.modified_ns, tail)))
+            }
+            let whole = join_shared(repo, repo.head, "", raw, id, false)?
+            let joined_tail = index.extensions_start(repo.format, whole)
+            Ok(Some((take whole, Some(take id), meta.modified_ns, joined_tail)))
+        },
+    }
+}
+
+/// The format version of the repository index, or nothing if the file is absent.
+pub fn index_version(mut repo: Repository) -> Result[Option[u32], String] waits {
+    let Some((raw, _, tail)) = index_file_layout(mut repo)? else {
+        return Ok(None)
+    }
+    Ok(Some(index.checked_version(repo.format, raw, tail)?))
+}
+
+/// The index with a row for every file, whether or not the index file is sparse.
+fn index_data(mut repo: Repository) -> Result[Option[(Bytes, i64)], String] waits {
+    let Some((take raw, modified_ns, tail)) = index_file_layout(mut repo)? else {
+        return Ok(None)
+    }
+    let Some(take rows) = index.folders_at(repo.format, raw, tail)? else {
+        return Ok(Some((take raw, modified_ns)))
+    }
+    let all = unfold(mut repo, take rows)?
+    Ok(Some((index.unfolded(repo.format, raw, all)?, modified_ns)))
+}
+
+// Replaces each folder's row with rows for the files in its tree.
+fn unfold(
+    mut repo: Repository,
+    take rows: List[index.Entry],
+) -> Result[List[index.Entry], String] waits {
+    let mut all: List[index.Entry] = []
+    for take row in take rows {
+        if row.mode != Directory {
+            list.push(mut all, take row)
+            continue
+        }
+        let folder = read(mut repo, row.id)?
+        let mut prefix = clone(object.path_bytes(row.path))
+        list.push(mut prefix, b'/')
+        let mut walk = walk_folder(repo, folder, take prefix)?
+        while let Some(file) = next_tree(mut repo, mut walk)? {
+            list.push(mut all, index.skipped(repo.format, file.path, file.mode, file.id)?)
+        }
+    }
+    Ok(take all)
+}
+
+/// Every row of the index, with those that a sparse index leaves out filled in.
+/// Streams staged paths with sparse folders expanded and marks as stored on disk.
+/// Only a missing index yields None. Read errors and corrupt rows fail here or in next_row.
+pub fn staged_reader(mut repo: Repository) -> Result[Option[index.Reader], String] waits {
+    let Some((take raw, _)) = index_data(mut repo)? else {
+        return Ok(None)
+    }
+    Ok(Some(index.reader(repo.format, take raw)?))
+}
+
+pub fn staged(mut repo: Repository) -> Result[List[index.Entry], String] waits {
+    let Some((raw, _)) = index_data(mut repo)? else {
+        return Ok([])
+    }
+    let mut rows = index.decode(repo.format, raw)?
+    reveal(repo, mut rows)?
+    Ok(take rows)
+}
+
+/// Whether the index records folders outside the checkout as one row each. As in Git, a sparse
+/// index counts as an ordinary one while one of those folders is in the worktree or
+/// `index.sparse` is off.
+pub fn index_folded(mut repo: Repository) -> Result[bool, String] waits {
+    Ok(folded_rows(mut repo)? != None)
+}
+
+fn folded_rows(mut repo: Repository) -> Result[Option[List[index.Entry]], String] waits {
+    let (on, cone) = sparse_mode(repo)?
+    if !on || !cone || switch_value(repo.settings, "index.sparse")? != Some(true) {
+        return Ok(None)
+    }
+    let Some((raw, _)) = index_file_data(mut repo)? else {
+        return Ok(None)
+    }
+    let listed = index.folders(repo.format, raw)?
+    let rows = if let Some(take rows) = listed {
+        take rows
+    } else {
+        // Git folds an index that lists every file as it reads it.
+        let all = index.decode(repo.format, raw)?
+        let Some(take rows) = folded_form(mut repo, all, false) else {
+            return Ok(None)
+        }
+        take rows
+    }
+    if shows_folder(repo, rows)? {
+        return Ok(None)
+    }
+    Ok(Some(take rows))
+}
+
+// Whether something stands in the worktree where a row records a whole folder.
+fn shows_folder(repo: Repository, rows: List[index.Entry]) -> Result[bool, String] waits {
+    if let Some(root) = repo.sparse_root && !repo.sparse_shown {
+        let mut real = folders()
+        for row in rows {
+            if row.mode == Directory
+                && option.is_some(look(root, mut real, string.as_bytes(row_name(row)?))?) {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The rows of unmerged paths. A sparse index lists each of them.
+pub fn unmerged_rows(repo: Repository) -> Result[List[index.Entry], String] waits {
+    let mut out: List[index.Entry] = []
+    if let Some((raw, _, _)) = index_parts(repo)? {
+        let mut from = index.scan_new(repo.format, raw)?
+        let v4 = index.scan_version(from) == 4
+        while index.scan_step(mut from, raw)? {
+            let mode = index.scan_mode(from)
+            if mode != Directory {
+                let path = if v4 {
+                    index.scan_path(from)
+                } else {
+                    index.scan_name(from, raw)
+                }
+                if !object.is_index_path(path) {
+                    return Error("invalid Git index path")
+                }
+            }
+            if index.scan_stage(from) != 0 {
+                list.push(mut out, index.scan_row_in(from, raw)?)
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// Every object that the index names, with its path: the files in order, submodules left out, and
+/// then the recorded trees, each ahead of those below it. The indexes of the other checkouts
+/// follow unless `alone` is set.
+pub fn staged_objects(
+    mut repo: Repository,
+    alone: bool,
+) -> Result[List[(Bytes, object.Kind, object.Id)], String] waits {
+    let mut out: List[(Bytes, object.Kind, object.Id)] = []
+    if let Some((dir, name)) = index_place(repo) && !string.is_empty(name) {
+        add_staged_objects(repo, dir, "", name, ".git/\(name)", mut out)?
+    }
+    if !alone {
+        for (under, place) in other_checkouts(repo)? {
+            let shown = if string.is_empty(place.at) {
+                ".git/index"
+            } else {
+                ".git/\(under)index"
+            }
+            add_staged_objects(repo, place.dir, place.at, "\(place.at)index", shown, mut out)?
+        }
+    }
+    Ok(take out)
+}
+
+fn add_staged_objects(
+    repo: Repository,
+    dir: Dir,
+    at: String,
+    file: String,
+    shown: String,
+    mut out: List[(Bytes, object.Kind, object.Id)],
+) -> Result[(), String] waits {
+    let mut raw: Bytes = []
+    match read_whole(dir, mut raw, file) {
+        Ok(()) => (),
+        Error(Missing) => return Ok(()),
+        Error(why) => return Error(read_error(why, shown)),
+    }
+    if list.len(raw) < 12 + repo.width {
+        return Error("\(shown): index file smaller than expected")
+    }
+    let (data, _) = whole_index(repo, dir, at, take raw, false)?
+    let mut from = index.scan_new(repo.format, data)?
+    let v4 = index.scan_version(from) == 4
+    while index.scan_step(mut from, data)? {
+        let path = if v4 {
+            index.scan_path(from)
+        } else {
+            index.scan_name(from, data)
+        }
+        let mode = index.scan_mode(from)
+        if mode != Directory && !object.is_index_path(path) {
+            return Error("invalid Git index path")
+        }
+        if mode != Submodule {
+            list.push(mut out, (clone(path), tree.kind(mode), index.scan_id(from, data)))
+        }
+    }
+    for take (path, id) in index.recorded_trees(repo.format, data) {
+        list.push(mut out, (take path, Tree, take id))
+    }
+    Ok(())
+}
+
+/// The paths that `add -N` recorded without their contents.
+pub fn intended_paths(repo: Repository) -> Result[Map[object.Path, ()], String] waits {
+    let mut out: Map[object.Path, ()] = map.new()
+    if let Some((raw, _, _)) = index_parts(repo)? {
+        let mut from = index.scan_new(repo.format, raw)?
+        let v4 = index.scan_version(from) == 4
+        while index.scan_step(mut from, raw)? {
+            let mode = index.scan_mode(from)
+            if mode != Directory {
+                let path = if v4 {
+                    index.scan_path(from)
+                } else {
+                    index.scan_name(from, raw)
+                }
+                if !object.is_index_path(path) {
+                    return Error("invalid Git index path")
+                }
+            }
+            if index.scan_intent_to_add(from) {
+                let row = index.scan_row_in(from, raw)?
+                map.insert(mut out, clone(row.path), ())
+            }
+        }
+    }
+    Ok(take out)
+}
+
+// Refuses paths inside a folder that a sparse index records as one row. Git doesn't look for
+// them there.
+fn check_folded(mut repo: Repository, roots: Pathspec) -> Result[(), String] waits {
+    let Some(rows) = folded_rows(mut repo)? else {
+        return Ok(())
+    }
+    for item in roots.items {
+        if !is_plain(item) {
+            continue
+        }
+        let path = view item.path
+        for row in rows {
+            let folder = object.path_bytes(row.path)
+            if row.mode == Directory && path != folder && below(path, folder) {
+                return Error("pathspec '\(item.shown)' did not match any files")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn index_lock(repo: Repository) -> Result[lockfile.Lock, String] waits {
+    check_index_hook(repo)?
+    take_index_lock(repo)
+}
+
+// Takes the lock without asking whether a write would run a hook.
+fn take_index_lock(repo: Repository) -> Result[lockfile.Lock, String] waits {
+    let missing = "Unable to create '\(option.unwrap_or(index_shown(repo), "index")).lock': No such file or directory"
+    if let Some(file) = view repo.index_file && string.is_empty(file.name) {
+        return Error("unable to write new index file")
+    }
+    let Some((dir, name)) = index_place(repo) else {
+        return Error(take missing)
+    }
+    match lockfile.open(dir, "\(name).lock") {
+        Ok(take lock) => Ok(take lock),
+        Error(Exists) => Error("Git index locked"),
+        Error(NotFound) if option.is_some(repo.index_file) => Error(take missing),
+        Error(_) => Error("cannot acquire Git index lock"),
+    }
+}
+
+/// As `add_paths` for one plain path, which it stages without reading the whole index.
+pub fn add_file(
+    mut base: Repository,
+    worktree: Dir,
+    path: object.Path,
+    request: AddRequest,
+    mut done: Added,
+    head: scoped fn(folder: String) -> Result[Option[object.Id], String] waits,
+) -> Result[(), String] waits {
+    let mut repo = adding(base, worktree, request)?
+    let lock = index_lock(repo)?
+    let quick = if option.is_none(repo.sparse_root) && !repo.ignore_case {
+        Ok(None)
+    } else if result.is_ok(index.editable(repo.format, None, path)) {
+        stage_file(mut repo, worktree, path, request.force, request.sparse_too, mut done)
+    } else {
+        Ok(None)
+    }
+    let made = match take quick {
+        Ok(Some(take next)) => Ok(take next),
+        Ok(
+            None,
+        ) => prepare_paths(mut repo, worktree, exact_path(path), request, None, mut done, head),
+        Error(take why) => Error(take why),
+    }
+    if let Ok(None) = view made && !request.dry_run {
+        index_changed(mut repo, false, false)?
+    }
+    let finished = finish_index(mut repo, take lock, take made)
+    for take note in take_notes(mut repo) {
+        leave_note(mut base, take note)
+    }
+    finished
+}
+
+/// Copies the repository's current index to `name` in its Git directory so an interactive
+/// command can stage hunks without touching the live index until it finishes.
+pub fn copy_index(mut repo: Repository, name: String) -> Result[(), String] waits {
+    let raw = match index_file_data(mut repo)? {
+        Some((take data, _)) => take data,
+        None => index.write_rows(repo.format, None, [], false)?,
+    }
+    swap_file(repo.head, name, raw) ?=> |_| "cannot write temporary Git index"
+    Ok(())
+}
+
+/// Replaces the repository's live index with the index stored at `name` in its Git directory.
+pub fn adopt_index(mut repo: Repository, name: String) -> Result[(), String] waits {
+    let mut raw: Bytes = []
+    match read_whole(repo.head, mut raw, name) {
+        Error(Memory) => return Error("not enough memory to read the Git index"),
+        Error(_) => return Error("cannot read temporary Git index"),
+        Ok(()) => (),
+    }
+    let lock = index_lock(repo)?
+    finish_index(mut repo, take lock, Ok(Some(take raw)))
+}
+
+/// Removes a temporary index file and any leftover lock for it in the Git directory.
+pub fn remove_index(repo: Repository, name: String) waits {
+    let _ = host.remove(repo.head, name)
+    let _ = host.remove(repo.head, "\(name).lock")
+}

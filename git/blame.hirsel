@@ -1,0 +1,1580 @@
+// Finds the commit that each line of a file came from. A version of the file, which is a path in a
+// commit, holds some of the wanted lines. It hands every line it can to the versions next to it in
+// history and answers for the rest itself.
+
+pub type BlameRequest {
+    /// The commit to start from, or with `content` the parents of a commit not made yet, and any
+    /// excluded commits. In reverse the excluded commit is where the lines are read.
+    tips: List[WalkTip],
+    path: object.Path,
+    content: Option[Bytes],
+    /// Fails on a file that a program should turn into text first.
+    converts: bool,
+    first: bool,
+    reverse: bool,
+    /// Commits dated before this answer for every line that reaches them.
+    oldest: Option[u64],
+    algorithm: Algorithm,
+    space: Whitespace,
+    readable: bool,
+    /// How many letters and digits a moved block needs, when moves within a file count.
+    moves: Option[u64],
+    /// The same for blocks from other files.
+    copies: Option[u64],
+    reach: BlameReach,
+    /// Commits that pass their lines on to the most similar lines before them.
+    ignored: Map[object.Id, ()],
+    /// Commits with other parents than their own.
+    grafts: List[(object.Id, List[object.Id])],
+}
+
+/// Which files a copied block may come from.
+pub type BlameReach: key = ChangedFiles | AllWhenCreated | AllFiles
+
+/// Lines that follow each other in the file asked for and in the version they came from. All
+/// numbers count from zero.
+pub type BlameRun: key + plain {
+    line: u64,
+    start: u64,
+    count: u64,
+    /// The lines reached this version through an ignored commit.
+    guessed: bool,
+    /// An ignored commit found nothing to pass the lines on to.
+    stuck: bool,
+}
+
+pub type BlameFind {
+    /// All zeros for lines that no commit holds yet.
+    id: object.Id,
+    path: object.Path,
+    /// History was cut off here.
+    boundary: bool,
+    /// The commit has no parents.
+    root: bool,
+    previous: Option[(object.Id, object.Path)],
+    runs: List[BlameRun],
+}
+
+/// Work counts gathered while blaming a file.
+pub type BlameStats: key + plain {
+    read_blobs: u64,
+    get_patches: u64,
+    commits: u64,
+}
+
+type BlameHome {
+    path: object.Path,
+    id: object.Id,
+    body: Option[Bytes],
+    runs: List[BlameRun],
+}
+
+// The version of the file in a neighbouring commit.
+type BlameSource {
+    node: u64,
+    path: object.Path,
+    id: object.Id,
+}
+
+pub opaque type Blame {
+    walk: CommitWalk,
+    request: BlameRequest,
+    // The commit not made yet.
+    fresh: Option[u64],
+    text: Bytes,
+    // Where each line of the text starts, and its end.
+    lines: List[u64],
+    first: u64,
+    start: BlameSource,
+    waiting: Map[u64, List[BlameHome]],
+    queue: CommitQueue,
+    turn: u64,
+    // In reverse, the followed commits that come after each node.
+    after: Map[u64, List[u64]],
+    blobs_seen: Map[(u64, object.Path), ()],
+    read_blobs: u64,
+    get_patches: u64,
+    commits: u64,
+    origins: Map[(object.Id, object.Path), (object.Id, object.Path)],
+}
+
+fn file_id(take entry: Option[(tree.Mode, object.Id)]) -> Option[object.Id] {
+    if let Some((mode, take id)) = take entry && mode != Directory && mode != Submodule {
+        return Some(take id)
+    }
+    None
+}
+
+fn file_in(
+    mut repo: Repository,
+    mut walk: CommitWalk,
+    at: u64,
+    path: object.Path,
+) -> Result[Option[object.Id], String] waits {
+    let raw = object.path_bytes(path)
+    let mut root = node_tree(mut walk, at)?
+    let mut start = 0u64
+    while let Some(end) = std.list.find_byte(raw, start, list.len(raw), b'/') {
+        root = directory(walked_entry(mut repo, mut walk, root, list.slice(raw, start, end))?)
+        if root == None {
+            return Ok(None)
+        }
+        start = end + 1
+    }
+    Ok(file_id(walked_entry(mut repo, mut walk, root, list.slice(raw, start, list.len(raw)))?))
+}
+
+// Adds a name that looking up commits by name does not find.
+fn stray_place(mut walk: CommitWalk, id: object.Id) -> u64 {
+    let row = list.len(walk.strays) / object.size(id)
+    list.append(
+        mut walk.strays,
+        list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+    )
+    STRAY + row
+}
+
+// Gives a commit other parents before the walk reads it.
+fn preset_node(
+    mut repo: Repository,
+    mut walk: CommitWalk,
+    id: object.Id,
+    before: List[object.Id],
+) -> Result[(), String] waits {
+    let at = walk_node(mut walk, id)?
+    let obj = load_id(mut repo, id)?
+    if obj.kind != Commit {
+        return Error("invalid Git commit")
+    }
+    let Some(root) = object.parse(repo.format, field(obj.body, "tree ", 1)?) else {
+        return Error("invalid Git tree")
+    }
+    let mut links: List[u64] = []
+    for parent in before {
+        list.push(mut links, walk_node(mut walk, parent)?)
+    }
+    let first = list.len(walk.links)
+    std.list.extend(mut walk.links, links)
+    let mut place = walk.nodes[at].place
+    if place < STRAY {
+        place = stray_place(mut walk, id)
+    }
+    keep_tree(mut walk, place - STRAY, root)
+    let count = list.len(links)
+    walk.nodes[
+        at
+    ] = WalkNode(
+        place,
+        date: commit_date(obj),
+        edges: pack_edges(first, count, count),
+        state: walk.nodes[at].state | SEEN,
+    )
+    Ok(())
+}
+
+/// Starts at the version of the file that the request names. None says that it has no such file.
+/// `limit_blame` chooses the lines before the first `next_blame`.
+pub fn start_blame(
+    mut repo: Repository,
+    take request: BlameRequest,
+) -> Result[Option[Blame], String] waits {
+    let mut simplify = plain_history()
+    simplify.trees = true
+    let mut walk = walk_commits(
+        mut repo,
+        [],
+        WalkOptions(
+            order: Newest,
+            first: request.first,
+            roots: whole_tree(),
+            rewrite: false,
+            bodies: false,
+            parents: false,
+            oldest: request.oldest,
+            whole: false,
+            simplify: take simplify,
+        ),
+    )?
+    for (id, before) in request.grafts {
+        preset_node(mut repo, mut walk, id, before)?
+    }
+    let mut limited = false
+    let mut done: List[bool] = []
+    let mut start = 0u64
+    let mut own: List[u64] = []
+    for tip in request.tips {
+        let at = walk_node(mut walk, tip.id)?
+        visit_node(mut repo, mut walk, at)?
+        if tip.exclude {
+            limited = true
+            list.push(mut walk.bottoms, at)
+            exclude_node(mut repo, mut walk, at, mut done)?
+        } else {
+            list.push(mut own, at)
+        }
+        if tip.exclude == request.reverse {
+            start = at
+        }
+        enqueue_node(mut walk, at)
+    }
+    let mut after: Map[u64, List[u64]] = map.new()
+    if limited {
+        for at in gather_walk(mut repo, mut walk)? {
+            if request.reverse {
+                for i in 0 .. followed(walk, at) {
+                    let parent = parent_node(walk, at, i)
+                    let mut next = option.unwrap_or(map.remove(mut after, parent), [])
+                    list.push(mut next, at)
+                    map.insert(mut after, parent, take next)
+                }
+            }
+        }
+    }
+    if request.reverse && request.first {
+        if list.is_empty(own) {
+            return Error("--reverse and --first-parent together require specified latest commit")
+        }
+        // The oldest date asked for cuts this chain only where the walk stopped reading.
+        after = map.new()
+        let mut at = own[0]
+        while at != start {
+            if walk.nodes[at].state & SEEN == 0 || followed(walk, at) == 0 {
+                break
+            }
+            let parent = parent_node(walk, at, 0)
+            // Grafts can make a circle.
+            if map.contains(after, parent) {
+                break
+            }
+            map.insert(mut after, parent, [at])
+            at = parent
+        }
+        if !map.contains(after, start) {
+            return Error("--reverse --first-parent together require range along first-parent chain")
+        }
+    }
+    let path = clone(request.path)
+    let mut fresh: Option[u64] = None
+    let mut text: Bytes = []
+    let mut id: Option[object.Id] = None
+    if let Some(content) = view request.content {
+        text = clone(content)
+        id = Some(object.identify(repo.format, Blob, content))
+        let none = object.zero(repo.format)
+        let place = stray_place(mut walk, none)
+        start = add_node(mut walk, place)
+        walk.nodes[start].edges = pack_edges(list.len(walk.links), list.len(own), 0)
+        walk.nodes[start].state = SEEN
+        walk.nodes[start].date = 0xffffffffffffffff
+        std.list.extend(mut walk.links, own)
+        fresh = Some(start)
+    } else {
+        id = file_in(mut repo, mut walk, start, path)?
+        if let Some(blob) = id {
+            text = blob_body(mut repo, blob)?
+        }
+    }
+    let Some(take blob) = take id else {
+        return Ok(None)
+    }
+    if request.converts {
+        if let Some(
+            take converted,
+        ) = textconv(
+            mut repo,
+            object.path_bytes(path),
+            if option.is_some(fresh) {
+                None
+            } else {
+                Some(clone(blob))
+            },
+            false,
+            text,
+        )? {
+            text = take converted
+        }
+    }
+    let lines = line_offsets(text)?
+    let mut blobs_seen: Map[(u64, object.Path), ()] = map.new()
+    map.insert(mut blobs_seen, (start, clone(path)), ())
+    Ok(Some(Blame(
+        walk: take walk,
+        request: take request,
+        fresh,
+        text: take text,
+        lines: take lines,
+        first: start,
+        start: BlameSource(node: start, path: take path, id: take blob),
+        waiting: map.new(),
+        queue: commit_queue(),
+        turn: 0,
+        after: take after,
+        blobs_seen: take blobs_seen,
+        read_blobs: 1,
+        get_patches: 0,
+        commits: 0,
+        origins: map.new(),
+    )))
+}
+
+/// The file whose lines are looked up.
+pub fn blame_text(b: Blame) -> View[Bytes] in b noalloc {
+    view b.text
+}
+
+/// Work counts gathered so far.
+pub fn blame_stats(b: Blame) -> BlameStats noalloc {
+    BlameStats(read_blobs: b.read_blobs, get_patches: b.get_patches, commits: b.commits)
+}
+
+/// The parent `(commit, path)` an origin passed lines to, if any.
+pub fn blame_previous(
+    b: Blame,
+    id: object.Id,
+    path: object.Path,
+) -> Option[(object.Id, object.Path)] {
+    if let Some(prev) = map.get(b.origins, (clone(id), clone(path))) {
+        Some(clone(prev))
+    } else {
+        None
+    }
+}
+
+/// Asks about these lines: the first of each range, counted from zero, and how many.
+pub fn limit_blame(mut b: Blame, ranges: List[(u64, u64)]) {
+    let mut runs: List[BlameRun] = []
+    for (line, count) in ranges {
+        if count > 0 {
+            list.push(mut runs, BlameRun(line, start: line, count, guessed: false, stuck: false))
+        }
+    }
+    let text = clone(b.text)
+    let start = clone(b.start)
+    hand_over(mut b, start, Some(take text), take runs)
+}
+
+fn blob_body(mut repo: Repository, id: object.Id) -> Result[Bytes, String] waits {
+    let Object(kind, body: take body) = load_as(mut repo, id, Unverified)?
+    if kind != Blob {
+        return Error("invalid Git blob")
+    }
+    Ok(take body)
+}
+
+fn read_blob(
+    mut repo: Repository,
+    mut b: Blame,
+    node: u64,
+    path: object.Path,
+    id: object.Id,
+) -> Result[Bytes, String] waits {
+    let key = (node, clone(path))
+    if !map.contains(b.blobs_seen, key) {
+        map.insert(mut b.blobs_seen, take key, ())
+        b.read_blobs += 1
+    }
+    let data = blob_body(mut repo, id)?
+    if b.request.converts {
+        if let Some(
+            take converted,
+        ) = textconv(mut repo, object.path_bytes(path), Some(clone(id)), false, data)? {
+            return Ok(take converted)
+        }
+    }
+    Ok(take data)
+}
+
+fn enter_queue(mut b: Blame, node: u64) {
+    let date = b.walk.nodes[node].date
+    push_pending(
+        mut b.queue,
+        PendingCommit(
+            date: if b.request.reverse {
+                ~date
+            } else {
+                date
+            },
+            turn: b.turn,
+            node,
+        ),
+    )
+    b.turn += 1
+}
+
+// Puts the commit of a version that is compared with in the queue, unless it waits there already.
+fn take_place(mut b: Blame, place: BlameSource) {
+    if !map.contains(b.waiting, place.node) {
+        enter_queue(mut b, place.node)
+        map.insert(mut b.waiting, place.node, [])
+    }
+    bring_forward(mut b, place.node, [clone(place)])
+}
+
+// A commit answers for its files in turn, the one compared with last first. This moves the files
+// at `places` that wait at a commit behind the others there.
+fn bring_forward(mut b: Blame, node: u64, places: List[BlameSource]) {
+    let Some(take homes) = map.remove(mut b.waiting, node) else {
+        return
+    }
+    let mut ranks: Map[object.Path, u64] = map.new()
+    if list.len(homes) > 1 {
+        for i in 0u64 .. list.len(places) {
+            map.insert(mut ranks, clone(places[i].path), i + 1)
+        }
+    }
+    let mut ranked: List[(u64, BlameHome)] = []
+    for take home in take homes {
+        let rank = if let Some(found) = map.get(ranks, home.path) {
+            found
+        } else {
+            0
+        }
+        list.push(mut ranked, (rank, take home))
+    }
+    list.sort_stable(
+        mut ranked,
+        fn(x: (u64, BlameHome), y: (u64, BlameHome)) -> Order {
+            order.compare(x.0, y.0)
+        },
+    )
+    let mut sorted: List[BlameHome] = []
+    for take (_, home) in take ranked {
+        list.push(mut sorted, take home)
+    }
+    map.insert(mut b.waiting, node, take sorted)
+}
+
+fn hand_over(
+    mut b: Blame,
+    source: BlameSource,
+    take body: Option[Bytes],
+    take runs: List[BlameRun],
+) {
+    if !list.is_empty(runs) {
+        hand_home(
+            mut b,
+            source.node,
+            BlameHome(
+                path: clone(source.path),
+                id: clone(source.id),
+                body: take body,
+                runs: take runs,
+            ),
+        )
+    }
+}
+
+fn hand_home(mut b: Blame, node: u64, take home: BlameHome) {
+    if !map.contains(b.waiting, node) {
+        enter_queue(mut b, node)
+    }
+    let mut others: List[BlameHome] = []
+    let mut last = take home
+    for take waits_there in take option.unwrap_or(map.remove(mut b.waiting, node), []) {
+        if waits_there.path == last.path {
+            let mut runs = clone(waits_there.runs)
+            std.list.extend(mut runs, last.runs)
+            last.runs = take runs
+        } else {
+            list.push(mut others, take waits_there)
+        }
+    }
+    list.push(mut others, take last)
+    map.insert(mut b.waiting, node, take others)
+}
+
+// How many versions a commit can hand lines to. In reverse these are the commits after it, the one
+// met last first.
+fn neighbours(b: Blame, at: u64) -> u64 {
+    if !b.request.reverse {
+        return followed(b.walk, at)
+    }
+    if let Some(next) = map.get(b.after, at) {
+        list.len(next)
+    } else {
+        0
+    }
+}
+
+fn neighbour(b: Blame, at: u64, i: u64) -> u64 {
+    if !b.request.reverse {
+        return parent_node(b.walk, at, i)
+    }
+    let next = option.unwrap(map.get(b.after, at))
+    next[list.len(next) - 1 - i]
+}
+
+fn run_order(a: BlameRun, b: BlameRun) -> Order noalloc {
+    order.compare(a.start, b.start)
+}
+
+// Takes out the runs with too few letters to hold a block.
+fn set_aside(
+    text: Bytes,
+    lines: List[u64],
+    least: u64,
+    mut runs: List[BlameRun],
+) -> List[BlameRun] {
+    let mut large: List[BlameRun] = []
+    let mut out: List[BlameRun] = []
+    for run in runs {
+        if letters(list.slice(text, lines[run.line], lines[run.line + run.count])) >= least {
+            list.push(mut large, run)
+        } else {
+            list.push(mut out, run)
+        }
+    }
+    runs = take large
+    out
+}
+
+// Joins two lists by taking the lower of their first runs each time. Neither is sorted before.
+fn interleave(a: List[BlameRun], b: List[BlameRun]) -> List[BlameRun] {
+    let mut out: List[BlameRun] = []
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(a) || j < list.len(b) {
+        if j == list.len(b) || i < list.len(a) && a[i].start <= b[j].start {
+            list.push(mut out, a[i])
+            i += 1
+        } else {
+            list.push(mut out, b[j])
+            j += 1
+        }
+    }
+    out
+}
+
+/// What the next commit answers for, one entry per path in it. None says that every line is
+/// settled.
+pub fn next_blame(
+    mut repo: Repository,
+    mut b: Blame,
+) -> Result[Option[List[BlameFind]], String] waits {
+    while let Some(next) = pop_pending(mut b.queue) {
+        let Some(take waiting) = map.remove(mut b.waiting, next.node) else {
+            continue
+        }
+        let mut homes = take waiting
+        let mut found: List[BlameFind] = []
+        while let Some(take home) = list.pop(mut homes) {
+            if let Some(take find) = settle_home(mut repo, mut b, next.node, take home)? {
+                list.push(mut found, take find)
+            }
+        }
+        if !list.is_empty(found) {
+            return Ok(Some(take found))
+        }
+    }
+    Ok(None)
+}
+
+fn settle_home(
+    mut repo: Repository,
+    mut b: Blame,
+    at: u64,
+    take home: BlameHome,
+) -> Result[Option[BlameFind], String] waits {
+    let BlameHome(path: take path, id: take id, body: take held, runs: take all) = take home
+    let mut runs = take all
+    let cut = !b.request.reverse && (b.walk.nodes[at].state & EXCLUDED != 0 || too_old(b.walk, at))
+    let count = if cut {
+        0
+    } else {
+        neighbours(b, at)
+    }
+    let mut near: List[u64] = []
+    let mut sources: List[Option[BlameSource]] = []
+    for i in 0u64 .. count {
+        let node = neighbour(b, at, i)
+        // A graft can make a commit its own parent.
+        if node == at {
+            list.push(mut near, node)
+            list.push(mut sources, None)
+            continue
+        }
+        visit_node(mut repo, mut b.walk, node)?
+        let found = file_in(mut repo, mut b.walk, node, path)?
+        if found == Some(id) {
+            // Most commits leave the file alone, so what they answer for moves on whole.
+            hand_home(
+                mut b,
+                node,
+                BlameHome(path: take path, id: take id, body: take held, runs: take runs),
+            )
+            return Ok(None)
+        }
+        list.push(mut near, node)
+        list.push(
+            mut sources,
+            if let Some(take there) = take found {
+                Some(BlameSource(node, path: clone(path), id: take there))
+            } else {
+                None
+            },
+        )
+    }
+    let mut absent: List[bool] = []
+    for source in sources {
+        list.push(mut absent, option.is_none(source))
+    }
+    let mut changes: List[Option[List[Change]]] = []
+    for i in 0u64 .. list.len(near) {
+        list.push(mut changes, None)
+        if option.is_some(sources[i]) || near[i] == at {
+            continue
+        }
+        let rows = changes_from(mut repo, mut b, near[i], at, path, id)?
+        if let Some(take source) = renamed_from(mut repo, near[i], rows, path, held)? {
+            if source.id == id {
+                hand_over(mut b, source, take held, take runs)
+                return Ok(None)
+            }
+            sources[i] = Some(take source)
+        }
+        changes[i] = Some(take rows)
+    }
+    // Of parents with the same version only the first has the file. A copy may then come from any
+    // file of the others, also this one.
+    for i in 1 .. list.len(sources) {
+        let mut twin = false
+        if let Some(source) = view sources[i] {
+            for j in 0u64 .. i {
+                if let Some(other) = view sources[j] && other.id == source.id {
+                    twin = true
+                }
+            }
+        }
+        if twin {
+            sources[i] = None
+            absent[i] = true
+        }
+    }
+    let created = std.list.all(
+        sources,
+        fn(s: Option[BlameSource]) -> bool {
+            option.is_none(s)
+        },
+    )
+    let mut previous: Option[(object.Id, object.Path)] = None
+    let mut body: Bytes = []
+    list.sort_stable(mut runs, run_order)
+    if !list.is_empty(near) {
+        body = if let Some(take own) = take held {
+            take own
+        } else {
+            read_blob(mut repo, mut b, at, path, id)?
+        }
+        for i in 0u64 .. list.len(near) {
+            if !list.is_empty(runs) {
+                b.commits += 1
+            }
+            let Some(source) = view sources[i] else {
+                continue
+            }
+            if previous == None {
+                previous = Some((node_id(mut b.walk, source.node)?, clone(source.path)))
+            }
+            if list.is_empty(runs) {
+                break
+            }
+            let other = read_blob(mut repo, mut b, source.node, source.path, source.id)?
+            b.get_patches += 1
+            // Of commits with the same date the first one compared with answers first, also when
+            // this comparison hands it nothing.
+            take_place(mut b, source)
+            let changed = compare_versions(b.request, other, body)?
+            let mut same: List[BlameRun] = []
+            let mut rest: List[BlameRun] = []
+            divide_runs(runs, changed, mut same, mut rest)
+            hand_over(mut b, source, Some(take other), take same)
+            runs = take rest
+        }
+        // Runs that overlap here are out of order once they are split.
+        list.sort_stable(mut runs, run_order)
+        if !list.is_empty(runs) && !map.is_empty(b.request.ignored) {
+            let own = node_id(mut b.walk, at)?
+            // A commit that made the file has nothing to pass lines on to and stays unmarked.
+            if !created && map.contains(b.request.ignored, own) {
+                // A line the first parent has nothing for keeps the mark if a later one takes it.
+                for source in sources {
+                    if let Some(place) = source && !list.is_empty(runs) {
+                        guess_origins(mut repo, mut b, place, body, mut runs)?
+                        for i in 0u64 .. list.len(runs) {
+                            runs[i].stuck = true
+                        }
+                    }
+                }
+                list.sort_stable(mut runs, run_order)
+            }
+        }
+        let mut small: List[BlameRun] = []
+        if let Some(least) = b.request.moves {
+            small = set_aside(b.text, b.lines, least, mut runs)
+            for i in 0u64 .. list.len(near) {
+                if let Some(source) = view sources[i] && !list.is_empty(runs) {
+                    let place = clone(source)
+                    hand_blocks(mut repo, mut b, [take place], least, mut runs, mut small)?
+                }
+            }
+        }
+        if let Some(least) = b.request.copies {
+            if least < option.unwrap_or(b.request.moves, 0) {
+                runs = interleave(runs, small)
+                small = []
+            }
+            let mut fewer = set_aside(b.text, b.lines, least, mut runs)
+            std.list.extend(mut fewer, small)
+            small = take fewer
+            for i in 0u64 .. list.len(near) {
+                if list.is_empty(runs) {
+                    break
+                }
+                let mut places: List[BlameSource] = []
+                let every = b.request.reach == AllFiles
+                    || absent[i] && b.request.reach == AllWhenCreated
+                if every {
+                    list_files(mut repo, mut b.walk, near[i], mut places)?
+                } else {
+                    if option.is_none(changes[i]) {
+                        changes[i] = Some(changes_from(mut repo, mut b, near[i], at, path, id)?)
+                    }
+                    let Some(rows) = view changes[i] else {
+                        continue
+                    }
+                    for row in rows {
+                        if let Some(take id) = file_id(clone(row.before)) {
+                            list.push(
+                                mut places,
+                                BlameSource(node: near[i], path: clone(row.path), id: take id),
+                            )
+                        }
+                    }
+                }
+                if let Some(own) = view sources[i] {
+                    list.retain(
+                        mut places,
+                        fn(place: BlameSource) -> bool {
+                            place.path != own.path
+                        },
+                    )
+                }
+                hand_blocks(mut repo, mut b, places, least, mut runs, mut small)?
+            }
+        }
+        std.list.extend(mut small, runs)
+        runs = take small
+    }
+    let own_id = node_id(mut b.walk, at)?
+    if let Some(prev) = view previous {
+        map.insert(mut b.origins, (clone(own_id), clone(path)), clone(prev))
+    }
+    if list.is_empty(runs) {
+        return Ok(None)
+    }
+    Ok(Some(BlameFind(
+        id: take own_id,
+        path: take path,
+        boundary: cut || b.request.reverse && b.walk.nodes[at].state & EXCLUDED != 0,
+        root: !b.request.reverse && node_count(b.walk, at) == 0 && Some(at) != b.fresh,
+        previous: take previous,
+        runs: take runs,
+    )))
+}
+
+fn compare_versions(r: BlameRequest, old: Bytes, new: Bytes) -> Result[List[LineChange], String] {
+    let unseen = unseen_tail(old, new)
+    let LineDiff(
+        changes: take changes,
+        ..,
+    ) = compare_text(
+        list.slice(old, 0, list.len(old) - unseen),
+        list.slice(new, 0, list.len(new) - unseen),
+        r.algorithm,
+        r.space,
+        false,
+        r.readable,
+    )?
+    Ok(take changes)
+}
+
+// Splits runs of the new text into the lines that the old text also has, numbered as there, and
+// the rest.
+fn divide_runs(
+    runs: List[BlameRun],
+    changes: List[LineChange],
+    mut same: List[BlameRun],
+    mut rest: List[BlameRun],
+) {
+    for run in runs {
+        let end = run.start + run.count
+        let mut at = run.start
+        let mut k = std.list.partition_point(
+            changes,
+            at,
+            fn(c: LineChange, line: u64) -> bool noalloc {
+                c.after + c.added <= line
+            },
+        )
+        while at < end {
+            let (before, after) = if k > 0 {
+                let past = view changes[k - 1]
+                (past.before + past.removed, past.after + past.added)
+            } else {
+                (0, 0)
+            }
+            let mut stop = end
+            let mut own = false
+            if k < list.len(changes) {
+                own = changes[k].after <= at
+                stop = order.min(
+                    end,
+                    if own {
+                        changes[k].after + changes[k].added
+                    } else {
+                        changes[k].after
+                    },
+                )
+            }
+            if own {
+                k += 1
+            }
+            if stop > at {
+                let mut piece = run
+                piece.line = run.line + (at - run.start)
+                piece.count = stop - at
+                piece.start = at
+                if own {
+                    list.push(mut rest, piece)
+                } else {
+                    piece.start = before + (at - after)
+                    list.push(mut same, piece)
+                }
+            }
+            at = stop
+        }
+    }
+}
+
+// What separates a neighbour's files from those of the commit that holds `path`.
+fn changes_from(
+    mut repo: Repository,
+    mut b: Blame,
+    near: u64,
+    at: u64,
+    path: object.Path,
+    id: object.Id,
+) -> Result[List[Change], String] waits {
+    let base = node_tree(mut b.walk, near)?
+    if Some(at) != b.fresh {
+        let own = node_tree(mut b.walk, at)?
+        return tree_changes(
+            mut repo,
+            option.unwrap(take base),
+            option.unwrap(take own),
+            whole_tree(),
+        )
+    }
+    let mut out: List[Change] = []
+    for row in index_changes(mut repo, base, whole_tree(), false)? {
+        if row.status != Unmerged && row.path != path {
+            list.push(mut out, clone(row))
+        }
+    }
+    list.push(
+        mut out,
+        Change(path: clone(path), status: Added, before: None, after: Some((File, clone(id)))),
+    )
+    Ok(take out)
+}
+
+fn renamed_from(
+    mut repo: Repository,
+    near: u64,
+    rows: List[Change],
+    path: object.Path,
+    body: Option[Bytes],
+) -> Result[Option[BlameSource], String] waits {
+    let mut ends: List[Change] = []
+    for row in rows {
+        if row.status == Deleted || row.status == Added && row.path == path {
+            list.push(mut ends, clone(row))
+        }
+    }
+    let mut bodies: Map[object.Path, Bytes] = map.new()
+    if let Some(own) = body {
+        map.insert(mut bodies, clone(path), clone(own))
+    }
+    let pairs = detect_moves(
+        mut repo,
+        ends,
+        bodies,
+        MoveSearch(copies: false, exhaustive: false, threshold: 50, limit: None),
+    )?
+    for (_, pair) in pairs {
+        if let Some((_, id)) = view ends[pair.source].before {
+            return Ok(Some(BlameSource(
+                node: near,
+                path: clone(ends[pair.source].path),
+                id: clone(id),
+            )))
+        }
+    }
+    Ok(None)
+}
+
+fn list_files(
+    mut repo: Repository,
+    mut walk: CommitWalk,
+    at: u64,
+    mut out: List[BlameSource],
+) -> Result[(), String] waits {
+    let Some(root) = node_tree(mut walk, at)? else {
+        return Ok(())
+    }
+    let obj = load_id(mut repo, root)?
+    let mut files = walk_tree(
+        repo,
+        obj,
+        TreeSelection(recursive: true, show_trees: false, only_trees: false, roots: []),
+    )?
+    while let Some(
+        TreeRow(path: take path, mode, id: take found, ..),
+    ) = next_tree(mut repo, mut files)? {
+        if let Some(take id) = file_id(Some((mode, take found))) {
+            list.push(mut out, BlameSource(node: at, path: take path, id: take id))
+        }
+    }
+    Ok(())
+}
+
+// A block that some lines share with another text.
+type SharedBlock: key + plain {
+    // Where it starts among the lines looked for, and in the other text.
+    after: u64,
+    before: u64,
+    count: u64,
+    score: u64,
+}
+
+fn letters(text: Bytes) -> u64 noalloc {
+    let mut n = 0u64
+    for ch in text {
+        let low = ch | 0x20
+        if ch >= b'0' && ch <= b'9' || low >= b'a' && low <= b'z' {
+            n += 1
+        }
+    }
+    n
+}
+
+fn best_block(
+    r: BlameRequest,
+    other: Bytes,
+    text: Bytes,
+    lines: List[u64],
+    run: BlameRun,
+) -> Result[Option[SharedBlock], String] {
+    let wanted = list.slice(text, lines[run.line], lines[run.line + run.count])
+    let changes = compare_versions(r, other, wanted)?
+    let mut same: List[BlameRun] = []
+    let mut rest: List[BlameRun] = []
+    let whole = BlameRun(line: 0, start: 0, count: run.count, guessed: false, stuck: false)
+    divide_runs([whole], changes, mut same, mut rest)
+    let mut best: Option[SharedBlock] = None
+    for piece in same {
+        let from = run.line + piece.line
+        let score = letters(list.slice(text, lines[from], lines[from + piece.count]))
+        if option.is_none(best) || score >= option.unwrap(best).score {
+            best = Some(SharedBlock(
+                after: piece.line,
+                before: piece.start,
+                count: piece.count,
+                score,
+            ))
+        }
+    }
+    Ok(best)
+}
+
+// Takes a block out of a run and leaves what lies before and after it.
+fn cut_run(run: BlameRun, block: SharedBlock, mut rest: List[BlameRun]) -> BlameRun {
+    let mut head = run
+    head.count = block.after
+    if head.count > 0 {
+        list.push(mut rest, head)
+    }
+    let past = block.after + block.count
+    if past < run.count {
+        let mut tail = run
+        tail.line += past
+        tail.start += past
+        tail.count -= past
+        list.push(mut rest, tail)
+    }
+    let mut taken = run
+    taken.line += block.after
+    taken.start = block.before
+    taken.count = block.count
+    taken
+}
+
+// Hands blocks of the runs over to the files that hold them too, the largest first. A run that
+// shares no block of `least` letters stays. What is left of a run and has fewer letters goes in front
+// of the `small` ones set aside before. The text looked for is the file asked about, which differs from the version at hand after an ignored commit.
+fn hand_blocks(
+    mut repo: Repository,
+    mut b: Blame,
+    places: List[BlameSource],
+    least: u64,
+    mut runs: List[BlameRun],
+    mut small: List[BlameRun],
+) -> Result[(), String] waits {
+    let mut rest: List[BlameRun] = []
+    let mut late: List[BlameRun] = []
+    while !list.is_empty(runs) {
+        let mut best: List[Option[(SharedBlock, u64)]] = list.filled(list.len(runs), None)
+        for k in 0u64 .. list.len(places) {
+            let other = read_blob(mut repo, mut b, places[k].node, places[k].path, places[k].id)?
+            for i in 0u64 .. list.len(runs) {
+                if let Some(block) = best_block(b.request, other, b.text, b.lines, runs[i])? {
+                    if option.is_none(best[i]) || block.score >= option.unwrap(best[i]).0.score {
+                        best[i] = Some((block, k))
+                    }
+                }
+            }
+        }
+        let mut left: List[BlameRun] = []
+        let mut stay: List[BlameRun] = []
+        for i in 0u64 .. list.len(runs) {
+            if let Some((block, k)) = best[i] && block.score >= least {
+                let taken = cut_run(runs[i], block, mut left)
+                hand_over(mut b, places[k], None, [taken])
+            } else {
+                list.push(mut stay, runs[i])
+            }
+        }
+        std.list.extend(mut rest, stay)
+        runs = take left
+        std.list.extend(mut late, set_aside(b.text, b.lines, least, mut runs))
+    }
+    std.list.extend(mut late, small)
+    small = take late
+    runs = take rest
+    if !list.is_empty(places) {
+        bring_forward(mut b, places[0].node, places)
+    }
+    Ok(())
+}
+
+type WordEdges {
+    uses: List[(u64, u64)],
+    size: u64,
+}
+
+fn word_edges(body: Bytes, offsets: List[u64], line: u64, mut counts: List[u64]) -> WordEdges {
+    let mut result = WordEdges(uses: [], size: 0)
+    let mut prev = b' '
+    let end = offsets[line + 1]
+    for i in offsets[line] .. end + 1 {
+        let c = if i == end || body[i] >= 9 && body[i] <= 13 {
+            b' '
+        } else {
+            glob.lower(body[i])
+        }
+        if prev != b' ' || c != b' ' {
+            let key = (int.widen::[u8, u64](prev) << 8) | int.widen::[u8, u64](c)
+            if counts[key] == 0 {
+                list.push(mut result.uses, (key, 0))
+            }
+            counts[key] += 1
+            result.size += 1
+        }
+        prev = c
+    }
+    for i in 0u64 .. list.len(result.uses) {
+        let key = result.uses[i].0
+        result.uses[i] = (key, counts[key])
+        counts[key] = 0
+    }
+    take result
+}
+
+fn load_edges(mut counts: List[u64], child: WordEdges) {
+    for (edge, count) in child.uses {
+        counts[edge] = count
+    }
+}
+
+fn clear_edges(mut counts: List[u64], child: WordEdges) {
+    for (edge, _) in child.uses {
+        counts[edge] = 0
+    }
+}
+
+fn common_edges(parent: WordEdges, counts: List[u64]) -> u64 {
+    let mut total = 0u64
+    for (edge, count) in parent.uses {
+        total += order.min(count, counts[edge])
+    }
+    total
+}
+
+fn spend_edges(mut parent: WordEdges, child: WordEdges, mut counts: List[u64]) {
+    load_edges(mut counts, child)
+    for i in 0u64 .. list.len(parent.uses) {
+        let (edge, n) = parent.uses[i]
+        let used = order.min(n, counts[edge])
+        parent.size -= used
+        parent.uses[i] = (edge, n - used)
+    }
+    clear_edges(mut counts, child)
+}
+
+type LineClaim: plain {
+    row: u64,
+    line: u64,
+    runner: u64,
+    priority: u64,
+}
+
+fn claim_line(
+    parent: List[WordEdges],
+    child: WordEdges,
+    row: u64,
+    center: u64,
+    lo: u64,
+    hi: u64,
+    mut counts: List[u64],
+) -> LineClaim {
+    let mut best = 0u64
+    let mut next = 0u64
+    let mut line = center
+    let mut runner = center
+    let start = order.max(lo, center - order.min(center, 10))
+    let stop = order.min(hi, center + 11)
+    load_edges(mut counts, child)
+    for i in start .. stop {
+        let away = order.max(i, center) - order.min(i, center)
+        let score = common_edges(parent[i], counts) * (1000 - away)
+        if score > best {
+            runner = line
+            next = best
+            best = score
+            line = i
+        } else if score > next {
+            runner = i
+            next = score
+        }
+    }
+    clear_edges(mut counts, child)
+    LineClaim(row, line, runner, priority: best + (best - next))
+}
+
+fn stronger_claim(a: LineClaim, b: LineClaim) -> LineClaim {
+    if a.priority > b.priority || a.priority == b.priority && a.row < b.row {
+        a
+    } else {
+        b
+    }
+}
+
+fn best_claim(tree: List[LineClaim], start: u64, end: u64) -> LineClaim {
+    let mut l = start + list.len(tree) / 2
+    let mut r = end + list.len(tree) / 2
+    let mut best = tree[l]
+    while l < r {
+        if l % 2 == 1 {
+            best = stronger_claim(best, tree[l])
+            l += 1
+        }
+        if r % 2 == 1 {
+            r -= 1
+            best = stronger_claim(best, tree[r])
+        }
+        l /= 2
+        r /= 2
+    }
+    best
+}
+
+fn projected_line(change: LineChange, row: u64) -> u64 {
+    change.before + (2 * row + 1) * change.removed / (2 * change.added)
+}
+
+type ClaimRange: plain {
+    start: u64,
+    end: u64,
+    lo: u64,
+    hi: u64,
+    refresh: u64,
+    until: u64,
+}
+
+fn aligned_change(
+    parent: List[WordEdges],
+    child: List[WordEdges],
+    change: LineChange,
+    mut counts: List[u64],
+) -> bool {
+    if change.removed != change.added {
+        return false
+    }
+    for i in 0u64 .. change.added {
+        let a = parent[change.before + i]
+        let b = child[change.after + i]
+        if a.size != b.size {
+            return false
+        }
+        load_edges(mut counts, b)
+        let same = common_edges(a, counts) == a.size
+        clear_edges(mut counts, b)
+        if !same {
+            return false
+        }
+    }
+    true
+}
+
+// Only rows whose search band reaches the split can have lost a candidate or evidence.
+fn assign_change(
+    mut parent: List[WordEdges],
+    child: List[WordEdges],
+    change: LineChange,
+    mut answers: List[Option[u64]],
+    mut counts: List[u64],
+) {
+    let n = change.added
+    if n == 0 || change.removed == 0 {
+        return
+    }
+    if aligned_change(parent, child, change, mut counts) {
+        for i in 0u64 .. n {
+            let line = change.before + i
+            if parent[line].size > 0 {
+                answers[change.after + i] = Some(line)
+                parent[line] = WordEdges(uses: [], size: 0)
+            }
+        }
+        return
+    }
+    let end = change.before + change.removed
+    let mut tree = list.filled(2 * n, LineClaim(row: 0, line: 0, runner: 0, priority: 0))
+    let mut work: List[
+        ClaimRange,
+    ] = [ClaimRange(start: 0, end: n, lo: change.before, hi: end, refresh: 0, until: n)]
+    while let Some(part) = list.pop(mut work) {
+        for i in part.refresh .. part.until {
+            let saved = tree[n + i]
+            if saved.priority > 0
+                && order.min(saved.line, saved.runner) > part.lo
+                && order.max(saved.line, saved.runner) + 1 < part.hi {
+                continue
+            }
+            let at = change.after + i
+            let center = projected_line(change, i)
+            tree[n + i] = claim_line(parent, child[at], i, center, part.lo, part.hi, mut counts)
+        }
+        if part.refresh < part.until {
+            let mut l = (n + part.refresh) / 2
+            let mut r = (n + part.until - 1) / 2
+            while r > 0 {
+                for j in order.max(l, 1) .. r + 1 {
+                    tree[j] = stronger_claim(tree[j * 2], tree[j * 2 + 1])
+                }
+                l /= 2
+                r /= 2
+            }
+        }
+        let pick = best_claim(tree, part.start, part.end)
+        if pick.priority == 0 {
+            continue
+        }
+        let i = pick.row
+        let line = pick.line
+        let at = change.after + i
+        answers[at] = Some(line)
+        spend_edges(mut parent[line], child[at], mut counts)
+        if i + 1 < part.end {
+            let mut until = i + 1
+            while until < part.end && projected_line(change, until) <= line + 10 {
+                until += 1
+            }
+            list.push(
+                mut work,
+                ClaimRange(
+                    start: i + 1,
+                    end: part.end,
+                    lo: line,
+                    hi: part.hi,
+                    refresh: i + 1,
+                    until,
+                ),
+            )
+        }
+        if i > part.start {
+            let mut refresh = i
+            while refresh > part.start && projected_line(change, refresh - 1) + 10 >= line {
+                refresh -= 1
+            }
+            list.push(
+                mut work,
+                ClaimRange(start: part.start, end: i, lo: part.lo, hi: line + 1, refresh, until: i),
+            )
+        }
+    }
+}
+
+const MOVE_EVIDENCE: u64 = 10
+
+type MoveVotes {
+    slots: List[u64],
+    postings: List[List[(u64, u64)]],
+    sizes: List[u64],
+    totals: List[u64],
+    touched: List[u64],
+}
+
+fn index_moves(
+    mut parent: List[WordEdges],
+    body: Bytes,
+    offsets: List[u64],
+    changes: List[LineChange],
+    mut counts: List[u64],
+) -> MoveVotes {
+    let mut index = MoveVotes(
+        slots: list.filled(list.len(counts), 0u64),
+        postings: [],
+        sizes: [],
+        totals: list.filled(list.len(parent), 0u64),
+        touched: [],
+    )
+    let mut c = 0u64
+    for i in 0u64 .. list.len(parent) {
+        while c < list.len(changes) && changes[c].before + changes[c].removed <= i {
+            c += 1
+        }
+        if c == list.len(changes) || i < changes[c].before {
+            parent[i] = word_edges(body, offsets, i, mut counts)
+        }
+        list.push(mut index.sizes, parent[i].size)
+        if parent[i].size >= MOVE_EVIDENCE {
+            for (edge, count) in parent[i].uses {
+                if index.slots[edge] == 0 {
+                    list.push(mut index.postings, [])
+                    index.slots[edge] = list.len(index.postings)
+                }
+                let slot = index.slots[edge] - 1
+                list.push(mut index.postings[slot], (i, count))
+            }
+        }
+    }
+    take index
+}
+
+fn moved_lines(
+    mut index: MoveVotes,
+    parent: List[WordEdges],
+    child: WordEdges,
+    mut counts: List[u64],
+) -> List[u64] {
+    load_edges(mut counts, child)
+    for (edge, count) in child.uses {
+        if index.slots[edge] > 0 {
+            for (i, weight) in index.postings[index.slots[edge] - 1] {
+                if index.totals[i] == 0 {
+                    list.push(mut index.touched, i)
+                }
+                index.totals[i] += order.min(weight, count)
+            }
+        }
+    }
+    let mut best = MOVE_EVIDENCE
+    let mut winners: List[u64] = []
+    while let Some(i) = list.pop(mut index.touched) {
+        let mut weight = index.totals[i]
+        index.totals[i] = 0
+        // Spending can only lower the score captured by the index.
+        if weight >= best && parent[i].size >= best {
+            if index.sizes[i] != parent[i].size {
+                weight = common_edges(parent[i], counts)
+            }
+            if weight > best {
+                list.clear(mut winners)
+                best = weight
+            }
+            if weight == best {
+                list.push(mut winners, i)
+            }
+        }
+    }
+    clear_edges(mut counts, child)
+    list.sort_stable(
+        mut winners,
+        scoped fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
+        },
+    )
+    take winners
+}
+
+fn nearest_move(lines: List[u64], at: u64) -> Option[u64] {
+    if list.is_empty(lines) {
+        return None
+    }
+    let mut lo = 0u64
+    let mut hi = list.len(lines)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if lines[mid] < at {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo > 0 && (lo == list.len(lines) || at - lines[lo - 1] < lines[lo] - at) {
+        Some(lines[lo - 1])
+    } else {
+        Some(lines[lo])
+    }
+}
+
+fn append_blame_line(mut out: List[BlameRun], piece: BlameRun) {
+    if !list.is_empty(out) {
+        let i = list.len(out) - 1
+        let last = out[i]
+        if last.start + last.count == piece.start
+            && last.line + last.count == piece.line
+            && last.stuck == piece.stuck
+            && last.guessed == piece.guessed {
+            out[i].count += 1
+            return
+        }
+    }
+    list.push(mut out, piece)
+}
+
+fn guess_origins(
+    mut repo: Repository,
+    mut b: Blame,
+    source: BlameSource,
+    body: Bytes,
+    mut runs: List[BlameRun],
+) -> Result[(), String] waits {
+    let old = read_blob(mut repo, mut b, source.node, source.path, source.id)?
+    let changes = compare_versions(b.request, old, body)?
+    let before = line_offsets(old)?
+    let after = line_offsets(body)?
+    let mut counts = list.filled(256u64 * 256, 0u64)
+    let mut parent: List[WordEdges] = []
+    for _ in 1u64 .. list.len(before) {
+        list.push(mut parent, WordEdges(uses: [], size: 0))
+    }
+    let mut child: List[WordEdges] = []
+    for _ in 1u64 .. list.len(after) {
+        list.push(mut child, WordEdges(uses: [], size: 0))
+    }
+    for change in changes {
+        for i in change.before .. change.before + change.removed {
+            parent[i] = word_edges(old, before, i, mut counts)
+        }
+        for i in change.after .. change.after + change.added {
+            child[i] = word_edges(body, after, i, mut counts)
+        }
+    }
+    let mut answers: List[Option[u64]] = list.filled(list.len(child), None)
+    let mut index: Option[MoveVotes] = None
+    for change in changes {
+        assign_change(mut parent, child, change, mut answers, mut counts)
+        let mut recent: Bytes = []
+        let mut winners: List[u64] = []
+        for at in change.after .. change.after + change.added {
+            if answers[at] == None && child[at].size >= MOVE_EVIDENCE {
+                let text = list.slice(body, after[at], after[at + 1])
+                if recent != text {
+                    let mut tally = if let Some(take votes) = replace(mut index, None) {
+                        take votes
+                    } else {
+                        index_moves(mut parent, old, before, changes, mut counts)
+                    }
+                    winners = moved_lines(mut tally, parent, child[at], mut counts)
+                    recent = clone(text)
+                    index = Some(take tally)
+                }
+                answers[at] = nearest_move(winners, at)
+            }
+        }
+    }
+    let mut handed: List[BlameRun] = []
+    let mut rest: List[BlameRun] = []
+    for run in runs {
+        for j in 0u64 .. run.count {
+            let at = run.start + j
+            let mut piece = run
+            piece.line += j
+            piece.start = at
+            piece.count = 1
+            if let Some(origin) = answers[at] {
+                piece.start = origin
+                piece.guessed = true
+                append_blame_line(mut handed, piece)
+            } else {
+                append_blame_line(mut rest, piece)
+            }
+        }
+    }
+    hand_over(mut b, source, Some(take old), take handed)
+    runs = take rest
+    Ok(())
+}
+
+pub type BlameWork = Untracked | Missing | Stored(Bytes)
+
+/// Reads the file at a path that the index or one of these commits has.
+pub fn blame_work(
+    mut repo: Repository,
+    worktree: Dir,
+    path: object.Path,
+    parents: List[object.Id],
+) -> Result[BlameWork, String] waits {
+    let name = object.path_bytes(path)
+    let rows = staged(mut repo)?
+    let mut held: Option[object.Id] = None
+    let mut known = false
+    if let Some(at) = find_row(rows, name) {
+        known = true
+        held = Some(clone(rows[at].id))
+    }
+    for id in parents {
+        if !known {
+            let version = revision(mut repo, object.hex(id))?
+            if let Entry(_, mode) = walk_path(mut repo, version.tree, name, false)? {
+                known = mode != Some(tree.Directory) && mode != Some(tree.Submodule)
+            }
+        }
+    }
+    if !known {
+        return Ok(Untracked)
+    }
+    let mut real = folders()
+    let found = read_path(worktree, mut real, name, None, repo.trust_filemode)?
+    let Some((mode, take body)) = take found else {
+        return Ok(Missing)
+    }
+    if mode == Link {
+        return Ok(Stored(take body))
+    }
+    Ok(Stored(blame_content(mut repo, path, take body, held)?))
+}
+
+/// A file's content as a commit would store it at this path.
+pub fn blame_content(
+    mut repo: Repository,
+    path: object.Path,
+    take body: Bytes,
+    held: Option[object.Id],
+) -> Result[Bytes, String] waits {
+    let name = object.path_bytes(path)
+    let rule = conversion(mut repo, name, false)?
+    into_git(mut repo, rule, name, take body, clone(held), Quiet)
+}

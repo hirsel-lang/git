@@ -1,0 +1,510 @@
+pub type Scope: key + send = System | Global | Local | Worktree | Command
+
+/// One setting in the order Git applies them. `source` is its place in `Settings.origins`.
+/// `raw` keeps a key and value that are not UTF-8, which `key` and `value` can only approximate.
+pub type Row: key + send {
+    key: String,
+    value: Option[String],
+    raw: Option[(Bytes, Bytes)],
+    scope: Scope,
+    source: u64,
+    line: u64,
+}
+
+pub type Settings: send {
+    rows: List[Row],
+    // Where rows came from, such as `file:.git/config`.
+    origins: List[String],
+    // The repository's own file, by its place in `origins`.
+    own: Option[(u64, Bytes)],
+    // Whether reading stopped at an include that needs the remote URLs of every file.
+    waited: bool,
+    // Lines for the user about includes, which end nothing by themselves.
+    notes: List[String],
+    /// How the user's environment reads patterns.
+    locale: Locale,
+}
+
+/// What include conditions look at. An unknown Git directory stops a `gitdir` condition by name.
+pub type Place {
+    git_dir: Option[String],
+    /// Absolute spelling used only for gitdir: and gitdir/i: matching, never for opening files.
+    /// None when it equals the resolved path or when the directory was reached through -C.
+    git_dir_alias: Option[String],
+    branch: Option[String],
+    home: Option[String],
+    urls: Urls,
+}
+
+/// The remote URLs that `hasconfig` conditions look at. Reading stops at the first such condition
+/// while they are `Unknown`. While they are gathered every one of these conditions holds, and no
+/// file behind an `includeIf` of any kind may set a URL.
+pub type Urls = Unknown | Gathering | Forbidden | Known(List[String])
+
+/// What a caller is asked about an included file: its contents, or the real folder it is in.
+pub type Want: key = Contents | RealFolder
+
+pub type Found = Text(Bytes) | Missing | Folder | At(String) | Skipped(String)
+
+/// Git's own words: an optional `error:` line, then the `fatal:` line.
+pub type Failure {
+    detail: Option[String],
+    why: String,
+}
+
+pub fn failure(why: String) -> Failure {
+    Failure(detail: None, why: clone(why))
+}
+
+pub fn new() -> Settings {
+    Settings(rows: [], origins: [], own: None, waited: false, notes: [], locale: Utf8)
+}
+
+/// The place in `origins` for rows from here.
+pub fn source(mut into: Settings, origin: String) -> u64 {
+    list.push(mut into.origins, clone(origin))
+    list.len(into.origins) - 1
+}
+
+pub fn origin(from: Settings, row: Row) -> View[String] in from noalloc {
+    view from.origins[row.source]
+}
+
+fn condition_matches(pattern: String, subject: Bytes, fold: bool) -> bool {
+    if string.ends_with(pattern, "/") {
+        return glob.matches(string.as_bytes("\(pattern)**"), subject, true, fold)
+    }
+    glob.matches(string.as_bytes(pattern), subject, true, fold)
+}
+
+fn holds(
+    mut into: Settings,
+    mut parent: Option[String],
+    condition: String,
+    file: Option[String],
+    place: Place,
+    read: scoped fn(path: String, want: Want) -> Result[Found, String] waits,
+) -> Result[bool, Failure] waits {
+    let Some((kind, pattern)) = string.split_once(condition, ":") else {
+        return Ok(false)
+    }
+    if kind == "onbranch" {
+        let Some(branch) = place.branch else {
+            return Ok(false)
+        }
+        return Ok(condition_matches(pattern, string.as_bytes(branch), false))
+    }
+    if kind == "hasconfig" {
+        let Some(url) = string.strip_prefix(pattern, "remote.*.url:") else {
+            return Ok(false)
+        }
+        match place.urls {
+            Unknown => {
+                into.waited = true
+            },
+            Known(values) => {
+                for value in values {
+                    if glob.matches(string.as_bytes(url), string.as_bytes(value), true, false) {
+                        return Ok(true)
+                    }
+                }
+            },
+            _ => return Ok(true),
+        }
+        return Ok(false)
+    }
+    let fold = kind == "gitdir/i"
+    if !fold && kind != "gitdir" {
+        return Ok(false)
+    }
+    let Some(dir) = place.git_dir else {
+        return Ok(false)
+    }
+    if string.is_empty(dir) {
+        return Ok(false)
+    }
+    if let Some(tail) = string.strip_prefix(pattern, "./") {
+        let Some(path) = file else {
+            list.push(
+                mut into.notes,
+                "error: relative config include conditionals must come from files",
+            )
+            return Ok(true)
+        }
+        if let Some(folder) = view parent {
+            return Ok(relative_match(folder, tail, dir, place.git_dir_alias, fold))
+        }
+        let At(take folder) = read(path, RealFolder) ?=> |why| failure(why) else {
+            return Ok(false)
+        }
+        let matches = relative_match(folder, tail, dir, place.git_dir_alias, fold)
+        parent = Some(take folder)
+        return Ok(matches)
+    }
+    let absolute = if let Some(tail) = string.strip_prefix(pattern, "~/") {
+        let Some(home) = place.home else {
+            return Ok(false)
+        }
+        "\(home)/\(tail)"
+    } else if string.starts_with(pattern, "/") {
+        clone(pattern)
+    } else {
+        "**/\(pattern)"
+    }
+    if condition_matches(absolute, string.as_bytes(dir), fold) {
+        return Ok(true)
+    }
+    let Some(alias) = place.git_dir_alias else {
+        return Ok(false)
+    }
+    Ok(condition_matches(absolute, string.as_bytes(alias), fold))
+}
+
+fn relative_match(
+    parent: String,
+    tail: String,
+    dir: String,
+    alias: Option[String],
+    fold: bool,
+) -> bool {
+    if in_folder(parent, tail, dir, fold) {
+        return true
+    }
+    let Some(other) = alias else {
+        return false
+    }
+    in_folder(parent, tail, other, fold)
+}
+
+fn in_folder(parent: String, tail: String, dir: String, fold: bool) -> bool {
+    let path = string.as_bytes(dir)
+    let n = if parent == "/" {
+        0u64
+    } else {
+        string.byte_len(parent)
+    }
+    if n >= list.len(path) || path[n] != 47 {
+        return false
+    }
+    if n != 0 {
+        let Some(prefix) = string.view_utf8(list.slice(path, 0, n)) else {
+            return false
+        }
+        if prefix != parent && !(fold && string.eq_ignore_ascii_case(prefix, parent)) {
+            return false
+        }
+    }
+    condition_matches("/\(tail)", list.slice(path, n, list.len(path)), fold)
+}
+
+// A row that stops the reading. One from the command line has no line to name.
+fn spoilt(into: Settings, row: Row, detail: Option[String]) -> Failure {
+    Failure(
+        detail: clone(detail),
+        why: if row.line == 0 {
+            ""
+        } else {
+            bad_line(origin(into, row), row.line)
+        },
+    )
+}
+
+// The file that a row includes, if it includes any.
+fn included(
+    mut into: Settings,
+    mut parent: Option[String],
+    row: Row,
+    file: Option[String],
+    place: Place,
+    read: scoped fn(path: String, want: Want) -> Result[Found, String] waits,
+) -> Result[Option[String], Failure] waits {
+    if row.key != "include.path" {
+        let Some(tail) = string.strip_prefix(row.key, "includeif.") else {
+            return Ok(None)
+        }
+        let Some(condition) = string.strip_suffix(tail, ".path") else {
+            return Ok(None)
+        }
+        if !holds(mut into, mut parent, condition, file, place, read)? {
+            return Ok(None)
+        }
+    }
+    let Some(value) = row.value else {
+        return Error(spoilt(into, row, Some("missing value for 'include.path'")))
+    }
+    let mut path = clone(value)
+    if string.starts_with(value, "~") {
+        let rest = string.slice(value, 1, string.byte_len(value))
+        let Some(home) = place.home else {
+            return Error(spoilt(into, row, Some("could not expand include path '\(value)'")))
+        }
+        if !string.is_empty(rest) && !string.starts_with(rest, "/") {
+            return Error(spoilt(into, row, Some("could not expand include path '\(value)'")))
+        }
+        path = "\(home)\(rest)"
+    }
+    if string.starts_with(path, "/") {
+        return Ok(Some(take path))
+    }
+    let Some(from) = file else {
+        return Error(spoilt(into, row, Some("relative config includes must come from files")))
+    }
+    if let Some((parent, _)) = string.rsplit_once(from, "/") {
+        return Ok(Some("\(parent)/\(path)"))
+    }
+    Ok(Some(take path))
+}
+
+pub fn bad_line(origin: String, line: u64) -> String {
+    if let Some(path) = string.strip_prefix(origin, "file:") {
+        return "bad config line \(line) in file \(path)"
+    }
+    if origin == "standard input:" {
+        return "bad config line \(line) in standard input"
+    }
+    if let Some(name) = string.strip_prefix(origin, "blob:") {
+        return "bad config line \(line) in blob \(name)"
+    }
+    "bad config line \(line) in \(origin)"
+}
+
+/// Adds every setting in one file. With a `place`, includes are followed through `read`.
+pub fn add_text(
+    mut into: Settings,
+    take raw: Bytes,
+    take origin: String,
+    file: Option[String],
+    scope: Scope,
+    place: Option[Place],
+    depth: u64,
+    read: scoped fn(path: String, want: Want) -> Result[Found, String] waits,
+) -> Result[(), Failure] waits {
+    let from = list.len(into.origins)
+    list.push(mut into.origins, take origin)
+    let mut parent: Option[String] = None
+    let mut lines = config_file.reader(take raw)
+    loop {
+        match config_file.next(mut lines) {
+            Ok(None) => return Ok(()),
+            Ok(Some(take entry)) => {
+                let config_file.Entry(
+                    key: take key,
+                    value: take value,
+                    raw: take raw,
+                    line,
+                    ..,
+                ) = take entry
+                let row = Row(
+                    key: take key,
+                    value: take value,
+                    raw: take raw,
+                    scope,
+                    source: from,
+                    line,
+                )
+                read_row(mut into, mut parent, take row, file, place, depth, read)?
+            },
+            Error(fault) => return Error(failure(bad_line(into.origins[from], fault.line))),
+        }
+    }
+}
+
+pub fn add_row(
+    mut into: Settings,
+    take row: Row,
+    file: Option[String],
+    place: Option[Place],
+    depth: u64,
+    read: scoped fn(path: String, want: Want) -> Result[Found, String] waits,
+) -> Result[(), Failure] waits {
+    let mut parent: Option[String] = None
+    read_row(mut into, mut parent, take row, file, place, depth, read)
+}
+
+fn read_row(
+    mut into: Settings,
+    mut parent: Option[String],
+    take row: Row,
+    file: Option[String],
+    place: Option[Place],
+    depth: u64,
+    read: scoped fn(path: String, want: Want) -> Result[Found, String] waits,
+) -> Result[(), Failure] waits {
+    let Some(here) = place else {
+        list.push(mut into.rows, take row)
+        return Ok(())
+    }
+    if !string.starts_with(row.key, "include") {
+        if let Forbidden = view here.urls && is_remote_url(row.key) {
+            return Error(failure(
+                "remote URLs cannot be configured in file directly or indirectly included by includeIf.hasconfig:remote.*.url",
+            ))
+        }
+        list.push(mut into.rows, take row)
+        return Ok(())
+    }
+    let wanted = included(mut into, mut parent, row, file, here, read)
+    let scope = row.scope
+    let guarded = string.starts_with(row.key, "includeif.")
+    list.push(mut into.rows, take row)
+    let Some(take path) = wanted? else {
+        return Ok(())
+    }
+    let raw = match read(path, Contents) {
+        Ok(Text(take raw)) => take raw,
+        Ok(Folder) => {
+            list.push(mut into.notes, "warning: unable to access '\(path)': Is a directory")
+            return Error(spoilt(into, into.rows[list.len(into.rows) - 1], None))
+        },
+        Ok(Skipped(why)) => {
+            list.push(mut into.notes, "warning: \(why)")
+            return Ok(())
+        },
+        Ok(_) => return Ok(()),
+        Error(why) => return Error(failure(why)),
+    }
+    if depth >= 10 {
+        let from = option.unwrap_or(clone(file), "the command line")
+        return Error(failure(
+            "exceeded maximum include depth (10) while including\n\t\(path)\nfrom\n\t\(from)\nThis might be due to circular includes.",
+        ))
+    }
+    let origin = "file:\(path)"
+    if let Gathering = view here.urls && guarded {
+        let mut inner = clone(here)
+        inner.urls = Forbidden
+        return add_text(
+            mut into,
+            take raw,
+            take origin,
+            Some(take path),
+            scope,
+            Some(take inner),
+            depth + 1,
+            read,
+        )
+    }
+    add_text(mut into, take raw, take origin, Some(take path), scope, place, depth + 1, read)
+}
+
+fn is_remote_url(key: String) -> bool {
+    if let Some(rest) = string.strip_prefix(key, "remote.") {
+        return string.ends_with(rest, ".url")
+    }
+    false
+}
+
+/// The rows whose keys start with one of `heads`, for a caller that gives the rest away.
+pub fn only(from: Settings, heads: List[String]) -> Settings {
+    let mut out = new()
+    out.locale = clone(from.locale)
+    // Rows of one file mostly follow each other, so its name is copied once for each run of them.
+    let mut last: Option[u64] = None
+    for row in from.rows {
+        for head in heads {
+            if string.starts_with(row.key, head) {
+                if last != Some(row.source) {
+                    last = Some(row.source)
+                    list.push(mut out.origins, clone(from.origins[row.source]))
+                }
+                let mut kept = clone(row)
+                kept.source = list.len(out.origins) - 1
+                list.push(mut out.rows, take kept)
+                break
+            }
+        }
+    }
+    take out
+}
+
+/// The remote URLs that a second load needs for `hasconfig` conditions.
+pub fn remote_urls(from: Settings) -> List[String] {
+    let mut urls: List[String] = []
+    for row in from.rows {
+        if is_remote_url(row.key) {
+            if let Some(url) = row.value {
+                list.push(mut urls, clone(url))
+            }
+        }
+    }
+    take urls
+}
+
+fn row_key_bytes_is(row: Row, key: Bytes) -> bool noalloc {
+    if let Some((raw, _)) = row.raw {
+        raw == key
+    } else {
+        string.as_bytes(row.key) == key
+    }
+}
+
+pub fn has(from: Settings, key: String) -> bool noalloc {
+    has_bytes(from, string.as_bytes(key))
+}
+
+pub fn has_bytes(from: Settings, key: Bytes) -> bool noalloc {
+    for row in from.rows {
+        if row_key_bytes_is(row, key) {
+            return true
+        }
+    }
+    false
+}
+
+/// The setting that wins, if any. The key must already be in canonical form.
+pub fn last(from: Settings, key: String) -> Option[Row] {
+    last_bytes(from, string.as_bytes(key))
+}
+
+pub fn last_bytes(from: Settings, key: Bytes) -> Option[Row] {
+    let mut i = list.len(from.rows)
+    while i > 0 {
+        i -= 1
+        if row_key_bytes_is(from.rows[i], key) {
+            return Some(clone(from.rows[i]))
+        }
+    }
+    None
+}
+
+/// Why a command stops at a setting whose value it cannot use.
+pub fn bad_variable(from: Settings, row: Row) -> String {
+    if let Some(path) = string.strip_prefix(origin(from, row), "file:") {
+        return "bad config variable '\(row.key)' in file '\(path)' at line \(row.line)"
+    }
+    "unable to parse '\(row.key)' from command-line config"
+}
+
+pub fn text(from: Settings, key: String) -> Result[Option[String], Failure] {
+    let Some(row) = last(from, key) else {
+        return Ok(None)
+    }
+    Ok(Some(given(from, row)?))
+}
+
+/// The value of a setting that needs one.
+pub fn given(from: Settings, row: Row) -> Result[String, Failure] {
+    let key = view row.key
+    if let Some((_, body)) = row.raw && string.view_utf8(body) == None {
+        return Error(failure("unsupported Git configuration '\(key)' that is not UTF-8"))
+    }
+    let Some(value) = row.value else {
+        return Error(Failure(
+            detail: Some("missing value for '\(key)'"),
+            why: bad_variable(from, row),
+        ))
+    }
+    Ok(clone(value))
+}
+
+pub fn flag(from: Settings, key: String, otherwise: bool) -> Result[bool, Failure] {
+    let Some(row) = last(from, key) else {
+        return Ok(otherwise)
+    }
+    match boolean(row.value) {
+        Some(on) => Ok(on),
+        None => Error(failure(
+            "bad boolean config value '\(option.unwrap_or(clone(row.value), ""))' for '\(key)'",
+        )),
+    }
+}

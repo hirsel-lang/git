@@ -1,0 +1,928 @@
+type PushRequest {
+    commands: List[protocol.Command],
+    options: List[String],
+    shallow: List[object.Id],
+    atomic: bool,
+    report: bool,
+    extended: bool,
+    band: bool,
+    extra: bool,
+    certificate: Option[PushCertificate],
+}
+
+fn push_greeting(
+    mut repo: Repository,
+    version: u64,
+    rules: ReceiveRules,
+) -> Result[Bytes, String] waits {
+    let mut out: Bytes = []
+    if version == 1 {
+        wire.line(mut out, "version 1")
+    }
+    let mut caps = "\0report-status report-status-v2 delete-refs side-band-64k quiet"
+    if rules.atomic {
+        string.push(mut caps, " atomic")
+    }
+    if config_switch(repo, "repack.usedeltabaseoffset")? != Some(false) {
+        string.push(mut caps, " ofs-delta")
+    }
+    if let Some(token) = receive_nonce(repo, repo.now.now)? {
+        string.push(mut caps, " push-cert=\(token)")
+    }
+    if rules.options {
+        string.push(mut caps, " push-options")
+    }
+    string.push(mut caps, " object-format=\(wire.format_name(repo.format)) agent=hirsel-git")
+    let all = readable_refs(mut repo, AllRefs, None, "", false, [])?
+    let mut rows: List[(String, String)] = []
+    for entry in all.entries {
+        list.push(mut rows, (clone(entry.name), object.hex(entry.id)))
+    }
+    if !list.is_empty(all.broken) {
+        // Git names what it cannot read too, with an ID of zeros.
+        for name in all.broken {
+            if valid_ref(name) {
+                list.push(mut rows, (clone(name), zero_id(repo)))
+            }
+        }
+        list.sort_stable(
+            mut rows,
+            fn(a: (String, String), b: (String, String)) -> Order {
+                compare_raw(a.0, b.0)
+            },
+        )
+    }
+    for (full, id) in rows {
+        let name = if let Some(short) = string.strip_prefix(full, repo.serving_namespace) {
+            if hidden_name(rules.hidden, repo.serving_namespace, short) {
+                continue
+            }
+            clone(short)
+        } else {
+            if hidden_outside(rules.hidden, full) {
+                continue
+            }
+            ".have"
+        }
+        upload_line(mut out, "\(id) \(name)\(caps)")?
+        caps = ""
+    }
+    if !string.is_empty(caps) {
+        wire.line(mut out, "\(zero_id(repo)) capabilities^{}\(caps)")
+    }
+    for (id, _) in boundary(repo)? {
+        wire.line(mut out, "shallow \(object.hex(id))")
+    }
+    list.append(mut out, b"0000")
+    Ok(take out)
+}
+
+fn push_features(
+    mut ask: PushRequest,
+    rules: ReceiveRules,
+    format: object.Format,
+    words: String,
+) -> Result[(), String] {
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(words, at, " ") {
+        at = next
+        match word {
+            "" | "quiet" | "ofs-delta" | "delete-refs" => (),
+            "report-status" | "report-status-v2" => {
+                ask.report = true
+                ask.extended = word == "report-status-v2"
+            },
+            "side-band-64k" => {
+                ask.band = true
+            },
+            "atomic" if rules.atomic => {
+                ask.atomic = true
+            },
+            "push-options" if rules.options => {
+                ask.extra = true
+            },
+            _ if string.starts_with(word, "agent=") => (),
+            _ if word == "object-format=\(wire.format_name(format))" => (),
+            _ => return Error("unsupported receive-pack capability '\(word)'"),
+        }
+    }
+    Ok(())
+}
+
+fn push_oid(format: object.Format, text: String) -> Result[Option[object.Id], String] {
+    let Some(id) = object.parse(format, text) else {
+        return Error("protocol error: expected old/new/ref, got invalid object id")
+    }
+    if object.is_zero(id) {
+        return Ok(None)
+    }
+    Ok(Some(clone(id)))
+}
+
+fn read_push(
+    mut session: protocol.Session,
+    talk: scoped fn(protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+    format: object.Format,
+    rules: ReceiveRules,
+) -> Result[PushRequest, String] waits {
+    let mut ask = PushRequest(
+        commands: [],
+        options: [],
+        shallow: [],
+        atomic: false,
+        report: false,
+        extended: false,
+        band: false,
+        extra: false,
+        certificate: None,
+    )
+    let mut seen: Map[String, ()] = map.new()
+    while let Some(line) = protocol.push_line(talk, mut session)? {
+        if let Some(hex) = string.strip_prefix(line, "shallow ") && list.is_empty(ask.commands) {
+            let Some(id) = push_oid(format, hex)? else {
+                return Error("protocol error: invalid shallow object")
+            }
+            list.push(mut ask.shallow, clone(id))
+            continue
+        }
+        let text = if let Some((command, words)) = string.split_once(line, "\0") {
+            if !list.is_empty(ask.commands) || string.contains(words, "\0") {
+                return Error("protocol error: unexpected push capabilities")
+            }
+            push_features(mut ask, rules, format, words)?
+            clone(command)
+        } else {
+            clone(line)
+        }
+        if text == "push-cert" {
+            if !rules.certificates || !list.is_empty(ask.commands) {
+                return Error("unexpected push certificate")
+            }
+            let cert = read_certificate(mut session, talk, format, mut ask.commands, mut seen)?
+            ask.certificate = Some(take cert)
+            if protocol.push_line(talk, mut session)? != None {
+                return Error("unexpected command after push certificate")
+            }
+            break
+        }
+        push_command(mut ask.commands, mut seen, format, text)?
+    }
+    if ask.extra {
+        while let Some(option) = protocol.push_line(talk, mut session)? {
+            if string.contains(option, "\0") {
+                return Error("protocol error: invalid push option")
+            }
+            list.push(mut ask.options, clone(option))
+        }
+    }
+    if let Some(
+        cert,
+    ) = view ask.certificate && (cert.options != ask.options || list.is_empty(ask.commands)) {
+        return Error("inconsistent signed push")
+    }
+    Ok(take ask)
+}
+
+fn push_status(
+    accepted: Map[String, ProcResult],
+    talk: scoped fn(protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+    ask: PushRequest,
+    done: protocol.Pushed,
+    notes: String,
+) -> Result[(), String] waits {
+    if !string.is_empty(notes) {
+        if ask.band {
+            send_band(talk, 2, string.as_bytes(notes), 65515)?
+        } else {
+            let mut none: Bytes = []
+            let _ = talk(Note, string.as_bytes(notes), mut none)?
+        }
+    }
+    if ask.report {
+        let mut out: Bytes = []
+        let status = option.unwrap_or(clone(done.unpack), "ok")
+        wire.line(mut out, "unpack \(status)")
+        for cmd in ask.commands {
+            if let Some(reason) = map.get(done.refused, cmd.name) {
+                upload_line(mut out, "ng \(cmd.name) \(reason)")?
+            } else if let Some(result) = map.get(accepted, cmd.name) && ask.extended {
+                proc_status(mut out, cmd.name, result)?
+            } else {
+                upload_line(mut out, "ok \(cmd.name)")?
+            }
+        }
+        list.append(mut out, b"0000")
+        if ask.band {
+            send_band(talk, 1, out, 65515)?
+        } else {
+            transmit(talk, out)?
+        }
+    }
+    if ask.band {
+        transmit(talk, b"0000")?
+    }
+    Ok(())
+}
+
+const UNINDEXED: String = "index-pack abnormal exit"
+
+type PushBoundary {
+    before: Map[object.Id, ()],
+    after: Map[object.Id, ()],
+    all_cut: bool,
+}
+
+fn push_boundary(
+    mut repo: Repository,
+    wants: List[object.Id],
+    shallow: List[object.Id],
+) -> Result[PushBoundary, String] waits {
+    let before = boundary(repo)?
+    let mut after = clone(before)
+    let mut all_cut = !list.is_empty(shallow)
+    if all_cut {
+        let mut cuts: Map[object.Id, ()] = map.new()
+        for id in shallow {
+            map.insert(mut cuts, clone(id), ())
+        }
+        let mut clear: Map[object.Id, ()] = map.new()
+        for id in ref_tips(mut repo)? {
+            map.insert(mut clear, clone(id), ())
+        }
+        for tip in wants {
+            let mut seen: Map[object.Id, ()] = map.new()
+            let mut todo: List[object.Id] = [clone(tip)]
+            let mut cut = false
+            while let Some(take id) = list.pop(mut todo) {
+                if map.contains(before, id) || map.contains(clear, id) || map.contains(seen, id) {
+                    continue
+                }
+                map.insert(mut seen, clone(id), ())
+                let obj = read(mut repo, id)?
+                if obj.kind == Commit && map.contains(cuts, id) && !parents_here(mut repo, id)? {
+                    map.insert(mut after, clone(id), ())
+                    cut = true
+                    continue
+                }
+                let mut at = 0u64
+                if obj.kind == Commit || obj.kind == Tag {
+                    let key = if obj.kind == Commit {
+                        "parent "
+                    } else {
+                        "object "
+                    }
+                    while let Some(value) = next_header(obj.body, key, mut at)? {
+                        let name = parent_name(repo, value)?
+                        list.push(mut todo, option.unwrap(object.parse(repo.format, name)))
+                    }
+                }
+            }
+            if !cut {
+                all_cut = false
+                for (id, _) in seen {
+                    map.insert(mut clear, clone(id), ())
+                }
+            }
+        }
+    }
+    Ok(PushBoundary(before: take before, after: take after, all_cut))
+}
+
+fn receive_checks(repo: Repository) -> Result[FsckLog, String] waits {
+    let mut log = strict_object_log()
+    log.receive = true
+    log
+        .strict = option.unwrap_or(
+        config_switch(repo, "receive.fsckobjects")?,
+        config_switch(repo, "transfer.fsckobjects")? == Some(true),
+    )
+    for row in repo.settings.rows {
+        let Some(id) = string.strip_prefix(row.key, "receive.fsck.") else {
+            continue
+        }
+        if id == "skiplist" {
+            continue
+        }
+        let value = settings.given(repo.settings, row) ?=> |failure| clone(failure.why)
+        if let Error(failure) = change_rule(mut log, id, value) {
+            if string.starts_with(failure.why, "Unhandled message id:") {
+                say(repo, "warning: skipping unknown msg id '\(id)'", b"", "")
+            } else {
+                return Error(clone(failure.why))
+            }
+        }
+    }
+    Ok(take log)
+}
+
+fn inspect_push(
+    mut repo: Repository,
+    mut pack: wire.Pack,
+    ask: PushRequest,
+    wants: List[object.Id],
+    mut log: FsckLog,
+) -> Result[PushBoundary, String] waits {
+    let edge = push_boundary(mut repo, wants, ask.shallow)?
+    let mut roots: Map[String, ()] = map.new()
+    for (id, _) in edge.after {
+        map.insert(mut roots, object.hex(id), ())
+    }
+    let mut files: List[(object.Id, SpecialFile)] = []
+    for (id, expected) in check_pack_links(mut pack, repo.format, roots, mut log, mut files)? {
+        let Some(found) = object_kind(mut repo, id)? else {
+            return Error("did not receive expected object \(object.hex(id))")
+        }
+        check_kind(id, found, expected)?
+    }
+    let mut checked: Map[(object.Id, SpecialFile), ()] = map.new()
+    for (id, file) in files {
+        if map.contains(checked, (clone(id), clone(file))) {
+            continue
+        }
+        map.insert(mut checked, (clone(id), clone(file)), ())
+        let obj = load_once(mut repo, id, 0, NO_LIMIT, Unverified) ?=> |why| load_error(why)
+        if obj.kind == Blob {
+            check_special(mut log, id, file, obj.body)
+        } else if file == Modules {
+            object_fault(mut log, obj.kind, id, "gitmodulesBlob", "non-blob found at .gitmodules")
+        } else {
+            object_fault(
+                mut log,
+                obj.kind,
+                id,
+                "gitattributesBlob",
+                "non-blob found at .gitattributes",
+            )
+        }
+        if log.report.status != 0 {
+            return Error("fsck error in packed object")
+        }
+    }
+    complete(mut repo, wants, [], edge.before, edge.after, None)?
+    Ok(take edge)
+}
+
+// Indexing a thin push compresses the appended bases like loose objects.
+fn receive_level(repo: Repository) -> Result[std.flate.Level, String] {
+    let mut level = 1u8
+    let mut loose = false
+    for row in repo.settings.rows {
+        let pack = row.key == "pack.compression"
+        if !pack && row.key != "core.compression" && row.key != "core.loosecompression" {
+            continue
+        }
+        let text = option.unwrap_or(clone(row.value), "")
+        let n = settings.number(text)
+            ?=> |why| {
+                let origin = settings.origin(repo.settings, row)
+                clone(settings.number_problem(text, row.key, origin, why).why)
+            }
+        if n < -1 || n > 9 {
+            if pack {
+                return Error("bad pack compression level \(n)")
+            }
+            return Error("bad zlib compression level \(n)")
+        }
+        if pack || loose && row.key == "core.compression" {
+            continue
+        }
+        loose = row.key == "core.loosecompression"
+        level = if n == -1 {
+            6u8
+        } else {
+            int.narrow(n)
+        }
+    }
+    Ok(option.unwrap(std.flate.checked_level(level)))
+}
+
+fn push_refusal(
+    mut repo: Repository,
+    event: HookEvent,
+    place: HookPlace,
+    valid_nonce: bool,
+) -> Result[Option[String], String] waits {
+    if !run_hook(mut repo, "push", event, place)? {
+        return Ok(Some("pre-receive hook declined"))
+    }
+    if !valid_nonce {
+        return Ok(Some("invalid push certificate nonce"))
+    }
+    Ok(None)
+}
+
+fn stage_push(
+    mut repo: Repository,
+    objects: Dir,
+    name: String,
+    dir: Dir,
+    rules: ReceiveRules,
+    level: std.flate.Level,
+    ask: PushRequest,
+    moves: List[HookMove],
+    valid_nonce: bool,
+    mut log: FsckLog,
+    place: HookPlace,
+    mut session: protocol.Session,
+    mut indexed: bool,
+    read_list: scoped fn(String) -> Result[Bytes, String] waits,
+    talk: scoped fn(protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+) -> Result[Option[String], String] waits {
+    let packed = make_parent(dir, "pack/incoming")?
+    let mut path = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut path, "tmp_pack_")
+    let store = wire.spool(packed, mut path)?
+    let mut stream = wire.stream(repo.format, wire.local_limits(rules.most), take store)
+    protocol.push_pack(talk, mut session, mut stream)?
+    push_tick(ask.band, talk)?
+    let mut coder = new_coder(level)
+    let mut pack = wire.complete_pack(
+        take stream,
+        scoped fn(raw: Bytes) -> Result[Option[wire.Lent], String] waits {
+            lend(mut repo, raw, mut coder)
+        },
+    )?
+    indexed = wire.count(pack) >= rules.unpack
+    if log.strict {
+        for row in repo.settings.rows {
+            if row.key == "receive.fsck.skiplist" {
+                let path = settings.given(repo.settings, row) ?=> |bad| clone(bad.why)
+                let raw = read_list(path)?
+                skip_objects(mut log, repo.format, raw) ?=> |bad| clone(bad.why)
+            }
+        }
+    }
+    wire.refuse_copies(mut pack)?
+    let form = if indexed {
+        index_form(repo, None)?
+    } else {
+        wire.USUAL_FORM
+    }
+    let sum = sum_name(pack)
+    let stem = "pack-\(sum)"
+    let mut index = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut index, "tmp_idx_")
+    let rows = wire.create_unused(packed, mut index) ?=> |_| "cannot store the pack index"
+    wire.write_index_as(mut pack, take rows, form)?
+    host.rename(packed, path, "\(stem).pack") ?=> |_| "cannot quarantine pack"
+    host.rename(packed, index, "\(stem).idx") ?=> |_| "cannot quarantine index"
+    let original = stores(repo)
+    read_first(mut repo, dir)
+    let checked = inspect_push(mut repo, mut pack, ask, new_ids(ask.commands), mut log)
+    use_stores(mut repo, take original)
+    let edge = checked?
+    push_tick(ask.band, talk)?
+    let deepen = !same_ids(edge.before, edge.after)
+        && config_switch(repo, "receive.shallowupdate")? == Some(true)
+    let incoming = if let Some(site) = view repo.hook_site {
+        let base = "\(site.whole_git_dir)/./objects"
+        Some(("\(base)/\(name)", clone(base)))
+    } else {
+        None
+    }
+    if let Some(cert) = view ask.certificate {
+        let id = object.identify(repo.format, Blob, cert.raw)
+        make_fan_out(dir, "", id)?
+        install_loose(dir, "", id, Blob, cert.raw, false)?
+    }
+    if let Some(
+        reason,
+    ) = push_refusal(
+        mut repo,
+        PreReceive(clone(moves), clone(ask.options), take incoming),
+        place,
+        valid_nonce,
+    )? {
+        return Ok(Some(clone(reason)))
+    }
+    push_tick(ask.band, talk)?
+    if !deepen && edge.all_cut {
+        return Ok(None)
+    }
+    if let Some(cert) = view ask.certificate {
+        let _ = write(repo, Blob, cert.raw)?
+    }
+    if !indexed {
+        store_loose(mut repo, mut pack)?
+    } else {
+        let _ = new_pack_dir(mut repo)?
+        let places = if wants_reverse(repo, None)? {
+            Some(received_places(mut pack))
+        } else {
+            None
+        }
+        let _ = place_pack(
+            mut repo,
+            objects,
+            "pack/pack-", "\(name)/pack/\(stem).pack", "\(name)/pack/\(stem).idx",
+            places,
+            None,
+            take sum,
+            None,
+        )?
+    }
+    if deepen {
+        move_edge(mut repo, edge.before, edge.after)?
+    }
+    Ok(None)
+}
+
+fn take_push(
+    mut accepted: Map[String, ProcResult],
+    mut repo: Repository,
+    rules: ReceiveRules,
+    level: std.flate.Level,
+    committer: scoped fn() -> Result[Signature, String],
+    open_tree: scoped fn(Option[String]) -> Result[PushedTree, String] waits,
+    ask: PushRequest,
+    mut session: protocol.Session,
+    read_list: scoped fn(String) -> Result[Bytes, String] waits,
+    talk: scoped fn(protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+    mut notes: String,
+    stateless: bool,
+    mut log: FsckLog,
+) -> Result[protocol.Pushed, String] waits {
+    let moves = before_push(repo, rules, ask.commands)?
+    let mut place = hook_place(repo)
+    let valid_nonce = match view ask.certificate {
+        None => true,
+        Some(cert) => verify_push(repo, cert, stateless, talk, mut place)?,
+    }
+    let refusal = if list.is_empty(new_ids(ask.commands)) {
+        if let Some(cert) = view ask.certificate && valid_nonce {
+            let _ = write(repo, Blob, cert.raw)?
+        }
+        push_refusal(
+            mut repo,
+            PreReceive(clone(moves), clone(ask.options), None),
+            place,
+            valid_nonce,
+        )?
+    } else {
+        let objects = if string.is_empty(repo.base) {
+            repo.store
+        } else {
+            open_child(repo.common, "objects")?
+        }
+        let mut name = string.with_capacity(32 + host.TEMP_NAME_SPARE_BYTES)
+        string.push(mut name, "tmp_objdir-incoming-")
+        let dir = std.dir.create_temp(objects, mut name) ?=> |_| "cannot create object quarantine"
+        let mut indexed = false
+        let outcome = stage_push(
+            mut repo,
+            objects,
+            name,
+            dir,
+            rules,
+            level,
+            ask,
+            moves,
+            valid_nonce,
+            mut log,
+            place,
+            mut session,
+            mut indexed,
+            read_list,
+            talk,
+        )
+        host.remove_tree(objects, name) ?=> |_| "cannot remove object quarantine"
+        string.push(mut notes, string.lossy_utf8(log.report.err))
+        match outcome {
+            Ok(take reason) => take reason,
+            Error(why) => {
+                string.push(mut notes, "fatal: \(why)\n")
+                let unpack = if indexed {
+                    UNINDEXED
+                } else {
+                    "unpack-objects abnormal exit"
+                }
+                return Ok(all_refused(ask.commands, Some(take unpack), "unpacker error"))
+            },
+        }
+    }
+    if let Some(reason) = refusal {
+        return Ok(all_refused(ask.commands, None, reason))
+    }
+    let ordinary = hook_place(repo)
+    let prefix = clone(repo.serving_namespace)
+    let done = receive_changes(
+        ask.options,
+        mut accepted,
+        mut repo,
+        rules,
+        ask.commands,
+        ask.atomic,
+        ask.band && !stateless,
+        committer,
+        open_tree,
+        mut notes,
+        list.is_empty(ask.shallow),
+        !list.is_empty(ask.shallow),
+        prefix,
+        ordinary,
+    )?
+    after_push(mut repo, done, moves, ask.options, place, accepted)?
+    Ok(take done)
+}
+
+fn push_tick(
+    band: bool,
+    talk: scoped fn(protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+) -> Result[(), String] waits {
+    if band {
+        let mut none: Bytes = []
+        if talk(Note, [], mut none)? == 1 {
+            transmit(talk, b"0005\x01")?
+        }
+    }
+    Ok(())
+}
+
+/// Receives one push. The caller handles hook requests.
+/// `committer` names who the reflog records. It is called at most once per push, only when the
+/// push needs a log line or updates a checked-out branch, and before those references move. Its
+/// error ends the push, as Git's does: removals go first and stay, and nothing else moves.
+/// `open_tree` is as for `push_into`.
+/// As for upload_pack, Note with no data asks whether to send a keepalive. Finish means
+/// at least one update succeeded and the caller can consider automatic maintenance.
+pub fn receive_pack(
+    mut repo: Repository,
+    version: u64,
+    serving: Serving,
+    committer: scoped fn() -> Result[Signature, String],
+    open_tree: scoped fn(Option[String]) -> Result[PushedTree, String] waits,
+    talk: scoped fn(protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+) -> Result[(), String] waits {
+    let dir = repo.head
+    receive_pack_with_files(
+        mut repo,
+        version,
+        serving,
+        committer,
+        open_tree,
+        scoped fn(mut _: Repository) -> Result[(), String] waits {
+            Ok(())
+        },
+        scoped fn(path: String) -> Result[Bytes, String] waits {
+            if string.starts_with(path, "~") || std.host_path.is_absolute(path) {
+                return Error("unsupported receive.fsck.skipList path '\(path)'")
+            }
+            let mut raw: Bytes = []
+            read_whole(dir, mut raw, path) ?=> |_| "could not open object name list: \(path)"
+            Ok(take raw)
+        },
+        talk,
+    )
+}
+
+/// Serve a push with the caller resolving receive.fsck.skipList relative to the Git directory.
+/// Lists are read only when the incoming pack needs checking.
+/// `committer` names who the reflog records. It is called at most once per push, only when the
+/// push needs a log line or updates a checked-out branch, and before those references move. Its
+/// error ends the push, as Git's does: removals go first and stay, and nothing else moves.
+/// `open_tree` is as for `push_into`.
+/// `prepare` is called once the client has named what to change, and before anything is. What
+/// only such a push needs, as hooks and the worktree, can wait until then.
+pub fn receive_pack_with_files(
+    mut repo: Repository,
+    version: u64,
+    serving: Serving,
+    committer: scoped fn() -> Result[Signature, String],
+    open_tree: scoped fn(Option[String]) -> Result[PushedTree, String] waits,
+    prepare: scoped fn(mut Repository) -> Result[(), String] waits,
+    read_list: scoped fn(String) -> Result[Bytes, String] waits,
+    talk: scoped fn(protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+) -> Result[(), String] waits {
+    if version > 2 {
+        return Error("unsupported protocol version \(version)")
+    }
+    let rules = receive_rules(repo, true)?
+    let level = receive_level(repo)?
+    let refresh = config_switch(repo, "receive.updateserverinfo")? == Some(true)
+    let mut log = receive_checks(repo)?
+    let _ = config_switch(repo, "receive.shallowupdate")?
+    let _ = config_number(repo, "receive.certnonceslop", 0)?
+    if serving != Request {
+        transmit(talk, push_greeting(mut repo, version, rules)?)?
+        if serving == Advertise {
+            return Ok(())
+        }
+    }
+    let mut session = protocol.new_session(serving == Request)
+    let ask = read_push(mut session, talk, repo.format, rules)?
+    if list.is_empty(ask.commands) {
+        return Ok(())
+    }
+    prepare(mut repo)?
+    let mut notes = string.new()
+    let mut accepted: Map[String, ProcResult] = map.new()
+    let done = on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[protocol.Pushed, String] waits {
+            take_push(
+                mut accepted,
+                mut repo,
+                rules,
+                level,
+                committer,
+                open_tree,
+                ask,
+                mut session,
+                read_list,
+                talk,
+                mut notes,
+                serving == Request,
+                mut log,
+            )
+        },
+    )?
+    if refresh && done.unpack == None {
+        for failure in update_server_info(mut repo) {
+            string.push(mut notes, "error: unable to update \(failure.path)\n")
+        }
+    }
+    push_status(accepted, talk, ask, done, notes)?
+    if map.len(done.refused) < list.len(ask.commands) {
+        let mut none: Bytes = []
+        let _ = talk(Finish, [], mut none)?
+    }
+    Ok(())
+}
+
+fn push_command(
+    mut commands: List[protocol.Command],
+    mut seen: Map[String, ()],
+    format: object.Format,
+    text: String,
+) -> Result[(), String] {
+    let Some((old, rest)) = string.split_once(text, " ") else {
+        return Error("protocol error: expected old/new/ref")
+    }
+    let Some((new, name)) = string.split_once(rest, " ") else {
+        return Error("protocol error: expected old/new/ref")
+    }
+    if !valid_ref(name) || map.contains(seen, name) {
+        return Error("protocol error: invalid or duplicate reference")
+    }
+    map.insert(mut seen, clone(name), ())
+    list.push(
+        mut commands,
+        protocol.Command(
+            name: clone(name),
+            old: push_oid(format, old)?,
+            new: push_oid(format, new)?,
+        ),
+    )
+    Ok(())
+}
+
+type PushCertificate {
+    raw: Bytes,
+    nonce: Option[String],
+    options: List[String],
+}
+
+fn read_certificate(
+    mut session: protocol.Session,
+    talk: scoped fn(protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+    format: object.Format,
+    mut commands: List[protocol.Command],
+    mut seen: Map[String, ()],
+) -> Result[PushCertificate, String] waits {
+    let mut cert = PushCertificate(raw: [], nonce: None, options: [])
+    let mut headers = true
+    let mut armor = false
+    while let Some(line) = protocol.push_line(talk, mut session)? {
+        if line == "push-cert-end" {
+            return Ok(take cert)
+        }
+        if string.contains(line, "\0")
+            || list.is_empty(cert.raw) && line != "certificate version 0.1" {
+            return Error("invalid push certificate")
+        }
+        list.append(mut cert.raw, raw_bytes(line))
+        list.push(mut cert.raw, b'\n')
+        if string.starts_with(line, "-----BEGIN ") {
+            armor = true
+        }
+        if armor {
+            continue
+        }
+        if headers {
+            if string.is_empty(line) {
+                headers = false
+            } else if let Some(value) = string.strip_prefix(line, "nonce ") {
+                if cert.nonce != None {
+                    return Error("duplicate push certificate nonce")
+                }
+                cert.nonce = Some(clone(value))
+            } else if let Some(value) = string.strip_prefix(line, "push-option ") {
+                list.push(mut cert.options, clone(value))
+            }
+        } else {
+            push_command(mut commands, mut seen, format, line)?
+        }
+    }
+    Error("incomplete push certificate")
+}
+
+/// Issue a signed-push challenge for the receiving repository at a Unix second.
+pub fn receive_nonce(repo: Repository, when: i64) -> Result[Option[String], String] {
+    let Some(setting) = settings.last(repo.settings, "receive.certnonceseed") else {
+        return Ok(None)
+    }
+    let Some(seed) = view setting.value else {
+        return Error("missing value for 'receive.certnonceseed'")
+    }
+    let scope = "push-cert\0\(when)\0\(repo.width)\0\(repo.top)"
+    let tag = std.digest.hmac_sha256_hex(raw_bytes(seed), raw_bytes(scope))
+    Ok(Some("\(when)-\(tag)"))
+}
+
+fn nonce_status(
+    repo: Repository,
+    value: String,
+    stateless: bool,
+    mut place: HookPlace,
+) -> Result[String, String] {
+    let Some((stamp, _)) = string.split_once(value, "-") else {
+        return Ok("BAD")
+    }
+    let Ok(issued) = int.parse::[i64](stamp) else {
+        return Ok("BAD")
+    }
+    let Some(expected) = receive_nonce(repo, issued)? else {
+        return Ok("UNSOLICITED")
+    }
+    if !std.hmac.equal(string.as_bytes(expected), string.as_bytes(value)) {
+        return Ok("BAD")
+    }
+    let now = repo.now.now
+    if issued < 0 || now < 0 || !stateless && issued != now {
+        return Ok("BAD")
+    }
+    if issued != now {
+        let age = order.max(now, issued) - order.min(now, issued)
+        if int.narrow::[i64, u64](age) > config_number(repo, "receive.certnonceslop", 0)? {
+            list.push(mut place.extra, ("GIT_PUSH_CERT_NONCE_SLOP", "\(now - issued)"))
+            return Ok("SLOP")
+        }
+    }
+    Ok("OK")
+}
+
+fn verify_push(
+    repo: Repository,
+    cert: PushCertificate,
+    stateless: bool,
+    talk: scoped fn(protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+    mut place: HookPlace,
+) -> Result[bool, String] waits {
+    let mut answer: Bytes = []
+    let n = talk(VerifyPush, cert.raw, mut answer)?
+    let mut at = 0u64
+    let invalid = "invalid push certificate verification result"
+    if n != list.len(answer) {
+        return Error(invalid)
+    }
+    for key in ["GIT_PUSH_CERT_STATUS", "GIT_PUSH_CERT_SIGNER", "GIT_PUSH_CERT_KEY"] {
+        let Some(end) = list.find_byte(answer, at, n, 0) else {
+            return Error(invalid)
+        }
+        let Some(value) = string.view_utf8(list.slice(answer, at, end)) else {
+            return Error(invalid)
+        }
+        if at == 0 {
+            if !list.contains(["G", "B", "U", "X", "Y", "R", "E", "N"], value) {
+                return Error(invalid)
+            }
+            if value == "N" && starts_hooks(repo, "push", ["pre-receive", "post-receive"])? {
+                return Error("bad/incompatible signature ''")
+            }
+        }
+        list.push(mut place.extra, (clone(key), clone(value)))
+        at = end + 1
+    }
+    if at != n {
+        return Error(invalid)
+    }
+    let status = match view cert.nonce {
+        None => "MISSING",
+        Some(value) => nonce_status(repo, value, stateless, mut place)?,
+    }
+    let verified = status == "OK"
+    let challenge = if verified {
+        clone(cert.nonce)
+    } else {
+        receive_nonce(repo, repo.now.now)?
+    }
+    if let Some(take token) = take challenge {
+        list.push(mut place.extra, ("GIT_PUSH_CERT_NONCE", take token))
+    }
+    list.push(mut place.extra, ("GIT_PUSH_CERT_NONCE_STATUS", take status))
+    list.push(
+        mut place.extra,
+        ("GIT_PUSH_CERT", object.hex(object.identify(repo.format, Blob, cert.raw))),
+    )
+    Ok(verified)
+}

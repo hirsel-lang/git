@@ -1,0 +1,1632 @@
+fn apply_fragments(
+    format: object.Format,
+    file: FilePatch,
+    data: Bytes,
+    fit: Fit,
+    mut said: PatchNotes,
+) -> Result[Bytes, String] {
+    if let Some(part) = file.binary {
+        return binary_result(format, file, data, part)
+    }
+    if file.unsaid {
+        let name = raw_text(file.name)
+        let width = object.width(format)
+        if oid(width, file.base) && oid(width, file.target) {
+            return Error("unsupported binary patch without contents for '\(name)'")
+        }
+        return Error(
+            "cannot apply binary patch to '\(name)' without full index line\nerror: \(name): patch does not apply",
+        )
+    }
+    let placed = if fit.overlap {
+        apply_in_turn(file, data, fit, mut said)?
+    } else {
+        place_fragments(file.edits, data, fit, file.spaces, mut said)?
+    }
+    let out = match take placed {
+        Placed(take out) => take out,
+        Misplaced(line) => {
+            let name = raw_text(file.name)
+            return Error("patch failed: \(name):\(line)\nerror: \(name): patch does not apply")
+        },
+    }
+    if file.delete && !list.is_empty(out) {
+        return Error(leftover(file.name))
+    }
+    Ok(take out)
+}
+
+// Applies the hunks that fit, with whether each of them did.
+fn apply_some(
+    file: FilePatch,
+    data: Bytes,
+    fit: Fit,
+    mut said: PatchNotes,
+) -> Result[(Bytes, List[bool]), String] {
+    let mut kept: List[Fragment] = []
+    let mut fits: List[bool] = []
+    let mut out = clone(data)
+    for i in 0u64 .. list.len(file.edits) {
+        list.push(mut kept, clone(file.edits[i]))
+        let mut heard = patch_notes()
+        let placed = place_fragments(kept, data, fit, file.spaces, mut heard)?
+        // Only what it says about the last hunk is news.
+        let mut news: List[PatchNote] = []
+        for take note in replace(mut heard.notes, []) {
+            match take note {
+                HunkFound(take one) => if one.number == list.len(kept) {
+                    let mut hit = take one
+                    hit.number = i + 1
+                    list.push(mut news, HunkFound(take hit))
+                },
+                HunkMissed(take one) => if one.number == list.len(kept) {
+                    let mut miss = take one
+                    miss.number = i + 1
+                    list.push(mut news, HunkMissed(take miss))
+                },
+                take other => if i + 1 == list.len(file.edits) {
+                    list.push(mut news, take other)
+                },
+            }
+        }
+        for take note in take news {
+            list.push(mut said.notes, take note)
+        }
+        match take placed {
+            Placed(take body) => {
+                out = take body
+                list.push(mut fits, true)
+            },
+            Misplaced(line) => {
+                let _ = list.pop(mut kept)
+                list.push(
+                    mut said.notes,
+                    PatchProblem("patch failed: \(raw_text(file.name)):\(line)"),
+                )
+                list.push(mut fits, false)
+            },
+        }
+    }
+    if file.delete && !list.is_empty(out) {
+        return Error(leftover(file.name))
+    }
+    Ok((take out, take fits))
+}
+
+fn leftover(name: Bytes) -> String {
+    let name = raw_text(name)
+    "removal patch leaves file contents\nerror: \(name): patch does not apply"
+}
+
+// Applies each hunk to what the hunks before it left, so that they may overlap.
+fn apply_in_turn(
+    file: FilePatch,
+    data: Bytes,
+    fit: Fit,
+    mut said: PatchNotes,
+) -> Result[Placement, String] {
+    let mut out = clone(data)
+    for edit in file.edits {
+        let mut one = clone(edit)
+        one.line = one.target_line
+        match place_fragments([take one], out, fit, file.spaces, mut said)? {
+            Placed(take body) => {
+                out = take body
+            },
+            Misplaced(line) => return Ok(Misplaced(line)),
+        }
+    }
+    Ok(Placed(take out))
+}
+
+// The hunks that turn `a` into `b`, each with up to three unchanged lines around it.
+fn text_fragments(a: Bytes, b: Bytes) -> Result[List[Fragment], String] {
+    let context = 3u64
+    let diff = compare_lines(a, b)?
+    let mut out: List[Fragment] = []
+    let mut at = 0u64
+    while at < list.len(diff.changes) {
+        let first = view diff.changes[at]
+        let lead = order.min(context, order.min(first.before, first.after))
+        let from = first.before - lead
+        let new_from = first.after - lead
+        let mut end = first.before + first.removed
+        let mut new_end = first.after + first.added
+        at += 1
+        while at < list.len(diff.changes) && diff.changes[at].before <= end + 2 * context {
+            end = diff.changes[at].before + diff.changes[at].removed
+            new_end = diff.changes[at].after + diff.changes[at].added
+            at += 1
+        }
+        let tail = order.min(context, list.len(diff.left) - 1 - end)
+        list.push(
+            mut out,
+            Fragment(
+                trim_lf: false,
+                line: from + 1,
+                target_line: new_from + 1,
+                old: clone(list.slice(a, diff.left[from], diff.left[end + tail])),
+                replacement: clone(list.slice(b, diff.right[new_from], diff.right[new_end + tail])),
+                at: 0,
+                text: (0, 0),
+                rows: [],
+                reversed: false,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+/// Where a patch may reach beyond the worktree.
+pub type OutsidePaths {
+    // Taken for `/`.
+    dir: Dir,
+    // The worktree's place in it.
+    here: String,
+    // Whether files there may be changed. Otherwise they are only looked at, since a patch for a
+    // file that isn't there fails for that reason.
+    writes: bool,
+}
+
+// Where in `dir` a name in a patch leads.
+fn outer_path(outside: OutsidePaths, name: Bytes) -> Bytes {
+    let mut whole: Bytes = []
+    if !list.starts_with(name, b"/") {
+        list.append(mut whole, string.as_bytes(outside.here))
+        list.push(mut whole, b'/')
+    }
+    list.append(mut whole, name)
+    let mut out: Bytes = []
+    let mut at = 0u64
+    while at < list.len(whole) {
+        let end = option.unwrap_or(next_slash(whole, at), list.len(whole))
+        let part = list.slice(whole, at, end)
+        if part == b".." {
+            out = clone(parent_of(out))
+        } else if !list.is_empty(part) && part != b"." {
+            if !list.is_empty(out) {
+                list.push(mut out, b'/')
+            }
+            list.append(mut out, part)
+        }
+        at = end + 1
+    }
+    take out
+}
+
+pub type ApplyOptions {
+    recount: bool,
+    inaccurate_eof: bool,
+    check: bool,
+    indexed: bool,
+    cached: bool,
+    three_way: bool,
+    reverse: bool,
+    // Whether hunks that don't fit go to a file of their own while the others are applied.
+    reject: bool,
+    // Leaves out the lines that the patch adds.
+    no_add: bool,
+    // Whether new files are noted in the index, as by `add -N`.
+    announce: bool,
+    // How many folders to drop from each name. None for what the patch suggests.
+    strip: Option[u64],
+    paths: PatchPaths,
+    // None to refuse every name that leads out of the worktree or into `.git`.
+    outside: Option[OutsidePaths],
+    fit: Fit,
+}
+
+/// Options for applying a patch to the worktree alone.
+pub fn apply_options(fit: Fit) -> ApplyOptions {
+    ApplyOptions(
+        recount: false,
+        inaccurate_eof: false,
+        check: false,
+        indexed: false,
+        cached: false,
+        three_way: false,
+        reverse: false,
+        reject: false,
+        no_add: false,
+        announce: false,
+        strip: None,
+        paths: PatchPaths(below: [], within: [], rules: []),
+        outside: None,
+        fit,
+    )
+}
+
+// What a patch finds where it would create or change a file. `Empty` is a folder that gives way,
+// and `ModuleFolder` one that stands for a submodule.
+type PatchPlace = Open | Empty | ModuleFolder | Taken(String) | Unwritable(String)
+
+fn stat_patched(
+    d: Dir,
+    mut plan: PatchPlan,
+    beyond: Option[OutsidePaths],
+    name: Bytes,
+) -> Result[Stat, IoError] waits {
+    let Some(outside) = beyond else {
+        return stat_path(d, mut plan.files_now.dirs.real, name)
+    }
+    let place = outer_path(outside, name)
+    if list.is_empty(place) {
+        return host.stat(outside.dir, ".")
+    }
+    stat_path(outside.dir, mut plan.outer, place)
+}
+
+fn patch_place(
+    d: Dir,
+    mut plan: PatchPlan,
+    // Set for a name that leads out of the worktree or into `.git`.
+    beyond: Option[OutsidePaths],
+    path: Bytes,
+    creates: bool,
+    old_mode: Option[tree.Mode],
+    mode: tree.Mode,
+) -> PatchPlace waits {
+    let name = raw_text(path)
+    let other = "\(name): does not match index"
+    let digits = mode_digits(mode)
+    let indexed = plan.indexed
+    let mut at = if list.starts_with(path, b"/") {
+        1u64
+    } else {
+        0u64
+    }
+    while let Some(end) = next_slash(path, at) {
+        match stat_patched(d, mut plan, beyond, list.slice(path, 0, end)) {
+            Error(NotFound) => return Open,
+            Ok(Stat(kind: Directory, ..)) => (),
+            Ok(Stat(kind: Symlink, ..)) if indexed && !creates => return Taken(other),
+            Ok(Stat(kind: Symlink, ..)) => {
+                return Taken("affected file '\(name)' is beyond a symbolic link")
+            },
+            _ if creates && map.contains(plan.leaving, list.slice(path, 0, end)) => return Open,
+            _ if creates => {
+                return Unwritable("unable to write file '\(name)' mode \(digits): Not a directory")
+            },
+            _ => return Taken("\(name): Not a directory"),
+        }
+        at = end + 1
+    }
+    match stat_patched(d, mut plan, beyond, path) {
+        Error(NotFound) => Open,
+        Ok(Stat(kind: File | Symlink, ..)) if creates && map.contains(plan.leaving, path) => Open,
+        Ok(
+            Stat(kind: File, ..),
+        ) if !creates
+            && old_mode != Some(Link)
+            && old_mode != Some(Submodule)
+            && old_mode != Some(Directory) => Open,
+        Ok(
+            Stat(kind: Symlink, ..),
+        ) if !creates && (old_mode == Some(Link) || old_mode == None && !indexed) => Open,
+        Ok(Stat(kind: Directory, ..)) if creates && mode == Submodule => Open,
+        Ok(
+            Stat(kind: Directory, ..),
+        ) if !creates
+            && (old_mode == Some(Submodule) || old_mode == None && !indexed) => ModuleFolder,
+        _ if !creates && indexed => Taken(other),
+        _ if !creates => Taken("\(name): wrong type"),
+        Ok(Stat(kind: Directory, ..)) => {
+            let empty = if let Some(outside) = beyond {
+                let place = outer_path(outside, path)
+                is_vacated(outside.dir, mut plan.outer, place, map.new())
+            } else {
+                is_vacated(d, mut plan.files_now.dirs.real, path, plan.leaving)
+            }
+            if empty {
+                Empty
+            } else {
+                Unwritable("unable to write file '\(name)' mode \(digits): Directory not empty")
+            }
+        },
+        _ => Taken("\(name): already exists in working directory"),
+    }
+}
+
+// Whether nothing is left in a folder once the files in `leaving` are gone.
+fn is_vacated(d: Dir, mut real: Folders, folder: Bytes, leaving: Map[Bytes, ()]) -> bool waits {
+    let Ok(rows) = raw_names(d, mut real, folder) else {
+        return false
+    }
+    for (kind, name) in rows {
+        let inside = path_in(folder, name)
+        if !map.contains(leaving, inside)
+            && (!is_directory(kind) || !is_vacated(d, mut real, inside, leaving)) {
+            return false
+        }
+    }
+    true
+}
+
+fn holds_any(names: Map[Bytes, ()], folder: Bytes) -> bool {
+    let inside = path_in(folder, [])
+    for (name, _) in names {
+        if list.starts_with(name, inside) {
+            return true
+        }
+    }
+    false
+}
+
+fn check_patch_room(
+    repo: Repository,
+    real: Folders,
+    files: List[FilePatch],
+) -> Result[(), String] waits {
+    let mut names: List[Bytes] = []
+    for file in files {
+        add_raw_path(mut names, file.name)
+        add_raw_path(mut names, file.destination)
+    }
+    check_folder_room(repo, real, names)
+}
+
+// What a file holds, as Git stores it, before its part of a patch.
+type PatchSource {
+    mode: tree.Mode,
+    data: Bytes,
+    // Its row in the index.
+    row: Option[u64],
+}
+
+// The files a patch has been through, by name. None is for one that it took away.
+type PatchedNames {
+    now: Map[Bytes, Option[(tree.Mode, Bytes)]],
+    // Which of them must go before anything is written, and what is written then.
+    gone: Map[Bytes, ()],
+    made: Map[Bytes, (tree.Mode, Bytes)],
+    // Each of these names once, in the order in which it came up.
+    order: List[Bytes],
+}
+
+fn touch(mut names: PatchedNames, name: Bytes) {
+    if !map.contains(names.gone, name) && !map.contains(names.made, name) {
+        list.push(mut names.order, clone(name))
+    }
+}
+
+fn no_names() -> PatchedNames {
+    PatchedNames(now: map.new(), gone: map.new(), made: map.new(), order: [])
+}
+
+// Whether one of the names lies below another.
+fn has_nested(names: List[Bytes]) -> bool {
+    let mut all: Map[Bytes, ()] = map.new()
+    for name in names {
+        map.insert(mut all, clone(name), ())
+    }
+    for name in names {
+        let mut at = 0u64
+        while let Some(end) = next_slash(name, at) {
+            if map.contains(all, list.slice(name, 0, end)) {
+                return true
+            }
+            at = end + 1
+        }
+    }
+    false
+}
+
+// The hunks of a file that did not fit.
+type Rejects {
+    name: Bytes,
+    beyond: Option[OutsidePaths],
+    shown: Bytes,
+    text: Bytes,
+    fits: List[bool],
+}
+
+// Saves the hunks that did not fit next to their file, and returns why it could not.
+fn save_rejects(
+    d: Dir,
+    mut real: Folders,
+    reject: Rejects,
+    take place: Bytes,
+) -> Result[Option[String], String] waits {
+    list.append(mut place, b".rej")
+    let shown = "\(raw_text(reject.name)).rej"
+    match stat_path(d, mut real, place) {
+        Error(NotFound) => (),
+        Ok(Stat(kind: Directory, ..)) => {
+            return Ok(Some("cannot unlink '\(shown)': Is a directory"))
+        },
+        _ => {
+            remove_path(d, mut real, place) ?=> |_| "cannot unlink '\(shown)'"
+        },
+    }
+    make_folders(d, mut real, place)?
+    let mut text: Bytes = []
+    list.append(mut text, b"diff a/")
+    list.append(mut text, reject.name)
+    list.append(mut text, b" b/")
+    list.append(mut text, reject.name)
+    list.append(mut text, b"\t(rejected hunks)\n")
+    list.append(mut text, reject.text)
+    let mut file = create_path_file(d, mut real, place) ?=> |_| "cannot open '\(shown)'"
+    let written = host.write(mut file, text)
+    let closed = host.close(take file)
+    if result.is_err(written) || result.is_err(closed) {
+        return Error("cannot write '\(shown)'")
+    }
+    Ok(None)
+}
+
+fn rejected_text(data: Bytes, file: FilePatch, fits: List[bool]) -> Bytes {
+    let mut out: Bytes = []
+    for i in 0u64 .. list.len(file.edits) {
+        if !fits[i] {
+            let (from, to) = file.edits[i].text
+            list.append(mut out, list.slice(data, from, to))
+            if !list.ends_with(out, b"\n") {
+                list.push(mut out, b'\n')
+            }
+        }
+    }
+    take out
+}
+
+// What becomes of the files of a patch.
+type PatchPlan {
+    indexed: bool,
+    current: List[index.Entry],
+    // Where the merged rows of the index are.
+    previous: Map[object.Path, u64],
+    files_now: WorkFiles,
+    checked: CheckoutRights,
+    names: PatchedNames,
+    // What the worktree has under each name read so far.
+    found: Map[Bytes, (tree.Mode, object.Id)],
+    // The names that the patch takes away.
+    leaving: Map[Bytes, ()],
+    conflicts: List[index.Entry],
+    clashed: List[String],
+    // Bodies that only the conflicts name.
+    extra: List[Bytes],
+    // Empty folders that make way for a file.
+    giving_way: Map[Bytes, ()],
+    // Folders of submodules that the patch takes away or changes.
+    modules: Map[Bytes, ()],
+    // The names that are not for the worktree, with their paths in the folder for those.
+    strange: Map[Bytes, Bytes],
+    outer: Folders,
+    // Whether the last problem ends the command.
+    ends: bool,
+    unwritable: List[String],
+    rejects: List[Rejects],
+    // The files, each with its label if it was applied. The others are the rejects, in order.
+    applied: List[(Bytes, Option[Bytes])],
+}
+
+// Reads a file as it is before the patch. None if there is none.
+fn source_before(
+    mut repo: Repository,
+    d: Dir,
+    mut plan: PatchPlan,
+    opts: ApplyOptions,
+    raw_name: Bytes,
+    beyond: Option[OutsidePaths],
+    file: FilePatch,
+) -> Result[Option[PatchSource], String] waits {
+    let name = raw_text(raw_name)
+    let mut position: Option[u64] = None
+    if option.is_none(beyond) {
+        let Some(take path) = object.path(raw_name) else {
+            return Error("invalid patch path")
+        }
+        if let Some(i) = map.get(plan.previous, path) {
+            position = Some(0 + i)
+        }
+    }
+    let mut mode = tree.File
+    let mut data: Bytes = []
+    let expected_mode = if file.original != None {
+        file.original
+    } else {
+        file.recorded
+    }
+    if plan.indexed && position == None {
+        return Ok(None)
+    }
+    if let Some(i) = position {
+        let entry = view plan.current[i]
+        if let Some(expected) = expected_mode && !is_same_kind(expected, entry.mode) {
+            return Error("\(name): wrong type")
+        }
+        mode = entry.mode
+        if mode == Submodule {
+            data = string.into_bytes("\(LINKED_COMMIT)\(object.hex(entry.id))\n")
+        } else if opts.cached {
+            let Object(kind, body: take body) = read(mut repo, entry.id)?
+            if kind != Blob {
+                return Error("expected patch blob")
+            }
+            data = take body
+        }
+    }
+    if opts.cached {
+        return Ok(Some(PatchSource(mode, data: take data, row: position)))
+    }
+    let old_mode = if expected_mode != None {
+        expected_mode
+    } else if plan.indexed {
+        Some(mode)
+    } else {
+        None
+    }
+    match patch_place(d, mut plan, beyond, raw_name, false, old_mode, tree.File) {
+        Taken(take why) => return Error(take why),
+        ModuleFolder => {
+            map.insert(mut plan.modules, clone(raw_name), ())
+            return Ok(Some(PatchSource(mode: Submodule, data: take data, row: position)))
+        },
+        _ => (),
+    }
+    if position != None && mode == Submodule {
+        return Ok(Some(PatchSource(mode, data: take data, row: position)))
+    }
+    if let Some(outside) = beyond {
+        let place = outer_path(outside, raw_name)
+        let found = read_path(outside.dir, mut plan.outer, place, Some(mode), repo.trust_filemode)?
+        let Some((kind, take body)) = take found else {
+            return Ok(None)
+        }
+        let id = object.identify(repo.format, Blob, body)
+        map.insert(mut plan.found, clone(raw_name), (kind, take id))
+        return Ok(Some(PatchSource(mode: kind, data: take body, row: None)))
+    }
+    check_nested(d, raw_name, mut plan.files_now.dirs)?
+    let mut work = read_path(
+        d,
+        mut plan.files_now.dirs.real,
+        raw_name,
+        Some(mode),
+        repo.trust_filemode,
+    )?
+    let mut restored = false
+    if work == None {
+        if let Some(i) = position {
+            // As in Git, a missing file comes back at once, whatever becomes of the patch.
+            let entry = view plan.current[i]
+            let blob = read(mut repo, entry.id)?
+            create_checkout_file(
+                mut repo,
+                d,
+                mut plan.files_now.dirs.real,
+                raw_name,
+                entry.mode,
+                Held(take blob),
+                Some(clone(entry.id)),
+            )?
+            work = read_path(
+                d,
+                mut plan.files_now.dirs.real,
+                raw_name,
+                Some(mode),
+                repo.trust_filemode,
+            )?
+            restored = true
+        }
+    }
+    let Some((kind, take body)) = take work else {
+        return Ok(None)
+    }
+    if !regular_mode(kind) && kind != Link {
+        return Error("invalid patch target '\(name)'")
+    }
+    mode = kind
+    let mut rule: Option[Conversion] = None
+    if kind != Link {
+        rule = Some(conversion_in(mut repo, mut plan.files_now.dirs.real, raw_name, false)?)
+    }
+    let actual: object.Id = if let Some(at) = position {
+        // The index speaks for the file, so its conversion is not worth a warning.
+        let warn = warner(repo)
+        repo.warn = None
+        let fits = if restored {
+            Ok(true)
+        } else {
+            match replaced_state(mut plan.files_now, mut repo, plan.current, at) {
+                Ok(Same(_)) => Ok(true),
+                Ok(_) => Ok(false),
+                Error(take why) => Error(take why),
+            }
+        }
+        let now = if let Some(rule) = view rule {
+            into_git(mut repo, rule, raw_name, take body, Some(clone(plan.current[at].id)), Quiet)
+        } else {
+            Ok(take body)
+        }
+        repo.warn = take warn
+        if !fits? {
+            return Error("\(name): does not match index")
+        }
+        let Object(kind: held_kind, body: take blob) = read(mut repo, plan.current[at].id)?
+        if held_kind != Blob {
+            return Error("expected patch blob")
+        }
+        data = take blob
+        // Rules that changed since the file was written may give it another ID.
+        object.identify(repo.format, Blob, now?)
+    } else if let Some(mut rule) = take rule {
+        data = into_git(mut repo, rule, raw_name, clone(body), None, Quiet)?
+        let id = object.identify(repo.format, Blob, data)
+        // A patch whose old lines end in CRLF is for the file as it stands.
+        if rule.endings != Kept && replaces_returns(file) {
+            rule.endings = Kept
+            let warn = warner(repo)
+            repo.warn = None
+            let bare = into_git(mut repo, rule, raw_name, take body, None, Quiet)
+            repo.warn = take warn
+            data = bare?
+        }
+        take id
+    } else {
+        data = take body
+        object.identify(repo.format, Blob, data)
+    }
+    map.insert(mut plan.found, clone(raw_name), (mode, take actual))
+    Ok(Some(PatchSource(mode, data: take data, row: position)))
+}
+
+// Checks that a file may be written under a name. False if that has to fail later.
+fn patch_room_for(
+    mut repo: Repository,
+    d: Dir,
+    mut plan: PatchPlan,
+    opts: ApplyOptions,
+    raw_name: Bytes,
+    beyond: Option[OutsidePaths],
+    mode: tree.Mode,
+) -> Result[bool, String] waits {
+    let name = raw_text(raw_name)
+    if map.contains(plan.names.made, raw_name) {
+        return Ok(true)
+    }
+    let path = object.path(raw_name)
+    if option.is_none(path) && option.is_none(beyond) {
+        return Error("invalid patch path")
+    }
+    if let Some(
+        path,
+    ) = path && plan.indexed
+        && map.contains(plan.previous, path)
+        && !map.contains(plan.leaving, raw_name) {
+        return Error("\(name): already exists in index")
+    }
+    if opts.cached {
+        return Ok(true)
+    }
+    match patch_place(d, mut plan, beyond, raw_name, true, None, mode) {
+        Open | ModuleFolder => (),
+        Empty => map.insert(mut plan.giving_way, clone(raw_name), ()),
+        Taken(take why) => return Error(take why),
+        Unwritable(take why) => {
+            list.push(mut plan.unwritable, take why)
+            return Ok(false)
+        },
+    }
+    if option.is_none(beyond) {
+        check_nested(d, raw_name, mut plan.files_now.dirs)?
+    }
+    if map.contains(plan.leaving, raw_name) && !map.contains(plan.found, raw_name) {
+        let _ = source_before(mut repo, d, mut plan, opts, raw_name, beyond, new_file_patch())?
+    }
+    Ok(true)
+}
+
+// Refuses a name with an error that ends the command, whatever the rest of the patch says.
+fn refuse_name(mut plan: PatchPlan, name: Bytes) -> Result[(), String] {
+    plan.ends = true
+    Error("invalid path '\(raw_text(name))'")
+}
+
+// Notes a name that Git never gives to a file of the worktree, and says where it leads. False if
+// no such name is allowed here.
+fn place_strange(
+    repo: Repository,
+    mut plan: PatchPlan,
+    opts: ApplyOptions,
+    name: Bytes,
+    mode: tree.Mode,
+) -> Result[Option[OutsidePaths], ()] waits {
+    if result.is_ok(check_name(repo, name, mode)) {
+        return Ok(None)
+    }
+    let Some(outside) = opts.outside else {
+        return Error(())
+    }
+    map.insert(mut plan.strange, clone(name), outer_path(outside, name))
+    Ok(Some(clone(outside)))
+}
+
+// Whether a file could go from one mode to the other without being replaced.
+fn is_same_kind(a: tree.Mode, b: tree.Mode) -> bool {
+    (a == Link) == (b == Link)
+        && (a == Submodule) == (b == Submodule)
+        && (a == Directory) == (b == Directory)
+}
+
+fn plan_file(
+    mut repo: Repository,
+    d: Dir,
+    mut plan: PatchPlan,
+    opts: ApplyOptions,
+    // The patch that the file comes from.
+    patch: Bytes,
+    mut said: PatchNotes,
+    file: FilePatch,
+) -> Result[(), String] waits {
+    let raw_name = view file.name
+    let name = raw_text(raw_name)
+    list.push(mut said.notes, CheckingPatch(patch_label(file)))
+    let moves = !list.is_empty(file.destination)
+    let named = option.unwrap_or(file.mode, option.unwrap_or(stated_mode(file), tree.File))
+    let Ok(take beyond) = place_strange(repo, mut plan, opts, raw_name, named) else {
+        if plan.indexed && !file.create && !file.fresh {
+            return Error("\(name): does not exist in index")
+        }
+        return refuse_name(mut plan, raw_name)
+    }
+    let mut from: Option[PatchSource] = None
+    let mut creates = file.create
+    if !creates {
+        // What a patch moves or copies is the file from before any of it.
+        let mut later = false
+        if !moves {
+            if let Some(state) = map.get(plan.names.now, raw_name) {
+                let Some((mode, data)) = state else {
+                    return Error("path \(name) has been renamed/deleted")
+                }
+                later = true
+                from = Some(PatchSource(mode, data: clone(data), row: None))
+            }
+        }
+        if !later {
+            from = source_before(mut repo, d, mut plan, opts, raw_name, beyond, file)?
+        }
+        if option.is_none(from) {
+            if !file.fresh {
+                return Error(
+                    if plan.indexed {
+                        "\(name): does not exist in index"
+                    } else {
+                        "\(name): No such file or directory"
+                    },
+                )
+            }
+            creates = true
+        }
+    }
+    let PatchSource(
+        mode: was,
+        data: take data,
+        row,
+    ) = option.unwrap_or(take from, PatchSource(mode: File, data: [], row: None))
+    if !creates {
+        if let Some(expected) = stated_mode(file) {
+            if expected != was {
+                list.push(
+                    mut said.notes,
+                    ApplyLine(
+                        "warning: \(name) has type \(mode_digits(was)), expected \(mode_digits(expected))",
+                    ),
+                )
+            }
+        }
+    }
+    let mode = written_mode(option.unwrap_or(file.mode, was))
+    let target = if moves {
+        clone(file.destination)
+    } else {
+        clone(raw_name)
+    }
+    let Ok(take onward) = place_strange(repo, mut plan, opts, target, named) else {
+        return refuse_name(mut plan, target)
+    }
+    if plan.indexed && option.is_some(onward) {
+        return refuse_name(mut plan, target)
+    }
+    let mut room = true
+    if file.overwrites {
+        if !opts.cached && !map.contains(plan.found, target) {
+            let _ = source_before(mut repo, d, mut plan, opts, target, onward, new_file_patch())?
+        }
+    } else if moves || creates {
+        match patch_room_for(mut repo, d, mut plan, opts, target, onward, mode) {
+            Ok(true) => (),
+            Ok(false) => {
+                room = false
+            },
+            Error(take why) => {
+                let shown = raw_text(target)
+                if !opts.three_way
+                    || !creates
+                    || why != "\(shown): already exists in working directory" {
+                    return Error(take why)
+                }
+                list.push(mut said.notes, ApplyLine("Performing three-way merge..."))
+                return Error(
+                    "\(shown): does not exist in index\nerror: cannot read the current contents of '\(shown)'\nerror: \(shown): patch does not apply",
+                )
+            },
+        }
+    }
+    if let Some(new) = file.mode && !creates && !file.delete {
+        let old = option.unwrap_or(stated_mode(file), was)
+        if !is_same_kind(old, new) {
+            let whose = if target == raw_name {
+                ""
+            } else {
+                " of \(name)"
+            }
+            return Error(
+                "new mode (\(octal(new))) of \(raw_text(target)) does not match old mode (\(octal(old)))\(whose)",
+            )
+        }
+    }
+    if !room {
+        return Ok(())
+    }
+    if let Some(outside) = beyond && !outside.writes {
+        return refuse_name(mut plan, raw_name)
+    }
+    if let Some(outside) = onward && !outside.writes {
+        return refuse_name(mut plan, target)
+    }
+    let mut slash = 0u64
+    while let Some(end) = next_slash(target, slash) {
+        if let Some((Link, _)) = map.get(plan.names.made, list.slice(target, 0, end)) {
+            return Error("affected file '\(raw_text(target))' is beyond a symbolic link")
+        }
+        slash = end + 1
+    }
+    if !opts.cached && mode != Submodule {
+        if let Some(outside) = onward {
+            let mut rights = CheckoutRights(executable: false, link: false)
+            check_checkout_mode(outside.dir, mut rights, mode)?
+        } else {
+            check_checkout_mode(d, mut plan.checked, mode)?
+        }
+    }
+    let mut result: Bytes = []
+    let mut merged = false
+    let mut fits: List[bool] = []
+    if opts.three_way {
+        if moves || creates || file.delete || row == None || was == Submodule {
+            list.push(mut said.notes, ApplyLine("Falling back to direct application..."))
+        } else {
+            let mut base_blob: Option[(object.Id, Bytes)] = None
+            if !string.is_empty(file.base) {
+                if let Ok(base) = resolve_object(mut repo, file.base) {
+                    if let Ok(Object(kind: Blob, body: take body)) = read(mut repo, base) {
+                        base_blob = Some((take base, take body))
+                    }
+                }
+            }
+            if let Some((take base, take base_body)) = take base_blob {
+                let theirs = apply_fragments(repo.format, file, base_body, opts.fit, mut said)?
+                let mut conflict = true
+                let names = SideNames(base: "base", ours: "ours", theirs: "theirs")
+                let merged_file = if data == base_body {
+                    Combined(clone(theirs), 0)
+                } else if theirs == base_body || data == theirs {
+                    Combined(clone(data), 0)
+                } else if mode == Link {
+                    let (
+                        take body,
+                        count,
+                    ) = merge_text(base_body, data, theirs, names, text_rules())?
+                    Combined(take body, count)
+                } else {
+                    merge_content(
+                        mut repo,
+                        raw_name,
+                        base_body,
+                        data,
+                        theirs,
+                        side_labels(names),
+                        text_rules(),
+                        false,
+                    )?
+                }
+                if let Combined(take body, clash) = take merged_file {
+                    result = take body
+                    conflict = clash > 0
+                } else {
+                    result = clone(data)
+                }
+                merged = true
+                if conflict {
+                    list.push(
+                        mut said.notes,
+                        ApplyLine("Applied patch to '\(name)' with conflicts."),
+                    )
+                    list.push(mut plan.clashed, clone(name))
+                    let i = option.unwrap(row)
+                    let mut ancestor = clone(plan.current[i])
+                    ancestor.stage = 1
+                    ancestor.id = clone(base)
+                    let mut ours = clone(plan.current[i])
+                    ours.stage = 2
+                    let mut other = clone(plan.current[i])
+                    other.stage = 3
+                    other.mode = mode
+                    other.id = object.identify(repo.format, Blob, theirs)
+                    list.push(mut plan.conflicts, take ancestor)
+                    list.push(mut plan.conflicts, take ours)
+                    list.push(mut plan.conflicts, take other)
+                    list.push(mut plan.extra, take theirs)
+                } else {
+                    list.push(mut said.notes, ApplyLine("Applied patch to '\(name)' cleanly."))
+                }
+            } else {
+                list.push(
+                    mut said.notes,
+                    ApplyLine("error: repository lacks the necessary blob to perform 3-way merge."),
+                )
+                list.push(mut said.notes, ApplyLine("Falling back to direct application..."))
+            }
+        }
+    }
+    if !merged {
+        if was == Submodule && !plan.indexed {
+            // Only an index knows the commit, so there is nothing to compare.
+            result = clone(data)
+        } else if opts.reject && !file.unsaid && option.is_none(file.binary) {
+            let (take body, take each) = apply_some(file, data, opts.fit, mut said)?
+            result = take body
+            fits = take each
+        } else {
+            result = apply_fragments(repo.format, file, data, opts.fit, mut said)?
+        }
+    }
+    if !file.delete {
+        if !opts.cached {
+            if mode == Link {
+                check_link_target(target, result)?
+            } else if mode != Submodule && option.is_none(onward) {
+                let _ = conversion_in(mut repo, mut plan.files_now.dirs.real, target, true)?
+            }
+        }
+    }
+    if list.contains(fits, false) {
+        list.push(
+            mut plan.rejects,
+            Rejects(
+                name: clone(target),
+                beyond: clone(onward),
+                shown: patch_label(file),
+                text: rejected_text(patch, file, fits),
+                fits: take fits,
+            ),
+        )
+        list.push(mut plan.applied, (clone(target), None))
+    } else {
+        list.push(mut plan.applied, (clone(target), Some(patch_label(file))))
+    }
+    if file.delete || moves && !file.copying {
+        touch(mut plan.names, raw_name)
+        map.insert(mut plan.names.now, clone(raw_name), None)
+        map.insert(mut plan.names.gone, clone(raw_name), ())
+    }
+    if !file.delete {
+        touch(mut plan.names, target)
+        map.insert(mut plan.names.now, clone(target), Some((mode, clone(result))))
+        map.insert(mut plan.names.made, take target, (mode, take result))
+    }
+    Ok(())
+}
+
+fn patch_plan(
+    mut repo: Repository,
+    d: Dir,
+    // The patch that `files` come from.
+    patch: Bytes,
+    files: List[FilePatch],
+    opts: ApplyOptions,
+    mut lock: Option[lockfile.Lock],
+    mut snapshot: Option[Bytes],
+    capture: bool,
+    mut problems: List[String],
+    // The problem that ends the command, if there is one.
+    mut stop: Option[String],
+    mut said: PatchNotes,
+) -> Result[bool, String] waits {
+    attributes_below(mut repo, d)
+    let indexed = opts.indexed || opts.cached || opts.three_way
+    let mut plan = PatchPlan(
+        indexed,
+        current: [],
+        previous: map.new(),
+        files_now: work_files(repo, d, ".", []),
+        checked: CheckoutRights(executable: false, link: false),
+        names: no_names(),
+        found: map.new(),
+        leaving: map.new(),
+        conflicts: [],
+        clashed: [],
+        extra: [],
+        giving_way: map.new(),
+        modules: map.new(),
+        strange: map.new(),
+        outer: folders(),
+        ends: false,
+        unwritable: [],
+        rejects: [],
+        applied: [],
+    )
+    // Rows that no tree could give back.
+    let mut held: List[index.Entry] = []
+    if indexed {
+        if let Some((raw, modified_ns)) = index_data(mut repo)? {
+            plan.current = index.decode(repo.format, raw)?
+            reveal(repo, mut plan.current)?
+            let _ = index.distrust(mut plan.current, modified_ns)
+        }
+        for i in 0u64 .. list.len(plan.current) {
+            let row = view plan.current[i]
+            if row.stage != 0 || row.intent_to_add {
+                if !opts.cached {
+                    return Error("unsupported patch index entry")
+                }
+                list.push(mut held, clone(row))
+                continue
+            }
+            map.insert(mut plan.previous, clone(row.path), i)
+        }
+    }
+    plan.files_now = work_files(repo, d, ".", plan.current)
+    // `am` refreshes the index before it starts, `apply` does not.
+    plan.files_now.exact = !capture
+    if !opts.cached {
+        plan.files_now.dirs.real.open = replace(mut repo.attributes.open, map.new())
+        check_patch_room(repo, plan.files_now.dirs.real, files)?
+    }
+    for file in files {
+        if file.delete || !list.is_empty(file.destination) && !file.copying {
+            map.insert(mut plan.leaving, clone(file.name), ())
+        }
+    }
+    if opts.cached {
+        let mut ids: List[object.Id] = []
+        for file in files {
+            let Some(path) = object.path(file.name) else {
+                continue
+            }
+            if let Some(i) = map.get(plan.previous, path) {
+                add_content(mut ids, Some((plan.current[i].mode, clone(plan.current[i].id))))
+            }
+        }
+        fetch_missing(mut repo, ids)?
+    }
+    // Every file is tried, so that one run names all that do not fit.
+    for file in files {
+        if let Error(take why) = plan_file(mut repo, d, mut plan, opts, patch, mut said, file) {
+            if plan.ends {
+                stop = Some(clone(why))
+                return Error(take why)
+            }
+            list.push(mut said.notes, PatchProblem(clone(why)))
+            list.push(mut problems, take why)
+        }
+    }
+    let missed = !list.is_empty(plan.rejects)
+    if !list.is_empty(problems) && (!opts.reject || opts.check) {
+        return Error("patch does not apply")
+    }
+    if opts.three_way && !opts.check {
+        for name in plan.clashed {
+            list.push(mut said.notes, ApplyLine("U \(name)"))
+        }
+    }
+    let mut raw: Option[Bytes] = None
+    if indexed && !opts.check && !missed && list.is_empty(problems) {
+        let mut next: List[(object.Path, tree.Entry)] = []
+        for (path, i) in plan.previous {
+            let name = object.path_bytes(path)
+            if !map.contains(plan.names.gone, name) && !map.contains(plan.names.made, name) {
+                list.push(
+                    mut next,
+                    (
+                        clone(path),
+                        tree.Entry(
+                            name: [],
+                            mode: plan.current[i].mode,
+                            id: clone(plan.current[i].id),
+                        ),
+                    ),
+                )
+            }
+        }
+        for (name, (mode, body)) in plan.names.made {
+            let id = if mode == Submodule {
+                match patch_result(mut repo, name, mode, body) {
+                    Ok(take id) => take id,
+                    Error(take why) => {
+                        stop = Some(clone(why))
+                        return Error(take why)
+                    },
+                }
+            } else {
+                object.identify(repo.format, Blob, body)
+            }
+            list.push(mut next, (joined([], name)?, tree.Entry(mode, id: take id, name: [])))
+        }
+        list.sort_stable(
+            mut next,
+            fn(a: (object.Path, tree.Entry), b: (object.Path, tree.Entry)) -> Order {
+                list.compare_bytes(object.path_bytes(a.0), object.path_bytes(b.0))
+            },
+        )
+        let mut clean = index.from_tree_keeping(
+            repo.format,
+            index_data(mut repo)?,
+            next,
+            Unmoved,
+            map.new(),
+        )?
+        if !list.is_empty(plan.conflicts) {
+            list.sort_stable(
+                mut plan.conflicts,
+                fn(a: index.Entry, b: index.Entry) -> Order {
+                    list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+                },
+            )
+            clean = index.with_conflicts(repo.format, clean, plan.conflicts)?
+        }
+        let mut kept: List[index.Entry] = []
+        for row in held {
+            let name = object.path_bytes(row.path)
+            if !map.contains(plan.names.gone, name) && !map.contains(plan.names.made, name) {
+                list.push(mut kept, clone(row))
+            }
+        }
+        if !list.is_empty(kept) {
+            let rows = index.merged_folders(index.decode(repo.format, clean)?, kept)
+            clean = index.write_rows(repo.format, index_data(mut repo)?, rows, true)?
+        }
+        raw = Some(take clean)
+    }
+    if opts.check || refuses(opts.fit, said) {
+        return Ok(!list.is_empty(plan.conflicts))
+    }
+    if !list.is_empty(plan.unwritable) {
+        stop = Some(clone(plan.unwritable[0]))
+        return Error("patch does not apply")
+    }
+    if option.is_some(raw) {
+        for body in plan.extra {
+            let _ = write_cached(mut repo, Blob, body)?
+        }
+        for (_, (mode, body)) in plan.names.made {
+            if mode != Submodule {
+                let _ = write_cached(mut repo, Blob, body)?
+            }
+        }
+    }
+    if capture {
+        snapshot = clone(raw)
+    }
+    if opts.cached {
+        if option.is_some(raw) {
+            let file = option.unwrap(replace(mut lock, None))
+            finish_index(mut repo, take file, Ok(take raw))?
+        }
+    } else {
+        let mut edits: List[CheckoutEdit] = []
+        for name in plan.names.order {
+            let old = map.remove(mut plan.found, name)
+            let folder = map.contains(plan.modules, name)
+            let replacement = map.remove(mut plan.names.made, name)
+            if replacement == None && old == None && !folder {
+                continue
+            }
+            let mut beyond: Option[Bytes] = None
+            if let Some(path) = map.get(plan.strange, name) {
+                beyond = Some(clone(path))
+            }
+            list.push(
+                mut edits,
+                CheckoutEdit(
+                    name: clone(name),
+                    beyond: take beyond,
+                    old,
+                    folder,
+                    yields: map.contains(plan.giving_way, name),
+                    replacement,
+                ),
+            )
+        }
+        let mut outer: Option[Dir] = None
+        if let Some(outside) = opts.outside {
+            outer = Some(outside.dir)
+        }
+        let failed = publish_edits(
+            mut repo,
+            mut plan.files_now,
+            outer,
+            mut lock,
+            take raw,
+            edits,
+            plan.current,
+            mut said.notes,
+        )?
+        if let Some((name, take why)) = take failed {
+            for (target, label) in plan.applied {
+                if target == name {
+                    break
+                }
+                if let Some(shown) = label {
+                    list.push(mut said.notes, AppliedPatch(clone(shown)))
+                }
+            }
+            stop = Some(clone(why))
+            return Error(take why)
+        }
+    }
+    let mut next = 0u64
+    for one in plan.applied {
+        let (_, label) = one
+        let Some(shown) = label else {
+            let reject = view plan.rejects[next]
+            next += 1
+            let why = if let Some(outside) = reject.beyond {
+                let place = outer_path(outside, reject.name)
+                save_rejects(outside.dir, mut plan.outer, reject, take place)?
+            } else {
+                save_rejects(d, mut plan.files_now.dirs.real, reject, clone(reject.name))?
+            }
+            list.push(
+                mut said.notes,
+                PartlyApplied(clone(reject.shown), clone(reject.fits), take why),
+            )
+            continue
+        }
+        list.push(mut said.notes, AppliedPatch(clone(shown)))
+    }
+    if missed || !list.is_empty(problems) {
+        return Error("patch does not apply")
+    }
+    Ok(!list.is_empty(plan.conflicts))
+}
+
+// The mode that a patch says the file had.
+fn stated_mode(file: FilePatch) -> Option[tree.Mode] {
+    if file.original != None {
+        file.original
+    } else {
+        file.recorded
+    }
+}
+
+fn mode_digits(mode: tree.Mode) -> String {
+    match mode {
+        Executable => "100755",
+        Link => "120000",
+        Submodule => "160000",
+        Directory => "040000",
+        _ => "100644",
+    }
+}
+
+fn octal(mode: tree.Mode) -> String {
+    if mode == Directory {
+        return "40000"
+    }
+    mode_digits(mode)
+}
+
+/// `Unreadable` says why the input is no patch, and `Rejected` why each file refused its part.
+/// `Stopped` is what ended the command after the problems in the notes, such as a name outside the
+/// worktree or a file that can't be written. `Untidy` is a patch refused for its whitespace.
+pub type PatchOutcome =
+    Fitted
+    | Conflicted
+    | Rejected(List[String])
+    | Stopped(String)
+    | Unreadable(String)
+    | Untidy
+
+// Whether whitespace errors are enough to refuse a patch.
+fn refuses(fit: Fit, said: PatchNotes) -> bool noalloc {
+    said.bad > 0 && (fit.whitespace == Refuse || fit.whitespace == RefuseAll)
+}
+
+// Reads the changes of a patch that the options ask for.
+fn wanted_files(
+    data: Bytes,
+    opts: ApplyOptions,
+    idle: bool,
+    mut said: PatchNotes,
+) -> Result[List[FilePatch], String] {
+    let mut files = parse_patches(
+        data,
+        opts.strip,
+        opts.reverse,
+        PatchReading(
+            recount: opts.recount,
+            inaccurate_eof: opts.inaccurate_eof,
+            within: clone(opts.paths.within),
+            idle,
+        ),
+    )?
+    files = place_patches(take files, opts.paths, mut said)
+    Ok(take files)
+}
+
+/// What a patch does to one file. A mode is empty for a file that isn't there.
+pub type PatchedFile {
+    from: Bytes,
+    to: Bytes,
+    old_mode: String,
+    new_mode: String,
+    copied: bool,
+    // How much of the old file is left, in percent, and whether the patch gives the rest instead.
+    kept: Option[(u64, bool)],
+    added: u64,
+    deleted: u64,
+    binary: bool,
+}
+
+/// Lists what a patch does, without a look at the files. The error says why it is no patch.
+pub fn patch_changes(
+    data: Bytes,
+    opts: ApplyOptions,
+    mut said: PatchNotes,
+) -> Result[List[PatchedFile], String] {
+    let files = wanted_files(data, opts, true, mut said)?
+    let mut out: List[PatchedFile] = []
+    for file in files {
+        let mut added = 0u64
+        let mut deleted = 0u64
+        for edit in file.edits {
+            for code in edit.rows {
+                if code == b'+' {
+                    added += 1
+                } else if code == b'-' {
+                    deleted += 1
+                }
+            }
+        }
+        let old = stated_mode(file)
+        let old_mode = if file.create || old == None {
+            ""
+        } else {
+            mode_digits(option.unwrap_or(old, tree.File))
+        }
+        let new_mode = if file.delete {
+            ""
+        } else if let Some(mode) = file.mode {
+            mode_digits(mode)
+        } else {
+            clone(old_mode)
+        }
+        let to = if list.is_empty(file.destination) {
+            clone(file.name)
+        } else {
+            clone(file.destination)
+        }
+        list.push(
+            mut out,
+            PatchedFile(
+                from: clone(file.name),
+                to: take to,
+                old_mode: take old_mode,
+                new_mode: take new_mode,
+                copied: file.copying,
+                kept: file.kept,
+                added,
+                deleted,
+                binary: file.unsaid || option.is_some(file.binary),
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+/// The index with the files that a patch was made from. `Ok(Error(..))` says which it lacks.
+pub fn patch_base_index(
+    mut repo: Repository,
+    data: Bytes,
+    opts: ApplyOptions,
+) -> Result[Result[Bytes, String], String] waits {
+    let mut said = patch_notes()
+    let files = match wanted_files(data, opts, true, mut said) {
+        Ok(take files) => take files,
+        Error(take why) => return Ok(Error(take why)),
+    }
+    let Some(take commit) = head_id(mut repo)? else {
+        return Error("a patch base needs a commit")
+    }
+    let head = tree_of(mut repo, commit)?
+    match fake_base(mut repo, files, head)? {
+        Error(take why) => Ok(Error(take why)),
+        Ok(take base) => {
+            let mut rows: List[(object.Path, tree.Entry)] = []
+            for (path, leaf) in base.files {
+                if let Some(leaf) = leaf {
+                    list.push(
+                        mut rows,
+                        (clone(path), tree.Entry(name: [], mode: leaf.mode, id: clone(leaf.id))),
+                    )
+                }
+            }
+            Ok(Ok(index.from_tree(repo.format, None, rows)?))
+        },
+    }
+}
+
+/// The index as it is, to put it back after a patch in a series did not fit.
+pub fn saved_index(mut repo: Repository) -> Result[Option[Bytes], String] waits {
+    let Some((take raw, _)) = index_data(mut repo)? else {
+        return Ok(None)
+    }
+    Ok(Some(take raw))
+}
+
+pub fn restore_index(mut repo: Repository, take raw: Bytes) -> Result[(), String] waits {
+    let lock = index_lock(repo)?
+    finish_index(mut repo, take lock, Ok(Some(take raw)))
+}
+
+pub fn apply_patch(
+    mut repo: Repository,
+    d: Dir,
+    data: Bytes,
+    opts: ApplyOptions,
+    mut said: PatchNotes,
+) -> Result[PatchOutcome, String] waits {
+    let mut files = match wanted_files(data, opts, false, mut said) {
+        Ok(take files) => take files,
+        Error(take why) => return Ok(Unreadable(take why)),
+    }
+    // Files outside a repository have no configuration to go against.
+    if !repo.worktree_ref_writes && !list.is_empty(repo.databases) {
+        return Error("expected basic worktree configuration")
+    }
+    use_worktree(mut repo, d)?
+    attributes_below(mut repo, d)
+    if !opts.cached {
+        check_patch_room(repo, work_files(repo, d, ".", []).dirs.real, files)?
+    }
+    check_patches(mut repo, mut files, opts.fit, mut said)?
+    if opts.no_add {
+        for i in 0u64 .. list.len(files) {
+            for j in 0u64 .. list.len(files[i].edits) {
+                drop_added(mut files[i].edits[j])
+            }
+        }
+    }
+    if !opts.check && refuses(opts.fit, said) {
+        return Ok(Untidy)
+    }
+    let mut lock: Option[lockfile.Lock] = None
+    if !opts.check && (opts.indexed || opts.cached || opts.three_way) {
+        lock = Some(index_lock(repo)?)
+    }
+    let mut snapshot: Option[Bytes] = None
+    let mut problems: List[String] = []
+    let mut stop: Option[String] = None
+    let outcome = patch_plan(
+        mut repo,
+        d,
+        data,
+        files,
+        opts,
+        mut lock,
+        mut snapshot,
+        false,
+        mut problems,
+        mut stop,
+        mut said,
+    )
+    if let Some(take file) = take lock {
+        finish_index(mut repo, take file, Ok(None))?
+    }
+    if let Some(take why) = take stop {
+        return Ok(Stopped(take why))
+    }
+    if !list.is_empty(problems) {
+        return Ok(Rejected(take problems))
+    }
+    if refuses(opts.fit, said) {
+        outcome?
+        return Ok(Untidy)
+    }
+    if opts.reject && result.is_err(outcome) && has_rejects(said) {
+        return Ok(Rejected([]))
+    }
+    if opts.announce && !opts.check && !opts.indexed && !opts.cached && !opts.three_way {
+        for file in files {
+            if file.create {
+                if let Error(
+                    take why,
+                ) = check_name(repo, file.name, option.unwrap_or(file.mode, tree.File)) {
+                    list.push(mut said.notes, PatchProblem(take why))
+                    return Ok(Stopped("unable to add cache entry for \(raw_text(file.name))"))
+                }
+            }
+        }
+        announce_new(mut repo, d, files)?
+    }
+    Ok(
+        if outcome? {
+            Conflicted
+        } else {
+            Fitted
+        },
+    )
+}
+
+fn has_rejects(said: PatchNotes) -> bool {
+    for note in said.notes {
+        if let PartlyApplied(..) = note {
+            return true
+        }
+    }
+    false
+}
+
+// Leaves out the lines that a hunk adds.
+fn drop_added(mut edit: Fragment) {
+    let old = whole_lines(edit.old)
+    let mut kept: Bytes = []
+    let mut rows: Bytes = []
+    let mut at = 0u64
+    let mut dropped = false
+    for code in edit.rows {
+        // The mark of a missing line end goes with the line above it.
+        if code == b'+' || code == b'\\' && dropped {
+            dropped = true
+            continue
+        }
+        dropped = false
+        list.push(mut rows, code)
+        if code == b' ' {
+            list.append(mut kept, old[at])
+        }
+        if code != b'\\' {
+            at += 1
+        }
+    }
+    edit.replacement = take kept
+    edit.rows = take rows
+}
+
+// Notes the new files of a patch in the index, without their content.
+fn announce_new(mut repo: Repository, d: Dir, files: List[FilePatch]) -> Result[(), String] waits {
+    let mut lock = Some(index_lock(repo)?)
+    let planned = announced_index(mut repo, d, files)
+    finish_index(mut repo, option.unwrap(replace(mut lock, None)), take planned)
+}
+
+fn announced_index(
+    mut repo: Repository,
+    d: Dir,
+    files: List[FilePatch],
+) -> Result[Option[Bytes], String] waits {
+    let input = index_data(mut repo)?
+    let mut rows = rows_to_edit(repo, input)?
+    let mut new: List[index.Entry] = []
+    for file in files {
+        if file.create && find_row(rows, file.name) == None {
+            let mode = written_mode(option.unwrap_or(file.mode, tree.File))
+            list.push(mut new, announced_row(mut repo, joined([], file.name)?, mode)?)
+        }
+    }
+    if list.is_empty(new) {
+        return Ok(None)
+    }
+    list.sort_stable(
+        mut new,
+        fn(a: index.Entry, b: index.Entry) -> Order {
+            list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+        },
+    )
+    rows = index.merged_folders(take rows, take new)
+    Ok(Some(index.write_rows(repo.format, input, rows, true)?))
+}

@@ -1,0 +1,1607 @@
+/// How a directory renamed on one side treats files the other side adds to it.
+pub type DirectoryRenames: key + send = Ignore | Suggest | Follow
+
+/// Whether to shift trees to align a subtree before merging.
+pub type SubtreeShift: key + send = NoShift | AutoShift | PrefixShift(String)
+
+pub type MergeRules: key + send {
+    text: TextRules,
+    renames: Option[u64],
+    directories: DirectoryRenames,
+    /// Whether files that both sides changed are compared as adding them now would store them.
+    renormalize: bool,
+    subtree: SubtreeShift,
+}
+
+/// What happened at a path, or at several.
+pub type MergeNote {
+    path: object.Path,
+    others: List[object.Path],
+    /// Git's fixed name for this kind of event.
+    kind: String,
+    text: String,
+}
+
+pub type MergeTree {
+    root: object.Id,
+    conflicts: List[index.Entry],
+    clean: bool,
+    messages: List[MergeNote],
+    /// Lines for standard error, printed ahead of `messages`.
+    warnings: List[String],
+}
+
+type Leaf: key + send {
+    mode: tree.Mode,
+    id: object.Id,
+}
+
+// One path in the three trees. `names` holds the path in each when a rename moved it.
+type Triple {
+    base: Option[Leaf],
+    ours: Option[Leaf],
+    theirs: Option[Leaf],
+    names: Option[SideLabels],
+    // The side whose rename put the file here.
+    mover: Option[Side],
+    moved: bool,
+    // The other side holds another kind of file at the path this one left.
+    retyped: bool,
+    stages: Option[List[Option[Leaf]]],
+}
+
+type Side: key + send = Left | Right
+
+type SideWalk {
+    triples: Map[object.Path, Triple],
+    edits: Map[object.Path, Option[Leaf]],
+    crowded: Map[object.Path, ()],
+    seek: bool,
+}
+
+type MergeWork {
+    rules: MergeRules,
+    names: SideNames,
+    depth: u64,
+    walk: SideWalk,
+    conflicts: List[index.Entry],
+    clean: bool,
+    messages: List[MergeNote],
+    // Submodules left in conflict, and which commit to merge in each.
+    modules: List[(object.Path, Option[String])],
+    // How many messages came from following renames. Those keep the names they were made with.
+    early: u64,
+    // Highest unpaired side count when inexact rename detection exceeded merge.renameLimit.
+    rename_unpaired: u64,
+}
+
+pub fn merge_rules() -> MergeRules {
+    MergeRules(
+        text: text_rules(),
+        renames: Some(50),
+        directories: Suggest,
+        renormalize: false,
+        subtree: NoShift,
+    )
+}
+
+/// The merge rules the configuration asks for.
+pub fn configured_merge(repo: Repository) -> Result[MergeRules, String] {
+    let mut rules = merge_rules()
+    if let Some(style) = config_value(repo, "merge.conflictstyle") {
+        rules.text.style = match style {
+            "merge" => TwoSides,
+            "diff3" => Diff3,
+            "zdiff3" => Zdiff3,
+            _ => {
+                let row = option.unwrap(settings.last(repo.settings, "merge.conflictstyle"))
+                let why = settings.bad_variable(repo.settings, row)
+                return Error(
+                    "error: unknown style '\(style)' given for 'merge.conflictstyle'\nfatal: \(why)",
+                )
+            },
+        }
+    }
+    let renames = rules.renames
+    // Both must be readable, though `merge.renames` alone decides when it is set.
+    for name in ["diff.renames", "merge.renames"] {
+        if let Some(row) = settings.last(repo.settings, name) && row.value == None {
+            let _ = settings.given(repo.settings, row)
+                ?=> |problem| "error: \(option.unwrap_or(clone(problem.detail), ""))\nfatal: \(problem.why)"
+        }
+        if let Some(value) = config_value(repo, name) {
+            let off = value != "copy"
+                && value != "copies"
+                && config_switch(repo, name)? == Some(false)
+            rules.renames = if off {
+                None
+            } else {
+                renames
+            }
+        }
+    }
+    let key = "merge.directoryrenames"
+    if let Some(value) = config_value(repo, key) {
+        rules.directories = if value == "conflict" {
+            Suggest
+        } else if config_switch(repo, key)? == Some(true) {
+            Follow
+        } else {
+            Ignore
+        }
+    }
+    rules.renormalize = config_switch(repo, "merge.renormalize")? == Some(true)
+    let _ = merge_rename_limit(repo)?
+    Ok(take rules)
+}
+
+fn merge_rename_limit(repo: Repository) -> Result[Option[u64], String] {
+    for key in ["merge.renamelimit", "diff.renamelimit"] {
+        if let Some(row) = settings.last(repo.settings, key) {
+            let value = option.unwrap_or(clone(row.value), "")
+            match settings.number(value) {
+                Ok(n) => return Ok(limit_of(n)),
+                Error(why) => return Error(clone(settings.number_problem(value, key, "", why).why)),
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn plain(mode: tree.Mode) -> tree.Mode noalloc {
+    if mode == GroupWritable {
+        tree.File
+    } else {
+        mode
+    }
+}
+
+fn file_leaf(entry: Option[tree.Entry]) -> Option[Leaf] {
+    if let Some(row) = entry && row.mode != Directory {
+        return Some(Leaf(mode: plain(row.mode), id: clone(row.id)))
+    }
+    None
+}
+
+fn new_triple(base: Option[Leaf], ours: Option[Leaf], theirs: Option[Leaf]) -> Triple {
+    Triple(
+        base: clone(base),
+        ours: clone(ours),
+        theirs: clone(theirs),
+        names: None,
+        mover: None,
+        moved: false,
+        retyped: false,
+        stages: None,
+    )
+}
+
+fn joined(prefix: Bytes, name: Bytes) -> Result[object.Path, String] {
+    let mut raw = clone(prefix)
+    list.append(mut raw, name)
+    let Some(take path) = object.path(raw) else {
+        return Error("invalid Git tree path")
+    }
+    Ok(take path)
+}
+
+fn path_text(path: object.Path) -> Result[View[String] in path, String] {
+    let name = tree.name_text(object.path_bytes(path))?
+    Ok(name)
+}
+
+// The path as a message names it.
+fn shown_path(path: object.Path) -> String {
+    raw_text(object.path_bytes(path))
+}
+
+fn row_leaf(format: object.Format, data: Bytes, row: tree.Row) -> Result[Option[Leaf], String] {
+    if tree.row_folder(data, row) {
+        return Ok(None)
+    }
+    let (mode, take id) = tree.row_version(format, data, row) ?=> |_| "invalid Git tree"
+    Ok(Some(Leaf(mode: plain(mode), id: take id)))
+}
+
+fn row_subtree(
+    format: object.Format,
+    data: Bytes,
+    row: tree.Row,
+) -> Result[Option[object.Id], String] {
+    if !tree.row_folder(data, row) {
+        return Ok(None)
+    }
+    let (_, take id) = tree.row_version(format, data, row) ?=> |_| "invalid Git tree"
+    Ok(Some(take id))
+}
+
+fn same_raw_row(a: Bytes, x: Option[tree.Row], b: Bytes, y: Option[tree.Row]) -> bool noalloc {
+    match (x, y) {
+        (None, None) => true,
+        (Some(r1), Some(r2)) => list.slice(a, r1.start, r1.end) == list.slice(b, r2.start, r2.end),
+        _ => false,
+    }
+}
+
+fn next_row(data: Bytes, at: u64, width: u64) -> Result[Option[tree.Row], String] {
+    if at >= list.len(data) {
+        return Ok(None)
+    }
+    let Some(row) = tree.row_at(data, at, width) else {
+        return Error("invalid Git tree")
+    }
+    Ok(Some(row))
+}
+
+// Records what differs between the trees by scanning their raw sorted entries in lockstep.
+// A directory only their side changed is taken whole.
+fn walk_trees(
+    mut repo: Repository,
+    mut walk: SideWalk,
+    base: Option[object.Id],
+    ours: Option[object.Id],
+    theirs: Option[object.Id],
+    prefix: Bytes,
+    depth: u64,
+) -> Result[(), String] waits {
+    if depth > 128 {
+        return Error("Git tree nesting limit")
+    }
+    if ours == theirs {
+        walk.seek = walk.seek || base != ours
+        return Ok(())
+    }
+    let width = object.width(repo.format)
+    let a = tree_body(mut repo, base)?
+    let b = tree_body(mut repo, ours)?
+    let c = tree_body(mut repo, theirs)?
+    let mut ia = 0u64
+    let mut ib = 0u64
+    let mut ic = 0u64
+    let la = list.len(a)
+    let lb = list.len(b)
+    let lc = list.len(c)
+    // Directory entries sort after a file with the same name (`name/` vs `name\0`), so a
+    // file/directory clash visits the file first and the directory later in the same loop.
+    // `pending` carries the file side of any name that may later appear as a directory, or
+    // vice versa, only when a name actually appears as both file and directory.
+    let mut pending: Map[Bytes, (Option[Leaf], Option[Leaf], Option[Leaf])] = map.new()
+    let mut deferred_dirs: List[
+        (Bytes, Option[object.Id], Option[object.Id], Option[object.Id]),
+    ] = []
+    loop {
+        if ia == la && ib == lb && ic == lc {
+            break
+        }
+        // Fast path: identical entry in all three trees at the current cursors.
+        if ib < lb && ic < lc {
+            let Some(rb) = tree.row_at(b, ib, width) else {
+                return Error("invalid Git tree")
+            }
+            let size = rb.end - ib
+            if ic + size <= lc && list.slice(b, ib, rb.end) == list.slice(c, ic, ic + size) {
+                if ia + size <= la && list.slice(a, ia, ia + size) == list.slice(b, ib, rb.end) {
+                    ia += size
+                    ib += size
+                    ic += size
+                    continue
+                }
+            }
+        }
+        let mut ra = next_row(a, ia, width)?
+        let mut rb = next_row(b, ib, width)?
+        let mut rc = next_row(c, ic, width)?
+        // Pick the smallest entry in tree_order among ra, rb, rc.
+        if let Some(x) = ra {
+            if let Some(y) = rb {
+                match tree.row_order(a, x, b, y) {
+                    Less => {
+                        rb = None
+                    },
+                    Greater => {
+                        ra = None
+                    },
+                    Equal => (),
+                }
+            }
+        }
+        if let Some(x) = ra {
+            if let Some(z) = rc {
+                match tree.row_order(a, x, c, z) {
+                    Less => {
+                        rc = None
+                    },
+                    Greater => {
+                        ra = None
+                        rb = None
+                    },
+                    Equal => (),
+                }
+            }
+        } else if let Some(y) = rb {
+            if let Some(z) = rc {
+                match tree.row_order(b, y, c, z) {
+                    Less => {
+                        rc = None
+                    },
+                    Greater => {
+                        rb = None
+                    },
+                    Equal => (),
+                }
+            }
+        }
+        if let Some(x) = ra {
+            ia = x.end
+        }
+        if let Some(y) = rb {
+            ib = y.end
+        }
+        if let Some(z) = rc {
+            ic = z.end
+        }
+        let name = if let Some(x) = ra {
+            clone(tree.row_name(a, x))
+        } else if let Some(y) = rb {
+            clone(tree.row_name(b, y))
+        } else {
+            clone(tree.row_name(c, option.unwrap(rc)))
+        }
+        let is_dir = if let Some(x) = ra {
+            tree.row_folder(a, x)
+        } else if let Some(y) = rb {
+            tree.row_folder(b, y)
+        } else {
+            tree.row_folder(c, option.unwrap(rc))
+        }
+        if !is_dir {
+            // If all present sides are identical and no side is missing, no file/dir clash is possible.
+            if option.is_some(ra) && option.is_some(rb) && option.is_some(rc) {
+                if same_raw_row(b, rb, c, rc) {
+                    walk.seek = walk.seek || !same_raw_row(a, ra, b, rb)
+                    continue
+                }
+                let path = joined(prefix, name)?
+                if same_raw_row(a, ra, b, rb) {
+                    let three = row_leaf(repo.format, c, option.unwrap(rc))?
+                    map.insert(mut walk.edits, take path, take three)
+                    continue
+                }
+                if same_raw_row(a, ra, c, rc) {
+                    continue
+                }
+                let one = row_leaf(repo.format, a, option.unwrap(ra))?
+                let two = row_leaf(repo.format, b, option.unwrap(rb))?
+                let three = row_leaf(repo.format, c, option.unwrap(rc))?
+                map.insert(mut walk.triples, take path, new_triple(one, two, three))
+                continue
+            }
+            // At least one side is absent as a file; it might appear later as a directory.
+            // Check whether any remaining tree could have a directory with this exact name,
+            // or record in pending only when a side is missing.
+            let one = match ra {
+                Some(x) => row_leaf(repo.format, a, x)?,
+                None => None,
+            }
+            let two = match rb {
+                Some(y) => row_leaf(repo.format, b, y)?,
+                None => None,
+            }
+            let three = match rc {
+                Some(z) => row_leaf(repo.format, c, z)?,
+                None => None,
+            }
+            map.insert(mut pending, take name, (take one, take two, take three))
+            continue
+        }
+        // Directory entry. Check if we saw a file with the same name earlier in this tree.
+        let da = match ra {
+            Some(x) => row_subtree(repo.format, a, x)?,
+            None => None,
+        }
+        let db = match rb {
+            Some(y) => row_subtree(repo.format, b, y)?,
+            None => None,
+        }
+        let dc = match rc {
+            Some(z) => row_subtree(repo.format, c, z)?,
+            None => None,
+        }
+        if let Some((one, two, three)) = map.remove(mut pending, name) {
+            // Mixed file/directory clash at `name`.
+            let path = joined(prefix, name)?
+            walk
+                .seek = walk.seek
+                || (one != None || da != None)
+                    && (two == None && db == None || three == None && dc == None)
+                || one != None && (two == None || three == None)
+                || base != None && (ours == None || theirs == None)
+            map.insert(mut walk.crowded, clone(path), ())
+            map.insert(mut walk.triples, take path, new_triple(one, two, three))
+            list.push(mut deferred_dirs, (take name, take da, take db, take dc))
+            continue
+        }
+        if db == dc {
+            walk.seek = walk.seek || da != db
+            continue
+        }
+        let path = joined(prefix, name)?
+        if da == db && (da != None || ours != None || base == None) {
+            if dc == None {
+                walk.seek = true
+            }
+            let next = if let Some(id) = dc {
+                Some(Leaf(mode: Directory, id: clone(id)))
+            } else {
+                None
+            }
+            map.insert(mut walk.edits, take path, take next)
+            continue
+        }
+        if da == dc && (da != None || theirs != None || base == None) {
+            continue
+        }
+        walk
+            .seek = walk.seek
+            || da != None && (db == None || dc == None)
+            || base != None && (ours == None || theirs == None)
+        list.push(mut deferred_dirs, (take name, take da, take db, take dc))
+    }
+    // Flush any file entries that had a missing side and never clashed with a directory.
+    for (name, (one, two, three)) in pending {
+        if two == three {
+            walk.seek = walk.seek || one != two
+            continue
+        }
+        let path = joined(prefix, name)?
+        if one == two && (one != None || ours != None || base == None) {
+            if three == None {
+                walk.seek = true
+            }
+            map.insert(mut walk.edits, take path, take three)
+            continue
+        }
+        if one == three && (one != None || theirs != None || base == None) {
+            continue
+        }
+        walk
+            .seek = walk.seek
+            || one != None && (two == None || three == None)
+            || base != None && (ours == None || theirs == None)
+        map.insert(mut walk.triples, take path, new_triple(one, two, three))
+    }
+    for (name, da, db, dc) in deferred_dirs {
+        let mut below = clone(prefix)
+        list.append(mut below, name)
+        list.push(mut below, b'/')
+        walk_trees(mut repo, mut walk, da, db, dc, below, depth + 1)?
+    }
+    Ok(())
+}
+
+fn append_tree_entry(mut raw: Bytes, mode: tree.Mode, name: Bytes, id: object.Id) {
+    let prefix = match mode {
+        File => b"100644 ",
+        Executable => b"100755 ",
+        GroupWritable => b"100664 ",
+        Directory => b"40000 ",
+        Link => b"120000 ",
+        Submodule => b"160000 ",
+    }
+    list.append(mut raw, prefix)
+    list.append(mut raw, name)
+    list.push(mut raw, 0u8)
+    object.append_raw(mut raw, id)
+}
+
+// Applies path edits to a tree without reading what they leave alone. None is an empty tree.
+fn edit_tree(
+    mut repo: Repository,
+    root: Option[object.Id],
+    edits: List[(object.Path, Option[Leaf])],
+    known: List[object.Id],
+    skip: u64,
+    depth: u64,
+) -> Result[Option[object.Id], String] waits {
+    if depth > 128 {
+        return Error("Git tree nesting limit")
+    }
+    let width = object.width(repo.format)
+    let old = tree_body(mut repo, root)?
+    let mut direct: Map[Bytes, Option[Leaf]] = map.new()
+    let mut order: List[Bytes] = []
+    let mut deeper: Map[Bytes, List[(object.Path, Option[Leaf])]] = map.new()
+    for (path, next) in edits {
+        let raw = object.path_bytes(path)
+        if let Some(end) = std.list.find_byte(raw, skip, list.len(raw), b'/') {
+            let name = list.slice(raw, skip, end)
+            let mut group: List[(object.Path, Option[Leaf])] = []
+            if let Some(take prior) = map.remove(mut deeper, name) {
+                group = take prior
+            } else {
+                list.push(mut order, clone(name))
+            }
+            list.push(mut group, (clone(path), clone(next)))
+            map.insert(mut deeper, clone(name), take group)
+            continue
+        }
+        let name = list.slice(raw, skip, list.len(raw))
+        map.insert(mut direct, clone(name), clone(next))
+    }
+    // Resolve any subdirectories that have deeper edits.
+    if !list.is_empty(order) {
+        let mut child_dirs: Map[Bytes, object.Id] = map.new()
+        let mut pos = 0u64
+        let end = list.len(old)
+        while pos < end {
+            let Some(row) = tree.row_at(old, pos, width) else {
+                return Error("invalid Git tree")
+            }
+            pos = row.end
+            if tree.row_folder(old, row) {
+                let rname = tree.row_name(old, row)
+                if map.contains(deeper, rname) {
+                    let (
+                        _,
+                        take cid,
+                    ) = tree.row_version(repo.format, old, row) ?=> |_| "invalid Git tree"
+                    map.insert(mut child_dirs, clone(rname), take cid)
+                }
+            }
+        }
+        for name in order {
+            let group = option.unwrap(map.remove(mut deeper, name))
+            let mut child: Option[object.Id] = None
+            if let Some(found) = map.get(direct, name) {
+                if let Some(leaf) = found && leaf.mode == Directory {
+                    child = Some(clone(leaf.id))
+                }
+            } else if let Some(cid) = map.get(child_dirs, name) {
+                child = Some(clone(cid))
+            }
+            let was = child != None
+            let below = edit_tree(
+                mut repo,
+                child,
+                group,
+                known,
+                skip + list.len(name) + 1,
+                depth + 1,
+            )?
+            if let Some(take id) = take below {
+                map.insert(mut direct, clone(name), Some(Leaf(mode: Directory, id: take id)))
+            } else if was {
+                map.insert(mut direct, clone(name), None)
+            }
+        }
+    }
+    // Collect replacement entries (non-None) sorted in Git tree order so we can merge them
+    // with `old` in a single linear scan without decoding untouched rows.
+    let mut additions: List[tree.Entry] = []
+    for (name, next) in direct {
+        if let Some(leaf) = next {
+            list.push(
+                mut additions,
+                tree.Entry(mode: leaf.mode, name: clone(name), id: clone(leaf.id)),
+            )
+        }
+    }
+    list.sort_stable(mut additions, tree.tree_order)
+    let mut body: Bytes = list.with_capacity(list.len(old) + list.len(additions) * (width + 24))
+    let mut pos = 0u64
+    let end = list.len(old)
+    let mut add_at = 0u64
+    let add_len = list.len(additions)
+    while pos < end || add_at < add_len {
+        if pos < end {
+            let Some(row) = tree.row_at(old, pos, width) else {
+                return Error("invalid Git tree")
+            }
+            let rname = tree.row_name(old, row)
+            if map.contains(direct, rname) {
+                // Replaced or deleted by `direct` (replacement is in `additions` if non-None).
+                pos = row.end
+                continue
+            }
+            if add_at < add_len {
+                let a = view additions[add_at]
+                let cmp = tree.name_order(
+                    rname,
+                    tree.row_folder(old, row),
+                    a.name,
+                    a.mode == Directory,
+                )
+                if cmp == Greater {
+                    append_tree_entry(mut body, a.mode, a.name, a.id)
+                    add_at += 1
+                    continue
+                }
+            }
+            list.append(mut body, list.slice(old, row.start, row.end))
+            pos = row.end
+        } else {
+            let a = view additions[add_at]
+            append_tree_entry(mut body, a.mode, a.name, a.id)
+            add_at += 1
+        }
+    }
+    if list.is_empty(body) {
+        return Ok(None)
+    }
+    let id = object.identify(repo.format, Tree, body)
+    if !repo.holds_back && list.contains(known, id) && holds(mut repo, id)? {
+        return Ok(Some(take id))
+    }
+    Ok(Some(write_cached(mut repo, Tree, body)?))
+}
+
+fn edited_root(
+    mut repo: Repository,
+    root: object.Id,
+    edits: List[(object.Path, Option[Leaf])],
+    known: List[object.Id],
+) -> Result[object.Id, String] waits {
+    if list.is_empty(edits) {
+        return Ok(clone(root))
+    }
+    if let Some(take id) = edit_tree(mut repo, Some(clone(root)), edits, known, 0, 0)? {
+        return Ok(take id)
+    }
+    write_entries(mut repo, [])
+}
+
+/// Merges two commits against their merge bases. `names.base` is not used.
+pub fn merge_tree(
+    mut repo: Repository,
+    worktree: Dir,
+    left: object.Id,
+    right: object.Id,
+    names: SideNames,
+    rules: MergeRules,
+    unrelated: bool,
+) -> Result[MergeTree, String] waits {
+    attributes_below(mut repo, worktree)
+    let ours = revision(mut repo, object.hex(left))?
+    let theirs = revision(mut repo, object.hex(right))?
+    merge_revisions(mut repo, ours, theirs, names.ours, names.theirs, rules, unrelated, false)
+}
+
+/// Merges as `merge_tree` does, unrelated histories too, but stores nothing. `repo` keeps the
+/// objects it makes in memory. Their IDs can be read only until the next call, and nothing that
+/// is written may name them.
+pub fn merge_unsaved(
+    mut repo: Repository,
+    worktree: Dir,
+    left: object.Id,
+    right: object.Id,
+    names: SideNames,
+    rules: MergeRules,
+) -> Result[MergeTree, String] waits {
+    let ours = pinned(mut repo, left)?
+    let theirs = pinned(mut repo, right)?
+    attributes_below(mut repo, worktree)
+    repo.unsaved = map.new()
+    repo.holds_back = true
+    // Git's comparison with a merge combines the bases in the other order than its merge does.
+    let made = merge_revisions(mut repo, ours, theirs, names.ours, names.theirs, rules, true, true)
+    repo.holds_back = false
+    take made
+}
+
+/// Merges two trees against the tree given as their base.
+pub fn merge_with_base(
+    mut repo: Repository,
+    worktree: Dir,
+    base: object.Id,
+    left: object.Id,
+    right: object.Id,
+    names: SideNames,
+    rules: MergeRules,
+) -> Result[MergeTree, String] waits {
+    attributes_below(mut repo, worktree)
+    merge_roots(mut repo, base, left, right, names, rules, 0)
+}
+
+fn merge_pair_bases(
+    mut repo: Repository,
+    ours: Revision,
+    theirs: Revision,
+) -> Result[List[object.Id], String] waits {
+    if ours.id == theirs.id {
+        return Ok([clone(ours.id)])
+    }
+    let mut history = open_history(mut repo)?
+    let Some(left) = history_ref(mut repo, mut history, ours.id)? else {
+        return Error("expected commit")
+    }
+    let Some(right) = history_ref(mut repo, mut history, theirs.id)? else {
+        return Error("expected commit")
+    }
+    let mut a: List[u64] = []
+    let mut b: List[u64] = []
+    history_parents(mut repo, mut history, left, mut a)?
+    history_parents(mut repo, mut history, right, mut b)?
+    if list.contains(a, right) {
+        return Ok([clone(theirs.id)])
+    }
+    if list.contains(b, left) {
+        return Ok([clone(ours.id)])
+    }
+    if list.len(a) == 1 && a == b {
+        return Ok([history_id(mut history, a[0])?])
+    }
+    learn_steps(mut repo, mut history)?
+    let bases = common_tips(mut repo, mut history, [(left, 1), (right, 2)], 3)?
+    common_ids(mut history, bases)
+}
+
+fn merge_revisions(
+    mut repo: Repository,
+    ours: Revision,
+    theirs: Revision,
+    left: String,
+    right: String,
+    rules: MergeRules,
+    unrelated: bool,
+    turned: bool,
+) -> Result[MergeTree, String] waits {
+    let mut bases = merge_bases(mut repo, [object.hex(ours.id), object.hex(theirs.id)])?
+    if turned {
+        list.reverse(mut bases)
+    }
+    merge_with_bases(mut repo, ours, theirs, bases, left, right, rules, unrelated)
+}
+
+fn merge_with_bases(
+    mut repo: Repository,
+    ours: Revision,
+    theirs: Revision,
+    bases: List[object.Id],
+    left: String,
+    right: String,
+    rules: MergeRules,
+    unrelated: bool,
+) -> Result[MergeTree, String] waits {
+    let (take base, label) = if list.is_empty(bases) {
+        if !unrelated {
+            return Error("refusing to merge unrelated histories")
+        }
+        (Revision(id: clone(ours.id), tree: write_entries(mut repo, [])?), "empty tree")
+    } else {
+        let name = if list.len(bases) == 1 {
+            abbreviate(mut repo, bases[0])?
+        } else {
+            "merged common ancestors"
+        }
+        (combined_base(mut repo, bases, rules, 1)?, take name)
+    }
+    let names = SideNames(base: take label, ours: clone(left), theirs: clone(right))
+    merge_roots(mut repo, base.tree, ours.tree, theirs.tree, names, rules, 0)
+}
+
+// Merges several common ancestors into one, from the last base to the first.
+fn combined_base(
+    mut repo: Repository,
+    bases: List[object.Id],
+    rules: MergeRules,
+    depth: u64,
+) -> Result[Revision, String] waits {
+    if depth >= 64 {
+        return Error("recursive merge base depth exceeded")
+    }
+    let last = list.len(bases) - 1
+    let mut result = strategy_revision(mut repo, bases[last])?
+    let mut ancestors: List[String] = []
+    if last > 0 && result.id != result.tree {
+        list.push(mut ancestors, object.hex(result.id))
+    }
+    for i in 1u64 ..= last {
+        let other = strategy_revision(mut repo, bases[last - i])?
+        let older = if other.id == other.tree {
+            []
+        } else {
+            let name = object.hex(other.id)
+            let mut tips = clone(ancestors)
+            // With two commits, the order decides between equally old bases.
+            if i == 1 {
+                list.push(mut tips, clone(name))
+            } else {
+                list.insert(mut tips, 0, clone(name))
+            }
+            list.push(mut ancestors, take name)
+            if list.len(tips) < 2 {
+                []
+            } else {
+                merge_bases(mut repo, tips)?
+            }
+        }
+        let parent = if list.is_empty(older) {
+            Revision(id: clone(other.id), tree: write_entries(mut repo, [])?)
+        } else {
+            combined_base(mut repo, older, rules, depth + 1)?
+        }
+        let label = match list.len(older) {
+            0 => "empty tree",
+            1 => abbreviate(mut repo, older[0])?,
+            _ => "merged common ancestors",
+        }
+        let names = SideNames(
+            base: take label,
+            ours: "Temporary merge branch 1",
+            theirs: "Temporary merge branch 2",
+        )
+        let merged = merge_roots(
+            mut repo,
+            parent.tree,
+            result.tree,
+            other.tree,
+            names,
+            rules,
+            depth,
+        )?
+        result.tree = clone(merged.root)
+    }
+    Ok(take result)
+}
+
+/// Merges two trees against their base. A conflicted file holds markers in the result tree and
+/// its three versions in `conflicts`. `depth` counts nested merges of common ancestors.
+fn merge_roots(
+    mut repo: Repository,
+    base: object.Id,
+    ours: object.Id,
+    theirs: object.Id,
+    names: SideNames,
+    rules: MergeRules,
+    depth: u64,
+) -> Result[MergeTree, String] waits {
+    let mut base_id = clone(base)
+    let mut theirs_id = clone(theirs)
+    if rules.subtree != NoShift {
+        base_id = shift_for_merge(mut repo, ours, base_id, rules.subtree)?
+        theirs_id = shift_for_merge(mut repo, ours, theirs_id, rules.subtree)?
+    }
+    if rules.renormalize {
+        attributes_in_merge(mut repo, base_id, ours, theirs_id)?
+    }
+    let made = merge_level(mut repo, base_id, ours, theirs_id, names, rules, depth)
+    if depth == 0 || result.is_err(made) {
+        attributes_after_merge(mut repo)
+    }
+    take made
+}
+
+fn merge_level(
+    mut repo: Repository,
+    base: object.Id,
+    ours: object.Id,
+    theirs: object.Id,
+    names: SideNames,
+    rules: MergeRules,
+    depth: u64,
+) -> Result[MergeTree, String] waits {
+    let mut work = MergeWork(
+        rules: clone(rules),
+        names: clone(names),
+        depth,
+        walk: SideWalk(triples: map.new(), edits: map.new(), crowded: map.new(), seek: false),
+        conflicts: [],
+        clean: true,
+        messages: [],
+        modules: [],
+        early: 0,
+        rename_unpaired: 0,
+    )
+    if depth > 0 {
+        work.rules.text.favor = Neither
+        work.rules.text.marker += 2 * depth
+        work.rules.directories = Ignore
+    }
+    walk_trees(
+        mut repo,
+        mut work.walk,
+        Some(clone(base)),
+        Some(clone(ours)),
+        Some(clone(theirs)),
+        [],
+        0,
+    )?
+    if let Some(threshold) = rules.renames && work.walk.seek {
+        follow_renames(mut repo, mut work, base, ours, theirs, threshold)?
+    }
+    work.early = list.len(work.messages)
+    fetch_contested(mut repo, work)?
+    let mut paths: List[object.Path] = []
+    for (path, _) in work.walk.triples {
+        list.push(mut paths, clone(path))
+    }
+    // Git warns about the last path first.
+    list.sort_stable(mut paths, path_order)
+    list.reverse(mut paths)
+    let mut contested: List[(object.Path, Leaf, Side, u64)] = []
+    for path in paths {
+        let triple = option.unwrap(map.remove(mut work.walk.triples, path))
+        let first = list.len(work.conflicts)
+        let made = merge_path(mut repo, mut work, path, triple)?
+        if map.contains(work.walk.crowded, path) {
+            // A directory of either side stays, whatever becomes of the file.
+            let mut folder = false
+            if let Some(found) = lookup(mut repo, ours, path)? {
+                folder = found.mode == Directory
+            }
+            if let Some(Some(added)) = map.get(work.walk.edits, path) {
+                folder = folder || added.mode == Directory
+            }
+            if !folder {
+                map.insert(mut work.walk.edits, clone(path), None)
+            }
+            if let Some((leaf, side)) = made {
+                let owner = option.unwrap_or(triple.mover, side)
+                list.push(mut contested, (clone(path), clone(leaf), owner, first))
+            }
+            continue
+        }
+        let next = if let Some((leaf, _)) = made {
+            Some(clone(leaf))
+        } else {
+            None
+        }
+        map.insert(mut work.walk.edits, clone(path), take next)
+    }
+    let mut root = edited_root(
+        mut repo,
+        ours,
+        tree_edits(work.walk.edits),
+        [clone(base), clone(ours), clone(theirs)],
+    )?
+    list.reverse(mut contested)
+    if !list.is_empty(contested) {
+        root = place_contested(mut repo, mut work, root, contested)?
+    }
+    list.sort_stable(
+        mut work.conflicts,
+        fn(a: index.Entry, b: index.Entry) -> Order {
+            let side = path_order(a.path, b.path)
+            if side == Equal {
+                if a.stage < b.stage {
+                    Less
+                } else {
+                    Greater
+                }
+            } else {
+                side
+            }
+        },
+    )
+    list.sort_stable(
+        mut work.messages,
+        fn(a: MergeNote, b: MergeNote) -> Order {
+            path_order(a.path, b.path)
+        },
+    )
+    let MergeWork(
+        conflicts: take conflicts,
+        clean,
+        messages: take messages,
+        modules: take left,
+        rename_unpaired,
+        ..,
+    ) = take work
+    let mut warnings: List[String] = []
+    if depth == 0 {
+        if rename_unpaired > 0 {
+            list.push(
+                mut warnings,
+                "warning: exhaustive rename detection was skipped due to too many files.",
+            )
+            list.push(
+                mut warnings, "warning: you may want to set your merge.renamelimit variable to at least \(rename_unpaired) and retry the command.",
+            )
+        }
+        let notes = string.lossy_utf8(attribute_notes(mut repo))
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_line(notes, at) {
+            list.push(mut warnings, clone(line))
+            at = next
+        }
+        for line in module_advice(repo, left)? {
+            list.push(mut warnings, clone(line))
+        }
+    }
+    Ok(MergeTree(
+        root: take root,
+        conflicts: take conflicts,
+        clean,
+        messages: take messages,
+        warnings: take warnings,
+    ))
+}
+
+fn path_order(a: object.Path, b: object.Path) -> Order {
+    list.compare_bytes(object.path_bytes(a), object.path_bytes(b))
+}
+
+fn tree_edits(edits: Map[object.Path, Option[Leaf]]) -> List[(object.Path, Option[Leaf])] {
+    let mut out: List[(object.Path, Option[Leaf])] = []
+    for (path, next) in edits {
+        list.push(mut out, (clone(path), clone(next)))
+    }
+    list.sort_stable(
+        mut out,
+        fn(a: (object.Path, Option[Leaf]), b: (object.Path, Option[Leaf])) -> Order {
+            let (x, _) = a
+            let (y, _) = b
+            path_order(x, y)
+        },
+    )
+    take out
+}
+
+// Puts back files that share a path with a directory, under another name where one remains.
+fn place_contested(
+    mut repo: Repository,
+    mut work: MergeWork,
+    root: object.Id,
+    files: List[(object.Path, Leaf, Side, u64)],
+) -> Result[object.Id, String] waits {
+    let mut edits: Map[object.Path, Option[Leaf]] = map.new()
+    // Files put back here can make a directory that the root does not hold yet.
+    let mut folders: Map[Bytes, ()] = map.new()
+    for (path, _, _, _) in files {
+        let mut dir = clone(parent_of(object.path_bytes(path)))
+        while !list.is_empty(dir) && !map.contains(folders, dir) {
+            map.insert(mut folders, clone(dir), ())
+            dir = clone(parent_of(dir))
+        }
+    }
+    for (path, leaf, side, _) in files {
+        let mut place = clone(path)
+        let mut folder = map.contains(folders, object.path_bytes(path))
+        if let Some(found) = lookup(mut repo, root, path)? {
+            folder = folder || found.mode == Directory
+        }
+        if folder {
+            let label = if side == Left {
+                clone(work.names.ours)
+            } else {
+                clone(work.names.theirs)
+            }
+            place = spare_path(mut repo, root, path, label)?
+            let name = shown_path(path)
+            let spare = shown_path(place)
+            move_messages(mut work, path, place, name, spare)
+            for i in 0u64 .. list.len(work.conflicts) {
+                if work.conflicts[i].path == path {
+                    work.conflicts[i].path = clone(place)
+                }
+            }
+            if !list.any(
+                work.conflicts,
+                fn(row: index.Entry) -> bool {
+                    row.path == place
+                },
+            ) {
+                push_stage(mut repo, mut work, place, Some(clone(leaf)), stage_of(side))?
+            }
+            work.clean = false
+        }
+        map.insert(mut edits, take place, Some(clone(leaf)))
+    }
+    edited_root(mut repo, root, tree_edits(edits), [])
+}
+
+fn move_messages(
+    mut work: MergeWork,
+    path: object.Path,
+    place: object.Path,
+    name: String,
+    spare: String,
+) {
+    let side = string.slice(spare, string.byte_len(name) + 1, string.byte_len(spare))
+    let mut label = clone(side)
+    if spare_label(work.names.ours) == label {
+        label = clone(work.names.ours)
+    } else if spare_label(work.names.theirs) == label {
+        label = clone(work.names.theirs)
+    }
+    for i in work.early .. list.len(work.messages) {
+        if work.messages[i].path == path {
+            let mut changed = string.new()
+            string.push_replaced(
+                mut changed, "\(work.messages[i].text) ", " \(name) ", " \(spare) ",
+            )
+            work.messages[i].text = clone(string.slice(changed, 0, string.byte_len(changed) - 1))
+            work.messages[i].path = clone(place)
+        }
+    }
+    let text = "CONFLICT (file/directory): directory in the way of \(name) from \(label); moving it to \(spare) instead."
+    list.insert(
+        mut work.messages,
+        0,
+        MergeNote(
+            path: clone(place),
+            others: [clone(path)],
+            kind: "CONFLICT (file/directory)",
+            text,
+        ),
+    )
+    work.early += 1
+}
+
+fn spare_label(label: String) -> String {
+    let mut out = string.new()
+    string.push_replaced(mut out, label, "/", "_")
+    take out
+}
+
+fn beside_label(path: object.Path, label: String) -> Result[object.Path, String] {
+    joined(object.path_bytes(path), string.as_bytes("~\(spare_label(label))"))
+}
+
+fn spare_path(
+    mut repo: Repository,
+    root: object.Id,
+    path: object.Path,
+    label: String,
+) -> Result[object.Path, String] waits {
+    let start = beside_label(path, label)?
+    let mut place = clone(start)
+    let mut n = 0u64
+    while lookup(mut repo, root, place)? != None {
+        place = joined(object.path_bytes(start), string.as_bytes("_\(n)"))?
+        n += 1
+    }
+    Ok(take place)
+}
+
+fn stage_of(side: Side) -> u16 noalloc {
+    if side == Left {
+        2
+    } else {
+        3
+    }
+}
+
+fn push_stage(
+    mut repo: Repository,
+    mut work: MergeWork,
+    path: object.Path,
+    leaf: Option[Leaf],
+    stage: u16,
+) -> Result[(), String] waits {
+    if let Some(value) = leaf {
+        list.push(mut work.conflicts, index.staged(repo.format, path, value.mode, value.id, stage)?)
+    }
+    Ok(())
+}
+
+fn note(
+    mut work: MergeWork,
+    path: object.Path,
+    others: List[object.Path],
+    kind: String,
+    text: String,
+) {
+    list.push(
+        mut work.messages,
+        MergeNote(path: clone(path), others: clone(others), kind: clone(kind), text: clone(text)),
+    )
+}
+
+// Reports a conflict and records the three versions behind it.
+fn conflict(
+    mut repo: Repository,
+    mut work: MergeWork,
+    path: object.Path,
+    triple: Triple,
+) -> Result[(), String] waits {
+    work.clean = false
+    let sides = if let Some(stages) = triple.stages {
+        clone(stages)
+    } else {
+        [clone(triple.base), clone(triple.ours), clone(triple.theirs)]
+    }
+    let mut stage = 1u16
+    for leaf in sides {
+        push_stage(mut repo, mut work, path, leaf, stage)?
+        stage += 1
+    }
+    Ok(())
+}
+
+fn same_kind(a: tree.Mode, b: tree.Mode) -> bool noalloc {
+    a == b || regular_mode(a) && regular_mode(b)
+}
+
+fn merge_path(
+    mut repo: Repository,
+    mut work: MergeWork,
+    path: object.Path,
+    triple: Triple,
+) -> Result[Option[(Leaf, Side)], String] waits {
+    if triple.ours == triple.theirs && !triple.moved {
+        if let Some(leaf) = triple.ours {
+            if triple.stages != None {
+                conflict(mut repo, mut work, path, triple)?
+            }
+            return Ok(Some((clone(leaf), Left)))
+        }
+        return Ok(None)
+    }
+    if !triple.moved {
+        if triple.base == triple.theirs {
+            if let Some(leaf) = triple.ours {
+                return Ok(Some((clone(leaf), Left)))
+            }
+            return Ok(None)
+        }
+        if triple.base == triple.ours {
+            if let Some(leaf) = triple.theirs {
+                return Ok(Some((clone(leaf), Right)))
+            }
+            return Ok(None)
+        }
+    }
+    let name = shown_path(path)
+    let Some(a) = triple.ours else {
+        let Some(b) = triple.theirs else {
+            return Ok(None)
+        }
+        if triple.base == None && !triple.moved {
+            return Ok(Some((clone(b), Right)))
+        }
+        if gone(mut repo, mut work, path, triple, name, Left)? {
+            return Ok(None)
+        }
+        return Ok(Some((clone(b), Right)))
+    }
+    let Some(b) = triple.theirs else {
+        if triple.base == None && !triple.moved {
+            return Ok(Some((clone(a), Left)))
+        }
+        if gone(mut repo, mut work, path, triple, name, Right)? {
+            return Ok(None)
+        }
+        return Ok(Some((clone(a), Left)))
+    }
+    if !same_kind(a.mode, b.mode) {
+        return distinct_types(mut repo, mut work, path, triple, a, b)
+    }
+    let (take leaf, clash) = if a.mode == Submodule {
+        merge_modules(mut repo, mut work, path, triple.base, a, b)?
+    } else {
+        merge_leaves(mut repo, mut work, path, triple.base, a, b, triple.names)?
+    }
+    if clash || triple.moved || triple.stages != None {
+        let kind = if a.mode == Submodule {
+            "submodule"
+        } else if triple.base == None {
+            "add/add"
+        } else {
+            "content"
+        }
+        if clash {
+            note(
+                mut work,
+                path,
+                [],
+                "CONFLICT (contents)", "CONFLICT (\(kind)): Merge conflict in \(name)",
+            )
+        }
+        conflict(mut repo, mut work, path, triple)?
+    }
+    Ok(Some((take leaf, Left)))
+}
+
+// Takes the submodule commit that has both sides, or keeps one and says why there is none.
+fn merge_modules(
+    mut repo: Repository,
+    mut work: MergeWork,
+    path: object.Path,
+    base: Option[Leaf],
+    a: Leaf,
+    b: Leaf,
+) -> Result[(Leaf, bool), String] waits {
+    let mut from: Option[object.Id] = None
+    if let Some(old) = base && old.mode == Submodule {
+        from = Some(clone(old.id))
+    }
+    let mut out = clone(a)
+    if a.id == b.id || from == Some(clone(b.id)) {
+        return Ok((take out, false))
+    }
+    if from == Some(clone(a.id)) {
+        return Ok((clone(b), false))
+    }
+    let ModuleMerge(
+        joined: take joined,
+        kind: take kind,
+        text: take text,
+        wanted: take wanted,
+    ) = merge_module(mut repo, shown_path(path), from, a.id, b.id)?
+    note(mut work, path, [], kind, text)
+    if let Some(take id) = joined {
+        out.id = take id
+        return Ok((take out, false))
+    }
+    list.push(mut work.modules, (clone(path), take wanted))
+    if let Some(take old) = from && work.depth > 0 {
+        out.id = take old
+    }
+    Ok((take out, true))
+}
+
+// A change on one side to a file the other removed. True when there is no change after all.
+fn gone(
+    mut repo: Repository,
+    mut work: MergeWork,
+    path: object.Path,
+    triple: Triple,
+    name: String,
+    side: Side,
+) -> Result[bool, String] waits {
+    let kept = if side == Left {
+        clone(triple.theirs)
+    } else {
+        clone(triple.ours)
+    }
+    let mut changed = triple.retyped || triple.base != None && kept != triple.base
+    if let Some(old) = triple.base && triple.moved && !triple.retyped {
+        changed = option.unwrap(clone(kept)).id != old.id
+    }
+    if changed && work.rules.renormalize && !triple.retyped && triple.base != None {
+        changed = !same_content(
+            mut repo,
+            path,
+            option.unwrap(clone(triple.base)),
+            option.unwrap(clone(kept)),
+        )?
+        if !changed && !triple.moved && triple.stages == None {
+            return Ok(true)
+        }
+    }
+    if changed {
+        let (deleted, holder) = if side == Left {
+            (clone(work.names.ours), clone(work.names.theirs))
+        } else {
+            (clone(work.names.theirs), clone(work.names.ours))
+        }
+        let text = "CONFLICT (modify/delete): \(name) deleted in \(deleted) and modified in \(holder).  Version \(holder) of \(name) left in tree."
+        note(mut work, path, [], "CONFLICT (modify/delete)", text)
+    }
+    conflict(mut repo, mut work, path, triple)?
+    Ok(false)
+}
+
+// Whether two versions of a file differ only in what adding it now would undo.
+fn same_content(
+    mut repo: Repository,
+    path: object.Path,
+    a: Leaf,
+    b: Leaf,
+) -> Result[bool, String] waits {
+    if a.mode != b.mode || !regular_mode(a.mode) {
+        return Ok(false)
+    }
+    let first = blob(mut repo, a.id)?
+    let second = blob(mut repo, b.id)?
+    let plain = stored_form(mut repo, path, take first)?
+    Ok(plain == stored_form(mut repo, path, take second)?)
+}
+
+// A blob's content as checking it out and adding it again would store it.
+fn stored_form(
+    mut repo: Repository,
+    path: object.Path,
+    take body: Bytes,
+) -> Result[Bytes, String] waits {
+    let name = object.path_bytes(path)
+    let found = conversion(mut repo, name, false)?
+    if option.is_some(found.filter) || option.is_some(conversion(mut repo, name, true)?.filter) {
+        let id = object.identify(repo.format, Blob, body)
+        let work = filtered_blob(mut repo, name, id, take body)?
+        return into_git(mut repo, found, name, take work, None, Quiet)
+    }
+    // Encoding the content for the worktree and back leaves it as it is.
+    let rule = Conversion(
+        endings: found.endings,
+        crlf: found.crlf,
+        whole: found.whole,
+        ident: found.ident,
+        charset: None,
+        filter: clone(found.filter),
+    )
+    into_git(mut repo, rule, name, take body, None, Quiet)
+}
+
+fn distinct_types(
+    mut repo: Repository,
+    mut work: MergeWork,
+    path: object.Path,
+    triple: Triple,
+    a: Leaf,
+    b: Leaf,
+) -> Result[Option[(Leaf, Side)], String] waits {
+    // A file gives way to a link or a submodule. Those two give way to each other.
+    let both = !regular_mode(a.mode) && !regular_mode(b.mode)
+    let sides: List[
+        (Side, Leaf, String),
+    ] = [(Left, clone(a), clone(work.names.ours)), (Right, clone(b), clone(work.names.theirs))]
+    let mut places: List[object.Path] = []
+    let mut away: List[object.Path] = []
+    let mut stays: Option[(Leaf, Side)] = None
+    for (side, leaf, label) in sides {
+        if both || regular_mode(leaf.mode) {
+            let place = beside_label(path, label)?
+            map.insert(mut work.walk.edits, clone(place), Some(clone(leaf)))
+            list.push(mut away, clone(place))
+            list.push(mut places, take place)
+        } else {
+            stays = Some((clone(leaf), side))
+            list.push(mut places, clone(path))
+        }
+    }
+    if let Some(old) = triple.base {
+        for at in 0 .. list.len(sides) {
+            let leaf = view sides[at].1
+            if same_kind(old.mode, leaf.mode) {
+                push_stage(mut repo, mut work, places[at], Some(clone(old)), 1)?
+            }
+        }
+    }
+    for at in 0 .. list.len(sides) {
+        let (side, leaf, _) = sides[at]
+        push_stage(mut repo, mut work, places[at], Some(clone(leaf)), stage_of(side))?
+    }
+    work.clean = false
+    let count = if both {
+        "both"
+    } else {
+        "one"
+    }
+    let text = "CONFLICT (distinct types): \(shown_path(path)) had different types on each side; renamed \(count) of them so each can be recorded somewhere."
+    note(mut work, path, away, "CONFLICT (distinct modes)", text)
+    Ok(take stays)
+}
+
+// What conflict markers call a side whose file has a name of its own.
+fn label_at(side: Bytes, name: Bytes) -> Bytes {
+    let mut out = clone(side)
+    list.push(mut out, b':')
+    list.append(mut out, name)
+    take out
+}
+
+fn merge_leaves(
+    mut repo: Repository,
+    mut work: MergeWork,
+    path: object.Path,
+    base: Option[Leaf],
+    a: Leaf,
+    b: Leaf,
+    names: Option[SideLabels],
+) -> Result[(Leaf, bool), String] waits {
+    let mut out = clone(a)
+    let mut clash = false
+    if a.mode != b.mode {
+        if let Some(old) = base {
+            if old.mode == a.mode {
+                out.mode = b.mode
+            } else if old.mode != b.mode {
+                clash = true
+            }
+        } else {
+            clash = true
+        }
+    }
+    if a.id == b.id {
+        return Ok((take out, clash))
+    }
+    if let Some(old) = base {
+        if old.id == b.id {
+            return Ok((take out, clash))
+        }
+        if old.id == a.id {
+            out.id = clone(b.id)
+            return Ok((take out, clash))
+        }
+    }
+    if a.mode == Link {
+        match work.rules.text.favor {
+            Theirs => {
+                out.id = clone(b.id)
+                return Ok((take out, false))
+            },
+            Ours => return Ok((take out, false)),
+            _ => (),
+        }
+        if let Some(old) = base && work.depth > 0 {
+            out.id = clone(old.id)
+        }
+        return Ok((take out, true))
+    }
+    let mut files: List[Bytes] = []
+    if let Some(old) = base && old.mode != Link {
+        list.push(mut files, blob(mut repo, old.id)?)
+    } else {
+        list.push(mut files, [])
+    }
+    list.push(mut files, blob(mut repo, a.id)?)
+    list.push(mut files, blob(mut repo, b.id)?)
+    if work.rules.renormalize {
+        for i in 0u64 .. 3 {
+            let body = replace(mut files[i], [])
+            files[i] = stored_form(mut repo, path, take body)?
+        }
+    }
+    let mut sides = side_labels(work.names)
+    if let Some(own) = names && own.ours != own.theirs {
+        sides.base = label_at(sides.base, own.base)
+        sides.ours = label_at(sides.ours, own.ours)
+        sides.theirs = label_at(sides.theirs, own.theirs)
+    }
+    let name = shown_path(path)
+    let merged = merge_content(
+        mut repo,
+        object.path_bytes(path),
+        files[0],
+        files[1],
+        files[2],
+        sides,
+        work.rules.text,
+        work.depth > 0,
+    )?
+    match merged {
+        Combined(data, marked) => {
+            out.id = write_cached(mut repo, Blob, data) ?=> |why| not_merged(name, why)
+            clash = clash || marked > 0
+        },
+        BinaryContent(favor) => {
+            let mut kept = 1u64
+            if favor == Theirs {
+                out.id = clone(b.id)
+                kept = 2
+            }
+            if favor == Neither || favor == Union {
+                let ours = string.lossy_utf8(sides.ours)
+                let theirs = string.lossy_utf8(sides.theirs)
+                note(
+                    mut work,
+                    path,
+                    [],
+                    "CONFLICT (binary)", "warning: Cannot merge binary files: \(name) (\(ours) vs. \(theirs))",
+                )
+                clash = true
+                if let Some(old) = base && work.depth > 0 {
+                    out.id = clone(old.id)
+                    kept = 0
+                }
+            }
+            if work.rules.renormalize {
+                out.id = write_cached(mut repo, Blob, files[kept]) ?=> |why| not_merged(name, why)
+            }
+        },
+    }
+    note(mut work, path, [], "Auto-merging", "Auto-merging \(name)")
+    Ok((take out, clash))
+}
+
+// Adds the file whose merged content the repository had no permission to take.
+fn not_merged(name: String, why: String) -> String {
+    if !unpermitted(why) {
+        return clone(why)
+    }
+    "\(why)\nerror: unable to add \(name) to database"
+}
+
+pub fn is_binary(data: Bytes) -> bool noalloc {
+    std.list.find_byte(data, 0, order.min(list.len(data), 8000), 0) != None
+}
+
+fn blob(mut repo: Repository, id: object.Id) -> Result[Bytes, String] waits {
+    let Object(kind, body: take body) = read(mut repo, id)?
+    if kind != Blob {
+        return Error("expected a Git blob")
+    }
+    Ok(take body)
+}

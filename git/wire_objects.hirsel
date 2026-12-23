@@ -1,0 +1,1432 @@
+fn kind(code: u8) -> object.Kind {
+    match code {
+        1 => Commit,
+        2 => Tree,
+        3 => Blob,
+        4 => Tag,
+        _ => fail("unresolved object"),
+    }
+}
+
+fn apply_delta(base: Bytes, program: Bytes, offset: u64) -> Result[Bytes, String] {
+    let data = delta.apply(base, program, 1 << 47)
+        ?=> |why| match why {
+            Memory => no_room(offset),
+            _ => "delta at \(offset) does not apply to its base",
+        }
+    Ok(take data)
+}
+
+fn no_room(offset: u64) -> String {
+    "not enough memory to inflate the object at \(offset)"
+}
+
+fn width(p: Pack) -> u64 noalloc {
+    object.width(p.format)
+}
+
+fn entry_id(p: Pack, i: u64) -> View[Bytes] in p noalloc {
+    let n = width(p)
+    list.slice(p.ids, i * n, i * n + n)
+}
+
+// Makes `input` hold the file from `at`, up to `end` or as much as fits.
+fn load(mut p: Pack, at: u64, end: u64) -> Result[(), String] waits {
+    let have = p.input_at + list.len(p.input)
+    if at >= p.input_at && at < have && (end <= have || at == p.input_at) {
+        return Ok(())
+    }
+    let want = if end - at > LITTLE || at >= p.input_at && at < have + WINDOW_BYTES {
+        WINDOW_BYTES
+    } else {
+        LITTLE
+    }
+    let wide = list.capacity(p.input) >= WINDOW_BYTES
+    if wide != (want == WINDOW_BYTES) {
+        p.input = list.with_capacity(want)
+    }
+    list.clear(mut p.input)
+    p.input_at = at
+    let n = host.read_at(mut p.file, at, mut p.input) ?=> |_| "cannot read the stored pack"
+    if n == 0 {
+        return Error("the stored pack is too short")
+    }
+    Ok(())
+}
+
+fn entry_end(p: Pack, i: u64) -> u64 noalloc {
+    if i + 1 == list.len(p.entries) {
+        p.size - width(p)
+    } else {
+        row_offset(p.entries[i + 1])
+    }
+}
+
+fn inflate_entry(mut p: Pack, i: u64) -> Result[Bytes, String] waits {
+    let e = entry_of(p.entries[i])
+    let offset = e.offset
+    let size = e.size
+    let end = entry_end(p, i)
+    let mut out: Bytes = []
+    // The decoder copies in wide steps only while the output has spare room.
+    list.try_reserve(mut out, size + 278) ?=> |_| no_room(offset)
+    if size > ROOMY {
+        spare(ROOMY) ?=> |_| no_room(offset)
+    }
+    std.flate.next_member(mut p.decoder)
+    let mut at = offset + int.widen(e.head)
+    loop {
+        load(mut p, at, end)?
+        let from = at - p.input_at
+        let to = order.min(list.len(p.input), end - p.input_at)
+        let step = std.flate.decode_step(mut p.decoder, mut out, p.input, from, to)
+            ?=> |_| "object at \(offset) does not inflate"
+        at += step.consumed
+        match step.stop {
+            Done => break,
+            NeedInput if at < end => {},
+            _ => return Error("object at \(offset) does not inflate"),
+        }
+    }
+    if list.len(out) != size || at != end {
+        return Error("object at \(offset) does not inflate")
+    }
+    Ok(take out)
+}
+
+// The first 32 bits of an ID above a 32-bit row number, so a plain sort of the keys groups
+// equal IDs. IDs that share those 32 bits stay in row order.
+pkg fn sort_key(id: Bytes, row: u64) -> u64 noalloc {
+    list.word_be::[u64](id, 0) >> ROW_BITS << ROW_BITS | row
+}
+
+fn first_key(keys: List[u64], id: Bytes) -> u64 noalloc {
+    let key = sort_key(id, 0)
+    let mut low = 0u64
+    let mut high = list.len(keys)
+    while low < high {
+        let mid = (low + high) / 2
+        if keys[mid] < key {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+// The rows of `raw`, which holds one ID after another, by ID.
+fn sorted_rows(raw: Bytes, width: u64) -> Result[List[u64], String] {
+    let count = list.len(raw) / width
+    let mut keys: List[u64] = []
+    list.try_reserve(mut keys, count) ?=> |_| NO_MEMORY
+    if count >= 1024 && spread_keys(mut keys, raw, width, count) {
+        return Ok(take keys)
+    }
+    for i in 0 .. count {
+        list.push(mut keys, sort_key(list.slice(raw, i * width, i * width + width), i))
+    }
+    list.sort_ordered(mut keys)
+    Ok(take keys)
+}
+
+const CROWD: u32 = 64
+
+// Fills `keys` in order. IDs are spread evenly, so the first bits of each put its key a few places
+// from where it belongs. False, with nothing filled, for IDs that crowd together.
+fn spread_keys(mut keys: List[u64], raw: Bytes, width: u64, count: u64) -> bool {
+    let shift: u64 = int.widen(int.leading_zeros(count)) + 4
+    let mut next: List[u32] = list.filled(1u64 << (64 - shift), 0)
+    for i in 0 .. count {
+        next[list.word_be::[u64](raw, i * width) >> shift] += 1
+    }
+    let mut start = 0u32
+    for i in 0u64 .. list.len(next) {
+        let held = next[i]
+        if held > CROWD {
+            return false
+        }
+        next[i] = start
+        start += held
+    }
+    list.fill(mut keys, count, 0)
+    for i in 0 .. count {
+        let id = list.slice(raw, i * width, i * width + width)
+        let group = list.word_be::[u64](id, 0) >> shift
+        keys[int.widen::[u32, u64](next[group])] = sort_key(id, i)
+        next[group] += 1
+    }
+    for i in 1 .. count {
+        let key = keys[i]
+        let mut at = i
+        while at > 0 && keys[at - 1] > key {
+            keys[at] = keys[at - 1]
+            at -= 1
+        }
+        keys[at] = key
+    }
+    true
+}
+
+const ROW_BITS: u64 = 32
+
+pkg const ROW: u64 = 4294967295
+
+// Finds the first row at or after `low` that holds `id`, given the keys and the rows' IDs.
+fn find_row(keys: List[u64], raw: Bytes, id: Bytes) -> Option[u64] noalloc {
+    let n = list.len(id)
+    let mut at = first_key(keys, id)
+    let end = sort_key(id, ROW)
+    while at < list.len(keys) && keys[at] <= end {
+        let row = keys[at] & ROW
+        if list.slice(raw, row * n, row * n + n) == id {
+            return Some(at)
+        }
+        at += 1
+    }
+    None
+}
+
+fn find(p: Pack, id: Bytes) -> Option[u64] noalloc {
+    if list.len(id) != width(p) {
+        return None
+    }
+    let Some(at) = find_row(p.names, p.ids, id) else {
+        return None
+    }
+    Some(p.names[at] & ROW)
+}
+
+fn sort_names(mut p: Pack) -> Result[(), String] {
+    p.names = sorted_rows(p.ids, width(p))?
+    Ok(())
+}
+
+// The deltas whose bases are not known yet, and the ones that follow from each entry.
+type Links {
+    first: List[u32],
+    next: List[u32],
+    asked: Bytes,
+    keys: List[u64],
+    waiting: List[u32],
+    // How many deltas are resolved.
+    solved: u64,
+    meter: Meter,
+}
+
+fn link(mut links: Links, parent: u64, child: u64) noalloc {
+    links.next[child] = links.first[parent]
+    links.first[parent] = int.narrow(child)
+}
+
+// Links the deltas that name entry `i` as their base by its ID.
+fn adopt(mut p: Pack, mut links: Links, i: u64) {
+    if list.is_empty(links.keys) {
+        return
+    }
+    let n = width(p)
+    let id = clone(entry_id(p, i))
+    let Some(start) = find_row(links.keys, links.asked, id) else {
+        return
+    }
+    let end = sort_key(id, ROW)
+    let mut at = start
+    while at < list.len(links.keys) && links.keys[at] <= end {
+        let row = links.keys[at] & ROW
+        at += 1
+        if list.slice(links.asked, row * n, row * n + n) != id {
+            continue
+        }
+        let child: u64 = int.widen(links.waiting[row])
+        if row_kind(p.entries[child]) != 7 {
+            // An earlier entry with the same ID has them.
+            return
+        }
+        let mut e = entry_of(p.entries[child])
+        e.kind = 6
+        e.base = int.narrow(i)
+        p.entries[child] = entry_row(e)
+        link(mut links, i, child)
+    }
+}
+
+// Refuses work that needs about `size` bytes in smaller pieces, unless they are free now.
+fn spare(size: u64) -> Result[(), Capacity] {
+    let mut probe: Bytes = []
+    list.try_reserve(mut probe, size)
+}
+
+// One delta base on the path from a whole object to the current delta.
+type Frame {
+    index: u64,
+    next: u32,
+    // None once dropped to save memory.
+    data: Option[Bytes],
+    // Entry start offsets and end, for a strictly ordered tree whose names were watched.
+    tree_rows: List[u32],
+}
+
+// What the receiver's small allocations need at most. A large object must leave this much.
+const ROOMY: u64 = 1048576
+
+const PATH_ROOM: u64 = 67108864
+
+type Path {
+    frames: List[Frame],
+    held: u64,
+    // Frames before this one have dropped their data.
+    oldest: u64,
+}
+
+fn data_size(f: Frame) -> u64 noalloc {
+    match view f.data {
+        Some(data) => list.len(data),
+        None => 0,
+    }
+}
+
+fn keep(mut path: Path, at: u64, take data: Bytes) {
+    path.held += list.len(data)
+    path.frames[at].data = Some(take data)
+    path.oldest = order.min(path.oldest, at)
+    while path.held > PATH_ROOM && path.oldest < at {
+        path.held -= data_size(path.frames[path.oldest])
+        path.frames[path.oldest].data = None
+        path.oldest += 1
+    }
+}
+
+// Takes the last frame's data, rebuilt from the nearest frame that still has its own.
+fn take_base(mut p: Pack, mut path: Path) -> Result[Bytes, String] waits {
+    let last = list.len(path.frames) - 1
+    path.held -= data_size(path.frames[last])
+    if let Some(take kept) = replace(mut path.frames[last].data, None) {
+        return Ok(take kept)
+    }
+    let mut at = last
+    while at > 0 && path.frames[at].data == None {
+        at -= 1
+    }
+    let mut data: Bytes = []
+    if let Some(kept) = view path.frames[at].data {
+        list.try_reserve(mut data, list.len(kept))
+            ?=> |_| no_room(row_offset(p.entries[path.frames[last].index]))
+        list.append(mut data, kept)
+    } else {
+        data = inflate_entry(mut p, path.frames[at].index)?
+    }
+    while at < last {
+        let i = path.frames[at + 1].index
+        let program = inflate_entry(mut p, i)?
+        let next = apply_delta(data, program, row_offset(p.entries[i]))?
+        if path.frames[at].next != NONE && path.frames[at].data == None {
+            keep(mut path, at, replace(mut data, take next))
+        } else {
+            data = take next
+        }
+        at += 1
+    }
+    Ok(take data)
+}
+
+// Rebuilds and names every delta that depends on `root`, holding only the bases on the path
+// to the current one.
+fn resolve_from(
+    mut p: Pack,
+    mut links: Links,
+    mut naming: Naming,
+    root: u64,
+    see: scoped fn(u64, object.Kind, Bytes, Bytes),
+) -> Result[(), String] waits {
+    let code = row_kind(p.entries[root])
+    let family = kind(code)
+    let mut path = Path(frames: [], held: 0, oldest: 0)
+    let root_data = inflate_entry(mut p, root)?
+    if code != 3 {
+        see(root, family, entry_id(p, root), root_data)
+    }
+    let root_rows = if code == 2 && root < p.own {
+        if let Some(named) = view p.named && named.sound {
+            tree_starts(root_data, width(p))
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+    list.push(
+        mut path.frames,
+        Frame(index: root, next: links.first[root], data: None, tree_rows: take root_rows),
+    )
+    keep(mut path, 0, take root_data)
+    while !list.is_empty(path.frames) {
+        let top = list.len(path.frames) - 1
+        if path.frames[top].next == NONE {
+            path.held -= data_size(path.frames[top])
+            let _ = list.pop(mut path.frames)
+            path.oldest = order.min(path.oldest, list.len(path.frames))
+            continue
+        }
+        let child: u64 = int.widen(path.frames[top].next)
+        path.frames[top].next = links.next[child]
+        let depth = row_depth(p.entries[path.frames[top].index]) + 1
+        if depth > 4095 {
+            return Error("over the limit of 4095 delta links")
+        }
+        let base = take_base(mut p, mut path)?
+        let program = inflate_entry(mut p, child)?
+        let data = apply_delta(base, program, row_offset(p.entries[child]))?
+        if path.frames[top].next != NONE {
+            keep(mut path, top, take base)
+        }
+        let mut e = entry_of(p.entries[child])
+        e.depth = depth
+        e.kind = code
+        p.entries[child] = entry_row(e)
+        let mut id: Bytes = list.with_capacity(32)
+        name_start(mut naming, family, list.len(data))
+        name_add(mut naming, data)
+        name_finish(mut naming, mut id)?
+        list.copy_from_slice(mut p.ids, child * width(p), id)
+        adopt(mut p, mut links, child)
+        links.solved += 1
+        step_meter(mut links.meter, links.solved, 0)
+        let has_children = links.first[child] != NONE
+        let mut child_rows: List[u32] = []
+        if code != 3 {
+            see(child, family, id, data)
+            if let Some(mut named) = p.named && named.sound {
+                if code == 2 {
+                    named.trees += 1
+                    let used_delta = if !list.is_empty(path.frames[top].tree_rows) {
+                        collect_tree_delta(
+                            mut named,
+                            path.frames[top].tree_rows,
+                            program,
+                            data,
+                            width(p),
+                        )
+                    } else {
+                        false
+                    }
+                    if used_delta {
+                        if has_children && !list.is_empty(named.starts) {
+                            child_rows = clone(named.starts)
+                        }
+                    } else if collect_tree_with_starts(mut named, data, width(p), has_children) {
+                        if has_children && !list.is_empty(named.starts) {
+                            child_rows = clone(named.starts)
+                        }
+                    } else {
+                        named.sound = false
+                    }
+                } else {
+                    collect_names(mut named, p.format, code, data)
+                }
+            }
+        }
+        if has_children {
+            list.push(
+                mut path.frames,
+                Frame(
+                    index: child,
+                    next: links.first[child],
+                    data: None,
+                    tree_rows: take child_rows,
+                ),
+            )
+            keep(mut path, top + 1, take data)
+        }
+    }
+    Ok(())
+}
+
+/// A delta base the receiver has and the pack lacks, as a whole record of a pack.
+pub type Lent {
+    kind: u8,
+    size: u64,
+    // The bytes of `record` before the compressed stream.
+    head: u8,
+    record: Bytes,
+}
+
+// Stores a lent base after the last entry, where the trailer was.
+fn append_lent(mut p: Pack, mut links: Links, id: Bytes, lent: Lent) -> Result[u64, String] waits {
+    let row = list.len(p.entries)
+    if row >= ROW {
+        return Error("over the limit of \(ROW) objects")
+    }
+    let offset = p.size - width(p)
+    if let Error(e) = host.write_at(mut p.file, offset, lent.record) {
+        return Error(store_error(e))
+    }
+    list.push(
+        mut p.entries,
+        entry_row(Entry(
+            offset,
+            size: lent.size,
+            base: NONE,
+            crc: std.crc32.update(0, lent.record, 0, list.len(lent.record)),
+            depth: 0,
+            head: lent.head,
+            kind: lent.kind,
+        )),
+    )
+    list.append(mut p.ids, id)
+    list.push(mut links.first, NONE)
+    list.push(mut links.next, NONE)
+    p.size = offset + list.len(lent.record) + width(p)
+    // The window may hold the old trailer.
+    list.clear(mut p.input)
+    p.input_at = 0
+    Ok(row)
+}
+
+// Corrects the count and the trailer after entries were appended.
+fn seal(mut p: Pack) -> Result[(), String] waits {
+    let mut count: Bytes = []
+    list.put_word_be(mut count, int.narrow::[u64, u32](list.len(p.entries)))
+    if let Error(e) = host.write_at(mut p.file, 8, count) {
+        return Error(store_error(e))
+    }
+    let end = p.size - width(p)
+    let mut sum = new_sum(p.format)
+    let mut at = 0u64
+    let mut chunk: Bytes = list.with_capacity(65536)
+    while at < end {
+        list.clear(mut chunk)
+        let n = host.read_at(mut p.file, at, mut chunk) ?=> |_| "cannot read the stored pack"
+        if n == 0 {
+            return Error("the stored pack is too short")
+        }
+        add_sum(mut sum, chunk, order.min(n, end - at))
+        at += n
+    }
+    p.sum = sum_of(sum)
+    if let Error(e) = host.write_at(mut p.file, end, p.sum) {
+        return Error(store_error(e))
+    }
+    Ok(())
+}
+
+fn unseen(_i: u64, _kind: object.Kind, _id: Bytes, _data: Bytes) {}
+
+// Rebuilds every object whose delta base is in the pack. Returns nothing if no object is a delta.
+fn resolve(
+    mut p: Pack,
+    take asked: Bytes,
+    mut naming: Naming,
+    help: Option[Help],
+    see: scoped fn(u64, object.Kind, Bytes, Bytes),
+) -> Result[Option[Links], String] waits {
+    let count = list.len(p.entries)
+    let mut deltas = 0u64
+    for e in p.entries {
+        if row_kind(e) > 4 {
+            deltas += 1
+        }
+    }
+    if deltas == 0 {
+        return Ok(None)
+    }
+    let mut links = Links(
+        first: [],
+        next: [],
+        keys: sorted_rows(asked, width(p))?,
+        asked: take asked,
+        waiting: [],
+        solved: 0,
+        meter: meter(p.measure, Resolving, deltas),
+    )
+    list.try_reserve(mut links.first, count) ?=> |_| NO_MEMORY
+    list.fill(mut links.first, count, NONE)
+    list.try_reserve(mut links.next, count) ?=> |_| NO_MEMORY
+    list.fill(mut links.next, count, NONE)
+    list.try_reserve(mut links.waiting, list.len(links.keys)) ?=> |_| NO_MEMORY
+    list.fill(mut links.waiting, list.len(links.keys), NONE)
+    // Later entries first, so that the ones of one base come up in the order of the file.
+    for back in 0 .. count {
+        let i = count - 1 - back
+        let e = entry_of(p.entries[i])
+        if e.kind == 6 {
+            link(mut links, int.widen(e.base), i)
+        } else if e.kind == 7 {
+            links.waiting[int.widen(e.base)] = int.narrow(i)
+        }
+    }
+    for i in 0 .. count {
+        if row_kind(p.entries[i]) <= 4 && row_base(p.entries[i]) == NONE {
+            adopt(mut p, mut links, i)
+        }
+    }
+    if let Some(help) = view help {
+        resolve_apart(mut p, mut links, help)
+    }
+    for i in 0 .. count {
+        if row_base(p.entries[i]) == NONE && links.first[i] != NONE {
+            resolve_from(mut p, mut links, mut naming, i, see)?
+        }
+    }
+    if links.solved == deltas {
+        finish_meter(links.meter, 0)
+    }
+    Ok(Some(take links))
+}
+
+// Adds the delta bases that `lend` has. Only a caller with a repository to lend from comes here,
+// so that a program which only reads packs is built without one.
+fn borrow_bases(
+    mut p: Pack,
+    mut links: Links,
+    mut naming: Naming,
+    lend: scoped fn(Bytes) -> Result[Option[Lent], String] waits,
+) -> Result[(), String] waits {
+    let count = list.len(p.entries)
+    let n = width(p)
+    for i in 0 .. count {
+        if row_kind(p.entries[i]) != 7 {
+            continue
+        }
+        let row: u64 = int.widen(row_base(p.entries[i]))
+        let id = clone(list.slice(links.asked, row * n, row * n + n))
+        if let Some(lent) = lend(id)? {
+            let base = append_lent(mut p, mut links, id, lent)?
+            adopt(mut p, mut links, base)
+            resolve_from(mut p, mut links, mut naming, base, unseen)?
+        }
+    }
+    if list.len(p.entries) > count {
+        seal(mut p)?
+    }
+    Ok(())
+}
+
+fn require_bases(p: Pack, links: Links) -> Result[(), String] {
+    let n = width(p)
+    for first in 0 .. list.len(p.entries) {
+        if row_kind(p.entries[first]) <= 4 {
+            continue
+        }
+        let mut i = first
+        while row_kind(p.entries[i]) == 6 {
+            i = int.widen(row_base(p.entries[i]))
+        }
+        let row: u64 = int.widen(row_base(p.entries[i]))
+        let id = list.slice(links.asked, row * n, row * n + n)
+        return Error("delta base \(id_hex(id)) is not in the pack")
+    }
+    Ok(())
+}
+
+const BASE_ROOM: u64 = 16777216
+
+fn keep_base(mut p: Pack, i: u32, take data: Bytes) {
+    let cost = list.len(data) + 128
+    if cost > BASE_ROOM / 4 {
+        return
+    }
+    if cost > p.room {
+        p.bases = map.new()
+        p.room = BASE_ROOM
+    }
+    p.room -= cost
+    map.insert(mut p.bases, i, take data)
+}
+
+fn materialize(mut p: Pack, index: u64) -> Result[Bytes, String] waits {
+    let mut chain: List[u32] = []
+    let mut i: u32 = int.narrow(index)
+    let mut data: Bytes = loop {
+        if let Some(take kept) = map.remove(mut p.bases, i) {
+            p.room += list.len(kept) + 128
+            break take kept
+        }
+        let base = row_base(p.entries[int.widen(i)])
+        if base == NONE {
+            break inflate_entry(mut p, int.widen(i))?
+        }
+        list.push(mut chain, i)
+        i = base
+    }
+    while let Some(child) = list.pop(mut chain) {
+        let program = inflate_entry(mut p, int.widen(child))?
+        let next = apply_delta(data, program, row_offset(p.entries[int.widen(child)]))?
+        keep_base(mut p, i, replace(mut data, take next))
+        i = child
+    }
+    Ok(take data)
+}
+
+/// An object of a pack that is being read in parts.
+pub opaque type Whole {
+    at: u64,
+    end: u64,
+}
+
+/// Starts to read the entry at position `i` in parts. None for a delta. Nothing else may read
+/// the pack until the last part.
+pub fn open_whole(mut p: Pack, i: u64) -> Option[Whole] {
+    let e = entry_of(p.entries[i])
+    if e.base != NONE {
+        return None
+    }
+    std.flate.next_member(mut p.decoder)
+    Some(Whole(at: e.offset + int.widen(e.head), end: entry_end(p, i)))
+}
+
+/// Fills the spare room of `out`, or adds what is left of the object.
+pub fn next_whole(mut p: Pack, mut w: Whole, mut out: Bytes) -> Result[(), String] waits {
+    while list.len(out) < list.capacity(out) {
+        load(mut p, w.at, w.end)?
+        let from = w.at - p.input_at
+        let to = order.min(list.len(p.input), w.end - p.input_at)
+        let step = std.flate.decode_step(mut p.decoder, mut out, p.input, from, to)
+            ?=> |_| "the stored pack does not inflate"
+        w.at += step.consumed
+        match step.stop {
+            Done => break,
+            NeedInput if w.at == w.end => return Error("the stored pack does not inflate"),
+            _ => {},
+        }
+    }
+    Ok(())
+}
+
+/// The type of an object that the pack holds.
+pub fn metadata(p: Pack, id: Bytes) -> Option[object.Kind] {
+    let Some(i) = find(p, id) else {
+        return None
+    }
+    Some(kind(row_kind(p.entries[i])))
+}
+
+pub fn object(mut p: Pack, id: Bytes, expected: object.Kind) -> Result[Bytes, String] waits {
+    let Some(i) = find(p, id) else {
+        return Error("object \(id_hex(id)) is not in the pack")
+    }
+    let found = kind(row_kind(p.entries[i]))
+    if expected != found {
+        return Error(
+            "object \(id_hex(id)) is a \(object.name(found)), not a \(object.name(expected))",
+        )
+    }
+    materialize(mut p, i)
+}
+
+pub fn root(mut p: Pack, rev: String) -> Result[Bytes, String] waits {
+    let mut id: Bytes = list.new()
+    if !std.hex.decode(mut id, string.as_bytes(rev)) || find(p, id) == None {
+        return Error("commit \(rev) is not in the pack")
+    }
+    let commit = object(mut p, id, Commit)?
+    let end = 5 + 2 * width(p)
+    if list.len(commit) <= end || !std.list.starts_with(commit, b"tree ") || commit[end] != 10 {
+        return Error("object \(rev) is not a well-formed commit")
+    }
+    let raw = list.slice(commit, 5, end)
+    let mut tree: Bytes = list.new()
+    if !oid(raw) || !std.hex.decode(mut tree, raw) {
+        return Error("object \(rev) is not a well-formed commit")
+    }
+    let _ = tree_entries(mut p, tree)?
+    Ok(take tree)
+}
+
+pub fn decode_tree(data: Bytes, id: Bytes, size: u64) -> Result[List[tree.Entry], String] {
+    let bad = "object \(id_hex(id)) is not a well-formed tree"
+    let format: object.Format = match size {
+        20 => Sha1,
+        32 => Sha256,
+        _ => return Error(bad),
+    }
+    Ok(
+        tree.decode(format, data)
+            ?=> |why| match why {
+                Malformed => clone(bad),
+                UnknownMode(mode) => "tree \(id_hex(id)) has mode \(quote(mode))",
+                Duplicate(name) => "tree \(id_hex(id)) names \"\(quote(name))\" twice",
+            },
+    )
+}
+
+pub fn tree_entries(mut p: Pack, id: Bytes) -> Result[List[tree.Entry], String] waits {
+    let body = object(mut p, id, Tree)?
+    spare(list.len(body) * 16) ?=> |_| "not enough memory to read the tree \(id_hex(id))"
+    decode_tree(body, id, width(p))
+}
+
+pub fn count(p: Pack) -> u64 {
+    list.len(p.entries)
+}
+
+/// Whether the pack's own entry IDs, in pack order, equal `expected` byte for byte.
+pkg fn ids_match(p: Pack, expected: Bytes) -> bool noalloc {
+    p.ids == expected
+}
+
+/// The pack's own checksum, which names its files in a repository.
+pub fn checksum(p: Pack) -> Bytes {
+    clone(p.sum)
+}
+
+fn collect_name(mut named: Named, name: Bytes, kind: u8) {
+    let (row, new) = repository.add_name(mut named.names, name)
+    if new {
+        list.push(mut named.kinds, kind)
+    } else if named.kinds[row] != kind {
+        named.sound = false
+    }
+}
+
+// Parses a tree entry at `at` and validates its mode, as `tree.stored_mode` does, and its name (no '/').
+// Returns (mode_kind, row) where mode_kind is 0 for Submodule, 2 for Directory, 3 for Blob.
+fn tree_entry_at(body: Bytes, at: u64, width: u64) -> Option[(u8, tree.Row)] noalloc {
+    let end = list.len(body)
+    if at + 7 + width > end {
+        return None
+    }
+    // A mode and its space, as the word they make.
+    let word = list.word_le::[u64](body, at)
+    let (code, name) = if word & 0xffffffffffff == 0x203030303034 {
+        (2u8, at + 6)
+    } else {
+        match word & 0xffffffffffffff {
+            // 100644, 100755, 100664 and 120000, then 160000.
+            0x20343436303031 | 0x20353537303031 | 0x20343636303031 | 0x20303030303231 => {
+                (3u8, at + 7)
+            },
+            0x20303030303631 => (1u8, at + 7),
+            _ => tree.any_mode_at(body, at)?,
+        }
+    }
+    let mode_kind = if code == 1 {
+        0u8
+    } else {
+        code
+    }
+    let Some(nul) = std.list.find_byte(body, name, end, 0) else {
+        return None
+    }
+    if nul == name || end - nul - 1 < width {
+        return None
+    }
+    if std.list.find_byte(body, name, nul, b'/') != None {
+        return None
+    }
+    Some((mode_kind, tree.Row(start: at, name, id: nul + 1, end: nul + 1 + width)))
+}
+
+// Entry starts and end for an already-collected tree, when it is non-empty, canonical, and
+// strictly ordered in `tree.row_order`. Empty otherwise.
+fn tree_starts(body: Bytes, width: u64) -> List[u32] {
+    let end = list.len(body)
+    if end == 0 || end > 0xffffffff {
+        return []
+    }
+    let mut out: List[u32] = list.with_capacity(end / (width + 20) + 2)
+    let mut at = 0u64
+    let mut has_prev = false
+    let mut prev = tree.Row(start: 0, name: 0, id: 0, end: 0)
+    while at < end {
+        if body[at] == b'0' {
+            return []
+        }
+        let Some(row) = tree.row_at(body, at, width) else {
+            return []
+        }
+        if has_prev && tree.row_order(body, prev, body, row) != Less {
+            return []
+        }
+        list.push(mut out, int.narrow(at))
+        prev = row
+        has_prev = true
+        at = row.end
+    }
+    list.push(mut out, int.narrow(end))
+    take out
+}
+
+fn lower_bound_u32(starts: List[u32], target: u64) -> u64 noalloc {
+    let mut low = 0u64
+    let mut high = list.len(starts)
+    while low < high {
+        let mid = (low + high) / 2
+        if int.widen::[u32, u64](starts[mid]) < target {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+fn upper_bound_u32(starts: List[u32], from: u64, limit: u64) -> u64 noalloc {
+    let mut low = from
+    let mut high = list.len(starts)
+    while low < high {
+        let mid = (low + high) / 2
+        if int.widen::[u32, u64](starts[mid]) <= limit {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low - 1
+}
+
+// Whether no directory inside a copied block starting at `next` can share a name with any
+// non-directory entry at or before `prev`.
+fn copy_safe(prev: Bytes, next: Bytes) -> bool noalloc {
+    let plen = list.len(prev)
+    let nlen = list.len(next)
+    let limit = order.min(plen, nlen)
+    let mut lcp = 0u64
+    while lcp < limit && prev[lcp] == next[lcp] {
+        lcp += 1
+    }
+    if lcp == plen {
+        return false
+    }
+    let mut k = 1u64
+    while k <= lcp {
+        if prev[k] < b'/' {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+fn step_tree_entry(
+    mut named: Named,
+    data: Bytes,
+    width: u64,
+    mut at: u64,
+    mut has_prev: bool,
+    mut prev: tree.Row,
+) -> bool {
+    if at < list.len(data) && data[at] == b'0' {
+        return false
+    }
+    let Some((mode_kind, row)) = tree_entry_at(data, at, width) else {
+        return false
+    }
+    if has_prev && tree.row_order(data, prev, data, row) != Less {
+        return false
+    }
+    if mode_kind == 2 {
+        let name = tree.row_name(data, row)
+        let mut i = list.len(named.starts)
+        while i > 0 {
+            i -= 1
+            let Some(earlier) = tree.row_at(data, int.widen(named.starts[i]), width) else {
+                return false
+            }
+            let before = tree.row_name(data, earlier)
+            if !std.list.starts_with(before, name) {
+                break
+            }
+            if list.len(before) == list.len(name) {
+                return false
+            }
+        }
+    }
+    if mode_kind != 0 {
+        collect_name(mut named, list.slice(data, row.id, row.end), mode_kind)
+    }
+    list.push(mut named.starts, int.narrow(at))
+    prev = row
+    has_prev = true
+    at = row.end
+    true
+}
+
+// Fast path for a delta tree whose base is canonical, strictly ordered, and already collected:
+// entries copied verbatim from the base skip re-validation and NameSet probes.
+fn collect_tree_delta(
+    mut named: Named,
+    base_rows: List[u32],
+    program: Bytes,
+    data: Bytes,
+    width: u64,
+) -> bool {
+    let end = list.len(data)
+    if end > 0xffffffff {
+        return false
+    }
+    list.clear(mut named.starts)
+    let mut pos = 0u64
+    if result.is_err(delta.sizes(program, mut pos)) {
+        return false
+    }
+    let last_base = list.len(base_rows) - 1
+    let mut dst = 0u64
+    let mut out_at = 0u64
+    let mut has_prev = false
+    let mut prev = tree.Row(start: 0, name: 0, id: 0, end: 0)
+    while pos < list.len(program) {
+        let op = program[pos]
+        pos += 1
+        if op < 128 {
+            let n: u64 = int.widen(op)
+            pos += n
+            dst += n
+            continue
+        }
+        let mut fields = 0u64
+        let mut kept: u64 = int.widen(op & 127)
+        while kept != 0 {
+            let part: u64 = int.widen(program[pos])
+            fields |= part << (8 * int.widen(int.trailing_zeros(kept)))
+            pos += 1
+            kept &= kept - 1
+        }
+        let src = fields & 0xffffffff
+        let count = fields >> 32
+        let n = if count == 0 {
+            65536u64
+        } else {
+            count
+        }
+        let dst_start = dst
+        let dst_end = dst + n
+        dst = dst_end
+        if n < width + 8 {
+            continue
+        }
+        while out_at < dst_start {
+            if !step_tree_entry(mut named, data, width, mut out_at, mut has_prev, mut prev) {
+                return false
+            }
+        }
+        if out_at >= dst_end {
+            continue
+        }
+        let mut src_at = src + (out_at - dst_start)
+        let mut i = lower_bound_u32(base_rows, src_at)
+        if i < last_base && int.widen::[u32, u64](base_rows[i]) != src_at {
+            if !step_tree_entry(mut named, data, width, mut out_at, mut has_prev, mut prev) {
+                return false
+            }
+            if out_at >= dst_end {
+                continue
+            }
+            src_at = src + (out_at - dst_start)
+            i = lower_bound_u32(base_rows, src_at)
+        }
+        if i >= last_base || int.widen::[u32, u64](base_rows[i]) != src_at {
+            continue
+        }
+        let j = upper_bound_u32(base_rows, i, src + n)
+        if j <= i {
+            continue
+        }
+        if has_prev {
+            let Some(first) = tree.row_at(data, out_at, width) else {
+                return false
+            }
+            if tree.row_order(data, prev, data, first) != Less {
+                return false
+            }
+            if !copy_safe(tree.row_name(data, prev), tree.row_name(data, first)) {
+                return false
+            }
+        }
+        for k in i .. j {
+            let entry_at = (int.widen::[u32, u64](base_rows[k]) - src) + dst_start
+            list.push(mut named.starts, int.narrow(entry_at))
+        }
+        out_at = (int.widen::[u32, u64](base_rows[j]) - src) + dst_start
+        let last_start: u64 = int.widen(named.starts[list.len(named.starts) - 1])
+        let Some(last_row) = tree.row_at(data, last_start, width) else {
+            return false
+        }
+        prev = last_row
+        has_prev = true
+    }
+    while out_at < end {
+        if !step_tree_entry(mut named, data, width, mut out_at, mut has_prev, mut prev) {
+            return false
+        }
+    }
+    list.push(mut named.starts, int.narrow(end))
+    true
+}
+
+// Whether `tree.decode` accepts the tree. Its names are collected as far as it does.
+fn collect_tree(mut named: Named, body: Bytes, width: u64) -> bool {
+    collect_tree_with_starts(mut named, body, width, false)
+}
+
+fn collect_tree_with_starts(
+    mut named: Named,
+    body: Bytes,
+    width: u64,
+    record_starts: bool,
+) -> bool {
+    list.clear(mut named.rows)
+    list.clear(mut named.starts)
+    let mut canonical = record_starts && list.len(body) > 0 && list.len(body) <= 0xffffffff
+    let mut at = 0u64
+    while at < list.len(body) {
+        let Some((mode_kind, row)) = tree_entry_at(body, at, width) else {
+            list.clear(mut named.starts)
+            return false
+        }
+        if body[at] == b'0' {
+            canonical = false
+        }
+        let mut i = list.len(named.rows)
+        if i > 0 && tree.row_order(body, named.rows[i - 1], body, row) != Less {
+            list.clear(mut named.starts)
+            return unordered(mut named, body, width)
+        }
+        // In order, only a file and a directory can share a name, with longer names between them.
+        if mode_kind == 2 {
+            let name = tree.row_name(body, row)
+            while i > 0 {
+                i -= 1
+                let before = tree.row_name(body, named.rows[i])
+                if !std.list.starts_with(before, name) {
+                    break
+                }
+                if list.len(before) == list.len(name) {
+                    list.clear(mut named.starts)
+                    return false
+                }
+            }
+        }
+        if mode_kind != 0 {
+            collect_name(mut named, list.slice(body, row.id, row.end), mode_kind)
+        }
+        if canonical {
+            list.push(mut named.starts, int.narrow(at))
+        }
+        list.push(mut named.rows, row)
+        at = row.end
+    }
+    if canonical {
+        list.push(mut named.starts, int.narrow(list.len(body)))
+    } else {
+        list.clear(mut named.starts)
+    }
+    true
+}
+
+fn unordered(mut named: Named, body: Bytes, width: u64) -> bool {
+    let format: object.Format = if width == 20 {
+        Sha1
+    } else {
+        Sha256
+    }
+    let Ok(entries) = tree.decode(format, body) else {
+        return false
+    }
+    for entry in entries {
+        if entry.mode != Submodule {
+            let stored = object.raw_bytes(entry.id)
+            let kind: u8 = if entry.mode == Directory {
+                2
+            } else {
+                3
+            }
+            collect_name(mut named, list.slice(inline.as_list(stored), 0, width), kind)
+        }
+    }
+    true
+}
+
+fn collect_names(mut named: Named, format: object.Format, code: u8, body: Bytes) {
+    if !named.sound {
+        return
+    }
+    let width = object.width(format)
+    if code == 2 {
+        named.trees += 1
+        if !collect_tree(mut named, body, width) {
+            named.sound = false
+        }
+        return
+    }
+    let mut links: List[repository.Link] = []
+    let obj = repository.Object(kind: kind(code), body: clone(body))
+    if result.is_err(repository.links(format, obj, mut links)) {
+        named.sound = false
+    }
+    for link in links {
+        let expected: u8 = match link.expected {
+            Some(Commit) => 1,
+            Some(Tree) => 2,
+            Some(Blob) => 3,
+            _ => 4,
+        }
+        collect_name(
+            mut named,
+            list.slice(inline.as_list(object.raw_bytes(link.id)), 0, object.size(link.id)),
+            expected,
+        )
+    }
+}
+
+/// The trees that arrived in a pack whose names were watched.
+pub fn trees(p: Pack) -> u64 {
+    match view p.named {
+        Some(named) => named.trees,
+        None => 0,
+    }
+}
+
+/// What the objects that arrived name but were not sent with, lent bases included. None unless the
+/// pack's names were watched and each is used for one type of object.
+pub fn outside(p: Pack) -> Option[repository.Outside] {
+    let Some(named) = view p.named else {
+        return None
+    }
+    if !named.sound {
+        return None
+    }
+    let mut seen: Bytes = list.filled(list.len(named.kinds), 0)
+    for i in 0u64 .. list.len(p.entries) {
+        if let Some(row) = repository.find_name(named.names, entry_id(p, i)) {
+            if row_kind(p.entries[i]) != named.kinds[row] {
+                return None
+            }
+            if i < p.own {
+                seen[row] = 1
+            }
+        }
+    }
+    let mut out = repository.nothing_outside()
+    for row in 0u64 .. list.len(named.kinds) {
+        if seen[row] != 0 {
+            continue
+        }
+        let name = repository.name_at(named.names, row)
+        let id = option.unwrap(object.from_bytes(p.format, name))
+        match named.kinds[row] {
+            2 => list.push(mut out.trees, take id),
+            3 => list.push(mut out.blobs, take id),
+            _ => list.push(mut out.tips, take id),
+        }
+    }
+    Some(take out)
+}
+
+/// Checks that every object the tips reach is in the pack with the type its link gives it.
+pub fn connected(mut p: Pack, tips: List[object.Id]) -> Result[(), String] waits {
+    let mut seen: Bytes = []
+    list.try_reserve(mut seen, count(p)) ?=> |_| NO_MEMORY
+    list.fill(mut seen, count(p), 0)
+    let mut pending: List[u32] = []
+    let mut links: List[repository.Link] = []
+    for tip in tips {
+        list.push(mut links, repository.Link(id: clone(tip), expected: None))
+    }
+    loop {
+        for target in links {
+            let stored = object.raw_bytes(target.id)
+            let raw = list.slice(inline.as_list(stored), 0, object.size(target.id))
+            let Some(i) = find(p, raw) else {
+                return Error("object \(id_hex(raw)) is not in the pack")
+            }
+            let found = kind(row_kind(p.entries[i]))
+            if let Some(expected) = target.expected && found != expected {
+                return Error(
+                    "object \(id_hex(raw)) is a \(object.name(found)), not a \(object.name(expected))",
+                )
+            }
+            if seen[i] == 0 {
+                seen[i] = 1
+                if found != Blob {
+                    list.try_reserve(mut pending, 1) ?=> |_| NO_MEMORY
+                    list.push(mut pending, int.narrow(i))
+                }
+            }
+        }
+        list.clear(mut links)
+        let Some(next) = list.pop(mut pending) else {
+            return Ok(())
+        }
+        let i: u64 = int.widen(next)
+        let body = materialize(mut p, i)?
+        spare(list.len(body) * 16)
+            ?=> |_| "not enough memory to read the links of object \(id_hex(entry_id(p, i)))"
+        repository.links(
+            p.format,
+            repository.Object(kind: kind(row_kind(p.entries[i])), body: take body),
+            mut links,
+        )?
+    }
+}
+
+type IndexFile {
+    file: HostFile,
+    held: Bytes,
+    sum: PackSum,
+}
+
+fn index_flush(mut out: IndexFile) -> Result[(), String] waits {
+    add_sum(mut out.sum, out.held, list.len(out.held))
+    index_store(mut out.file, out.held)?
+    list.clear(mut out.held)
+    Ok(())
+}
+
+fn index_store(mut file: HostFile, data: Bytes) -> Result[(), String] waits {
+    host.write(mut file, data)
+        ?=> |e| match e.error {
+            // ENOSPC.
+            Other(28) => "not enough disk space to store the pack index",
+            _ => "cannot store the pack index",
+        }
+    Ok(())
+}
+
+fn index_row(mut out: IndexFile) -> Result[(), String] waits {
+    if list.len(out.held) > 65536 - 32 {
+        index_flush(mut out)?
+    }
+    Ok(())
+}
+
+// Puts the names in the order of the whole IDs. Copies of an object stay in pack order.
+fn order_names(mut p: Pack) {
+    let n = width(p)
+    settle_keys(mut p.names, p.ids, n)
+}
+
+// Puts sorted keys, whose rows are IDs in `raw`, in the order of the whole IDs.
+pkg fn settle_keys(mut keys: List[u64], raw: Bytes, n: u64) {
+    for i in 1 .. list.len(keys) {
+        let mut at = i
+        while at > 0 && keys[at - 1] >> ROW_BITS == keys[at] >> ROW_BITS {
+            let left = (keys[at - 1] & ROW) * n
+            let right = (keys[at] & ROW) * n
+            let order = list.compare_bytes(
+                list.slice(raw, left, left + n),
+                list.slice(raw, right, right + n),
+            )
+            if order != Greater {
+                break
+            }
+            list.swap(mut keys, at - 1, at)
+            at -= 1
+        }
+    }
+}
+
+/// Refuses a pack that holds an object more than once.
+pub fn refuse_copies(mut p: Pack) -> Result[(), String] {
+    order_names(mut p)
+    for i in 1 .. list.len(p.names) {
+        let id = entry_id(p, p.names[i] & ROW)
+        if entry_id(p, p.names[i - 1] & ROW) == id {
+            return Error("The same object \(id_hex(id)) appears twice in the pack")
+        }
+    }
+    Ok(())
+}
+
+/// Offsets from here on go in the index's table of 64-bit offsets.
+pub const FAR: u64 = 0x80000000
+
+/// Which version of Git's index a pack gets. The number is the highest offset that is kept in the
+/// index's 32-bit rows, at most 2147483647. Offsets above it go in a table of 64-bit offsets. Version 1
+/// has no such table, so `One(n)` writes the same index as `Two(n)` for a pack with an offset
+/// above n.
+pub type IndexForm: key = One(u64) | Two(u64)
+
+/// The version with the highest limit there is.
+pkg const USUAL_FORM: IndexForm = Two(2147483647)
+
+// The form that a pack whose last object is at `last` gets.
+pkg fn settled_form(form: IndexForm, last: u64) -> IndexForm noalloc {
+    let limit = match form {
+        One(n) | Two(n) => order.min(n, FAR - 1),
+    }
+    if let One(_) = form && last <= limit {
+        One(limit)
+    } else {
+        Two(limit)
+    }
+}
+
+/// Writes the pack's version 2 index.
+pub fn write_index(mut p: Pack, take file: HostFile) -> Result[(), String] waits {
+    write_index_as(mut p, take file, USUAL_FORM)
+}
+
+pkg fn write_index_as(
+    mut p: Pack,
+    take file: HostFile,
+    form: IndexForm,
+) -> Result[(), String] waits {
+    order_names(mut p)
+    let count = list.len(p.names)
+    let mut last = 0u64
+    if let One(_) = form {
+        for row in p.entries {
+            last = order.max(last, row_offset(row))
+        }
+    }
+    let form = settled_form(form, last)
+    let mut out = IndexFile(
+        file: take file,
+        held: list.with_capacity(65536),
+        sum: new_sum(p.format),
+    )
+    if let Two(_) = form {
+        list.append(mut out.held, b"\xfftOc\0\0\0\x02")
+    }
+    let mut at = 0u64
+    for fan in 0u64 .. 256 {
+        while at < count && p.names[at] >> 56 == fan {
+            at += 1
+        }
+        list.put_word_be(mut out.held, int.narrow::[u64, u32](at))
+    }
+    match form {
+        One(_) => for key in p.names {
+            let offset = row_offset(p.entries[key & ROW])
+            list.put_word_be(mut out.held, int.narrow::[u64, u32](offset))
+            list.append(mut out.held, entry_id(p, key & ROW))
+            index_row(mut out)?
+        },
+        Two(limit) => index_columns(p, mut out, limit)?,
+    }
+    list.append(mut out.held, p.sum)
+    index_flush(mut out)?
+    index_store(mut out.file, sum_of(out.sum))
+}
+
+fn index_columns(p: Pack, mut out: IndexFile, limit: u64) -> Result[(), String] waits {
+    for key in p.names {
+        list.append(mut out.held, entry_id(p, key & ROW))
+        index_row(mut out)?
+    }
+    for key in p.names {
+        list.put_word_be(mut out.held, row_crc(p.entries[key & ROW]))
+        index_row(mut out)?
+    }
+    let mut far = 0u32
+    for key in p.names {
+        let offset = row_offset(p.entries[key & ROW])
+        if offset <= limit {
+            list.put_word_be(mut out.held, int.narrow::[u64, u32](offset))
+        } else {
+            list.put_word_be(mut out.held, 0x80000000 | far)
+            far += 1
+        }
+        index_row(mut out)?
+    }
+    if far > 0 {
+        for key in p.names {
+            let offset = row_offset(p.entries[key & ROW])
+            if offset > limit {
+                list.put_word_be(mut out.held, offset)
+                index_row(mut out)?
+            }
+        }
+    }
+    Ok(())
+}

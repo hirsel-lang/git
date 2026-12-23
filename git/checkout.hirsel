@@ -1,0 +1,603 @@
+type CheckoutEdit {
+    name: Bytes,
+    // Its path in the folder that stands for `/`, for a file outside the worktree.
+    beyond: Option[Bytes],
+    old: Option[(tree.Mode, object.Id)],
+    // Whether the folder of a submodule goes before anything is written.
+    folder: bool,
+    // Whether an empty folder makes way for the file.
+    yields: bool,
+    replacement: Option[(tree.Mode, Bytes)],
+}
+
+// Creates the folders above a path, each on disk before what it holds.
+fn make_folders(root: Dir, mut real: Folders, name: Bytes) -> Result[(), String] waits {
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        let dir = list.slice(name, 0, end)
+        match make_path_folder(root, mut real, dir) {
+            Ok(()) | Error(Exists) => (),
+            Error(_) => return Error("cannot create directory '\(string.lossy_utf8(dir))'"),
+        }
+        start = end + 1
+    }
+    Ok(())
+}
+
+fn create_checkout_file(
+    mut repo: Repository,
+    worktree: Dir,
+    mut real: Folders,
+    name: Bytes,
+    mode: tree.Mode,
+    take content: Content,
+    id: Option[object.Id],
+) -> Result[(), String] waits {
+    make_folders(worktree, mut real, name)?
+    let written = if mode == Link {
+        take content
+    } else {
+        content_for_worktree(mut repo, mut real, name, take content, id, false)?
+    }
+    let body = match take written {
+        Held(Object(kind: Blob, body: take held)) => take held,
+        Held(_) => return Error("invalid blob for '\(string.lossy_utf8(name))'"),
+        Long(take blob) => {
+            stage_long(worktree, mut real, name, mode, take blob)?
+            place_partial(worktree, mut real, name)?
+            return Ok(())
+        },
+    }
+    place_body(worktree, mut real, name, mode, body)
+}
+
+// Writes a new file whose folder is there.
+fn place_body(
+    worktree: Dir,
+    mut real: Folders,
+    name: Bytes,
+    mode: tree.Mode,
+    body: Bytes,
+) -> Result[(), String] waits {
+    if mode == Link || mode == Executable {
+        create_special(worktree, mut real, name, mode, body)?
+    } else {
+        if mode != File {
+            return Error("unsupported checkout mode")
+        }
+        let mut file = create_path_file(worktree, mut real, name)
+            ?=> |_| "cannot create checkout file \(string.lossy_utf8(name))"
+        let written = host.write(mut file, body)
+        let closed = host.close(take file)
+        if result.is_err(written) || result.is_err(closed) {
+            remove_path(worktree, mut real, name)
+                ?=> |_| "cannot write checkout file \(string.lossy_utf8(name)), or remove what was written"
+            return Error("cannot write checkout file \(string.lossy_utf8(name))")
+        }
+    }
+    Ok(())
+}
+
+// Gives a file another name in its own folder.
+fn rename_beside(
+    root: Dir,
+    mut real: Folders,
+    name: Bytes,
+    other: Bytes,
+) -> Result[(), IoError] waits {
+    if string.view_utf8(name) != None && string.view_utf8(other) != None {
+        return host.rename(root, raw_text(name), raw_text(other))
+    }
+    let parent = parent_of(name)
+    let dir = if list.is_empty(parent) {
+        root
+    } else {
+        folder_handle(root, mut real, parent)?
+    }
+    let start = rules.name_start(name)
+    let from = host.component(clone(list.slice(name, start, list.len(name)))) ?=> |_| Other(36)
+    let to = host.component(clone(list.slice(other, start, list.len(other)))) ?=> |_| Other(36)
+    host.rename_component(dir, from, to)
+}
+
+// Moves a file to a free name in its own folder. That is the only place the host can rename one to
+// whose path is not UTF-8, and the only one sure to be on the same disk for a file outside. Gives the path it then has.
+fn set_original_aside(root: Dir, mut real: Folders, name: Bytes) -> Result[Bytes, IoError] waits {
+    let mut n = 0u64
+    loop {
+        let leaf = ".hirsel-git-original-\(n)"
+        let mut aside = clone(list.slice(name, 0, rules.name_start(name)))
+        list.append(mut aside, string.as_bytes(leaf))
+        match stat_path(root, mut real, aside) {
+            Error(NotFound) => (),
+            Ok(_) => {
+                n += 1
+                continue
+            },
+            Error(why) => return Error(why),
+        }
+        rename_beside(root, mut real, name, aside)?
+        return Ok(aside)
+    }
+}
+
+// What became of the file or folder that an edit replaces.
+type Taken =
+    Untouched
+    // In the backup, under its own name.
+    | Saved
+    // Under this name next to its old one.
+    | Aside(Bytes)
+    | FolderGone
+    // The user may not change its folder.
+    | Stuck
+
+// The originals that a patch replaces or takes away, until all is written.
+type Originals {
+    // Where the backup is, its name there, and its path from the worktree.
+    place: Dir,
+    backup: String,
+    path: String,
+    saved: Option[Dir],
+    kept: Folders,
+    taken: List[Taken],
+}
+
+fn original_backup(
+    repo: Repository,
+    worktree: Dir,
+    edits: List[CheckoutEdit],
+) -> Result[Originals, String] waits {
+    let (place, above, start) = if holds_git(worktree) {
+        (repo.head, ".git/", "")
+    } else {
+        (worktree, "", ".git-")
+    }
+    let mut backup = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut backup, "\(start)checkout-")
+    let mut saved: Option[Dir] = None
+    for edit in edits {
+        if edit.old != None && edit.beyond == None && string.view_utf8(edit.name) != None {
+            saved = Some(
+                std.dir.create_temp(place, mut backup) ?=> |_| "cannot create checkout backup",
+            )
+            break
+        }
+    }
+    let path = "\(above)\(backup)"
+    Ok(Originals(place, backup: take backup, path: take path, saved, kept: folders(), taken: []))
+}
+
+// Moves the original of an edit out of the way and checks again what it is, now that nobody else
+// writes to it by its name.
+fn take_original(
+    mut repo: Repository,
+    // The folder that the edit's path starts from.
+    root: Dir,
+    mut real: Folders,
+    edit: CheckoutEdit,
+    mut originals: Originals,
+    mut notes: List[PatchNote],
+) -> Result[(), String] waits {
+    let shown = raw_text(edit.name)
+    let path = view_place(edit)
+    if edit.folder {
+        match stat_path(root, mut real, path) {
+            Ok(Stat(kind: Directory, ..)) => (),
+            _ => {
+                list.push(mut originals.taken, Untouched)
+                return Ok(())
+            },
+        }
+        if remove_empty(root, mut real, path) {
+            list.push(mut originals.taken, FolderGone)
+        } else {
+            list.push(
+                mut notes,
+                ApplyLine("warning: unable to rmdir '\(shown)': Directory not empty"),
+            )
+            list.push(mut originals.taken, Untouched)
+        }
+        return Ok(())
+    }
+    let Some((old_mode, old)) = edit.old else {
+        list.push(mut originals.taken, Untouched)
+        return Ok(())
+    }
+    let text = string.view_utf8(path)
+    let moved: Result[
+        Taken,
+        IoError,
+    ] = if let Some(saved) = originals.saved && edit.beyond == None && text != None {
+        make_folders(saved, mut originals.kept, path)?
+        match host.rename(root, shown, "\(originals.path)/\(shown)") {
+            Ok(()) => Ok(Saved),
+            Error(why) => Error(why),
+        }
+    } else {
+        match set_original_aside(root, mut real, path) {
+            Ok(take place) => Ok(Aside(take place)),
+            Error(why) => Error(why),
+        }
+    }
+    let taken = match take moved {
+        Ok(take taken) => take taken,
+        Error(Denied) => {
+            list.push(
+                mut notes,
+                ApplyLine("warning: unable to unlink '\(shown)': Permission denied"),
+            )
+            Stuck
+        },
+        Error(_) => return Error("cannot save \(shown)"),
+    }
+    list.push(mut originals.taken, clone(taken))
+    // Whoever planned the edit has read this file and passed on any warning.
+    let warn = warner(repo)
+    repo.warn = None
+    let again = match taken {
+        Aside(place) if edit.beyond != None => outside_state(repo, root, mut real, place, old_mode),
+        Aside(place) => staged_state(mut repo, root, mut real, place, edit.name, old_mode, old),
+        Saved => staged_state(
+            mut repo,
+            option.unwrap(originals.saved),
+            mut originals.kept,
+            edit.name,
+            edit.name,
+            old_mode,
+            old,
+        ),
+        _ => Ok(Some((old_mode, clone(old)))),
+    }
+    repo.warn = take warn
+    let Some((mode, id)) = again? else {
+        return Error("'\(shown)' went away during checkout")
+    }
+    if mode != old_mode || id != old {
+        return Error("'\(shown)' changed during checkout")
+    }
+    Ok(())
+}
+
+fn view_place(edit: CheckoutEdit) -> View[Bytes] in edit {
+    if let Some(path) = view edit.beyond {
+        return list.slice(path, 0, list.len(path))
+    }
+    list.slice(edit.name, 0, list.len(edit.name))
+}
+
+fn staged_state(
+    mut repo: Repository,
+    root: Dir,
+    mut real: Folders,
+    place: Bytes,
+    name: Bytes,
+    mode: tree.Mode,
+    id: object.Id,
+) -> Result[Option[(tree.Mode, object.Id)], String] waits {
+    let found = staged_from(
+        mut repo,
+        root,
+        mut real,
+        place,
+        name,
+        Some(mode),
+        Some(clone(id)),
+        Quiet,
+    )?
+    let Some(take found) = take found else {
+        return Ok(None)
+    }
+    Ok(Some((found.mode, clone(found.id))))
+}
+
+// What a file outside the worktree holds. Its bytes stay as they are.
+fn outside_state(
+    repo: Repository,
+    root: Dir,
+    mut real: Folders,
+    place: Bytes,
+    mode: tree.Mode,
+) -> Result[Option[(tree.Mode, object.Id)], String] waits {
+    let found = read_path(root, mut real, place, Some(mode), repo.trust_filemode)?
+    let Some((kind, body)) = found else {
+        return Ok(None)
+    }
+    Ok(Some((kind, object.identify(repo.format, Blob, body))))
+}
+
+// Puts an original back where nothing new was written. False if it has to stay where it is.
+fn put_back(
+    root: Dir,
+    mut real: Folders,
+    edit: CheckoutEdit,
+    taken: Taken,
+    backup: String,
+) -> bool waits {
+    let path = view_place(edit)
+    match taken {
+        Untouched | Stuck => return true,
+        _ => (),
+    }
+    if result.is_err(make_folders(root, mut real, path)) {
+        return false
+    }
+    let Error(NotFound) = stat_path(root, mut real, path) else {
+        return false
+    }
+    match taken {
+        FolderGone => result.is_ok(make_path_folder(root, mut real, path)),
+        Saved => {
+            let shown = raw_text(path)
+            result.is_ok(host.rename(root, "\(backup)/\(shown)", shown))
+        },
+        Aside(place) => result.is_ok(rename_beside(root, mut real, place, path)),
+        _ => true,
+    }
+}
+
+// Writes the new file of an edit. The error is the one that stock Git gives.
+fn write_edit(
+    mut repo: Repository,
+    root: Dir,
+    mut real: Folders,
+    edit: CheckoutEdit,
+    mode: tree.Mode,
+    body: Bytes,
+    stuck: bool,
+) -> Result[(), String] waits {
+    let shown = raw_text(edit.name)
+    let path = view_place(edit)
+    let unwritten = "unable to write file '\(shown)' mode \(mode_digits(mode))"
+    if stuck {
+        return Error("\(unwritten): Permission denied")
+    }
+    if edit.beyond == None {
+        check_reach(root, mut real, path)?
+    }
+    if edit.yields {
+        let _ = remove_empty(root, mut real, path)
+    }
+    make_folders(root, mut real, path)
+        ?=> |_| "unable to stat newly created file '\(shown)': No such file or directory"
+    if mode == Submodule {
+        return match make_path_folder(root, mut real, path) {
+            Ok(()) | Error(Exists) => Ok(()),
+            Error(_) => Error("\(unwritten): No such file or directory"),
+        }
+    }
+    let content = Held(Object(kind: Blob, body: clone(body)))
+    let written = if edit.beyond == None {
+        create_checkout_file(mut repo, root, mut real, path, mode, take content, None)
+    } else {
+        place_body(root, mut real, path, mode, body)
+    }
+    if result.is_err(written) && is_shut(root, mut real, path) {
+        return Error("\(unwritten): No such file or directory")
+    }
+    take written
+}
+
+// Whether the user may not make a file under this name.
+fn is_shut(root: Dir, mut real: Folders, path: Bytes) -> bool waits {
+    match create_path_file(root, mut real, path) {
+        Ok(take file) => {
+            let _ = host.close(take file)
+            let _ = remove_path(root, mut real, path)
+            false
+        },
+        Error(Denied) => true,
+        Error(_) => false,
+    }
+}
+
+// Removes the folders that a removal emptied outside the worktree, up to one the name leaves by.
+fn prune_outside(root: Dir, mut real: Folders, name: Bytes, path: Bytes) waits {
+    let mut above = clone(parent_of(name))
+    let mut at = clone(parent_of(path))
+    while !list.is_empty(above) && !list.is_empty(at) {
+        let leaf = list.slice(above, rules.name_start(above), list.len(above))
+        if leaf == b".." || leaf == b"." || !remove_empty(root, mut real, at) {
+            return
+        }
+        above = clone(parent_of(above))
+        at = clone(parent_of(at))
+    }
+}
+
+fn prune_edits(
+    mut work: WorkFiles,
+    outer: Option[Dir],
+    mut beyond: Folders,
+    edits: List[CheckoutEdit],
+) waits {
+    let mut gone: List[Bytes] = []
+    for edit in edits {
+        if edit.replacement != None || edit.old == None && !edit.folder {
+            continue
+        }
+        if let Some(path) = view edit.beyond {
+            prune_outside(option.unwrap(outer), mut beyond, edit.name, path)
+        } else {
+            list.push(mut gone, clone(edit.name))
+        }
+    }
+    prune_parents(mut work, gone)
+}
+
+// Takes away all that goes and then writes what is new, as stock Git does. When a file can't be
+// written, those before it stay, the originals of the others come back, and the result is its name
+// and the reason.
+fn publish_edits(
+    mut repo: Repository,
+    mut work: WorkFiles,
+    // The folder that stands for `/`, for edits outside the worktree.
+    outer: Option[Dir],
+    mut lock: Option[lockfile.Lock],
+    take next: Option[Bytes],
+    edits: List[CheckoutEdit],
+    old_rows: List[index.Entry],
+    mut notes: List[PatchNote],
+) -> Result[Option[(Bytes, String)], String] waits {
+    let worktree = work.root
+    // Folders that were real while the patch was planned are looked at again.
+    work.dirs.real.known = map.new()
+    work.dirs.real.last = []
+    let mut beyond = folders()
+    let mut names: List[Bytes] = []
+    let mut writes = false
+    let mut removes = false
+    for edit in edits {
+        list.push(mut names, clone(edit.name))
+        writes = writes || edit.replacement != None
+        removes = removes || edit.replacement == None
+        if edit.beyond == None && (edit.old != None || edit.folder) {
+            check_reach(worktree, mut work.dirs.real, edit.name)?
+        }
+    }
+    let mut originals = original_backup(repo, worktree, edits)?
+    let mut trouble: Option[String] = None
+    let mut failed: Option[(Bytes, String)] = None
+    for edit in edits {
+        let taken = if edit.beyond == None {
+            take_original(mut repo, worktree, mut work.dirs.real, edit, mut originals, mut notes)
+        } else {
+            take_original(
+                mut repo,
+                option.unwrap(outer),
+                mut beyond,
+                edit,
+                mut originals,
+                mut notes,
+            )
+        }
+        if let Error(take why) = take taken {
+            trouble = Some(take why)
+            break
+        }
+    }
+    let early = removes && writes && has_nested(names)
+    if early && trouble == None {
+        prune_edits(mut work, outer, mut beyond, edits)
+    }
+    let mut done = 0u64
+    while trouble == None && failed == None && done < list.len(edits) {
+        let edit = view edits[done]
+        done += 1
+        let Some((mode, body)) = edit.replacement else {
+            continue
+        }
+        let stuck = if let Stuck = originals.taken[done - 1] {
+            true
+        } else {
+            false
+        }
+        let written = if edit.beyond == None {
+            write_edit(mut repo, worktree, mut work.dirs.real, edit, mode, body, stuck)
+        } else {
+            write_edit(mut repo, option.unwrap(outer), mut beyond, edit, mode, body, stuck)
+        }
+        if let Error(take why) = take written {
+            done -= 1
+            failed = Some((clone(edit.name), take why))
+        }
+    }
+    if trouble != None || failed != None {
+        let mut left: List[String] = []
+        for i in 0u64 .. list.len(originals.taken) {
+            let edit = view edits[i]
+            let taken = view originals.taken[i]
+            if trouble == None && i < done && edit.replacement != None {
+                if let Aside(place) = taken {
+                    let _ = if edit.beyond == None {
+                        remove_path(worktree, mut work.dirs.real, place)
+                    } else {
+                        remove_path(option.unwrap(outer), mut beyond, place)
+                    }
+                }
+                continue
+            }
+            let back = if edit.beyond == None {
+                put_back(worktree, mut work.dirs.real, edit, taken, originals.path)
+            } else {
+                put_back(option.unwrap(outer), mut beyond, edit, taken, originals.path)
+            }
+            if !back {
+                list.push(
+                    mut left,
+                    match taken {
+                        Aside(place) => raw_text(place),
+                        _ => "\(originals.path)/\(raw_text(edit.name))",
+                    },
+                )
+            }
+        }
+        forget_attributes(mut repo)
+        if !list.is_empty(left) {
+            for place in left {
+                list.push(mut notes, ApplyLine("warning: the original stays in '\(place)'"))
+            }
+        } else if option.is_some(originals.saved) {
+            let _ = std.dir.remove_all(originals.place, originals.backup)
+        }
+        if let Some(take why) = take trouble {
+            return Error(take why)
+        }
+        return Ok(take failed)
+    }
+    if let Some(take raw) = take next {
+        let mut final_raw = take raw
+        if !list.is_empty(edits) {
+            let mut rows = index.decode(repo.format, final_raw)?
+            let mut updated = false
+            for edit in edits {
+                let Some((mode, _)) = edit.replacement else {
+                    continue
+                }
+                if mode == Submodule {
+                    continue
+                }
+                let Some(at) = find_row(rows, edit.name) else {
+                    continue
+                }
+                if rows[at].stage != 0 {
+                    continue
+                }
+                if let Some(stat) = look(worktree, mut work.dirs.real, edit.name)? {
+                    if let Some(
+                        old_at,
+                    ) = find_row(old_rows, edit.name) && old_rows[old_at].stage == 0 {
+                        rows[at].stat = clone(old_rows[old_at].stat)
+                    }
+                    record(mut rows[at], seen_as(stat, mode))
+                    updated = true
+                }
+            }
+            if updated {
+                final_raw = index.write_rows(repo.format, index_data(mut repo)?, rows, true)?
+            }
+        }
+        let file = option.unwrap(replace(mut lock, None))
+        finish_index(mut repo, take file, Ok(Some(take final_raw)))?
+    }
+    for i in 0u64 .. list.len(edits) {
+        let Aside(place) = originals.taken[i] else {
+            continue
+        }
+        let removed = if edits[i].beyond == None {
+            remove_path(worktree, mut work.dirs.real, place)
+        } else {
+            remove_path(option.unwrap(outer), mut beyond, place)
+        }
+        removed ?=> |_| "cannot remove \(raw_text(place))"
+    }
+    if !early {
+        prune_edits(mut work, outer, mut beyond, edits)
+    }
+    forget_attributes(mut repo)
+    if option.is_some(originals.saved) {
+        std.dir.remove_all(originals.place, originals.backup)
+            ?=> |_| "cannot remove checkout backup"
+    }
+    Ok(None)
+}

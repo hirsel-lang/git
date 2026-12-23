@@ -1,0 +1,397 @@
+/// The refs of a bundle, the commits its receiver must have, and the start of its pack.
+pub opaque type Bundle {
+    format: object.Format,
+    refs: List[(String, object.Id)],
+    needs: List[object.Id],
+    filter: Option[String],
+    held: Bytes,
+}
+
+pub type BundleFault: key = NotBundle | BadBundle(String)
+
+/// Why a bundle cannot be used here.
+pub type Unmet = Lacks(List[object.Id]) | Unconnected | Refused(String)
+
+/// What `create_bundle` puts before the pack.
+pub type BundleHead {
+    // 0 picks the oldest version that can hold the object format.
+    version: u64,
+    refs: List[(String, object.Id)],
+    // Commits the receiver must have, with their subjects.
+    needs: List[(object.Id, Bytes)],
+    // What to leave out, as `combined_filter` writes it.
+    filter: Option[String],
+}
+
+const LONGEST_BUNDLE_HEAD: u64 = 256 << 20
+
+pub fn bundle_refs(bundle: Bundle) -> View[List[(String, object.Id)]] in bundle {
+    view bundle.refs
+}
+
+pub fn bundle_needs(bundle: Bundle) -> View[List[object.Id]] in bundle {
+    view bundle.needs
+}
+
+pub fn bundle_format(bundle: Bundle) -> object.Format {
+    clone(bundle.format)
+}
+
+/// Says which objects the bundle leaves out, if it doesn't hold all that its refs lead to.
+pub fn bundle_filter(bundle: Bundle) -> View[Option[String]] in bundle {
+    view bundle.filter
+}
+
+/// Reads as far as the pack. `next` adds the next bytes to an empty chunk, or none at the end.
+pub fn read_bundle(
+    next: scoped fn(mut Bytes) -> Result[(), String] waits,
+) -> Result[Bundle, BundleFault] waits {
+    let mut raw: Bytes = []
+    let mut chunk: Bytes = list.with_capacity(65536)
+    let mut signed = false
+    let mut from = 0u64
+    loop {
+        list.clear(mut chunk)
+        next(mut chunk) ?=> |why| BadBundle(clone(why))
+        list.append(mut raw, chunk)
+        if !signed {
+            signed = list.starts_with(raw, b"# v2 git bundle\n")
+                || list.starts_with(raw, b"# v3 git bundle\n")
+            if !signed && (list.len(raw) >= 16 || list.is_empty(chunk)) {
+                return Error(NotBundle)
+            }
+        }
+        if let Some(at) = list.find_slice(list.slice(raw, from, list.len(raw)), b"\n\n") {
+            return parse_bundle(raw, from + at + 1)
+        }
+        if list.is_empty(chunk) {
+            return Error(BadBundle("the bundle header is cut off"))
+        }
+        if list.len(raw) > LONGEST_BUNDLE_HEAD {
+            return Error(BadBundle("the bundle header is too long"))
+        }
+        from = list.len(raw) - 1
+    }
+}
+
+// `end` is the empty line after the header.
+fn parse_bundle(raw: Bytes, end: u64) -> Result[Bundle, BundleFault] {
+    let newer = raw[3] == b'3'
+    let mut at = 16u64
+    let mut refs: List[(String, object.Id)] = []
+    let mut needs: List[object.Id] = []
+    let mut format: object.Format = Sha1
+    let mut filter: Option[String] = None
+    let mut names: Map[String, ()] = map.new()
+    while at < end {
+        let stop = option.unwrap(std.list.find_byte(raw, at, end, b'\n'))
+        let row = list.slice(raw, at, stop)
+        at = stop + 1
+        if list.starts_with(row, b"@") {
+            if !newer || !list.is_empty(refs) || !list.is_empty(needs) {
+                return Error(BadBundle("unexpected bundle capability"))
+            }
+            match string.lossy_utf8(list.slice(row, 1, list.len(row))) {
+                "object-format=sha1" => {
+                    format = Sha1
+                },
+                "object-format=sha256" => {
+                    format = Sha256
+                },
+                cap if string.starts_with(cap, "filter=") => {
+                    let spec = string.slice(cap, 7, string.byte_len(cap))
+                    let _ = parse_filter(spec) ?=> |why| BadBundle(clone(why))
+                    filter = Some(clone(spec))
+                },
+                cap => return Error(BadBundle("unsupported bundle capability \(cap)")),
+            }
+            continue
+        }
+        let needed = list.starts_with(row, b"-")
+        let start = if needed {
+            1u64
+        } else {
+            0u64
+        }
+        let digits = object.width(format) * 2
+        let mut found: Option[object.Id] = None
+        if list.len(row) >= start + digits {
+            if let Some(hex) = string.view_utf8(list.slice(row, start, start + digits)) {
+                found = object.parse(format, hex)
+            }
+        }
+        let Some(take id) = found else {
+            return Error(BadBundle("invalid bundle object ID"))
+        }
+        let rest = list.slice(row, start + digits, list.len(row))
+        if !list.is_empty(rest) && rest[0] != b' ' {
+            return Error(BadBundle("invalid bundle object ID"))
+        }
+        if needed {
+            list.push(mut needs, take id)
+            continue
+        }
+        let name = raw_text(list.slice(rest, order.min(1, list.len(rest)), list.len(rest)))
+        if name != "HEAD" && !valid_ref(name) || map.contains(names, name) {
+            return Error(BadBundle("invalid bundle reference \(name)"))
+        }
+        map.insert(mut names, clone(name), ())
+        list.push(mut refs, (take name, take id))
+    }
+    if list.is_empty(refs) {
+        return Error(BadBundle("empty bundle"))
+    }
+    Ok(Bundle(
+        format,
+        refs: take refs,
+        needs: take needs,
+        filter: take filter,
+        held: clone(list.slice(raw, end + 1, list.len(raw))),
+    ))
+}
+
+// Drops what the filter leaves out of a selection, and returns the missing objects that it keeps.
+fn kept_selection(
+    mut repo: Repository,
+    mut from: Selection,
+    wants: List[object.Id],
+    filter: Filter,
+) -> Result[List[object.Id], String] waits {
+    let mut missing: List[(object.Kind, object.Id)] = []
+    for id in from.lost {
+        list.push(mut missing, (Tree, clone(id)))
+    }
+    for id in from.lost_files {
+        list.push(mut missing, (Blob, clone(id)))
+    }
+    let Sifted(
+        kept,
+        take needed,
+    ) = on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[Sifted, String] waits {
+            sifted(mut repo, from.ids, missing, wants, filter)
+        },
+    )?
+    let mut keep: Map[object.Id, ()] = map.new()
+    for id in kept {
+        map.insert(mut keep, clone(id), ())
+    }
+    let mut ids: List[object.Id] = []
+    let mut hints: List[u32] = []
+    for i in 0u64 .. list.len(from.ids) {
+        if map.contains(keep, from.ids[i]) {
+            list.push(mut ids, clone(from.ids[i]))
+            if i < list.len(from.hints) {
+                list.push(mut hints, from.hints[i])
+            }
+        }
+    }
+    from.ids = take ids
+    from.hints = take hints
+    Ok(take needed)
+}
+
+// Selects for a filter. What is missing here matters only if the filter keeps it, and then the
+// remote that promised it is asked.
+fn select_filtered(
+    mut repo: Repository,
+    span: Span,
+    filter: Filter,
+) -> Result[Selection, String] waits {
+    loop {
+        let mut chosen = select_objects(mut repo, span)?
+        let needed = kept_selection(mut repo, mut chosen, span.wants, filter)?
+        if list.is_empty(needed) {
+            return Ok(take chosen)
+        }
+        if option.is_none(repo.promised) {
+            return Error("missing object \(object.hex(needed[0]))")
+        }
+        fetch_missing(mut repo, needed)?
+    }
+}
+
+/// Passes a bundle on in parts. Its pack leaves out what the needed commits lead to.
+pub fn create_bundle(
+    mut repo: Repository,
+    head: BundleHead,
+    put: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if head.version == 2 && repo.format == Sha256 {
+        return Error("cannot write SHA-256 bundle version 2")
+    }
+    let mut out: Bytes = if repo.format == Sha256 {
+        b"# v3 git bundle\n@object-format=sha256\n"
+    } else if head.version == 3 || head.filter != None {
+        b"# v3 git bundle\n@object-format=sha1\n"
+    } else {
+        b"# v2 git bundle\n"
+    }
+    let filter = if let Some(spec) = view head.filter {
+        list.append(mut out, string.as_bytes("@filter=\(spec)\n"))
+        Some(parse_filter(spec)?)
+    } else {
+        None
+    }
+    let mut holds: List[object.Id] = []
+    for (id, subject) in head.needs {
+        list.append(mut out, string.as_bytes("-\(object.hex(id)) "))
+        list.append(mut out, subject)
+        list.push(mut out, b'\n')
+        list.push(mut holds, clone(id))
+    }
+    let mut wants: List[object.Id] = []
+    for (name, id) in head.refs {
+        list.append(mut out, raw_bytes("\(object.hex(id)) \(name)\n"))
+        list.push(mut wants, clone(id))
+    }
+    list.push(mut out, b'\n')
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            if list.is_empty(holds) && option.is_none(filter) {
+                put(out)?
+                return send_pack(mut repo, pack_ask(clone(wants), true), put)
+            }
+            let edge = boundary(repo)?
+            let span = Span(
+                wants: clone(wants),
+                holds: clone(holds),
+                old: clone(edge),
+                new: clone(edge),
+                partial: option.is_some(filter),
+                listed: true,
+                // A receiver that filters may lack what a delta would start from.
+                thin: option.is_none(filter),
+            )
+            let chosen = match filter {
+                Some(filter) => select_filtered(mut repo, span, filter)?,
+                None => select_objects(mut repo, span)?,
+            }
+            put(out)?
+            send_selection(mut repo, chosen, true, put)
+        },
+    )
+}
+
+/// Fails if an object that these lead to is missing here. What the refs lead to counts as here.
+pub fn check_connected(mut repo: Repository, ids: List[object.Id]) -> Result[(), String] waits {
+    on_originals(
+        mut repo,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            let edge = boundary(repo)?
+            let partial = is_partial(repo)
+            let holds = ref_tips(mut repo)?
+            let _ = select_objects(
+                mut repo,
+                Span(
+                    wants: clone(ids),
+                    holds: take holds,
+                    old: clone(edge),
+                    new: clone(edge),
+                    partial,
+                    listed: false,
+                    thin: false,
+                ),
+            )?
+            Ok(())
+        },
+    )
+}
+
+/// Whether the repository has all that a bundle builds on.
+pub fn check_needs(mut repo: Repository, bundle: Bundle) -> Result[(), Unmet] waits {
+    if repo.format != bundle.format {
+        return Error(Refused("bundle object format mismatch"))
+    }
+    let mut lacks: List[object.Id] = []
+    for id in bundle.needs {
+        if !has(mut repo, id) ?=> |why| Refused(clone(why)) {
+            list.push(mut lacks, clone(id))
+        }
+    }
+    if !list.is_empty(lacks) {
+        return Error(Lacks(take lacks))
+    }
+    if !list.is_empty(bundle.needs) {
+        check_connected(mut repo, bundle.needs) ?=> |_| Unconnected
+    }
+    Ok(())
+}
+
+/// Installs a bundle's pack. `next` goes on where `read_bundle` stopped reading.
+pub fn unbundle(
+    mut repo: Repository,
+    bundle: Bundle,
+    next: scoped fn(mut Bytes) -> Result[(), String] waits,
+) -> Result[(), Unmet] waits {
+    check_needs(mut repo, bundle)?
+    let mut at = 0u64
+    let _ = install_input(
+        mut repo,
+        Import(
+            strict: false,
+            limit: wire.NO_LIMIT,
+            thin: true,
+            reverse: None,
+            index: None,
+            promised: if option.is_some(bundle.filter) {
+                Some("from-bundle\n")
+            } else {
+                None
+            },
+        ),
+        scoped fn(mut chunk: Bytes) -> Result[(), String] waits {
+            if at < list.len(bundle.held) {
+                next_part(bundle.held, mut at, mut chunk)
+                return Ok(())
+            }
+            next(mut chunk)
+        },
+    )
+        ?=> |why| Refused(clone(why))
+    for (name, id) in bundle.refs {
+        if !has(mut repo, id) ?=> |why| Refused(clone(why)) {
+            return Error(Refused("the bundle lacks \(object.hex(id)), which \(name) names"))
+        }
+    }
+    Ok(())
+}
+
+/// A file that takes its name once it is whole. Until then `lock` holds it.
+pub type Output {
+    dir: Dir,
+    name: String,
+    lock: lockfile.Lock,
+}
+
+pub fn open_output(d: Dir, path: String) -> Result[Output, IoError] waits {
+    let dir = if let Some(parent) = std.path.parent(path) {
+        host.open_dir(d, parent)?
+    } else {
+        d
+    }
+    let name = clone(std.path.name(path))
+    let lock = lockfile.open(dir, "\(name).lock")?
+    Ok(Output(dir, name: take name, lock: take lock))
+}
+
+/// Publishes the file if everything was written, or removes it. Like Git, it does not wait for
+/// the disk.
+pub fn close_output(
+    take out: Output,
+    take written: Result[(), String],
+) -> Result[(), String] waits {
+    let Output(name, lock: take lock, ..) = take out
+    let lockfile.Lock(held: take guard, file: take file) = take lock
+    let mut held = take guard
+    let closed = host.close(take file)
+    if written == Ok(()) && result.is_ok(closed) && result.is_ok(lockfile.publish(mut held, name)) {
+        return Ok(())
+    }
+    let removed = lockfile.release(mut held)
+    written?
+    removed ?=> |_| "cannot remove \(name).lock"
+    Error("cannot write \(name)")
+}

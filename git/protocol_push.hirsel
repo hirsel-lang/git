@@ -1,0 +1,384 @@
+/// One reference to change. A missing side means the reference does not exist.
+pub type Command {
+    name: String,
+    old: Option[object.Id],
+    new: Option[object.Id],
+}
+
+/// What the server did: `unpack` holds a complaint about the pack, and `refused` one reason
+/// for each command it turned down. `end` tells whether the connection outlived the report.
+pub type Pushed {
+    unpack: Option[String],
+    refused: Map[String, String],
+    silent: List[String],
+    end: Ending,
+}
+
+/// How a conversation ended after a full report: as it should, without its closing packet, or
+/// with a server that failed afterwards.
+pub type Ending: key = Closed | Cut | Failed
+
+/// How a push is sent.
+pub type PushTerms {
+    certificate: Option[String],
+    atomic: bool,
+    quiet: bool,
+    options: List[String],
+    // Commits whose parents this side lacks.
+    shallow: List[object.Id],
+}
+
+/// Why there is no report. After `Lost`, a broken connection, and `Unknown`, an answer that
+/// makes no sense, the server may have made the changes or not.
+/// `TurnedDown` and `NoLogin` are its answer to the request itself, which changed nothing.
+pub type PushFault: key = NotSent(String) | TurnedDown | NoLogin | Lost | Unknown(String)
+
+fn zero_or(format: object.Format, id: Option[object.Id]) -> String {
+    if let Some(value) = id {
+        return object.hex(value)
+    }
+    let mut out = string.new()
+    string.push_repeat(mut out, "0", 2 * object.width(format))
+    take out
+}
+
+fn report(raw: Bytes, commands: List[Command]) -> Result[Pushed, String] {
+    let mut out = Pushed(unpack: None, refused: map.new(), silent: [], end: Closed)
+    let mut heard: Map[String, ()] = map.new()
+    let mut at = 0u64
+    let mut first = true
+    while let Some(text) = wire.receive_line(raw, mut at)? {
+        if first {
+            let Some(result) = string.strip_prefix(text, "unpack ") else {
+                return Error("protocol error: unexpected push result '\(text)'")
+            }
+            if result != "ok" {
+                out.unpack = Some(clone(result))
+            }
+            first = false
+            continue
+        }
+        if let Some(name) = string.strip_prefix(text, "ok ") {
+            map.insert(mut heard, clone(name), ())
+        } else if let Some(tail) = string.strip_prefix(text, "ng ") {
+            let (take name, take why) = if let Some((left, right)) = string.split_once(tail, " ") {
+                (clone(left), clone(right))
+            } else {
+                (clone(tail), "failed")
+            }
+            map.insert(mut heard, clone(name), ())
+            map.insert(mut out.refused, take name, take why)
+        } else {
+            return Error("protocol error: unexpected push result '\(text)'")
+        }
+    }
+    if first {
+        return Error("protocol error: missing push result")
+    }
+    for command in commands {
+        if !map.contains(heard, command.name) {
+            list.push(mut out.silent, clone(command.name))
+        }
+    }
+    Ok(take out)
+}
+
+/// Sends reference changes and the pack they need, and reads the server's report. `pack`
+/// passes on the pack in parts, or nothing if every change is a removal.
+pub fn push(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    commands: List[Command],
+    pack: scoped fn(scoped fn(Bytes) -> Result[(), String] waits) -> Result[(), String] waits,
+    terms: PushTerms,
+) -> Result[Pushed, PushFault] waits {
+    let body = push_request(s, commands, terms) ?=> |why| NotSent(clone(why))
+    let mut none: Bytes = []
+    let went = talk(Send, body, mut none)
+    if result.is_err(went) {
+        return Error(loss(talk))
+    }
+    let mut cut = false
+    let sent = pack(
+        scoped fn(part: Bytes) -> Result[(), String] waits {
+            let mut none: Bytes = []
+            let went = talk(Send, part, mut none)
+            cut = result.is_err(went)
+            let _ = went?
+            Ok(())
+        },
+    )
+    if let Error(take why) = sent {
+        // The server refuses a pack that stops short.
+        return Error(
+            if cut {
+                loss(talk)
+            } else {
+                NotSent(take why)
+            },
+        )
+    }
+    let mut broken = false
+    let heard = read_report(
+        scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits {
+            let done = talk(step, data, mut into)
+            if step == Receive {
+                broken = result.is_err(done) || done == Ok(0)
+            }
+            take done
+        },
+        mut s,
+        commands,
+    )
+    match heard {
+        Ok(take pushed) => Ok(take pushed),
+        Error(take why) => {
+            let fault = loss(talk)
+            Error(
+                if fault == Lost && !broken {
+                    Unknown(take why)
+                } else {
+                    take fault
+                },
+            )
+        },
+    }
+}
+
+fn loss(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+) -> PushFault waits {
+    let mut none: Bytes = []
+    match talk(Refused, [], mut none) {
+        Ok(1) => TurnedDown,
+        Ok(2) => NoLogin,
+        _ => Lost,
+    }
+}
+
+fn push_request(s: Session, commands: List[Command], terms: PushTerms) -> Result[Bytes, String] {
+    if terms.atomic && !supports(s, "atomic") {
+        return Error("the receiving end does not support --atomic push")
+    }
+    if !list.is_empty(terms.options) && !supports(s, "push-options") {
+        return Error("the receiving end does not support push options")
+    }
+    if !supports(s, "report-status") {
+        return Error("the receiving end does not support report-status")
+    }
+    let mut words = " report-status"
+    for (
+        name,
+        use,
+    ) in [
+        ("side-band-64k", supports(s, "side-band-64k")),
+        ("atomic", terms.atomic),
+        ("quiet", terms.quiet && supports(s, "quiet")),
+        ("push-options", !list.is_empty(terms.options)),
+    ] {
+        if use {
+            string.push(mut words, " \(name)")
+        }
+    }
+    if s.named {
+        string.push(mut words, " object-format=\(wire.format_name(s.format))")
+    }
+    let mut body: Bytes = []
+    for id in terms.shallow {
+        wire.line(mut body, "shallow \(object.hex(id))")
+    }
+    if let Some(cert) = view terms.certificate {
+        if !supports(s, "push-cert") {
+            return Error("the receiving end does not support --signed push")
+        }
+        wire.line(mut body, "push-cert\0\(words)")
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_line(cert, at) {
+            at = next
+            if line == "push-cert-end" || string.byte_len(line) > 65515 {
+                return Error("invalid push certificate line")
+            }
+            wire.line(mut body, line)
+        }
+        wire.line(mut body, "push-cert-end")
+    } else {
+        let mut separator = "\0"
+        for command in commands {
+            if option.is_none(command.new) && !supports(s, "delete-refs") {
+                return Error("the receiving end does not support deleting refs")
+            }
+            let old = zero_or(s.format, command.old)
+            let new = zero_or(s.format, command.new)
+            wire.line(mut body, "\(old) \(new) \(command.name)\(separator)\(words)")
+            separator = ""
+            words = ""
+        }
+    }
+    list.append(mut body, b"0000")
+    if !list.is_empty(terms.options) {
+        for text in terms.options {
+            wire.line(mut body, text)
+        }
+        list.append(mut body, b"0000")
+    }
+    Ok(take body)
+}
+
+/// Ends a conversation in which there was nothing to send.
+pub fn push_nothing(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    s: Session,
+) -> Result[(), String] waits {
+    if s.stateless {
+        return Ok(())
+    }
+    let mut none: Bytes = []
+    let _ = talk(Send, b"0000", mut none)?
+    let _ = talk(Finish, [], mut none)?
+    Ok(())
+}
+
+fn read_report(
+    talk: scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    commands: List[Command],
+) -> Result[Pushed, String] waits {
+    let band = supports(s, "side-band-64k")
+    let mut none: Bytes = []
+    let mut raw: Bytes = []
+    let mut last = Closed
+    loop {
+        let next = packet(talk, mut s)
+        if result.is_err(next) && band && complete(raw) {
+            last = Cut
+            break
+        }
+        let Data(start, end) = next? else {
+            break
+        }
+        if !band {
+            list.append(mut raw, list.slice(s.input, start - 4, end))
+            continue
+        }
+        if start == end {
+            continue
+        }
+        let chunk = list.slice(s.input, start + 1, end)
+        match s.input[start] {
+            1 => list.append(mut raw, chunk),
+            2 => {
+                let _ = talk(Note, chunk, mut none)?
+            },
+            3 => return Error("remote error: \(plain(chunk))"),
+            _ => return Error("protocol error: bad band #\(s.input[start])"),
+        }
+    }
+    if !band {
+        list.append(mut raw, b"0000")
+    }
+    let mut out = report(raw, commands)?
+    if last == Closed && result.is_err(talk(Finish, [], mut none)) {
+        last = Failed
+    }
+    out.end = last
+    Ok(take out)
+}
+
+// Whether a report has all its lines and the packet that ends it.
+fn complete(raw: Bytes) -> bool {
+    let mut at = 0u64
+    loop {
+        match wire.receive_line(raw, mut at) {
+            Ok(Some(_)) => (),
+            Ok(None) => return true,
+            Error(_) => return false,
+        }
+    }
+}
+
+/// A challenge is one visible ASCII token in the certificate header.
+pub fn push_nonce(s: Session) -> Result[String, String] {
+    let Some(token) = map.get(s.features, "push-cert") else {
+        return Error("the receiving end does not support --signed push")
+    }
+    if string.byte_len(token) > 255 {
+        return Error("push certificate nonce too long")
+    }
+    for byte in string.as_bytes(token) {
+        if byte < b'!' || byte > b'~' {
+            return Error("invalid push certificate nonce")
+        }
+    }
+    Ok(clone(token))
+}
+
+pub fn certificate_payload(
+    format: object.Format,
+    commands: List[Command],
+    who: String,
+    url: String,
+    nonce: String,
+    options: List[String],
+) -> Result[String, String] {
+    let mut text = "certificate version 0.1\npusher \(who)\n"
+    if !string.is_empty(url) {
+        string.push(mut text, "pushee \(url)\n")
+    }
+    if !string.is_empty(nonce) {
+        string.push(mut text, "nonce \(nonce)\n")
+    }
+    for value in [clone(who), clone(url), clone(nonce)] {
+        if string.contains(value, "\n") || string.contains(value, "\0") {
+            return Error("invalid push certificate header")
+        }
+    }
+    for option in options {
+        if string.contains(option, "\n") || string.contains(option, "\0") {
+            return Error("invalid push option")
+        }
+        string.push(mut text, "push-option \(option)\n")
+    }
+    string.push(mut text, "\n")
+    for command in commands {
+        string.push(
+            mut text, "\(zero_or(format,command.old)) \(zero_or(format,command.new)) \(command.name)\n",
+        )
+    }
+    Ok(take text)
+}
+
+pkg fn push_line(
+    talk: scoped fn(Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+) -> Result[Option[String], String] waits {
+    match packet(talk, mut s)? {
+        Flush => Ok(None),
+        Data(start, end) => {
+            let text = row(s, start, end)?
+            if string.contains(text, "\n") || string.contains(text, "\r") {
+                return Error("protocol error: invalid push line")
+            }
+            Ok(Some(take text))
+        },
+        _ => Error("protocol error: unexpected push delimiter"),
+    }
+}
+
+pkg fn push_pack(
+    talk: scoped fn(Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+    mut s: Session,
+    mut stream: wire.Stream,
+) -> Result[(), String] waits {
+    if s.at < list.len(s.input) {
+        wire.feed(mut stream, list.slice(s.input, s.at, list.len(s.input)))?
+    }
+    while !wire.at_trailer(stream) {
+        list.clear(mut s.input)
+        list.reserve(mut s.input, 65536)
+        if talk(Receive, [], mut s.input)? == 0 {
+            return Error("early EOF")
+        }
+        wire.feed(mut stream, s.input)?
+    }
+    Ok(())
+}

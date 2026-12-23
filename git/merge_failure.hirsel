@@ -1,0 +1,230 @@
+/// What became of local changes to tracked files when a merge strategy failed.
+pub type LocalChanges: key + send = NotSaved | Saved | SavedUnchanged
+
+// Every tracked file as the worktree holds it, whether the index or HEAD tracks it.
+fn worktree_tree(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    root: object.Id,
+    mut seen_change: bool,
+) -> Result[object.Id, String] waits {
+    let committed = root_files(mut repo, Some(clone(root)))?
+    let mut files: List[(object.Path, tree.Entry)] = []
+    let mut blobs: List[NewBlob] = []
+    attributes_below(mut repo, work.root)
+    attributes_with(mut repo, rows, false)
+    let mut seen = visited_dirs()
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(rows) || j < list.len(committed) {
+        let side = if i == list.len(rows) {
+            Greater
+        } else if j == list.len(committed) {
+            Less
+        } else {
+            path_order(rows[i].path, committed[j].0)
+        }
+        let (path, mode) = if side == Greater {
+            (clone(committed[j].0), committed[j].1.mode)
+        } else {
+            (clone(rows[i].path), rows[i].mode)
+        }
+        let mut before: Option[(tree.Mode, object.Id)] = None
+        if side != Less {
+            before = Some((committed[j].1.mode, clone(committed[j].1.id)))
+        }
+        let mut after: Option[(tree.Mode, object.Id)] = None
+        if side != Greater {
+            after = Some((rows[i].mode, clone(rows[i].id)))
+        }
+        seen_change = seen_change || before != after && !module_change(before, after)
+        let mut same: Option[object.Id] = None
+        let mut gone = false
+        if side != Greater {
+            match row_state(mut work, mut repo, rows, i)? {
+                // Git compares with HEAD, so it takes a missing new file from the index. A skipped
+                // file is not missing.
+                Gone if side == Less || rows[i].skip_worktree => {
+                    same = Some(clone(rows[i].id))
+                },
+                Gone => {
+                    gone = true
+                },
+                Same(_) => {
+                    same = Some(clone(rows[i].id))
+                },
+                Differs(..) => (),
+            }
+            seen_change = seen_change || same == None && mode != Submodule
+            i += 1
+        }
+        if side != Less {
+            j += 1
+        }
+        if gone {
+            continue
+        }
+        if let Some(take id) = same {
+            list.push(mut files, (take path, tree.Entry(name: [], mode, id: take id)))
+            continue
+        }
+        let name = object.path_bytes(path)
+        check_nested(work.root, name, mut seen)?
+        let read = staged_path(
+            mut repo,
+            work.root,
+            mut seen.real,
+            name,
+            Some(mode),
+            index_blob(rows, name),
+            Enforce,
+        )?
+        let Some(take found) = read else {
+            continue
+        }
+        list.push(
+            mut files,
+            (clone(path), tree.Entry(name: [], mode: found.mode, id: clone(found.id))),
+        )
+        list.push(mut blobs, new_blob(name, take found))
+    }
+    store_blobs(mut repo, work.root, take blobs)?
+    let raw = index.from_tree(repo.format, None, files)?
+    let entries = index.decode(repo.format, raw)?
+    write_rows(mut repo, take entries, None, true, map.new())
+}
+
+// The files whose content is converted. Nothing is said about the rules read here, because Git
+// reads them only for files that changed.
+fn converting(
+    mut repo: Repository,
+    mut work: WorkFiles,
+    rows: List[index.Entry],
+) -> Map[Bytes, ()] waits {
+    let mut out: Map[Bytes, ()] = map.new()
+    let told = clone(repo.attributes.notes)
+    let warn = warner(repo)
+    repo.warn = None
+    for row in rows {
+        if !regular_mode(row.mode) || unwatched(row) {
+            continue
+        }
+        let name = object.path_bytes(row.path)
+        if let Ok(
+            rule,
+        ) = conversion_in(
+            mut repo,
+            mut work.dirs.real,
+            name,
+            false,
+        ) && (rule.charset != None || rule.endings != Kept || option.is_some(rule.filter)) {
+            map.insert(mut out, clone(name), ())
+        }
+    }
+    repo.warn = take warn
+    repo.attributes.notes = told
+    take out
+}
+
+// Git saves changed files before it merges, and gives up when one cannot be converted. Says why.
+fn unsaved_change(
+    mut repo: Repository,
+    worktree: Dir,
+    rows: List[index.Entry],
+) -> Result[Option[String], String] waits {
+    let mut work = work_files(repo, worktree, "", [])
+    attributes_below(mut repo, work.root)
+    attributes_with(mut repo, rows, false)
+    let times: FileTimes = if work.times == Seconds {
+        Seconds
+    } else {
+        Modified
+    }
+    for row in rows {
+        if row.intent_to_add {
+            return Ok(None)
+        }
+    }
+    let converted = converting(mut repo, mut work, rows)
+    if map.is_empty(converted) {
+        return Ok(None)
+    }
+    attributes_with(mut repo, rows, false)
+    for row in rows {
+        let name = object.path_bytes(row.path)
+        if !map.contains(converted, name) {
+            continue
+        }
+        let Some(seen) = observe(mut work, name, row.mode)? else {
+            continue
+        }
+        if !regular_mode(seen.mode)
+            || !index.unproven(row.stat) && recorded_as(times, row.stat, seen) {
+            continue
+        }
+        // A filter this client cannot run is no reason to give up.
+        let Ok(rule) = conversion_in(mut repo, mut work.dirs.real, name, false) else {
+            continue
+        }
+        let Ok(take file) = read_path_file(work.root, mut work.dirs.real, name) else {
+            continue
+        }
+        let old = Some(clone(row.id))
+        if let Error(
+            take why,
+        ) = read_work(mut work, mut repo, name, seen, Some(take file), old, false, Enforce) {
+            return Ok(Some(take why))
+        }
+    }
+    Ok(None)
+}
+
+// Records local changes as Git does when it puts them back after a failed strategy: their
+// tree in AUTO_MERGE, and a row in HEAD's log when any were staged. The files never move here.
+fn save_local(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    rows: List[index.Entry],
+    at: Position,
+    base: Revision,
+    staged: bool,
+    committer: Signature,
+    action: String,
+) -> Result[LocalChanges, String] waits {
+    for row in rows {
+        if row.intent_to_add {
+            return Ok(NotSaved)
+        }
+    }
+    // A file this client cannot convert must not hide why the merge failed.
+    let mut seen = false
+    let Ok(root) = worktree_tree(mut work, mut repo, rows, base.tree, mut seen) else {
+        return Ok(NotSaved)
+    }
+    // Git saves nothing when only submodules changed.
+    if !seen {
+        return Ok(NotSaved)
+    }
+    let changed = root != base.tree
+    if !changed && !staged {
+        return Ok(NotSaved)
+    }
+    if changed {
+        logs_as(mut repo, committer, "", "")
+        write_hooked_ref(mut repo, "AUTO_MERGE", object.hex(root))?
+    }
+    if staged && at.branch != None {
+        let id = object.hex(base.id)
+        let who = signature_line(committer)?
+        let line = log_line(id, id, who, "\(log_action(repo, action)): updating HEAD")
+        record_movement(mut repo, "HEAD", line)?
+    }
+    Ok(
+        if changed {
+            Saved
+        } else {
+            SavedUnchanged
+        },
+    )
+}

@@ -1,0 +1,1051 @@
+// Answers types and sizes from object headers alone, as `git cat-file --batch-check` does.
+// Nothing here checks a body against its name. Callers that use content call `read`.
+
+pub opaque type Listing {
+    format: object.Format,
+    names: Bytes,
+    // Size times eight plus the pack type code, or empty when only names were asked for.
+    facts: List[u64],
+}
+
+pub fn listed(l: Listing) -> u64 noalloc {
+    list.len(l.names) / object.width(l.format)
+}
+
+pub fn listed_names(l: Listing) -> View[Bytes] in l noalloc {
+    view l.names
+}
+
+pub fn unverified_details(l: Listing, i: u64) -> Option[(object.Kind, u64)] noalloc {
+    if list.is_empty(l.facts) {
+        return None
+    }
+    Some(fact_parts(l.facts[i]))
+}
+
+fn fact_parts(fact: u64) -> (object.Kind, u64) noalloc {
+    (
+        match fact & MASK {
+            1 => Commit,
+            2 => Tree,
+            3 => Blob,
+            _ => Tag,
+        },
+        fact >> 3,
+    )
+}
+
+const MASK: u64 = 7
+
+fn kind_code(kind: object.Kind) -> u64 noalloc {
+    match kind {
+        Commit => 1,
+        Tree => 2,
+        Blob => 3,
+        Tag => 4,
+    }
+}
+
+// The longest record header, base name and zlib prefix that a size can need.
+const HEAD_ROOM: u64 = 512
+
+const LOOSE_HEADER: u64 = 32
+
+// Half of what a longer read costs is copying, and the next record of a chain is seldom near.
+const HEAD_PAGE: u64 = 2048
+
+// For records read in the order they are stored, scattered or close together.
+const FAR_PAGE: u64 = 1024
+
+const CLOSE_PAGE: u64 = 16384
+
+const DELTA_SIZES: u64 = 20
+
+// The records end at the returned position. The index must describe this very pack.
+fn check_pack(
+    mut file: HostFile,
+    mut page: PackPage,
+    mut idx: Index,
+    mut index_file: Option[HostFile],
+    width: u64,
+) -> Result[u64, LoadFault] waits {
+    let info = host.stat_file(mut file) ?=> |_| Invalid("cannot read Git pack")
+    if info.size < 12 + width || info.size >= 1u64 << 53 {
+        return Error(Invalid("truncated Git pack"))
+    }
+    fill_page(mut file, mut page, 0) ?=> |why| Invalid(clone(why))
+    let head = view page.input
+    if list.len(head) < 12
+        || list.slice(head, 0, 4) != b"PACK"
+        || be32(head, 4) != 2 && be32(head, 4) != 3
+        || be32(head, 8) != idx.count {
+        return Error(Invalid("Git pack does not match its index"))
+    }
+    let end = info.size - width
+    let mut trailer: Bytes = list.with_capacity(width)
+    if page.last {
+        if list.len(head) != info.size {
+            return Error(Invalid("Git pack does not match its index"))
+        }
+        list.append(mut trailer, list.slice(head, end, info.size))
+    } else {
+        let _ = host.read_at(mut file, end, mut trailer) ?=> |_| Invalid("cannot read Git pack")
+    }
+    let named = idx.table.size - 2 * width
+    if list.len(trailer) != width
+        || table_order(mut idx.table, mut index_file, named, trailer)? != Equal {
+        return Error(Invalid("Git pack does not match its index"))
+    }
+    Ok(end)
+}
+
+type Header {
+    code: u8,
+    // Where the base record starts. Zero means that this pack does not hold it.
+    base: u64,
+    size: u64,
+}
+
+fn delta_size(mut head: Bytes, input: Bytes, start: u64) -> Result[u64, String] {
+    list.clear(mut head)
+    prefix.inflate(mut head, input, start, DELTA_SIZES, 128, 2) ?=> |_| "invalid Git delta header"
+    let mut at = 0u64
+    let (_, size) = delta.sizes(head, mut at) ?=> |_| "invalid Git delta size"
+    if size >= 1u64 << 60 {
+        return Error("invalid Git delta size")
+    }
+    Ok(size)
+}
+
+fn read_header(
+    mut file: HostFile,
+    mut page: PackPage,
+    mut head: Bytes,
+    mut idx: Index,
+    mut index_file: Option[HostFile],
+    width: u64,
+    pos: u64,
+    end: u64,
+    need_size: bool,
+    backward: bool,
+) -> Result[Header, String] waits {
+    if pos < 12 || pos >= end {
+        return Error("invalid Git pack offset")
+    }
+    let room = if need_size {
+        HEAD_ROOM
+    } else {
+        48
+    }
+    if pos < page.start
+        || pos - page.start + room > list.len(page.input) && !page.last
+        || pos - page.start >= list.len(page.input) {
+        let start = if backward {
+            let cap = list.capacity(page.input)
+            let back = if cap > room {
+                cap - room
+            } else {
+                0
+            }
+            if pos > back {
+                pos - back
+            } else {
+                0
+            }
+        } else {
+            pos
+        }
+        fill_page(mut file, mut page, start)?
+    }
+    let input = list.slice(page.input, 0, order.min(list.len(page.input), end - page.start))
+    let (code, size, start) = record_head(input, pos - page.start)?
+    if code >= 1 && code <= 4 {
+        return Ok(Header(code, base: 0, size))
+    }
+    if code == 6 {
+        let Some((distance, next)) = object.decode_offset(input, start, pos) else {
+            return Error("invalid Git back reference")
+        }
+        if distance == 0 || pos - distance < 12 {
+            return Error("invalid Git back reference")
+        }
+        let target_size = if need_size {
+            delta_size(mut head, input, next)?
+        } else {
+            0
+        }
+        return Ok(Header(code, base: pos - distance, size: target_size))
+    }
+    if code != 7 {
+        return Error("unsupported Git record type")
+    }
+    if start + width > list.len(input) {
+        return Error("truncated Git base id")
+    }
+    let name = list.slice(input, start, start + width)
+    let found = find_position(mut idx, mut index_file, width, name) ?=> |fault| load_error(fault)
+    let base = option.unwrap_or(found, 0)
+    let target_size = if need_size {
+        delta_size(mut head, input, start + width)?
+    } else {
+        0
+    }
+    Ok(Header(code, base, size: target_size))
+}
+
+// A pack's records in the order they are stored, found by position.
+type Walk {
+    // Position, then index row in the low bits.
+    steps: List[u64],
+    bits: u64,
+    // The first step at or past each multiple of 1 << shift.
+    marks: List[u64],
+    shift: u64,
+}
+
+// The most steps that one mark may cover before a full sort is quicker.
+const CROWDED: u64 = 32
+
+// The smallest shift that leaves no more marks than steps.
+fn mark_shift(count: u64, end: u64) -> u64 noalloc {
+    let mut shift = 0u64
+    while end >> shift > count {
+        shift += 1
+    }
+    shift
+}
+
+// Records lie close together and are few for each mark, so dealing them out by mark leaves little
+// to sort. Every step must start before `end`.
+fn new_walk(take steps: List[u64], bits: u64, end: u64) -> Walk {
+    let count = list.len(steps)
+    let shift = mark_shift(count, end)
+    let mut marks: List[u64] = list.filled((end >> shift) + 2, 0)
+    let mut most = 0u64
+    for step in steps {
+        let mark = step >> bits >> shift
+        marks[mark] += 1
+        most = order.max(most, marks[mark])
+    }
+    if most > CROWDED {
+        let mut sorted = take steps
+        list.sort_ordered(mut sorted)
+        return new_walk_sorted(take sorted, bits, end)
+    }
+    let mut before = 0u64
+    for mark in 0u64 .. list.len(marks) {
+        before += marks[mark]
+        marks[mark] = before
+    }
+    let mut out: List[u64] = list.filled(count, 0)
+    for step in steps {
+        let mark = step >> bits >> shift
+        marks[mark] -= 1
+        out[marks[mark]] = step
+    }
+    for i in 1u64 .. count {
+        let step = out[i]
+        let mut at = i
+        while at > 0 && out[at - 1] > step {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = step
+    }
+    Walk(steps: take out, bits, marks: take marks, shift)
+}
+
+fn new_walk_sorted(take steps: List[u64], bits: u64, end: u64) -> Walk {
+    let shift = mark_shift(list.len(steps), end)
+    let mut marks: List[u64] = list.with_capacity((end >> shift) + 2)
+    for at in 0u64 .. list.len(steps) {
+        while list.len(marks) <= steps[at] >> bits >> shift {
+            list.push(mut marks, at)
+        }
+    }
+    while list.len(marks) < (end >> shift) + 2 {
+        list.push(mut marks, list.len(steps))
+    }
+    Walk(steps: take steps, bits, marks: take marks, shift)
+}
+
+// The step that starts at pos, or the number of steps when none does.
+fn step_at(w: Walk, pos: u64) -> u64 noalloc {
+    let mut low = w.marks[pos >> w.shift]
+    let mut high = w.marks[(pos >> w.shift) + 1]
+    while low < high {
+        let mid = (low + high) / 2
+        if w.steps[mid] >> w.bits < pos {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low < list.len(w.steps) && w.steps[low] >> w.bits == pos {
+        low
+    } else {
+        list.len(w.steps)
+    }
+}
+
+type Waiting {
+    step: u64,
+    base: u64,
+    size: u64,
+}
+
+// Records the type and size of every object in the pack. A zero is left where the chain
+// leaves the pack, never ends or runs too deep.
+fn scan_headers(
+    mut repo: Repository,
+    pack: u64,
+    mut page: PackPage,
+    mut facts: List[u64],
+    first: u64,
+) -> Result[(), LoadFault] waits {
+    let mut reader = open_pack(repo, pack, 1)?
+    let width = repo.width
+    if let Some(mut available) = repo.indexes {
+        return scan_pack(mut reader, mut available[pack], width, mut page, mut facts, first)
+    }
+    Error(PackGone)
+}
+
+fn scan_pack(
+    mut reader: PackReader,
+    mut idx: Index,
+    width: u64,
+    mut page: PackPage,
+    mut facts: List[u64],
+    first: u64,
+) -> Result[(), LoadFault] waits {
+    let mut index_file: Option[HostFile] = None
+    let count = idx.count
+    let end = check_pack(mut reader.file, mut page, mut idx, mut index_file, width)?
+    let bits = bit_length(count)
+    let mut steps: List[u64] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let pos = pack_position(mut idx, mut index_file, width, i)?
+        if pos >= end || pos >> (64 - bits) != 0 {
+            return Error(Invalid("invalid Git pack offset"))
+        }
+        list.push(mut steps, pos << bits | i)
+    }
+    let walk = new_walk(take steps, bits, end)
+    let rows = (1u64 << bits) - 1
+    // Chain depth and type of each resolved step. The last stays zero, for a base that is not here.
+    let mut known: List[u64] = list.filled(count + 1, 0)
+    let mut waiting: List[Waiting] = []
+    let mut head: Bytes = list.with_capacity(LOOSE_HEADER)
+    for at in 0u64 .. count {
+        let step = walk.steps[at]
+        let pos = step >> bits
+        let h = read_header(
+            mut reader.file,
+            mut page,
+            mut head,
+            mut idx,
+            mut index_file,
+            width,
+            pos,
+            end,
+            true,
+            false,
+        )
+            ?=> |why| Invalid(clone(why))
+        if h.code < 6 {
+            let code: u64 = int.widen(h.code)
+            known[at] = code
+            facts[first + (step & rows)] = h.size << 3 | code
+            continue
+        }
+        let base = step_at(walk, h.base)
+        if known[base] == 0 {
+            list.push(mut waiting, Waiting(step: at, base, size: h.size))
+        } else if known[base] >> 3 < 128 {
+            known[at] = known[base] + 8
+            facts[first + (step & rows)] = h.size << 3 | known[base] & MASK
+        }
+    }
+    // A base named by its ID may come later in the pack.
+    for _ in 0u64 .. 128 {
+        let mut kept = 0u64
+        for i in 0u64 .. list.len(waiting) {
+            let w = waiting[i]
+            let base = known[w.base]
+            if base == 0 {
+                waiting[kept] = w
+                kept += 1
+            } else if base >> 3 < 128 {
+                known[w.step] = base + 8
+                facts[first + (walk.steps[w.step] & rows)] = w.size << 3 | base & MASK
+            }
+        }
+        if kept == 0 || kept == list.len(waiting) {
+            break
+        }
+        list.truncate(mut waiting, kept)
+    }
+    Ok(())
+}
+
+fn loose_header(
+    repo: Repository,
+    name: String,
+) -> Result[Option[(object.Kind, u64)], String] waits {
+    let path = "\(string.slice(name, 0, 2))/\(string.slice(name, 2, string.byte_len(name)))"
+    for (db, base) in repo.databases {
+        let mut file = match host.open(db, "\(base)\(path)", Read) {
+            Ok(take handle) => take handle,
+            Error(NotFound) => continue,
+            Error(_) => return Error("cannot read Git object \(name)"),
+        }
+        let mut input: Bytes = list.with_capacity(HEAD_ROOM)
+        let _ = host.read_at(mut file, 0, mut input) ?=> |_| "cannot read Git object \(name)"
+        let mut raw: Bytes = list.with_capacity(LOOSE_HEADER)
+        prefix.inflate(mut raw, input, 0, LOOSE_HEADER, 1, 1) ?=> |_| "invalid loose Git object"
+        let Some(header) = string.view_utf8(list.slice(raw, 0, list.len(raw) - 1)) else {
+            return Error("bad Git header")
+        }
+        let Some((word, digits)) = string.split_once(header, " ") else {
+            return Error("bad Git header")
+        }
+        let kind: object.Kind = match word {
+            "blob" => Blob,
+            "tree" => Tree,
+            "commit" => Commit,
+            "tag" => Tag,
+            _ => return Error("unsupported Git object type"),
+        }
+        let Ok(size) = int.parse::[u64](digits) else {
+            return Error("bad Git header")
+        }
+        if "\(size)" != digits || size >= 1u64 << 60 {
+            return Error("bad Git header")
+        }
+        return Ok(Some((take kind, size)))
+    }
+    Ok(None)
+}
+
+// Follows one chain by header. None sends the caller to the verified reader.
+fn packed_header(
+    mut repo: Repository,
+    id: object.Id,
+) -> Result[Option[(object.Kind, u64)], String] waits {
+    let (pack, start) = match locate(mut repo, id) {
+        Ok(found) => found,
+        Error(Invalid(why)) => return Error(clone(why)),
+        Error(_) => return Ok(None),
+    }
+    let slot = match ensure_held(mut repo, pack) {
+        Ok(at) => at,
+        Error(Invalid(why)) => return Error(clone(why)),
+        Error(_) => return Ok(None),
+    }
+    if let Some(mut available) = repo.indexes {
+        return header_chain(mut repo.held[slot], mut available[pack], repo.width, start)
+    }
+    Ok(None)
+}
+
+fn header_chain(
+    mut reader: PackReader,
+    mut idx: Index,
+    width: u64,
+    start: u64,
+) -> Result[Option[(object.Kind, u64)], String] waits {
+    let mut index_file: Option[HostFile] = None
+    if list.capacity(reader.head_buf) < LOOSE_HEADER {
+        list.reserve(mut reader.head_buf, LOOSE_HEADER)
+    }
+    if reader.end == 0 {
+        if list.capacity(reader.head.input) == 0 {
+            list.reserve(mut reader.head.input, HEAD_PAGE)
+        }
+        let checked = check_pack(mut reader.file, mut reader.head, mut idx, mut index_file, width)
+        reader.end = match checked {
+            Ok(at) => at,
+            Error(Invalid(why)) => return Error(clone(why)),
+            Error(_) => return Ok(None),
+        }
+    }
+    let end = reader.end
+    let mut pos = start
+    let mut size: Option[u64] = None
+    let mut places = replace(mut reader.head_places, [])
+    list.clear(mut places)
+    for _ in 0u64 .. 129 {
+        let need_size = option.is_none(size)
+        let known = if !need_size {
+            known_kind(reader, pos)
+        } else {
+            None
+        }
+        let h = if let Some(code) = known {
+            Header(code, base: 0, size: 0)
+        } else {
+            read_header(
+                mut reader.file,
+                mut reader.head,
+                mut reader.head_buf,
+                mut idx,
+                mut index_file,
+                width,
+                pos,
+                end,
+                need_size,
+                true,
+            )?
+        }
+        let answer = option.unwrap_or(size, h.size)
+        list.push(mut places, pos)
+        let kind: Option[object.Kind] = match h.code {
+            1 => Some(Commit),
+            2 => Some(Tree),
+            3 => Some(Blob),
+            4 => Some(Tag),
+            _ => None,
+        }
+        if let Some(take found) = take kind {
+            learn_kinds(mut reader, places, h.code)
+            reader.head_places = take places
+            return Ok(Some((take found, answer)))
+        }
+        if h.base == 0 {
+            reader.head_places = take places
+            return Ok(None)
+        }
+        size = Some(answer)
+        pos = h.base
+    }
+    reader.head_places = take places
+    Ok(None)
+}
+
+/// Returns the type and size that the object's header claims, without reading its body.
+pub fn unverified_header(
+    mut repo: Repository,
+    id: object.Id,
+) -> Result[(object.Kind, u64), String] waits {
+    if object.format(id) != repo.format {
+        return Error("wrong Git object format")
+    }
+    if let Never = view repo.replaced {
+        return stored_header(mut repo, id)
+    }
+    match replacement(mut repo, id)? {
+        Some(other) => match stored_header(mut repo, other) {
+            Error(
+                why,
+            ) if why
+                == "missing Git object \(object.hex(other))" => Error(
+                "missing Git object \(object.hex(id))",
+            ),
+            Ok(found) => Ok(found),
+            Error(why) => Error(clone(why)),
+        },
+        None => stored_header(mut repo, id),
+    }
+}
+
+/// What `unverified_headers` found for many names.
+pub opaque type Headers {
+    // As in a `Listing`, and zero where nothing was found.
+    facts: List[u64],
+}
+
+pub fn no_headers() -> Headers {
+    Headers(facts: [])
+}
+
+/// The type and size for the name at this place, or `None` when only `unverified_header` can tell.
+pub fn found_header(h: Headers, i: u64) -> Option[(object.Kind, u64)] noalloc {
+    if h.facts[i] == 0 {
+        None
+    } else {
+        Some(fact_parts(h.facts[i]))
+    }
+}
+
+/// Looks up raw names, one after another in `names`, as `unverified_header` does. It goes through
+/// the indexes and packs in their own order, which takes fewer reads than one name at a time. It
+/// reports no faults: a name that it finds nothing for has to be asked for alone.
+pub fn unverified_headers(mut repo: Repository, names: Bytes, mut found: Headers) waits {
+    let width = repo.width
+    let count = list.len(names) / width
+    list.clear(mut found.facts)
+    list.fill(mut found.facts, count, 0)
+    if !takes_groups(mut repo) {
+        return
+    }
+    let bits = bit_length(count)
+    let low = (1u64 << bits) - 1
+    let mut keys = name_keys(names, width, count, bits)
+    let mut steps: List[u64] = list.with_capacity(count)
+    for pack in 0u64 .. pack_count(repo) {
+        list.clear(mut steps)
+        if result.is_err(locate_sorted(mut repo, pack, names, mut keys, bits, mut steps)) {
+            return
+        }
+        if list.is_empty(steps) {
+            continue
+        }
+        list.sort_ordered(mut steps)
+        let Ok(slot) = ensure_held(mut repo, pack) else {
+            return
+        }
+        let spread = (steps[list.len(steps) - 1] >> bits) - (steps[0] >> bits)
+        let size = if spread / list.len(steps) < FAR_PAGE {
+            CLOSE_PAGE
+        } else {
+            FAR_PAGE
+        }
+        if list.capacity(repo.held[slot].head.input) != size {
+            repo.held[slot]
+                .head = PackPage(input: list.with_capacity(size), start: 0, last: false, used: 0)
+        }
+        if let Some(mut available) = repo.indexes {
+            for step in steps {
+                let read = header_chain(
+                    mut repo.held[slot],
+                    mut available[pack],
+                    width,
+                    step >> bits,
+                )
+                if let Ok(Some((kind, size))) = read {
+                    found.facts[step & low] = size << 3 | kind_code(kind)
+                }
+            }
+        }
+    }
+}
+
+// Whether names can be looked up in the packs alone, many together.
+fn takes_groups(mut repo: Repository) -> bool waits {
+    let Never = view repo.replaced else {
+        return false
+    }
+    map.is_empty(repo.outside)
+        && map.is_empty(repo.unsaved)
+        && list.is_empty(repo.unlent)
+        && result.is_ok(ensure_indexes(mut repo))
+}
+
+// The first bits of each name and its number in the others, in order.
+fn name_keys(names: Bytes, width: u64, count: u64, bits: u64) -> List[u64] {
+    let low = (1u64 << bits) - 1
+    let mut keys: List[u64] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        list.push(mut keys, list.word_be::[u64](names, i * width) & ~low | i)
+    }
+    list.sort_ordered(mut keys)
+    take keys
+}
+
+// Names that a caller is about to ask for: one more than the first pack that has each, or 0, and
+// the position there. They hold while `scan` matches `repo.scans`.
+type Expected {
+    names: Bytes,
+    spots: List[(u64, u64)],
+    scan: u64,
+    next: u64,
+}
+
+fn nothing_expected() -> Expected {
+    Expected(names: [], spots: [], scan: 0, next: 0)
+}
+
+/// Looks up raw names, one after another in `names`, that `open_unverified` will be asked for. In
+/// the order of the indexes this takes fewer reads than one name at a time. It reports no faults:
+/// what it doesn't find is looked up again when it is asked for.
+pub fn expect_objects(mut repo: Repository, names: Bytes) waits {
+    let width = repo.width
+    let count = list.len(names) / width
+    let mut next = replace(mut repo.expected, nothing_expected())
+    list.clear(mut next.names)
+    list.clear(mut next.spots)
+    if !takes_groups(mut repo) {
+        return
+    }
+    list.append(mut next.names, names)
+    list.fill(mut next.spots, count, (0, 0))
+    next.scan = repo.scans
+    next.next = 0
+    let bits = bit_length(count)
+    let low = (1u64 << bits) - 1
+    let mut keys = name_keys(names, width, count, bits)
+    let mut steps: List[u64] = list.with_capacity(count)
+    for pack in 0u64 .. pack_count(repo) {
+        list.clear(mut steps)
+        let done = locate_sorted(mut repo, pack, names, mut keys, bits, mut steps)
+        for step in steps {
+            next.spots[step & low] = (pack + 1, step >> bits)
+        }
+        if result.is_err(done) {
+            break
+        }
+    }
+    repo.expected = take next
+}
+
+/// Says which of the names given to `expect_objects` is asked for next.
+pub fn expect_next(mut repo: Repository, i: u64) noalloc {
+    repo.expected.next = i
+}
+
+fn expected_spot(repo: Repository, raw: Bytes) -> Option[(u64, u64)] noalloc {
+    let i = repo.expected.next
+    if i >= list.len(repo.expected.spots)
+        || repo.expected.scan != repo.scans
+        || option.is_none(repo.indexes) {
+        return None
+    }
+    let (pack, pos) = repo.expected.spots[i]
+    let at = i * repo.width
+    if pack == 0
+        || list.compare_bytes(list.slice(repo.expected.names, at, at + repo.width), raw) != Equal {
+        return None
+    }
+    Some((pack - 1, pos))
+}
+
+// Adds the position in the pack and the low bits of each key whose name the pack's index has, and
+// leaves the other keys. The keys start with the names' first bits and are in order.
+fn locate_sorted(
+    mut repo: Repository,
+    pack: u64,
+    names: Bytes,
+    mut keys: List[u64],
+    bits: u64,
+    mut steps: List[u64],
+) -> Result[(), LoadFault] waits {
+    let width = repo.width
+    let low = (1u64 << bits) - 1
+    if let Some(mut available) = repo.indexes {
+        let mut file = replace(mut available[pack].file, None)
+        open_index(mut available[pack], mut file, width, repo.trust)?
+        let asked = list.len(keys)
+        let mut kept = 0u64
+        let mut done: Result[(), LoadFault] = Ok(())
+        for k in 0u64 .. asked {
+            let key = keys[k]
+            let at = (key & low) * width
+            match find_position(
+                mut available[pack],
+                mut file,
+                width,
+                list.slice(names, at, at + width),
+            ) {
+                Ok(
+                    Some(pos),
+                ) if pos >> (64 - bits) == 0 => list.push(mut steps, pos << bits | key & low),
+                Ok(_) => {
+                    keys[kept] = key
+                    kept += 1
+                },
+                Error(take fault) => {
+                    done = Error(take fault)
+                    break
+                },
+            }
+        }
+        list.truncate(mut keys, kept)
+        if pack < OPEN_INDEXES {
+            available[pack].file = take file
+        }
+        return take done
+    }
+    Ok(())
+}
+
+fn stored_header(mut repo: Repository, id: object.Id) -> Result[(object.Kind, u64), String] waits {
+    if let Some(found) = map.get(repo.outside, id) {
+        return Ok((
+            Blob,
+            match found {
+                Content(body) => list.len(body),
+                Length(size) => size,
+            },
+        ))
+    }
+    if let Some((kind, body)) = map.get(repo.unsaved, id) {
+        return Ok((kind, list.len(body)))
+    }
+    if !list.is_empty(repo.unlent) {
+        report_unlent(mut repo)
+    }
+    if option.is_none(repo.indexes) {
+        if let Some(found) = loose_header(repo, object.hex(id))? {
+            return Ok(found)
+        }
+        ensure_indexes(mut repo) ?=> |fault| load_error(fault)
+    }
+    if let Some(found) = packed_header(mut repo, id)? {
+        return Ok(found)
+    }
+    if let Some(found) = loose_header(repo, object.hex(id))? {
+        return Ok(found)
+    }
+    let obj = read(mut repo, id)?
+    Ok((clone(obj.kind), list.len(obj.body)))
+}
+
+fn list_loose(repo: Repository, mut names: Bytes) -> Result[(), String] waits {
+    for (dir, base) in repo.databases {
+        list_loose_in(repo, dir, base, mut names)?
+    }
+    Ok(())
+}
+
+fn list_loose_in(
+    repo: Repository,
+    dir: Dir,
+    base: String,
+    mut names: Bytes,
+) -> Result[(), String] waits {
+    let mut fans: List[std.dir.Entry] = []
+    std.dir.list(dir, mut fans, own_root(base)) ?=> |_| "cannot list Git object database"
+    for fan in fans {
+        let Directory = fan.kind else {
+            continue
+        }
+        if !oid(1, fan.name) {
+            continue
+        }
+        let mut files: List[std.dir.Entry] = []
+        std.dir.list(dir, mut files, Some("\(base)\(fan.name)"))
+            ?=> |_| "cannot list loose Git objects"
+        for file in files {
+            let File = file.kind else {
+                continue
+            }
+            let name = "\(fan.name)\(file.name)"
+            let Some(id) = object.parse(repo.format, name) else {
+                continue
+            }
+            if object.hex(id) == name {
+                object.append_raw(mut names, id)
+            }
+        }
+    }
+    Ok(())
+}
+
+// Returns each distinct name once in order, keeping the last row of equal names.
+fn distinct(names: Bytes, width: u64) -> List[u64] {
+    let count = list.len(names) / width
+    let mut keys: List[u64] = list.with_capacity(count)
+    let bits = bit_length(count)
+    let low = (1u64 << bits) - 1
+    for i in 0u64 .. count {
+        list.push(mut keys, list.word_be::[u64](names, i * width) & ~low | i)
+    }
+    list.sort_ordered(mut keys)
+    let mut kept: List[u64] = list.with_capacity(count)
+    let mut at = 0u64
+    while at < count {
+        let start = at
+        at += 1
+        while at < count && keys[at] & ~low == keys[start] & ~low {
+            at += 1
+        }
+        if at - start == 1 {
+            list.push(mut kept, keys[start] & low)
+            continue
+        }
+        let mut run: List[u64] = []
+        for i in start .. at {
+            list.push(mut run, keys[i] & low)
+        }
+        list.sort_stable(
+            mut run,
+            scoped fn(a: u64, b: u64) -> Order {
+                list.compare_bytes(
+                    list.slice(names, a * width, (a + 1) * width),
+                    list.slice(names, b * width, (b + 1) * width),
+                )
+            },
+        )
+        for i in 0u64 .. list.len(run) {
+            if i + 1 < list.len(run) {
+                let a = run[i] * width
+                let b = run[i + 1] * width
+                if list.slice(names, a, a + width) == list.slice(names, b, b + width) {
+                    continue
+                }
+            }
+            list.push(mut kept, run[i])
+        }
+    }
+    take kept
+}
+
+// Adds the names in every index, and returns how many packs there are.
+fn list_packed(mut repo: Repository, mut names: Bytes) -> Result[u64, LoadFault] waits {
+    open_indexes(mut repo)?
+    let mut packs = 0u64
+    if let Some(mut indexes) = repo.indexes {
+        packs = list.len(indexes)
+        for i in 0u64 .. packs {
+            let mut file: Option[HostFile] = None
+            add_names(mut indexes[i], mut file, repo.width, mut names)?
+        }
+    }
+    Ok(packs)
+}
+
+fn list_objects(
+    mut repo: Repository,
+    headers: bool,
+    stored: bool,
+) -> Result[Listing, String] waits {
+    let width = repo.width
+    let mut names: Bytes = []
+    list_loose(repo, mut names)?
+    let loose = list.len(names) / width
+    let start = list.len(names)
+    let mut listed = list_packed(mut repo, mut names)
+    if let Error(PackGone) = view listed {
+        // A repack replaced the pack set after it was listed.
+        repo.indexes = None
+        list.truncate(mut names, start)
+        listed = list_packed(mut repo, mut names)
+    }
+    let packs = take listed ?=> |fault| load_error(fault)
+    let total = list.len(names) / width
+    let mut facts: List[u64] = []
+    if headers {
+        list.fill(mut facts, total, 0)
+        let mut page = PackPage(
+            input: list.with_capacity(PACK_PAGE),
+            start: 0,
+            last: false,
+            used: 0,
+        )
+        let mut first = loose
+        for pack in 0u64 .. packs {
+            // A pack that a repack removed leaves zeros for the verified reader below.
+            if let Error(Invalid(why)) = scan_headers(mut repo, pack, mut page, mut facts, first) {
+                return Error(clone(why))
+            }
+            if let Some(indexes) = view repo.indexes {
+                first += indexes[pack].count
+            }
+        }
+    }
+    // One index alone is already unique and in order.
+    let single = loose == 0 && packs == 1 && !stored
+    let mut rows = if single {
+        []
+    } else {
+        distinct(names, width)
+    }
+    if stored {
+        rows = as_stored(mut repo, packs, loose, total, rows) ?=> |fault| load_error(fault)
+    }
+    let count = if single {
+        total
+    } else {
+        list.len(rows)
+    }
+    let mut out: Bytes = []
+    let mut known: List[u64] = []
+    if !single {
+        list.reserve(mut out, count * width)
+        for row in rows {
+            list.append(mut out, list.slice(names, row * width, (row + 1) * width))
+            if headers {
+                list.push(mut known, facts[row])
+            }
+        }
+        names = take out
+        facts = take known
+    }
+    for i in 0u64 .. list.len(facts) {
+        if facts[i] != 0 {
+            continue
+        }
+        let raw = list.slice(names, i * width, (i + 1) * width)
+        let id = option.unwrap(object.from_bytes(repo.format, raw))
+        let mut found: Option[(object.Kind, u64)] = None
+        if !single && rows[i] < loose {
+            found = loose_header(repo, object.hex(id))?
+        }
+        let (kind, size) = match found {
+            Some(header) => header,
+            None => {
+                let obj = read(mut repo, id)?
+                (clone(obj.kind), list.len(obj.body))
+            },
+        }
+        facts[i] = size << 3 | kind_code(kind)
+    }
+    Ok(Listing(format: repo.format, names: take names, facts: take facts))
+}
+
+// Puts rows of the names of loose objects and of each pack's index in the order in which the
+// objects are stored.
+fn as_stored(
+    mut repo: Repository,
+    packs: u64,
+    loose: u64,
+    total: u64,
+    rows: List[u64],
+) -> Result[List[u64], LoadFault] waits {
+    let mut wanted: List[bool] = list.filled(total, false)
+    for row in rows {
+        wanted[row] = true
+    }
+    let mut out: List[u64] = list.with_capacity(list.len(rows))
+    for row in rows {
+        if row < loose {
+            list.push(mut out, row)
+        }
+    }
+    let mut first = loose
+    let mut steps: List[u64] = []
+    for pack in 0u64 .. packs {
+        if let Some(mut available) = repo.indexes {
+            let mut file: Option[HostFile] = None
+            let count = available[pack].count
+            let bits = bit_length(count)
+            list.clear(mut steps)
+            for i in 0u64 .. count {
+                if !wanted[first + i] {
+                    continue
+                }
+                let pos = pack_position(mut available[pack], mut file, repo.width, i)?
+                if pos >> (64 - bits) != 0 {
+                    return Error(Invalid("invalid Git pack offset"))
+                }
+                list.push(mut steps, pos << bits | i)
+            }
+            list.sort_ordered(mut steps)
+            for step in steps {
+                list.push(mut out, first + (step & (1u64 << bits) - 1))
+            }
+            first += count
+        }
+    }
+    Ok(take out)
+}
+
+/// Lists every object once, those of a pack one after another as the pack has them. With `headers`
+/// it adds the type and size that each header claims.
+pub fn unverified_objects_as_stored(
+    mut repo: Repository,
+    headers: bool,
+) -> Result[Listing, String] waits {
+    list_objects(mut repo, headers, true)
+}
+
+/// Lists every object name once in order.
+pub fn objects(mut repo: Repository) -> Result[Listing, String] waits {
+    list_objects(mut repo, false, false)
+}
+
+/// Lists every object once in order with the type and size that its header claims.
+pub fn unverified_objects(mut repo: Repository) -> Result[Listing, String] waits {
+    list_objects(mut repo, true, false)
+}

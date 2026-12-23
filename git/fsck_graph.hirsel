@@ -1,0 +1,774 @@
+// The object is stored and its own bytes are sound.
+const HERE: u8 = 1
+
+// Its links are in the table.
+const READ: u8 = 2
+
+// Another object links to it.
+const USED: u8 = 4
+
+const WALKED: u8 = 8
+
+// A tree uses it as .gitmodules or .gitattributes.
+const MODULES_FILE: u8 = 16
+
+const ATTRIBUTES_FILE: u8 = 32
+
+const COMMIT: u8 = 1
+
+const TREE: u8 = 2
+
+const BLOB: u8 = 3
+
+const TAG: u8 = 4
+
+// A link whose target is known to be of another kind, less the kind it asked for.
+const WRONG_LINK: u32 = 4294967295
+
+// Every object met, by row, and what each one names. Kinds are zero until something claims one.
+type FsckGraph {
+    names: NameSet,
+    kinds: Bytes,
+    flags: Bytes,
+    starts: List[u64],
+    counts: List[u32],
+    links: List[u32],
+    // How a user could write the object, when asked for.
+    titles: Map[u64, String],
+    todo: List[u64],
+    // The rows in the order to list them. See `place_row`.
+    shelf: List[u64],
+    shelved: u64,
+    // Rows of names seen lately, by the start of the name.
+    recent: List[u32],
+    // The entries of the tree that is being read.
+    entries: List[RawEntry],
+    // Whether two objects disagreed about a kind, or one could not be read.
+    amiss: bool,
+    // Objects that are stored but bad. True for one in a pack that the index doesn't name, which Git
+    // doesn't call missing.
+    bad: Map[u64, bool],
+}
+
+const RECENT: u64 = 8192
+
+fn new_graph(width: u64) -> FsckGraph {
+    FsckGraph(
+        names: new_names(width),
+        kinds: [],
+        flags: [],
+        starts: [],
+        counts: [],
+        links: [],
+        titles: map.new(),
+        todo: [],
+        shelf: list.filled(SHELF_START, NO_BOOK),
+        shelved: 0,
+        recent: list.filled(RECENT, 0),
+        entries: [],
+        amiss: false,
+        bad: map.new(),
+    )
+}
+
+type FsckRun {
+    log: FsckLog,
+    graph: FsckGraph,
+    plan: FsckPlan,
+    // Where the user finds each object folder, and each pack of `repo.indexes` without its ending.
+    stores: List[String],
+    packs: List[String],
+    shallow: Map[String, ()],
+    promised: Option[Map[object.Id, ()]],
+    unusable: List[UnusablePack],
+    // The packs in the order in which Git asks them: a place in `Repository.indexes`, or with
+    // `UNUSABLE` one in `unusable`.
+    asked: List[u64],
+    // While some pack can't be used: the objects Git has read, and those it lists, in its order.
+    met: Map[u64, ()],
+    listed: List[u64],
+    // How many objects the packs hold, and how many of them are checked.
+    packed: u64,
+    seen: u64,
+    // What to say about reverse indexes, which Git reads at the end.
+    later: Bytes,
+    // How many places to start from were found.
+    heads: u64,
+}
+
+fn claim_code(kind: object.Kind) -> u8 noalloc {
+    match kind {
+        Commit => COMMIT,
+        Tree => TREE,
+        Blob => BLOB,
+        Tag => TAG,
+    }
+}
+
+fn code_name(code: u8) -> String {
+    match code {
+        1 => "commit",
+        2 => "tree",
+        3 => "blob",
+        4 => "tag",
+        _ => "unknown",
+    }
+}
+
+fn id_at_row(repo: Repository, graph: FsckGraph, row: u64) -> object.Id {
+    option.unwrap(object.from_bytes(repo.format, name_at(graph.names, row)))
+}
+
+fn row_hex(graph: FsckGraph, row: u64) -> String {
+    std.hex.encode(name_at(graph.names, row))
+}
+
+fn row_of(mut graph: FsckGraph, name: Bytes) -> u64 {
+    let place = list.word_le::[u64](name, 0) & (RECENT - 1)
+    let near: u64 = int.widen(graph.recent[place])
+    if near < list.len(graph.kinds) && name_at(graph.names, near) == name {
+        return near
+    }
+    let (row, new) = add_name(mut graph.names, name)
+    if new {
+        list.push(mut graph.kinds, 0)
+        list.push(mut graph.flags, 0)
+        list.push(mut graph.starts, 0)
+        list.push(mut graph.counts, 0)
+    }
+    graph.recent[place] = int.narrow(row)
+    row
+}
+
+// Makes room at once for this many more objects.
+fn expect_rows(mut graph: FsckGraph, more: u64) {
+    widen_names(mut graph.names, name_count(graph.names) + more)
+    list.reserve(mut graph.kinds, more)
+    list.reserve(mut graph.flags, more)
+    list.reserve(mut graph.starts, more)
+    list.reserve(mut graph.counts, more)
+}
+
+fn id_row(mut graph: FsckGraph, id: object.Id) -> u64 {
+    row_of(mut graph, list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)))
+}
+
+// Holds an object to one kind. The first claim wins, whether it was right or not.
+fn claim(mut run: FsckRun, row: u64, code: u8) -> bool {
+    let known = run.graph.kinds[row]
+    if known == 0 {
+        run.graph.kinds[row] = code
+        return true
+    }
+    if known != code {
+        run.graph.amiss = true
+        let hex = row_hex(run.graph, row)
+        report_line(
+            mut run.log, "error: object \(hex) is a \(code_name(known)), not a \(code_name(code))",
+        )
+    }
+    known == code
+}
+
+// Holds what an object names to the kinds it says, before anything else is read.
+fn claim_needs(mut run: FsckRun, format: object.Format, id: object.Id, obj: Object) {
+    if obj.kind != Commit && obj.kind != Tag {
+        return
+    }
+    // What is wrong with the object itself is said when its turn comes.
+    let said = list.len(run.log.report.err)
+    let read = header_links(mut run.log, format, id, obj.kind, obj.body)
+    list.truncate(mut run.log.report.err, said)
+    let Some(needs) = read else {
+        return
+    }
+    for need in needs {
+        let row = id_row(mut run.graph, need.id)
+        place_row(mut run.graph, row)
+        if !claim(mut run, row, claim_code(need.kind)) {
+            return
+        }
+    }
+}
+
+// Takes in a sound blob, which names nothing. False when something took it for another kind.
+fn take_blob(mut run: FsckRun, row: u64) -> bool {
+    if run.graph.flags[row] & READ != 0 {
+        return true
+    }
+    if !claim(mut run, row, BLOB) {
+        return false
+    }
+    run.graph.flags[row] |= HERE | READ
+    true
+}
+
+// Takes in what an object names, and reports the rules it breaks unless only links matter. False
+// when Git could not make sense of it.
+fn take_object(
+    mut run: FsckRun,
+    format: object.Format,
+    id: object.Id,
+    kind: object.Kind,
+    body: Bytes,
+) -> bool {
+    let row = id_row(mut run.graph, id)
+    tell_object(mut run, kind, id)
+    // Git says what is wrong with an object once for each copy of it.
+    let again = run.graph.flags[row] & READ != 0
+    if again && (kind == Blob || run.plan.connectivity) {
+        return true
+    }
+    if !claim(mut run, row, claim_code(kind)) {
+        return false
+    }
+    let start = list.len(run.graph.links)
+    match kind {
+        Blob => (),
+        Tree => take_entries(mut run, format, id, body),
+        _ => {
+            if !take_header(mut run, format, id, kind, body) {
+                list.truncate(mut run.graph.links, start)
+                run.graph.amiss = true
+                return false
+            }
+        },
+    }
+    if again {
+        list.truncate(mut run.graph.links, start)
+        return true
+    }
+    let end = list.len(run.graph.links)
+    for i in start .. end {
+        let to = run.graph.links[i]
+        if to < WRONG_LINK - 4 {
+            run.graph.flags[int.widen(to)] |= USED
+        }
+    }
+    run.graph.starts[row] = start
+    run.graph.counts[row] = int.narrow(end - start)
+    run.graph.flags[row] |= HERE | READ
+    true
+}
+
+fn take_header(
+    mut run: FsckRun,
+    format: object.Format,
+    id: object.Id,
+    kind: object.Kind,
+    body: Bytes,
+) -> bool {
+    let Some(needs) = header_links(mut run.log, format, id, kind, body) else {
+        return false
+    }
+    let hex = object.hex(id)
+    let cut = kind == Commit && map.contains(run.shallow, hex)
+    for i in 0u64 .. list.len(needs) {
+        if cut && i > 0 {
+            break
+        }
+        let to = id_row(mut run.graph, needs[i].id)
+        if !claim(mut run, to, claim_code(needs[i].kind)) {
+            let target = object.hex(needs[i].id)
+            let line = if kind == Tag {
+                "error: bad tag pointer to \(target) in \(hex)"
+            } else if i == 0 {
+                "error: bad tree pointer \(target) in commit \(hex)"
+            } else {
+                "error: bad parent \(target) in commit \(hex)"
+            }
+            report_line(mut run.log, line)
+            return false
+        }
+        list.push(mut run.graph.links, int.narrow(to))
+    }
+    if run.plan.connectivity {
+        return true
+    }
+    let status = replace(mut run.log.report.status, 0)
+    check_headers(mut run.log, format, id, kind, body)
+    let sound = run.log.report.status == 0
+    run.log.report.status |= status
+    if !sound {
+        return true
+    }
+    if run.plan.root && kind == Commit && list.len(needs) == 1 {
+        list.append(mut run.log.report.out, raw_bytes("root \(hex)\n"))
+    }
+    if run.plan.tags && kind == Tag {
+        let start = option.unwrap_or(std.list.find_slice(body, b"\ntag "), 0) + 5
+        let end = option.unwrap_or(
+            std.list.find_byte(body, start, list.len(body), b'\n'),
+            list.len(body),
+        )
+        let name = raw_text(list.slice(body, start, end))
+        let target = "\(object.name(needs[0].kind)) \(object.hex(needs[0].id))"
+        let line = "tagged \(target) (\(name)) in \(hex)\n"
+        list.append(mut run.log.report.out, raw_bytes(line))
+    }
+    true
+}
+
+fn take_entries(mut run: FsckRun, format: object.Format, id: object.Id, body: Bytes) {
+    let width = object.width(format)
+    let mut entries = replace(mut run.graph.entries, [])
+    list.clear(mut entries)
+    let fault = raw_entries(body, width, mut entries)
+    if let Some(why) = fault && run.plan.connectivity {
+        report_line(mut run.log, "error: \(why)")
+    }
+    let mut broken = option.is_some(fault) && list.is_empty(entries)
+    for e in entries {
+        let Some(kind) = entry_kind(e.mode) else {
+            continue
+        }
+        let to = row_of(mut run.graph, list.slice(body, e.id, e.end))
+        let code = claim_code(kind)
+        if claim(mut run, to, code) {
+            list.push(mut run.graph.links, int.narrow(to))
+        } else {
+            broken = true
+            list.push(mut run.graph.links, WRONG_LINK - int.widen::[u8, u32](code))
+        }
+    }
+    if run.plan.connectivity {
+        run.graph.entries = take entries
+        return
+    }
+    if broken {
+        report_line(mut run.log, "error in tree \(object.hex(id)): broken links")
+        run.log.report.status |= BAD_OBJECT
+    }
+    let mut special: List[(u64, SpecialFile)] = []
+    check_entries(mut run.log, width, id, body, entries, fault, mut special)
+    run.graph.entries = take entries
+    for (from, file) in special {
+        let row = row_of(mut run.graph, list.slice(body, from, from + width))
+        run.graph.flags[row] |= if file == Modules {
+            MODULES_FILE
+        } else {
+            ATTRIBUTES_FILE
+        }
+    }
+}
+
+fn is_missing_by_promise(
+    mut repo: Repository,
+    mut run: FsckRun,
+    row: u64,
+) -> Result[bool, String] waits {
+    let id = id_at_row(repo, run.graph, row)
+    is_promised(mut repo, mut run.promised, id)
+}
+
+// Starts the walk from an object too.
+fn add_root(mut run: FsckRun, row: u64, title: String) {
+    if run.plan.name_objects && !map.contains(run.graph.titles, row) {
+        map.insert(mut run.graph.titles, row, clone(title))
+    }
+    if run.graph.flags[row] & WALKED == 0 {
+        run.graph.flags[row] |= WALKED
+        list.push(mut run.graph.todo, row)
+    }
+}
+
+fn shown_row(graph: FsckGraph, row: u64) -> String {
+    let hex = row_hex(graph, row)
+    match map.get(graph.titles, row) {
+        Some(title) => "\(hex) (\(title))",
+        None => take hex,
+    }
+}
+
+fn padded(word: String) -> String {
+    "\(string.slice("       ", string.byte_len(word), 7))\(word)"
+}
+
+fn broken_link(mut run: FsckRun, from: u64, code: u8, to: Option[u64]) {
+    let start = "broken link from \(padded(code_name(run.graph.kinds[from])))"
+    let end = padded(code_name(code))
+    let mut line = "\(start) \(shown_row(run.graph, from))\n"
+    string.push(
+        mut line,
+        match to {
+            Some(row) => "              to \(end) \(shown_row(run.graph, row))\n",
+            // Git starts both lines alike when the kind is what is wrong.
+            None => "broken link from \(end) unknown\n",
+        },
+    )
+    list.append(mut run.log.report.out, raw_bytes(line))
+    run.log.report.status |= BAD_LINK
+}
+
+// Follows every link from the roots.
+fn walk_links(mut repo: Repository, mut run: FsckRun) -> Result[(), String] waits {
+    while let Some(row) = list.pop(mut run.graph.todo) {
+        if run.graph.flags[row] & HERE == 0 {
+            // Without `full`, a pack's object is only read where the walk starts.
+            if run.plan.full || run.graph.kinds[row] == BLOB {
+                continue
+            }
+            let id = id_at_row(repo, run.graph, row)
+            look_for(mut repo, mut run, id, 1)?
+            if !load_unlisted(mut repo, mut run, row)? {
+                continue
+            }
+        } else if run.graph.kinds[row] != BLOB {
+            read_once(mut repo, mut run, row)?
+        }
+        if run.graph.flags[row] & READ == 0 {
+            if run.graph.kinds[row] == BLOB || !load_row(mut repo, mut run, row)? {
+                continue
+            }
+        }
+        let first = run.graph.starts[row]
+        let count: u64 = int.widen(run.graph.counts[row])
+        let titles = child_titles(mut repo, run, row)?
+        if run.graph.kinds[row] == TREE {
+            place_links(mut run.graph, row)
+        }
+        for i in 0u64 .. count {
+            let link = run.graph.links[first + i]
+            if link >= WRONG_LINK - 4 {
+                broken_link(mut run, row, int.narrow(WRONG_LINK - link), None)
+                continue
+            }
+            let to: u64 = int.widen(link)
+            if i < list.len(titles) && !map.contains(run.graph.titles, to) {
+                map.insert(mut run.graph.titles, to, clone(titles[i]))
+            }
+            if run.graph.flags[to] & WALKED != 0 {
+                continue
+            }
+            run.graph.flags[to] |= WALKED
+            if run.graph.flags[to] & HERE != 0 {
+                list.push(mut run.graph.todo, to)
+            } else if !map.contains(run.graph.bad, to) {
+                let id = id_at_row(repo, run.graph, to)
+                look_for(mut repo, mut run, id, 1)?
+                if !run.plan.full && is_stored(mut repo, id)
+                    || is_missing_by_promise(mut repo, mut run, to)? {
+                    continue
+                }
+                let code = run.graph.kinds[to]
+                if code != TREE || id != object.identify(repo.format, Tree, []) {
+                    broken_link(mut run, row, code, Some(to))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Takes in what a pack's object names, when `full` is off and nothing checks the object itself.
+fn load_unlisted(mut repo: Repository, mut run: FsckRun, row: u64) -> Result[bool, String] waits {
+    let id = id_at_row(repo, run.graph, row)
+    if !is_stored(mut repo, id) {
+        return Ok(false)
+    }
+    let whole = replace(mut run.plan.connectivity, true)
+    let read = load_row(mut repo, mut run, row)
+    run.plan.connectivity = whole
+    read
+}
+
+// Reads an object that only its presence was known of.
+fn load_row(mut repo: Repository, mut run: FsckRun, row: u64) -> Result[bool, String] waits {
+    let id = id_at_row(repo, run.graph, row)
+    let trouble = if run.graph.kinds[row] != 0 {
+        "Could not read"
+    } else {
+        "Unknown object type for"
+    }
+    let mut read = load_once(mut repo, id, 0, NO_LIMIT, Unverified)
+    if run.plan.connectivity {
+        // Git asks for the kind first, and no name or length is checked here.
+        let mut short = false
+        if let Error(Invalid(_)) = view read {
+            if let Some(take obj) = cut_short(repo, id) {
+                read = Ok(take obj)
+                short = true
+            }
+        }
+        let known = run.graph.kinds[row]
+        if let Ok(obj) = view read {
+            let code = claim_code(obj.kind)
+            if known != 0 && code != known {
+                report_line(
+                    mut run.log, "error: Object \(object.hex(id)) not a \(code_name(known))",
+                )
+                return Ok(false)
+            }
+            if short && code == TREE {
+                run.graph.kinds[row] = code
+                report_line(mut run.log, "error: too-short tree object")
+                return Ok(false)
+            }
+        }
+    }
+    match read {
+        Ok(obj) => {
+            let sound = take_object(mut run, repo.format, id, obj.kind, obj.body)
+            place_row(mut run.graph, row)
+            place_links(mut run.graph, row)
+            Ok(sound)
+        },
+        Error(MissingObject(hex)) => {
+            if run.plan.connectivity {
+                report_line(mut run.log, "error: \(trouble) \(hex)")
+            } else {
+                run.graph.flags[row] &= 255 - HERE
+            }
+            Ok(false)
+        },
+        Error(_) => {
+            if let Some(why) = damaged(mut repo, mut run, id)? {
+                return Error(why)
+            }
+            report_line(mut run.log, "error: \(trouble) \(object.hex(id))")
+            Ok(false)
+        },
+    }
+}
+
+// Finds out what an object is. Like Git, this doesn't read the content of a blob.
+// Git looks each of these up again once it has listed them all.
+fn read_kind(mut repo: Repository, mut run: FsckRun, row: u64) -> Result[(), String] waits {
+    let id = id_at_row(repo, run.graph, row)
+    place_row(mut run.graph, row)
+    if !list.is_empty(run.unusable) {
+        if run.graph.kinds[row] == BLOB {
+            return Ok(())
+        }
+        look_for(mut repo, mut run, id, 1)?
+    }
+    if let Ok(Some((Blob, _))) = packed_header(mut repo, id) {
+        let _ = claim(mut run, row, BLOB)
+        return Ok(())
+    }
+    if let Ok(Some((Blob, _))) = loose_header(repo, object.hex(id)) {
+        let _ = claim(mut run, row, BLOB)
+        return Ok(())
+    }
+    if run.graph.kinds[row] == 0 && !list.is_empty(run.unusable) {
+        let looks = if is_stored(mut repo, id) {
+            1u64
+        } else {
+            2
+        }
+        look_for(mut repo, mut run, id, looks)?
+    }
+    let _ = load_row(mut repo, mut run, row)?
+    Ok(())
+}
+
+fn child_titles(
+    mut repo: Repository,
+    run: FsckRun,
+    row: u64,
+) -> Result[List[String], String] waits {
+    let mut out: List[String] = []
+    let Some(own) = map.get(run.graph.titles, row) else {
+        return Ok(take out)
+    }
+    match run.graph.kinds[row] {
+        1 => {
+            list.push(mut out, "\(own):")
+            for i in 1u64 .. int.widen::[u32, u64](run.graph.counts[row]) {
+                list.push(
+                    mut out,
+                    if i == 1 {
+                        parent_title(own)
+                    } else {
+                        "\(own)^\(i)"
+                    },
+                )
+            }
+        },
+        2 => {
+            let id = id_at_row(repo, run.graph, row)
+            let obj = load_once(mut repo, id, 0, NO_LIMIT, Unverified) ?=> |why| load_error(why)
+            let mut at = 0u64
+            while at < list.len(obj.body) {
+                let Ok(e) = raw_entry(obj.body, at, repo.width) else {
+                    break
+                }
+                at = e.end
+                let Some(kind) = entry_kind(e.mode) else {
+                    continue
+                }
+                let name = raw_text(list.slice(obj.body, e.name, e.id - 1))
+                list.push(
+                    mut out,
+                    if kind == Tree {
+                        "\(own)\(name)/"
+                    } else {
+                        "\(own)\(name)"
+                    },
+                )
+            }
+        },
+        4 => list.push(mut out, clone(own)),
+        _ => (),
+    }
+    Ok(take out)
+}
+
+fn parent_title(own: String) -> String {
+    if let Some(base) = string.strip_suffix(own, "^") {
+        return "\(base)~2"
+    }
+    if let Some((base, digits)) = string.rsplit_once(own, "~") {
+        if let Ok(steps) = int.parse::[u64](digits) {
+            return "\(base)~\(steps + 1)"
+        }
+    }
+    "\(own)^"
+}
+
+// Says what is missing and what nothing uses, in Git's order.
+fn report_rows(
+    mut repo: Repository,
+    mut run: FsckRun,
+    put: scoped fn(err: Bytes, out: Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    for i in 0u64 .. list.len(run.listed) {
+        let row = run.listed[i]
+        if row == NO_BOOK {
+            for n in 0u64 .. list.len(run.unusable) {
+                if run.unusable[n].blind {
+                    list.append(mut run.log.report.err, clone(run.unusable[n].line))
+                }
+            }
+        } else if run.graph.flags[row] & (HERE | READ | WALKED) == HERE {
+            read_kind(mut repo, mut run, row)?
+        }
+    }
+    for row in 0u64 .. list.len(run.graph.kinds) {
+        // Git keeps nothing about an object it only looked for in vain.
+        if run.graph.flags[row] & PLACED == 0
+            && run.graph.flags[row] & (HERE | USED | WALKED) != 0 {
+            place_row(mut run.graph, row)
+        }
+    }
+    for row in 0u64 .. list.len(run.graph.kinds) {
+        // This may find what an object names, and so what is used.
+        if list.is_empty(run.listed) && run.graph.flags[row] & (HERE | READ | WALKED) == HERE {
+            read_kind(mut repo, mut run, row)?
+        }
+    }
+    let slots = if run.graph.shelved == 0 {
+        0u64
+    } else {
+        list.len(run.graph.shelf)
+    }
+    say_checking(mut run, "connectivity (\(slots) objects)")
+    let mut finds: List[u64] = []
+    let mut line = string.new()
+    let mut place = 0u64
+    while place < list.len(run.graph.shelf) {
+        let book = run.graph.shelf[place]
+        place += 1
+        let row = book & wire.ROW
+        if book == NO_BOOK {
+            continue
+        }
+        if run.plan.verbose {
+            let hex = row_hex(run.graph, row)
+            say_checking(mut run, hex)
+        }
+        let flags = run.graph.flags[row]
+        if flags & HERE == 0 {
+            // What is wrong with an object in a pack was said before.
+            if map.get(run.graph.bad, row) == Some(true) {
+                continue
+            }
+            if flags & WALKED == 0 {
+                continue
+            }
+            let id = id_at_row(repo, run.graph, row)
+            if !list.is_empty(run.unusable) {
+                let _ = ask_packs(mut repo, mut run, id)?
+            }
+            if !run.plan.full && is_stored(mut repo, id)
+                || is_missing_by_promise(mut repo, mut run, row)? {
+                continue
+            }
+        } else if flags & WALKED != 0 {
+            continue
+        } else if run.graph.kinds[row] == 0 && run.plan.connectivity {
+            let id = id_at_row(repo, run.graph, row)
+            look_for(mut repo, mut run, id, 1)?
+        }
+        if flags & HERE != 0 && run.graph.kinds[row] == 0 && !run.plan.connectivity {
+            continue
+        }
+        let word = if flags & HERE == 0 {
+            run.log.report.status |= BAD_LINK
+            "missing"
+        } else if run.plan.unreachable {
+            "unreachable"
+        } else if flags & USED == 0 {
+            if run.plan.lost_found {
+                list.push(mut finds, row)
+            }
+            if !run.plan.dangling {
+                continue
+            }
+            "dangling"
+        } else {
+            continue
+        }
+        string.clear(mut line)
+        string.push(mut line, word)
+        string.push(mut line, " ")
+        string.push(mut line, code_name(run.graph.kinds[row]))
+        string.push(mut line, " ")
+        std.hex.encode_to(mut line, name_at(run.graph.names, row))
+        if let Some(title) = map.get(run.graph.titles, row) {
+            string.push(mut line, " (\(title))")
+            list.append(mut run.log.report.out, raw_bytes(line))
+        } else {
+            list.append(mut run.log.report.out, string.as_bytes(line))
+        }
+        list.push(mut run.log.report.out, b'\n')
+        if list.len(run.log.report.out) >= 65536 {
+            put(run.log.report.err, run.log.report.out)?
+            list.clear(mut run.log.report.err)
+            list.clear(mut run.log.report.out)
+        }
+    }
+    if run.plan.lost_found {
+        keep_finds(mut repo, run, finds)?
+    }
+    Ok(())
+}
+
+// Writes what nothing uses where a user can look at it.
+fn keep_finds(mut repo: Repository, run: FsckRun, rows: List[u64]) -> Result[(), String] waits {
+    if list.is_empty(rows) {
+        return Ok(())
+    }
+    check_writable(repo)?
+    ensure_child(repo.common, "lost-found")?
+    let lost = open_child(repo.common, "lost-found")?
+    ensure_child(lost, "commit")?
+    ensure_child(lost, "other")?
+    for row in rows {
+        let id = id_at_row(repo, run.graph, row)
+        let hex = object.hex(id)
+        let folder = if run.graph.kinds[row] == COMMIT {
+            "commit"
+        } else {
+            "other"
+        }
+        let mut data = string.into_bytes("\(hex)\n")
+        if run.graph.kinds[row] == BLOB {
+            let obj = load_once(mut repo, id, 0, NO_LIMIT, Named) ?=> |why| load_error(why)
+            data = clone(obj.body)
+        }
+        std.file.write(lost, "\(folder)/\(hex)", data)
+            ?=> |_| "could not write lost-found/\(folder)/\(hex)"
+    }
+    Ok(())
+}

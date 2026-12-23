@@ -1,0 +1,711 @@
+/// What to do about whitespace errors that a patch adds. `RefuseAll` names every one of them.
+pub type WhitespaceAction: key = Ignore | Warn | Fix | Refuse | RefuseAll
+
+pub fn whitespace_action(word: String) -> Option[WhitespaceAction] {
+    match word {
+        "nowarn" => Some(Ignore),
+        "warn" => Some(Warn),
+        "fix" | "strip" => Some(Fix),
+        "error" => Some(Refuse),
+        "error-all" => Some(RefuseAll),
+        _ => None,
+    }
+}
+
+/// Where a patch may go and what whitespace it may bring.
+pub type Fit: key {
+    // How many lines around a change must match. None for all that the patch has.
+    context: Option[u64],
+    whitespace: WhitespaceAction,
+    // Whether context may differ in how much whitespace it has.
+    loose: bool,
+    zero_context: bool,
+    // Whether a hunk may change lines that the one before it changed.
+    overlap: bool,
+}
+
+// What the configuration has patches do. `otherwise` is for whitespace errors it says nothing about.
+fn configured_fit(repo: Repository, otherwise: WhitespaceAction) -> Result[Fit, String] {
+    let mut fit = Fit(
+        context: None,
+        whitespace: otherwise,
+        loose: false,
+        zero_context: false,
+        overlap: false,
+    )
+    if let Some(word) = config_value(repo, "apply.whitespace") {
+        let Some(action) = whitespace_action(word) else {
+            return Error("unrecognized whitespace option '\(word)'")
+        }
+        fit.whitespace = action
+    }
+    if let Some(word) = config_value(repo, "apply.ignorewhitespace") {
+        fit.loose = match word {
+            "change" => true,
+            "no" | "false" | "never" | "none" => false,
+            _ => return Error("unrecognized whitespace ignore option '\(word)'"),
+        }
+    }
+    Ok(fit)
+}
+
+/// What the words of a command ask of where patches fit. The configuration decides the rest.
+pub type FitChoice {
+    whitespace: Option[WhitespaceAction],
+    loose: Option[bool],
+    zero_context: bool,
+    overlap: bool,
+    context: Option[u64],
+    // How many folders to drop from the names in a patch. None if nothing says so.
+    strip: Option[u64],
+}
+
+pub fn fit_choice() -> FitChoice {
+    FitChoice(
+        whitespace: None,
+        loose: None,
+        zero_context: false,
+        overlap: false,
+        context: None,
+        strip: None,
+    )
+}
+
+/// Takes in an option with its value attached, as in `-C1`. False for a word of another kind.
+pub fn choose_fit(mut choice: FitChoice, word: String) -> Result[bool, String] {
+    if word == "--unidiff-zero" {
+        choice.zero_context = true
+    } else if word == "--allow-overlap" {
+        choice.overlap = true
+    } else if word == "--ignore-whitespace" || word == "--ignore-space-change" {
+        choice.loose = Some(true)
+    } else if word == "--no-ignore-whitespace" || word == "--no-ignore-space-change" {
+        choice.loose = Some(false)
+    } else if let Some(name) = string.strip_prefix(word, "--whitespace=") {
+        let Some(action) = whitespace_action(name) else {
+            return Error("unrecognized whitespace option '\(name)'")
+        }
+        choice.whitespace = Some(action)
+    } else if let Some(n) = string.strip_prefix(word, "-C") {
+        let Ok(n) = settings.number(n) else {
+            return Error(BAD_CONTEXT)
+        }
+        if n < 0 {
+            return Error(BAD_CONTEXT)
+        }
+        choice.context = Some(int.narrow(n))
+    } else if let Some(n) = string.strip_prefix(word, "-p") {
+        choice.strip = Some(int.parse::[u64](n) ?=> |_| "invalid -p value")
+    } else {
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+const BAD_CONTEXT: String =
+    "switch `C' expects a non-negative integer value with an optional k/m/g suffix"
+
+/// As `configured_fit`, where the choice says nothing else.
+pub fn chosen_fit(
+    repo: Repository,
+    choice: FitChoice,
+    otherwise: WhitespaceAction,
+) -> Result[Fit, String] {
+    let mut fit = configured_fit(repo, otherwise)?
+    fit.whitespace = option.unwrap_or(choice.whitespace, fit.whitespace)
+    fit.loose = option.unwrap_or(choice.loose, fit.loose)
+    fit.context = choice.context
+    fit.zero_context = choice.zero_context
+    fit.overlap = choice.overlap
+    Ok(fit)
+}
+
+pub type HunkPosition {
+    number: u64,
+    line: u64,
+    offset: i64,
+}
+
+pub type HunkSearch {
+    number: u64,
+    wanted: Bytes,
+}
+
+/// What Git says while it applies a patch.
+pub type PatchNote =
+// A line of the patch, from one, what is wrong with it, and its text.
+    BadSpace(u64, String, Bytes)
+    // How many lines of context a hunk was left with before and after, and the line it went to.
+    | LessContext(u64, u64, u64)
+    // A progress or fallback line printed to stderr during `apply -3`.
+    | ApplyLine(String)
+    | CheckingPatch(Bytes)
+    | HunkFound(HunkPosition)
+    | HunkMissed(HunkSearch)
+    | AppliedPatch(Bytes)
+    // A file with hunks that did not fit, whether each did, and why they could not be saved.
+    | PartlyApplied(Bytes, List[bool], Option[String])
+    // A file that the paths asked for leave out.
+    | SkippedPatch(Bytes)
+    // Why a file's patch does not apply, also part of the outcome.
+    | PatchProblem(String)
+
+pub type PatchNotes {
+    notes: List[PatchNote],
+    // Lines with whitespace errors, and those of them that were fixed.
+    bad: u64,
+    fixed: u64,
+}
+
+pub fn patch_notes() -> PatchNotes {
+    PatchNotes(notes: [], bad: 0, fixed: 0)
+}
+
+const NAMED_FAULTS: u64 = 5
+
+fn note_space(mut said: PatchNotes, fit: Fit, line: u64, what: String, text: Bytes) {
+    said.bad += 1
+    if said.bad <= NAMED_FAULTS || fit.whitespace == RefuseAll {
+        list.push(mut said.notes, BadSpace(line, clone(what), clone(text)))
+    }
+}
+
+/// How many whitespace errors were counted but not named.
+pub fn unnamed_faults(said: PatchNotes) -> u64 {
+    let mut named = 0u64
+    for note in said.notes {
+        if let BadSpace(..) = note {
+            named += 1
+        }
+    }
+    said.bad - named
+}
+
+// Notes the whitespace errors of the lines a file's patch adds.
+fn check_added(mut rules: WhitespaceRules, fit: Fit, edit: Fragment, mut said: PatchNotes) {
+    let lines = patch_rows(edit, b'+')
+    let before = whole_lines(edit.old)
+    let mut last = 0u64
+    let mut next = 0u64
+    for i in 0u64 .. list.len(edit.rows) {
+        let code = edit.rows[i]
+        if code == b' ' || code == b'-' {
+            // A file that had such line ends may get more of them.
+            if last < list.len(before) && list.ends_with(before[last], b"\r\n") {
+                rules.returns = true
+            }
+            last += 1
+        }
+        if code != b' ' && code != b'+' {
+            continue
+        }
+        let line = view lines[next]
+        next += 1
+        // Lines around the change are named only when their errors would go too.
+        if code == b' ' && (fit.whitespace != Fix || edit.reversed) {
+            continue
+        }
+        let faults = whitespace_faults(rules, line)
+        if faults != "" {
+            // Git leaves the last byte out where no line end follows, unless that is an error.
+            let end = if lacks_end(rules, line) {
+                list.len(line)
+            } else {
+                int.saturating_sub(list.len(line), 1)
+            }
+            note_space(mut said, fit, edit.at + i + 1, faults, list.slice(line, 0, end))
+        }
+    }
+}
+
+fn fix_added(rules: WhitespaceRules, mut edit: Fragment, mut said: PatchNotes) {
+    let lines = patch_rows(edit, b'+')
+    let mut fixed: Bytes = []
+    let mut next = 0u64
+    for code in edit.rows {
+        if code == b' ' {
+            list.append(mut fixed, lines[next])
+        } else if code != b'+' {
+            continue
+        } else if fix_whitespace(rules, lines[next], mut fixed) {
+            said.fixed += 1
+        }
+        next += 1
+    }
+    edit.replacement = take fixed
+}
+
+// Gives each file its whitespace rules and checks what its patch adds.
+fn check_patches(
+    mut repo: Repository,
+    mut files: List[FilePatch],
+    fit: Fit,
+    mut said: PatchNotes,
+) -> Result[(), String] waits {
+    if fit.whitespace == Ignore {
+        return Ok(())
+    }
+    for i in 0u64 .. list.len(files) {
+        let name = view files[i].name
+        // Only the attributes at the top of the worktree speak for a file outside it.
+        let near = if result.is_ok(check_name(repo, name, tree.File)) {
+            clone(name)
+        } else {
+            clone(list.slice(name, rules.name_start(name), list.len(name)))
+        }
+        let rules = whitespace_of(mut repo, near)?
+        if let Some(mut rules) = take rules {
+            for j in 0u64 .. list.len(files[i].edits) {
+                check_added(mut rules, fit, files[i].edits[j], mut said)
+            }
+            files[i].spaces = Some(take rules)
+        } else {
+            files[i].spaces = None
+        }
+    }
+    // Only now is it known whether a file has carriage returns at its line ends. A patch without
+    // errors is left alone, down to a carriage return that ends it.
+    if fit.whitespace == Fix && said.bad > 0 {
+        for i in 0u64 .. list.len(files) {
+            if let Some(rules) = clone(files[i].spaces) {
+                for j in 0u64 .. list.len(files[i].edits) {
+                    fix_added(rules, mut files[i].edits[j], mut said)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn whole_lines(data: Bytes) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    let mut at = 0u64
+    while at < list.len(data) {
+        let end = if let Some(end) = std.list.find_byte(data, at, list.len(data), b'\n') {
+            end + 1
+        } else {
+            list.len(data)
+        }
+        list.push(mut out, clone(list.slice(data, at, end)))
+        at = end
+    }
+    take out
+}
+
+// Whether two lines differ at most in how much whitespace stands where both have some.
+fn loosely_equal(a: Bytes, b: Bytes) -> bool noalloc {
+    let mut n = list.len(a)
+    let mut m = list.len(b)
+    while n > 0 && (a[n - 1] == b'\n' || a[n - 1] == b'\r') {
+        n -= 1
+    }
+    while m > 0 && (b[m - 1] == b'\n' || b[m - 1] == b'\r') {
+        m -= 1
+    }
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < n && j < m {
+        if is_space(a[i]) && is_space(b[j]) {
+            while i < n && is_space(a[i]) {
+                i += 1
+            }
+            while j < m && is_space(b[j]) {
+                j += 1
+            }
+        } else if a[i] == b[j] {
+            i += 1
+            j += 1
+        } else {
+            return false
+        }
+    }
+    i == n && j == m
+}
+
+/// `Misplaced` holds the line, from one, where the first hunk that does not fit was made.
+type Placement = Placed(Bytes) | Misplaced(u64)
+
+const EXACT: Fit = Fit(
+    context: None,
+    whitespace: Ignore,
+    loose: false,
+    zero_context: false,
+    overlap: false,
+)
+
+type PatchText {
+    body: Bytes,
+    rows: List[(u64, u64, bool)],
+}
+
+type SearchWindow {
+    skip: u64,
+    omit: u64,
+    beginning: bool,
+    ending: bool,
+    wanted: i64,
+}
+
+fn context_sizes(edit: Fragment) -> (u64, u64) {
+    let mut before = 0u64
+    let mut after = 0u64
+    let mut changed = false
+    for code in edit.rows {
+        if code == b' ' {
+            if changed {
+                after += 1
+            } else {
+                before += 1
+            }
+        } else if code == b'+' || code == b'-' {
+            after = 0
+            changed = true
+        }
+    }
+    (before, after)
+}
+
+fn corrected_line(rules: WhitespaceRules, line: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    let _ = fix_whitespace(rules, line, mut out)
+    take out
+}
+
+fn fits_window(
+    file: PatchText,
+    pos: u64,
+    old: List[Bytes],
+    window: SearchWindow,
+    fit: Fit,
+    rules: Option[WhitespaceRules],
+) -> bool {
+    let size = list.len(old) - window.skip - window.omit
+    let used = order.min(size, list.len(file.rows) - pos)
+    if window.beginning && pos != 0 || window.ending && pos + used != list.len(file.rows) {
+        return false
+    }
+    if used < size {
+        let Some(style) = rules else {
+            return false
+        }
+        if fit.whitespace != Fix || used == 0 || !style.file_end {
+            return false
+        }
+        for i in used .. size {
+            if !only_space(old[window.skip + i]) {
+                return false
+            }
+        }
+    }
+    for i in 0 .. used {
+        let (a, b, busy) = file.rows[pos + i]
+        if busy {
+            return false
+        }
+        let line = list.slice(file.body, a, b)
+        let text = view old[window.skip + i]
+        if line == text {
+            continue
+        }
+        if i + 1 == size
+            && !window.ending
+            && list.ends_with(line, b"\n")
+            && list.slice(file.body, a, b - 1) == text {
+            continue
+        }
+        if fit.loose {
+            if loosely_equal(line, text) {
+                continue
+            }
+        } else if fit.whitespace == Fix {
+            if let Some(style) = rules {
+                if corrected_line(style, line) == corrected_line(style, text) {
+                    continue
+                }
+            }
+        }
+        return false
+    }
+    true
+}
+
+fn nearest_window(
+    file: PatchText,
+    old: List[Bytes],
+    window: SearchWindow,
+    fit: Fit,
+    rules: Option[WhitespaceRules],
+) -> Option[u64] {
+    let end = list.len(file.rows)
+    let size = list.len(old) - window.skip - window.omit
+    let mut center = end
+    if window.wanted >= 0 {
+        center = order.min(end, int.narrow(window.wanted))
+    }
+    if window.beginning {
+        center = 0
+    } else if window.ending && size <= end && fit.whitespace != Fix {
+        center = end - size
+    }
+    let last = if window.beginning || window.ending && fit.whitespace != Fix {
+        0
+    } else {
+        order.max(center, end - center)
+    }
+    for distance in 0 .. (last + 1) {
+        if distance <= end - center
+            && fits_window(file, center + distance, old, window, fit, rules) {
+            return Some(center + distance)
+        }
+        if distance > 0
+            && distance <= center
+            && fits_window(file, center - distance, old, window, fit, rules) {
+            return Some(center - distance)
+        }
+    }
+    None
+}
+
+fn patch_rows(edit: Fragment, side: u8) -> List[Bytes] {
+    let mut rows = if side == b'+' {
+        whole_lines(edit.replacement)
+    } else {
+        whole_lines(edit.old)
+    }
+    if list.ends_with(edit.rows, b"\\") {
+        let mut count = 0u64
+        for code in edit.rows {
+            if code == side || code == b' ' {
+                count += 1
+            }
+        }
+        while list.len(rows) < count {
+            list.push(mut rows, [])
+        }
+    }
+    take rows
+}
+
+fn hunk_rows(edit: Fragment, side: u8) -> List[Bytes] {
+    let mut rows = patch_rows(edit, side)
+    if edit.trim_lf && !list.is_empty(rows) {
+        let last = list.len(rows) - 1
+        let _ = list.pop(mut rows[last])
+    }
+    take rows
+}
+
+fn locate_edit(
+    file: PatchText,
+    edit: Fragment,
+    old: List[Bytes],
+    fit: Fit,
+    rules: Option[WhitespaceRules],
+    number: u64,
+    mut said: PatchNotes,
+) -> Option[(u64, SearchWindow)] {
+    let (left, right) = context_sizes(edit)
+    let center: i64 = int.narrow(order.max(1u64, edit.target_line) - 1)
+    let mut window = SearchWindow(
+        skip: 0,
+        omit: 0,
+        wanted: center,
+        beginning: edit.line == 0 || edit.line == 1 && !fit.zero_context,
+        ending: right == 0 && !fit.zero_context && edit.at != 0,
+    )
+    let mut height = order.max(left, right)
+    loop {
+        if let Some(pos) = nearest_window(file, old, window, fit, rules) {
+            return Some((pos, window))
+        }
+        if height <= option.unwrap_or(fit.context, height) {
+            let mut wanted = clone(edit.old)
+            if edit.trim_lf {
+                let _ = list.pop(mut wanted)
+            }
+            list.push(mut said.notes, HunkMissed(HunkSearch(number, wanted: take wanted)))
+            return None
+        }
+        if window.beginning || window.ending {
+            window.beginning = false
+            window.ending = false
+        } else {
+            height -= 1
+            if left > height {
+                window.skip += 1
+                window.wanted -= 1
+            }
+            if right > height {
+                window.omit += 1
+            }
+        }
+    }
+}
+
+fn render_edit(
+    file: PatchText,
+    pos: u64,
+    old: List[Bytes],
+    edit: Fragment,
+    window: SearchWindow,
+    fit: Fit,
+    rules: Option[WhitespaceRules],
+    mut said: PatchNotes,
+) -> List[Bytes] {
+    let mut result = hunk_rows(edit, b'+')
+    if list.is_empty(edit.rows) {
+        return take result
+    }
+    let mut added: List[u64] = []
+    let mut input = 0u64
+    let mut output = 0u64
+    let mut source = edit.at
+    for code in edit.rows {
+        source += 1
+        if code == b'+' {
+            list.push(mut added, source)
+            output += 1
+        } else if code == b'-' {
+            input += 1
+        } else if code == b' ' {
+            if input >= window.skip && input < list.len(old) - window.omit {
+                let index = pos + input - window.skip
+                if index < list.len(file.rows) {
+                    let (a, b, _) = file.rows[index]
+                    let line = list.slice(file.body, a, b)
+                    if !list.ends_with(old[input], b"\n")
+                        && list.ends_with(line, b"\n")
+                        && list.slice(file.body, a, b - 1) == old[input] {
+                        result[output] = clone(old[input])
+                    } else if fit.loose {
+                        result[output] = clone(line)
+                    } else if fit.whitespace == Fix && old[input] != line {
+                        if let Some(style) = rules {
+                            result[output] = corrected_line(style, line)
+                        }
+                    }
+                }
+            }
+            list.push(mut added, 0)
+            input += 1
+            output += 1
+        }
+    }
+    let reached = pos + list.len(old) - window.skip - window.omit
+    let mut limit = list.len(result) - window.omit
+    if reached > list.len(file.rows)
+        && edit.trim_lf
+        && window.omit == 0
+        && limit > window.skip
+        && added[limit - 1] == 0
+        && list.is_empty(result[limit - 1]) {
+        limit -= 1
+    }
+    let mut removed = 0u64
+    let mut blanks = limit
+    if let Some(style) = rules {
+        if style.file_end && !list.ends_with(edit.rows, b"\\") && reached >= list.len(file.rows) {
+            while blanks > window.skip && only_space(result[blanks - 1]) {
+                blanks -= 1
+            }
+            for i in blanks .. limit {
+                if added[i] > 0 {
+                    if removed == 0 {
+                        note_space(mut said, fit, added[i], "new blank line at EOF", b"+")
+                    }
+                    removed += 1
+                }
+            }
+        }
+    }
+    let end = if fit.whitespace == Fix {
+        limit - removed
+    } else {
+        limit
+    }
+    list.truncate(mut result, end)
+    if window.skip == 0 {
+        return take result
+    }
+    let mut out: List[Bytes] = []
+    for i in window.skip .. end {
+        list.push(mut out, replace(mut result[i], []))
+    }
+    take out
+}
+
+fn write_window(mut file: PatchText, pos: u64, width: u64, rows: List[Bytes]) {
+    let end = list.len(file.rows)
+    let rest = order.min(end, pos + width)
+    let next = pos + list.len(rows)
+    let size = next + (end - rest)
+    while list.len(file.rows) < size {
+        list.push(mut file.rows, (0, 0, true))
+    }
+    if next != rest {
+        list.copy_within(mut file.rows, rest, next, end - rest)
+    }
+    list.truncate(mut file.rows, size)
+    let mut i = pos
+    for row in rows {
+        let start = list.len(file.body)
+        list.append(mut file.body, row)
+        file.rows[i] = (start, list.len(file.body), true)
+        i += 1
+    }
+}
+
+fn place_fragments(
+    edits: List[Fragment],
+    data: Bytes,
+    fit: Fit,
+    spaces: Option[WhitespaceRules],
+    mut said: PatchNotes,
+) -> Result[Placement, String] {
+    let offsets = line_offsets(data)?
+    let mut file = PatchText(body: clone(data), rows: [])
+    list.reserve(mut file.rows, list.len(offsets))
+    for i in 1 .. list.len(offsets) {
+        list.push(mut file.rows, (offsets[i - 1], offsets[i], false))
+    }
+    let mut number = 0u64
+    for edit in edits {
+        number += 1
+        let old = hunk_rows(edit, b'-')
+        let Some((pos, window)) = locate_edit(file, edit, old, fit, spaces, number, mut said) else {
+            return Ok(Misplaced(edit.line))
+        }
+        let rows = render_edit(file, pos, old, edit, window, fit, spaces, mut said)
+        let here: i64 = int.narrow(pos)
+        list.push(
+            mut said.notes,
+            HunkFound(HunkPosition(
+                number,
+                line: pos + 1,
+                offset: if edit.reversed {
+                    window.wanted - here
+                } else {
+                    here - window.wanted
+                },
+            )),
+        )
+        if window.skip != 0 || window.omit != 0 {
+            let (left, right) = context_sizes(edit)
+            list.push(mut said.notes, LessContext(left - window.skip, right - window.omit, pos + 1))
+        }
+        write_window(mut file, pos, list.len(old) - window.skip - window.omit, rows)
+    }
+    let mut out: Bytes = []
+    list.reserve(mut out, list.len(data))
+    let mut start = 0u64
+    let mut end = 0u64
+    for (a, b, _) in file.rows {
+        if a != end {
+            list.append(mut out, list.slice(file.body, start, end))
+            start = a
+        }
+        end = b
+    }
+    list.append(mut out, list.slice(file.body, start, end))
+    Ok(Placed(take out))
+}

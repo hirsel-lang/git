@@ -1,0 +1,775 @@
+/// Controls how `fetch` and `pull` recurse into populated submodules.
+pkg type FetchMode: key = FetchOff | FetchOnDemand | FetchYes
+
+/// Controls how `push` checks or pushes populated submodules.
+pkg type PushMode: key = PushOff | PushCheck | PushOnDemand | PushOnly
+
+/// Parses a `fetch --recurse-submodules` or `fetch.recurseSubmodules` value.
+pkg fn parse_fetch_mode(value: String, label: String) -> Result[FetchMode, String] {
+    if value == "on-demand" {
+        return Ok(FetchOnDemand)
+    }
+    match git.settings.boolean(Some(clone(value))) {
+        Some(true) => Ok(FetchYes),
+        Some(false) => Ok(FetchOff),
+        None => Error("bad \(label) argument: \(value)"),
+    }
+}
+
+/// Parses a `push --recurse-submodules` or `push.recurseSubmodules` value.
+pkg fn parse_push_mode(value: String, label: String) -> Result[PushMode, String] {
+    if git.repository.config_flag(Some(clone(value))) == Some(false) {
+        return Ok(PushOff)
+    }
+    let mut lower = clone(value)
+    string.make_ascii_lower(mut lower)
+    match lower {
+        "check" => Ok(PushCheck),
+        "on-demand" => Ok(PushOnDemand),
+        "only" => Ok(PushOnly),
+        _ => Error("bad \(label) argument: \(value)"),
+    }
+}
+
+/// Extracts `--recurse-submodules` / `--no-recurse-submodules` from parsed flags.
+pkg fn flag_recurse(flags: List[(String, String)]) -> Option[bool] {
+    let mut out: Option[bool] = None
+    for (name, _) in flags {
+        if name == "recurse-submodules" {
+            out = Some(true)
+        } else if name == "no-recurse-submodules" {
+            out = Some(false)
+        }
+    }
+    take out
+}
+
+/// Resolves whether worktree commands recurse into submodules from CLI and `submodule.recurse`.
+pkg fn recurse_enabled(repo: git.repository.Repository, cli: Option[bool]) -> Result[bool, String] {
+    if let Some(on) = cli {
+        return Ok(on)
+    }
+    Ok(option.unwrap_or(git.repository.config_switch(repo, "submodule.recurse")?, false))
+}
+
+fn push_unique_id(mut list_ids: List[git.object.Id], id: git.object.Id) {
+    for seen in list_ids {
+        if seen == id {
+            return
+        }
+    }
+    list.push(mut list_ids, clone(id))
+}
+
+fn peel_to_commit(
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+) -> Result[Option[git.object.Id], String] waits {
+    if !git.repository.has(mut repo, id)? {
+        return Ok(None)
+    }
+    if !git.repository.leads_to_commit(mut repo, id) {
+        return Ok(None)
+    }
+    if let Ok(found) = git.repository.pinned(mut repo, id) {
+        let _ = found
+        return Ok(Some(clone(id)))
+    }
+    Ok(None)
+}
+
+fn populated_gitlinks(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    cwd: String,
+    overrides: List[(String, Option[String])],
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[List[(String, git.object.Id)], String] waits {
+    if git.repository.config_switch(repo, "core.bare")? == Some(true) {
+        return Ok([])
+    }
+    let rows = git.repository.staged(mut repo)?
+    let mut out: List[(String, git.object.Id)] = []
+    for row in rows {
+        if row.mode != Submodule {
+            continue
+        }
+        let path = git.repository.raw_text(git.object.path_bytes(row.path))
+        let place = support_config.beside(cwd, path)
+        if git.repository.linked_below(grant, cwd, path)? != None {
+            continue
+        }
+        let mut aside = support_errors.new_diagnostics()
+        if let Ok(Some(_)) = support_modules.opened(grant, place, overrides, get, mut aside) {
+            list.push(mut out, (take path, clone(row.id)))
+        }
+    }
+    Ok(take out)
+}
+
+/// What the configuration says for every submodule: the last of `fetch.recurseSubmodules` and
+/// `submodule.recurse`. It counts as much as the command-line option, so it wins over what is
+/// set for one submodule.
+pkg fn configured_fetch(repo: git.repository.Repository) -> Result[Option[FetchMode], String] {
+    let mut mode: Option[FetchMode] = None
+    for row in git.repository.repository_settings(repo).rows {
+        if row.key == "fetch.recursesubmodules" {
+            let value = option.unwrap_or(clone(row.value), "true")
+            mode = Some(parse_fetch_mode(value, row.key)?)
+        } else if row.key == "submodule.recurse" {
+            let Some(on) = git.repository.config_flag(clone(row.value)) else {
+                let value = option.unwrap_or(clone(row.value), "")
+                return Error("bad boolean config value '\(value)' for 'submodule.recurse'")
+            }
+            mode = Some(
+                if on {
+                    FetchYes
+                } else {
+                    FetchOff
+                },
+            )
+        }
+    }
+    Ok(take mode)
+}
+
+fn fetch_mode_for(
+    repo: git.repository.Repository,
+    name: String,
+    gitmodules_value: Option[String],
+    cli_mode: Option[FetchMode],
+    default_mode: Option[FetchMode],
+) -> Result[FetchMode, String] {
+    if let Some(mode) = cli_mode {
+        return Ok(mode)
+    }
+    let key = "submodule.\(name).fetchrecursesubmodules"
+    let label = "submodule.\(name).fetchRecurseSubmodules"
+    if let Some(value) = git.repository.config_value(repo, key) {
+        return parse_fetch_mode(value, label)
+    }
+    if let Some(value) = gitmodules_value {
+        return parse_fetch_mode(value, label)
+    }
+    Ok(option.unwrap_or(default_mode, FetchOnDemand))
+}
+
+// The repository of the submodule at `path` and the folder to run commands in: its worktree, or
+// where the parent keeps the repository of one that is not checked out.
+fn reachable(
+    mut modules: support_modules.Modules,
+    path: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Option[(git.repository.Repository, String)], String] waits {
+    let mut aside = support_errors.new_diagnostics()
+    if let Ok(Some(take inner)) = support_modules.opened_below(modules, path, get, mut aside) {
+        let support_modules.Inner(repo: take held, d: _, found: _, from: _) = take inner
+        return Ok(Some((take held, support_config.beside(modules.root, path))))
+    }
+    let Some(
+        take inner,
+    ) = support_modules.open_kept(mut modules, path, get, mut diagnostics)? else {
+        return Ok(None)
+    }
+    let support_modules.Inner(repo: take held, d: _, found: _, from: take from) = take inner
+    Ok(Some((take held, option.unwrap_or(clone(from.git_dir), "."))))
+}
+
+fn missing_any(
+    mut repo: git.repository.Repository,
+    ids: List[git.object.Id],
+) -> Result[bool, String] waits {
+    for id in ids {
+        if !git.repository.has(mut repo, id)? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn on_any_remote(
+    grant: Dir,
+    place: String,
+    overrides: List[(String, Option[String])],
+    ids: List[git.object.Id],
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[bool, String] waits {
+    let mut aside = support_errors.new_diagnostics()
+    let Some(take inner) = support_modules.opened(grant, place, overrides, get, mut aside)? else {
+        return Ok(true)
+    }
+    let support_modules.Inner(repo: take held, d: _, found: _, from: _) = take inner
+    let mut sub_repo = take held
+    for id in ids {
+        if !git.repository.has(mut sub_repo, id)? {
+            continue
+        }
+        let hex = git.object.hex(id)
+        let refs = git.repository.readable_refs(
+            mut sub_repo,
+            AllRefs,
+            Some(Contains),
+            hex,
+            false,
+            [],
+        )?
+        let mut found_remote = false
+        for entry in refs.entries {
+            if string.starts_with(entry.name, "refs/remotes/") {
+                found_remote = true
+                break
+            }
+        }
+        if !found_remote {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// Synchronizes populated submodule working trees to the gitlink commits recorded in the index.
+pkg fn sync_worktree_submodules(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    cwd: String,
+    overrides: List[(String, Option[String])],
+    force: bool,
+    filter: Option[git.repository.Pathspec],
+    get: scoped fn(name: String) -> Result[String, String],
+    inside: scoped fn(
+        String,
+        List[String],
+        mut support_errors.Diagnostics,
+    ) -> Result[u8, String] waits,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let populated = populated_gitlinks(mut repo, grant, cwd, overrides, get)?
+    for (path, target_id) in populated {
+        if let Some(
+            spec,
+        ) = filter && !git.repository.path_selected(spec, string.as_bytes(path), true) {
+            continue
+        }
+        let place = support_config.beside(cwd, path)
+        let mut aside = support_errors.new_diagnostics()
+        let Some(
+            take inner,
+        ) = support_modules.opened(grant, place, overrides, get, mut aside)? else {
+            continue
+        }
+        let support_modules.Inner(repo: take held, d: _, found: _, from: _) = take inner
+        let mut sub_repo = take held
+        let head = git.repository.head_id(mut sub_repo)?
+        if head == Some(clone(target_id)) {
+            continue
+        }
+        let mut words: List[String] = ["checkout", "-q", "--recurse-submodules"]
+        if force {
+            list.push(mut words, "-f")
+        }
+        list.push(mut words, git.object.hex(target_id))
+        let mut sub_diag = support_errors.within(diagnostics)
+        let status = inside(place, words, mut sub_diag)?
+        string.push(mut diagnostics.stderr, sub_diag.stderr)
+        if status != 0 {
+            return support_errors.stop(mut diagnostics, status, "")
+        }
+    }
+    Ok(())
+}
+
+// A later edit to .gitmodules alone must not change the policy attached to
+// a link update. Keep its description together with the introducing commit.
+type LinkRequest {
+    name: String,
+    path: String,
+    setting: Option[String],
+    commit: git.object.Id,
+    targets: List[git.object.Id],
+}
+
+type Requests {
+    by_name: Map[String, u64],
+    links: List[LinkRequest],
+}
+
+fn note_links(
+    mut repo: git.repository.Repository,
+    mut requests: Requests,
+    commit: git.object.Id,
+    before: Option[git.object.Id],
+    tree: git.object.Id,
+) -> Result[(), String] waits {
+    if before == Some(tree) {
+        return Ok(())
+    }
+    let changes = git.repository.directory_changes(
+        mut repo,
+        before,
+        tree,
+        git.repository.whole_tree(),
+    )?
+    let mut listing: Option[git.repository.Submodules] = None
+    for change in changes {
+        if let Some((Submodule, id)) = change.after {
+            let path = git.repository.raw_text(git.object.path_bytes(change.path))
+            if let None = listing {
+                if let Some(raw) = git.repository.modules_in(mut repo, tree)? {
+                    if let Ok(take parsed) = git.repository.parse_modules(raw) {
+                        listing = Some(take parsed)
+                    }
+                }
+            }
+            if let Some(entries) = listing {
+                if let Some(item) = git.repository.module_for(entries, path) {
+                    if let Some(at) = map.get(requests.by_name, item.name) {
+                        push_unique_id(mut requests.links[at].targets, id)
+                    } else {
+                        map.insert(mut requests.by_name, clone(item.name), list.len(requests.links))
+                        list.push(
+                            mut requests.links,
+                            LinkRequest(
+                                name: clone(item.name),
+                                path: clone(path),
+                                setting: clone(item.fetch_recurse),
+                                commit: clone(commit),
+                                targets: [clone(id)],
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn changes_between(
+    mut repo: git.repository.Repository,
+    starts: List[git.object.Id],
+    stops: List[git.object.Id],
+) -> Result[Requests, String] waits {
+    let mut requests = Requests(by_name: map.new(), links: [])
+    let mut tips: List[git.repository.WalkTip] = []
+    for id in starts {
+        if let Some(take head) = peel_to_commit(mut repo, id)? {
+            list.push(
+                mut tips,
+                git.repository.WalkTip(id: take head, exclude: false, left: false, source: 0),
+            )
+        }
+    }
+    if list.len(tips) == 0 {
+        return Ok(take requests)
+    }
+    for id in stops {
+        if let Some(take base) = peel_to_commit(mut repo, id)? {
+            list.push(
+                mut tips,
+                git.repository.WalkTip(id: take base, exclude: true, left: false, source: 0),
+            )
+        }
+    }
+    let mut walk = git.repository.walk_commits(
+        mut repo,
+        tips,
+        git.repository.WalkOptions(
+            order: Topological,
+            first: false,
+            roots: git.repository.whole_tree(),
+            rewrite: false,
+            bodies: false,
+            parents: true,
+            oldest: None,
+            whole: true,
+            simplify: git.repository.plain_history(),
+        ),
+    )?
+    loop {
+        match git.repository.next_commit(mut repo, mut walk)? {
+            None => break,
+            Some(row) => {
+                if row.boundary {
+                    continue
+                }
+                let tree = git.repository.tree_of(mut repo, row.id)?
+                if list.len(row.parents) == 0 {
+                    note_links(mut repo, mut requests, row.id, None, tree)?
+                }
+                for parent in row.parents {
+                    let before = Some(git.repository.tree_of(mut repo, parent)?)
+                    note_links(mut repo, mut requests, row.id, before, tree)?
+                }
+            },
+        }
+    }
+    Ok(take requests)
+}
+
+type Visit {
+    path: String,
+    name: String,
+    mode: FetchMode,
+    targets: List[git.object.Id],
+    source: Option[git.object.Id],
+}
+
+fn needs_transfer(
+    mut repo: git.repository.Repository,
+    ids: List[git.object.Id],
+) -> Result[bool, String] waits {
+    if missing_any(mut repo, ids)? {
+        return Ok(true)
+    }
+    for id in ids {
+        let hex = git.object.hex(id)
+        let refs = git.repository.list_refs(mut repo, AllRefs, Some(Contains), hex, false, [])?
+        if list.len(refs.entries) == 0 {
+            if let Some(head) = git.repository.head_id(mut repo)? {
+                if git.repository.is_ancestor(mut repo, hex, git.object.hex(head))? {
+                    continue
+                }
+            }
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn fetch_child(
+    place: String,
+    visit: Visit,
+    prefix: String,
+    suffix: String,
+    forwarded: List[String],
+    quiet: bool,
+    inside: Inside,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    let label = "\(prefix)\(visit.path)"
+    if !quiet {
+        string.push(mut diagnostics.stderr, "Fetching submodule \(label)\(suffix)\n")
+    }
+    let mut args: List[String] = ["fetch"]
+    for word in forwarded {
+        list.push(mut args, clone(word))
+    }
+    let mode = if visit.mode == FetchYes {
+        "yes"
+    } else {
+        "on-demand"
+    }
+    list.push(mut args, "--recurse-submodules-default=\(mode)")
+    list.push(mut args, "--submodule-prefix=\(label)/")
+    let mut told = support_errors.within(diagnostics)
+    told.err = None
+    let status = inside(place, args, mut told)?
+    string.push(mut diagnostics.stderr, told.stderr)
+    Ok(status == 0)
+}
+
+pkg fn fetch_submodules(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    cwd: String,
+    overrides: List[(String, Option[String])],
+    cli_mode: Option[FetchMode],
+    default_mode: Option[FetchMode],
+    prefix: String,
+    fetched_ranges: List[(Option[git.object.Id], git.object.Id)],
+    forwarded: List[String],
+    quiet: bool,
+    get: scoped fn(name: String) -> Result[String, String],
+    inside: scoped fn(
+        String,
+        List[String],
+        mut support_errors.Diagnostics,
+    ) -> Result[u8, String] waits,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    if cli_mode == Some(FetchOff) {
+        return Ok(())
+    }
+    let bare = git.repository.config_switch(repo, "core.bare")?
+    if bare == Some(true) {
+        return Ok(())
+    }
+    if let None = git.repository.home(repo) && bare == None {
+        if let Some(
+            root,
+        ) = support_modules.folder(grant, cwd)? && support_opening.missing(root, ".git") {
+            return Ok(())
+        }
+    }
+    let mut starts: List[git.object.Id] = []
+    let mut stops: List[git.object.Id] = []
+    for (old, next) in fetched_ranges {
+        list.push(mut starts, clone(next))
+        if let Some(id) = old {
+            list.push(mut stops, clone(id))
+        }
+    }
+    let changes = changes_between(mut repo, starts, stops)?
+    let rows = git.repository.staged(mut repo)?
+    let mut any = !list.is_empty(changes.links)
+    for row in rows {
+        any = any || (row.mode == Submodule && row.stage == 0)
+    }
+    if !any {
+        return Ok(())
+    }
+    let mut modules = support_modules.start(
+        grant,
+        cwd,
+        overrides,
+        git.repository.repository_settings(repo),
+        Nothing,
+    )
+    let listing = support_modules.listed(mut modules, get, mut diagnostics)?
+    let mut scheduled: Map[String, ()] = map.new()
+    let mut visits: List[Visit] = []
+    let mut local: Map[String, String] = map.new()
+    for row in rows {
+        if row.mode != Submodule || row.stage != 0 {
+            continue
+        }
+        let path = git.repository.raw_text(git.object.path_bytes(row.path))
+        let (name, setting) = match git.repository.module_for(listing, path) {
+            Some(entry) => (clone(entry.name), clone(entry.fetch_recurse)),
+            None => (clone(path), None),
+        }
+        map.insert(mut local, clone(name), clone(path))
+        let mode = fetch_mode_for(repo, name, setting, cli_mode, default_mode)?
+        if mode == FetchOff {
+            continue
+        }
+        let targets: List[git.object.Id] = match map.get(changes.by_name, name) {
+            Some(at) => clone(changes.links[at].targets),
+            None => [],
+        }
+        if mode == FetchYes || list.len(targets) > 0 {
+            map.insert(mut scheduled, clone(name), ())
+            list.push(
+                mut visits,
+                Visit(
+                    path: clone(path),
+                    name: take name,
+                    mode: mode,
+                    targets: take targets,
+                    source: None,
+                ),
+            )
+        }
+    }
+    for link in changes.links {
+        if map.contains(scheduled, link.name) {
+            continue
+        }
+        let mode = fetch_mode_for(repo, link.name, link.setting, cli_mode, default_mode)?
+        if mode != FetchOff {
+            list.push(
+                mut visits,
+                Visit(
+                    path: clone(link.path),
+                    name: clone(link.name),
+                    mode: mode,
+                    targets: clone(link.targets),
+                    source: Some(clone(link.commit)),
+                ),
+            )
+        }
+    }
+    let mut failures = ""
+    for visit in visits {
+        let mut source = clone(visit.source)
+        let path = match map.get(local, visit.name) {
+            Some(known) => clone(known),
+            None => clone(visit.path),
+        }
+        support_modules.refuse_link(grant, cwd, path, mut diagnostics)?
+        let opened = if !map.contains(local, visit.name) {
+            if let Some(_) = support_modules.opened_below(modules, path, get, mut diagnostics)? {
+                reachable(mut modules, path, get, mut diagnostics)?
+            } else {
+                None
+            }
+        } else {
+            reachable(mut modules, path, get, mut diagnostics)?
+        }
+        if let None = opened {
+            if let Some(at) = map.get(changes.by_name, visit.name) {
+                source = Some(clone(changes.links[at].commit))
+            }
+        }
+        let suffix = if let Some(id) = source {
+            let short = git.repository.abbreviate(mut repo, id)?
+            " at commit \(short)"
+        } else {
+            ""
+        }
+        let mut ok = true
+        match opened {
+            Some((take inner, place)) => {
+                let mut child = take inner
+                // Only a matching name establishes that this repository already
+                // has the requested history. A path can be reused by a new name.
+                let always = visit.source == None && visit.mode == FetchYes
+                if !always
+                    && map.contains(local, visit.name)
+                    && !needs_transfer(mut child, visit.targets)? {
+                    continue
+                }
+                ok = fetch_child(
+                    place,
+                    visit,
+                    prefix,
+                    suffix,
+                    forwarded,
+                    quiet,
+                    inside,
+                    mut diagnostics,
+                )?
+                if ok && list.len(visit.targets) > 0 {
+                    if let Some(
+                        (take updated, _),
+                    ) = reachable(mut modules, path, get, mut diagnostics)? {
+                        let mut fresh = take updated
+                        let mut retry: List[String] = ["fetch", "--no-recurse-submodules", "origin"]
+                        let fixed = list.len(retry)
+                        for id in visit.targets {
+                            if !git.repository.has_now(mut fresh, id)? {
+                                list.push(mut retry, git.object.hex(id))
+                            }
+                        }
+                        if list.len(retry) > fixed {
+                            let mut told = support_errors.within(diagnostics)
+                            told.err = None
+                            ok = inside(place, retry, mut told)? == 0
+                            string.push(mut diagnostics.stderr, told.stderr)
+                        }
+                    }
+                }
+            },
+            None => {
+                if let Some(_) = source {
+                    string.push(
+                        mut diagnostics
+                            .stderr, "Could not access submodule '\(visit.path)'\(suffix)\n",
+                    )
+                }
+            },
+        }
+        if !ok {
+            string.push(mut failures, "\t\(visit.name)\n")
+        }
+    }
+    if !string.is_empty(failures) {
+        return support_errors.stop(
+            mut diagnostics,
+            1, "Errors during submodule fetch:\n\(failures)",
+        )
+    }
+    Ok(())
+}
+
+pkg fn push_submodules(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    cwd: String,
+    overrides: List[(String, Option[String])],
+    mode: PushMode,
+    rows: List[git.repository.PushRow],
+    remote_refs: List[git.protocol.Ref],
+    dry_run: bool,
+    quiet: bool,
+    verbose: bool,
+    family: Option[network.Family],
+    get: scoped fn(name: String) -> Result[String, String],
+    inside: scoped fn(
+        String,
+        List[String],
+        mut support_errors.Diagnostics,
+    ) -> Result[u8, String] waits,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    if mode == PushOff {
+        return Ok(true)
+    }
+    let mut starts: List[git.object.Id] = []
+    let mut stops: List[git.object.Id] = []
+    for row in rows {
+        if row.state == Pending {
+            if let Some(id) = row.new {
+                list.push(mut starts, clone(id))
+            }
+        }
+    }
+    for remote in remote_refs {
+        if git.repository.has_now(mut repo, remote.id)? {
+            list.push(mut stops, clone(remote.id))
+        }
+    }
+    let changes = changes_between(mut repo, starts, stops)?
+    let mut modules = support_modules.start(
+        grant,
+        cwd,
+        overrides,
+        git.repository.repository_settings(repo),
+        Nothing,
+    )
+    let mut blocked = ""
+    for link in changes.links {
+        if let Some(
+            (take inner, place),
+        ) = reachable(mut modules, link.path, get, mut diagnostics)? {
+            let mut child = take inner
+            if missing_any(mut child, link.targets)?
+                || on_any_remote(grant, place, overrides, link.targets, get)? {
+                continue
+            }
+            if mode == PushCheck {
+                string.push(mut blocked, "  \(link.path)\n")
+                continue
+            }
+            if !quiet {
+                string.push(mut diagnostics.stderr, "Pushing submodule '\(link.path)'\n")
+            }
+            let mut args: List[String] = ["push"]
+            if dry_run {
+                list.push(mut args, "--dry-run")
+            }
+            if quiet {
+                list.push(mut args, "--quiet")
+            }
+            if verbose {
+                list.push(mut args, "--verbose")
+            }
+            if let Some(which) = family {
+                list.push(
+                    mut args,
+                    if which == Four {
+                        "-4"
+                    } else {
+                        "-6"
+                    },
+                )
+            }
+            let mut told = support_errors.within(diagnostics)
+            told.err = None
+            let status = inside(place, args, mut told)?
+            string.push(mut diagnostics.stderr, told.stderr)
+            if status != 0 {
+                string.push(mut diagnostics.stderr, "Unable to push submodule '\(link.path)'\n")
+                return Error("failed to push all needed submodules")
+            }
+        }
+    }
+    if !string.is_empty(blocked) {
+        support_errors.show(
+            mut diagnostics, "The following submodule paths contain changes that can\nnot be found on any remote:\n\(blocked)\nPush them first, or run 'git push --recurse-submodules=on-demand'.\n",
+        )
+        return Error("Aborting.")
+    }
+    Ok(mode != PushOnly)
+}

@@ -1,0 +1,371 @@
+// A pack of unreachable objects carries each object's own time in a .mtimes file:
+// magic, version and hash function, one time per object in index order, then the
+// pack's checksum and the file's own.
+const MTIMES_HEAD: u64 = 12
+
+fn pack_head(count: u64) -> Bytes {
+    let mut head: Bytes = b"PACK\0\0\0\x02"
+    list.put_word_be(mut head, int.narrow::[u64, u32](count))
+    take head
+}
+
+fn read_exact(mut file: HostFile, at: u64, size: u64) -> Result[Bytes, String] waits {
+    let mut out: Bytes = []
+    while list.len(out) < size {
+        let mut part: Bytes = list.with_capacity(size - list.len(out))
+        let got = host.read_at(mut file, at + list.len(out), mut part)
+            ?=> |_| "cannot read Git pack"
+        if got == 0 {
+            return Error("truncated Git pack")
+        }
+        let keep = order.min(got, size - list.len(out))
+        list.append(mut out, list.slice(part, 0, keep))
+    }
+    Ok(take out)
+}
+
+// Checks that a pack and its index match and returns the open index, ready for streaming. Nothing
+// when another run removed the pack.
+fn open_pack_index(
+    repo: Repository,
+    stem: String,
+    trust: Trust,
+) -> Result[Option[(Index, Option[HostFile])], String] waits {
+    open_pair(own_index(repo, stem), repo.width, trust)
+}
+
+fn open_pair(
+    take from: Index,
+    width: u64,
+    trust: Trust,
+) -> Result[Option[(Index, Option[HostFile])], String] waits {
+    let mut idx = take from
+    let mut file: Option[HostFile] = None
+    match open_index(mut idx, mut file, width, trust) {
+        Ok(_) => (),
+        Error(PackGone) => return Ok(None),
+        Error(fault) => return Error(load_error(fault)),
+    }
+    let mut pack = match host.open(idx.db, idx.path, Read) {
+        Ok(take found) => take found,
+        Error(NotFound) => return Ok(None),
+        Error(_) => return Error("cannot read \(idx.path)"),
+    }
+    let info = host.stat_file(mut pack) ?=> |_| "cannot inspect \(idx.path)"
+    let end = idx.table.size - width
+    let differs = "\(idx.path) does not match its index"
+    if info.size < 12 + width || read_exact(mut pack, 0, 12)? != pack_head(idx.count) {
+        return Error(take differs)
+    }
+    let sum = read_exact(mut pack, info.size - width, width)?
+    let order = table_order(mut idx.table, mut file, end - width, sum) ?=> |fault| load_error(fault)
+    if order != Equal {
+        return Error(take differs)
+    }
+    Ok(Some((take idx, take file)))
+}
+
+// The sorted names of a pack's objects, or nothing when another run removed the pack.
+fn pack_names(repo: Repository, stem: String) -> Result[Option[Bytes], String] waits {
+    let Some((mut idx, mut file)) = open_pack_index(repo, stem, Verified)? else {
+        return Ok(None)
+    }
+    let mut names: Bytes = list.with_capacity(idx.count * repo.width)
+    add_names(mut idx, mut file, repo.width, mut names) ?=> |fault| load_error(fault)
+    Ok(Some(take names))
+}
+
+fn hash_code(format: object.Format) -> u32 {
+    match format {
+        Sha1 => 1,
+        Sha256 => 2,
+    }
+}
+
+// Streams a .mtimes file for `rows` in index order and installs it under `path`.
+fn place_times(
+    dir: Dir,
+    prefix: String,
+    set: PackSet,
+    rows: List[Candidate],
+    format: object.Format,
+    sum: Bytes,
+    since: Option[List[i64]],
+    hard: bool,
+) -> Result[(), String] waits {
+    let path = "\(prefix)\(std.hex.encode(sum)).mtimes"
+    let Some(known) = since else {
+        return drop_part(dir, path)
+    }
+    let mut temp = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut temp, "tmp_mtimes_")
+    let mut file = wire.create_unused(dir, mut temp) ?=> |_| "cannot install \(path)"
+    let mut out = new_out(format)
+    list.append(mut out.data, b"MTME\0\0\0\x01")
+    list.put_word_be(mut out.data, hash_code(format))
+    let mut write_err: Option[String] = None
+    for row in rows {
+        let clamped = order.clamp(known[row.rank], 0i64, 4294967295i64)
+        list.put_word_be(mut out.data, int.narrow::[i64, u32](clamped))
+        if list.len(out.data) >= SPAN {
+            let sent = send_out(
+                mut out,
+                scoped fn(part: Bytes) -> Result[(), String] waits {
+                    host.write(mut file, part) ?=> |_| "cannot install \(path)"
+                    Ok(())
+                },
+            )
+            if let Error(why) = sent {
+                write_err = Some(clone(why))
+                break
+            }
+        }
+    }
+    if option.is_none(write_err) {
+        list.append(mut out.data, sum)
+        let done = finish_out(
+            mut out,
+            scoped fn(part: Bytes) -> Result[(), String] waits {
+                host.write(mut file, part) ?=> |_| "cannot install \(path)"
+                Ok(())
+            },
+        )
+        if let Error(why) = done {
+            write_err = Some(clone(why))
+        }
+    }
+    if let Error(why) = host.close(take file) {
+        if option.is_none(write_err) {
+            write_err = Some("cannot install \(path)")
+        }
+    }
+    if let Some(take why) = write_err {
+        if let Error(_) = host.remove(dir, temp) {
+            return Error("\(why), and cannot remove \(temp)")
+        }
+        return Error(take why)
+    }
+    if !settle(dir, temp, path, hard) {
+        if let Error(_) = host.remove(dir, temp) {
+            return Error("cannot install \(path), and cannot remove \(temp)")
+        }
+        return Error("cannot install \(path)")
+    }
+    Ok(())
+}
+
+// Validates a .mtimes file without loading its body into memory, returning its open handle.
+fn open_pack_times(
+    repo: Repository,
+    stem: String,
+    count: u64,
+) -> Result[Option[HostFile], String] waits {
+    let (dir, at) = own_place(repo, "\(stem).mtimes")
+    let mut file = match host.open(dir, at, Read) {
+        Ok(take f) => take f,
+        Error(NotFound) => return Ok(None),
+        Error(_) => return Error("cannot read \(stem).mtimes"),
+    }
+    let stat = host.stat_file(mut file)
+    let Ok(Stat(kind: File, size, ..)) = stat else {
+        return Error("cannot read \(stem).mtimes")
+    }
+    let end = MTIMES_HEAD + count * 4
+    if size != end + repo.width * 2 {
+        return Error("invalid \(stem).mtimes")
+    }
+    let mut sum = wire.new_sum(repo.format)
+    let mut part: Bytes = list.with_capacity(PART)
+    let mut at_pos = 0u64
+    let body_end = end + repo.width
+    while at_pos < body_end {
+        let need = order.min(PART, body_end - at_pos)
+        list.clear(mut part)
+        let mut got = 0u64
+        while got < need {
+            let n = host.read_at(mut file, at_pos + got, mut part)
+                ?=> |_| "cannot read \(stem).mtimes"
+            if n == 0 {
+                return Error("invalid \(stem).mtimes")
+            }
+            got += n
+        }
+        list.truncate(mut part, need)
+        if at_pos == 0 {
+            if list.slice(part, 0, 8) != b"MTME\0\0\0\x01"
+                || list.word_be::[u32](part, 8) != hash_code(repo.format) {
+                return Error("invalid \(stem).mtimes")
+            }
+        }
+        wire.add_sum(mut sum, part, need)
+        at_pos += need
+    }
+    let trailer = read_exact(mut file, body_end, repo.width)?
+    if wire.sum_of(sum) != trailer {
+        return Error("invalid \(stem).mtimes")
+    }
+    Ok(Some(take file))
+}
+
+// Metadata for a local pack without holding its name table or .mtimes body in memory.
+type LocalPack {
+    stem: String,
+    width: u64,
+    count: u64,
+    idx: Index,
+    modified: i64,
+    has_times: bool,
+}
+
+fn local_pack_with(
+    repo: Repository,
+    stem: String,
+    trust: Trust,
+) -> Result[Option[LocalPack], String] waits {
+    let (dir, at) = own_place(repo, "\(stem).pack")
+    let info = match host.stat(dir, at) {
+        Ok(found) => found,
+        Error(NotFound) => return Ok(None),
+        Error(_) => return Error("cannot inspect \(stem).pack"),
+    }
+    let Some((take idx, _)) = open_pack_index(repo, stem, trust)? else {
+        return Ok(None)
+    }
+    let count = idx.count
+    let has_times = option.is_some(open_pack_times(repo, stem, count)?)
+    Ok(Some(LocalPack(
+        stem: clone(stem),
+        width: repo.width,
+        count,
+        idx: take idx,
+        modified: info.modified_ns,
+        has_times,
+    )))
+}
+
+fn local_pack(repo: Repository, stem: String) -> Result[Option[LocalPack], String] waits {
+    local_pack_with(repo, stem, Verified)
+}
+
+// Opens the .mtimes file that `local_pack` checked. Nothing when another run removed it.
+fn open_times_file(pack: LocalPack) -> Result[Option[HostFile], String] waits {
+    let (dir, at) = side_file(pack.idx, "mtimes")
+    match host.open(dir, at, Read) {
+        Ok(take file) => Ok(Some(take file)),
+        Error(NotFound) => Ok(None),
+        Error(_) => Error("cannot read \(pack.stem).mtimes"),
+    }
+}
+
+// Reads one object's time from a validated .mtimes file, or uses the pack's own mtime.
+fn pack_held_until(
+    pack: LocalPack,
+    mut times: Option[HostFile],
+    i: u64,
+) -> Result[i64, String] waits {
+    if let Some(mut file) = times {
+        let mut raw: Bytes = list.with_capacity(4)
+        let n = host.read_at(mut file, MTIMES_HEAD + i * 4, mut raw)
+            ?=> |_| "cannot read \(pack.stem).mtimes"
+        if n < 4 {
+            return Error("invalid \(pack.stem).mtimes")
+        }
+        let sec: i64 = int.widen(list.word_be::[u32](raw, 0))
+        return Ok(sec * 1000000000 + 999999999)
+    }
+    Ok(pack.modified)
+}
+
+fn seconds(ns: i64) -> i64 {
+    int.div_floor(ns, 1000000000)
+}
+
+// Looks up an object's row in a local pack's index without loading the whole index. A pack that
+// another run removed holds nothing.
+fn pack_row(
+    mut pack: LocalPack,
+    mut file: Option[HostFile],
+    id: object.Id,
+) -> Result[Option[u64], String] waits {
+    let stored = object.raw_bytes(id)
+    let name = list.slice(inline.as_list(stored), 0, object.size(id))
+    let mut near = pack.count
+    match row_near(mut pack.idx, mut file, pack.width, mut near, name) {
+        Ok(found) => Ok(found),
+        Error(PackGone) => Ok(None),
+        Error(fault) => Error(load_error(fault)),
+    }
+}
+
+// Streams every (name, held_until_ns) pair of a local pack in chunks. False, before any visit, when
+// another run removed the pack or replaced its index.
+fn each_pack_entry(
+    mut pack: LocalPack,
+    visit: scoped fn(Bytes, i64) -> Result[(), String] waits,
+) -> Result[bool, String] waits {
+    let width = pack.width
+    let stride = index_stride(pack.idx, width)
+    let mut index = match host.open(pack.idx.table.db, pack.idx.table.path, Read) {
+        Ok(take found) => take found,
+        Error(NotFound) => return Ok(false),
+        Error(_) => return Error("cannot read \(pack.stem).idx"),
+    }
+    let info = host.stat_file(mut index) ?=> |_| "cannot inspect \(pack.stem).idx"
+    if info.size != pack.idx.table.size {
+        return Ok(false)
+    }
+    let mut idx_file: Option[HostFile] = Some(take index)
+    let mut times_file: Option[HostFile] = None
+    if pack.has_times {
+        times_file = open_times_file(pack)?
+        if option.is_none(times_file) {
+            return Ok(false)
+        }
+    }
+    let mut part: Bytes = list.with_capacity(PART)
+    let mut times_part: Bytes = list.with_capacity(
+        if pack.has_times {
+            PART
+        } else {
+            0
+        },
+    )
+    let mut row = 0u64
+    let max_rows = if pack.has_times {
+        order.min(PART / stride, PART / 4)
+    } else {
+        PART / stride
+    }
+    while row < pack.count {
+        let rows = order.min(max_rows, pack.count - row)
+        let pos = index_offset(pack.idx, width, row)
+        read_index_part(mut pack.idx, mut idx_file, pos, rows * stride - (stride - width), mut part)
+            ?=> |fault| load_error(fault)
+        if let Some(mut tf) = times_file {
+            list.clear(mut times_part)
+            let need = rows * 4
+            let mut got = 0u64
+            while got < need {
+                let n = host.read_at(mut tf, MTIMES_HEAD + row * 4 + got, mut times_part)
+                    ?=> |_| "cannot read \(pack.stem).mtimes"
+                if n == 0 {
+                    return Error("invalid \(pack.stem).mtimes")
+                }
+                got += n
+            }
+            list.truncate(mut times_part, need)
+        }
+        for i in 0u64 .. rows {
+            let name = list.slice(part, i * stride, i * stride + width)
+            let until = if pack.has_times {
+                let sec: i64 = int.widen(list.word_be::[u32](times_part, i * 4))
+                sec * 1000000000 + 999999999
+            } else {
+                pack.modified
+            }
+            visit(name, until)?
+        }
+        row += rows
+    }
+    Ok(true)
+}
