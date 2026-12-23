@@ -66,6 +66,8 @@ type StashWork {
     nested: List[String],
     // Submodules whose folders Git tries to remove, though the index still names them.
     staying: List[Bytes],
+    // Submodules that HEAD does not have, with the commit that is staged.
+    fresh: List[(String, object.Id)],
     vacated: List[Bytes],
     overlapping: List[String],
     // Tracked files that cannot be looked at, with the reason.
@@ -219,24 +221,28 @@ fn save_untracked(
     Ok(())
 }
 
-// Takes a staged change out of a file that also has unstaged ones. None when they overlap.
+// Takes a staged change out of a file that also has unstaged ones: what is left, or None when the
+// change had made the file. An error says why it does not fit.
 fn without_staged(
     mut work: WorkFiles,
     mut repo: Repository,
-    mut batch: ObjectBatch,
     row: index.Entry,
     head: Option[tree.Entry],
     seen: Seen,
-) -> Result[Option[index.Entry], String] waits {
-    let Some(before) = head else {
-        return Ok(None)
-    }
-    if !regular_mode(seen.mode) || !regular_mode(row.mode) || !regular_mode(before.mode) {
-        return Ok(None)
-    }
-    let staged = blob(mut repo, row.id)?
-    let old = blob(mut repo, before.id)?
+) -> Result[Result[Option[index.Entry], String], String] waits {
     let name = object.path_bytes(row.path)
+    let shown = string.lossy_utf8(name)
+    let mut target: Option[object.Id] = None
+    let mut mode = clone(seen.mode)
+    if let Some(before) = head && file_kind(before.mode) == file_kind(row.mode) {
+        target = Some(clone(before.id))
+        if seen.mode == row.mode {
+            mode = clone(before.mode)
+        }
+    }
+    if !regular_mode(seen.mode) {
+        return Ok(Error("patch failed: \(shown):1"))
+    }
     let mut found = read_work(
         mut work,
         mut repo,
@@ -260,21 +266,28 @@ fn without_staged(
         }
         take body
     }
-    if is_binary(staged) || is_binary(old) || is_binary(now) {
-        return Ok(None)
+    if seen.mode != row.mode {
+        say(
+            repo,
+            "warning: ",
+            name, " has type \(mode_text(seen.mode)), expected \(mode_text(row.mode))",
+        )
     }
-    let names = SideNames(base: "", ours: "", theirs: "")
-    let (take text, conflicts) = merge_text(staged, now, old, names, text_rules())?
-    if conflicts > 0 {
-        return Ok(None)
+    let id = write_cached(mut repo, Blob, now)?
+    Ok(
+        match patched(mut repo, name, row.mode, row.id, target, id, 1)? {
+            Ok(Some(rest)) => Ok(Some(new_row(repo, row.path, mode, rest)?)),
+            Ok(None) => Ok(None),
+            Error(why) => Error(clone(why)),
+        },
+    )
+}
+
+fn disk_module(disk: Option[OnDisk]) -> bool {
+    match disk {
+        Some(now) => now.mode == Submodule,
+        None => false,
     }
-    let mode = if seen.mode == row.mode {
-        before.mode
-    } else {
-        seen.mode
-    }
-    let id = batch_object(mut batch, mut repo, Blob, take text)?
-    Ok(Some(new_row(repo, row.path, mode, id)?))
 }
 
 // The `ignore` setting of the submodule at `path` itself. A `.gitmodules` that cannot be read has
@@ -354,7 +367,9 @@ fn stash_row(
             staged = !same_blob(rows[i], entry.mode, entry.id)
         }
     }
-    let selected = path_matches(mut repo, request.spec, object.path_bytes(path), false)?
+    let named = path_matches(mut repo, request.spec, object.path_bytes(path), false)?
+    // A stash of what is staged takes all of it. Paths only choose what the index gives up.
+    let selected = named || request.staged_only
     let mut module = false
     let mut after: Option[(tree.Mode, object.Id)] = None
     if let Some(i) = at {
@@ -409,9 +424,9 @@ fn stash_row(
     }
     if !selected || request.staged_only && !staged {
         if let Some(i) = at {
-            if moved {
+            if moved && named {
                 out.unstaged = true
-            } else if selected && (!module || own != None && !blind) && !out.unstaged {
+            } else if named && (!module || own != None && !blind) && !out.unstaged {
                 out.unstaged = match row_state(mut work, mut repo, rows, i) {
                     Ok(Differs(_, _)) | Ok(Gone) => !rows[i].skip_worktree,
                     _ => false,
@@ -490,10 +505,23 @@ fn stash_row(
     if staged && !(unseen && request.staged_only) || differs || moved {
         out.changed = true
     }
-    if shown || moved || differs && (!module || own != None && !blind) {
+    // Git does not see that a submodule left the index, whatever stands in its place.
+    let replaced = at == None && was_module
+    if shown || moved || differs && !replaced && (!module || own != None && !blind) {
         out.seen = true
     }
     let folder = option.is_none(disk) && real_folder(mut work, name)?
+    if replaced && request.keep_index && !blind && !request.staged_only {
+        if has_no_entries(work.root, tree.name_text(name)?) {
+            list.push(mut out.vacated, clone(name))
+        } else if folder || option.is_some(disk) && disk_module(disk) {
+            list.push(mut out.staying, clone(name))
+        }
+    }
+    if let Some(i) = at && module && !was_module && !blind && !request.staged_only {
+        let shown = clone(tree.name_text(name)?)
+        list.push(mut out.fresh, (take shown, clone(rows[i].id)))
+    }
     // What the worktree commit holds.
     if request.staged_only {
         if let Some(i) = at {
@@ -594,33 +622,44 @@ fn stash_row(
         return Error("cannot stash the submodule '\(string.lossy_utf8(name))'")
     }
     if request.staged_only && differs {
-        let mut merged: Option[index.Entry] = None
-        if let Some(i) = at {
-            if let Some(now) = view disk {
-                merged = without_staged(mut work, mut repo, mut batch, rows[i], head, now.seen)?
+        let shown = string.lossy_utf8(name)
+        let apart = "\(shown): patch does not apply"
+        let mut why: List[String] = []
+        if let Some(i) = at && option.is_some(disk) {
+            let now = clone(option.unwrap(clone(disk)).seen)
+            if file_kind(now.mode) != file_kind(rows[i].mode) {
+                why = ["\(shown): wrong type"]
+            } else {
+                match without_staged(mut work, mut repo, rows[i], head, now)? {
+                    Ok(rest) => {
+                        let mut slot: Option[u64] = None
+                        if let Some(text) = rest {
+                            slot = Some(list.len(out.plan.rows))
+                            list.push(mut out.plan.rows, clone(text))
+                        }
+                        list.push(
+                            mut out.plan.edits,
+                            WorkEdit(path: clone(name), guard: Recorded(now), target: slot),
+                        )
+                    },
+                    Error(first) => {
+                        why = [clone(first), clone(apart)]
+                    },
+                }
             }
-        }
-        if let Some(text) = merged {
-            list.push(
-                mut out.plan.edits,
-                WorkEdit(
-                    path: clone(name),
-                    guard: Recorded(option.unwrap(take disk).seen),
-                    target: Some(list.len(out.plan.rows)),
-                ),
-            )
-            list.push(mut out.plan.rows, clone(text))
         } else {
-            list.push(
-                mut out.overlapping,
+            why = [
                 if at == None {
-                    "\(string.lossy_utf8(name)): already exists in working directory"
+                    "\(shown): already exists in working directory"
                 } else if folder {
-                    "\(string.lossy_utf8(name)): wrong type"
+                    "\(shown): wrong type"
                 } else {
-                    "\(string.lossy_utf8(name)): patch does not apply"
+                    "\(shown): No such file or directory"
                 },
-            )
+            ]
+        }
+        for line in why {
+            list.push(mut out.overlapping, clone(line))
         }
         if let Some(next) = target {
             list.push(mut out.left, clone(next))
@@ -666,6 +705,12 @@ fn stash_row(
     Ok(())
 }
 
+fn cut_back[T](mut from: List[T], count: u64) {
+    while list.len(from) > count {
+        let _ = list.pop(mut from)
+    }
+}
+
 fn stash_rows(
     mut work: WorkFiles,
     mut repo: Repository,
@@ -687,6 +732,7 @@ fn stash_rows(
         loose: [],
         nested: [],
         staying: [],
+        fresh: [],
         vacated: [],
         overlapping: [],
         shut: [],
@@ -721,6 +767,13 @@ fn stash_rows(
             head = Some(clone(files[j].1))
             j += 1
         }
+        let kept = list.len(out.left)
+        let seen = out.seen
+        let edits = list.len(out.plan.edits)
+        let texts = list.len(out.plan.rows)
+        let blocked = list.len(out.overlapping)
+        let emptied = list.len(out.vacated)
+        let stuck = list.len(out.staying)
         stash_row(
             mut work,
             mut repo,
@@ -734,6 +787,25 @@ fn stash_rows(
             mut refused,
             inside,
         )?
+        let named = path_matches(mut repo, request.spec, object.path_bytes(path), false)?
+        if request.staged_only && !named {
+            out.seen = seen
+            // The stash holds this file as well, but Git would also take it back to HEAD here.
+            cut_back(mut out.plan.edits, edits)
+            cut_back(mut out.plan.rows, texts)
+            cut_back(mut out.overlapping, blocked)
+            cut_back(mut out.vacated, emptied)
+            cut_back(mut out.staying, stuck)
+        }
+        if request.staged_only && (request.keep_index || !named) {
+            cut_back(mut out.left, kept)
+            if let Some(row) = at {
+                list.push(mut out.left, clone(rows[row]))
+            }
+        }
+    }
+    if !out.changed || !out.seen {
+        list.clear(mut out.fresh)
     }
     if request.files != Tracked {
         untracked = true
@@ -868,6 +940,12 @@ fn save_at(
                 NothingToSave
             },
         )
+    }
+    // A submodule moved by hand still names the folder it left, so Git cannot look into it.
+    for (name, id) in saved.fresh {
+        if let Error(why) = inside(name, id) && string.starts_with(why, "fatal: cannot chdir to ") {
+            return Error(clone(why))
+        }
     }
     // Git cannot save a worktree without knowing what all its files hold.
     if !request.staged_only && !list.is_empty(saved.shut) {
