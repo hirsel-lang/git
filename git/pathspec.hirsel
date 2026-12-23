@@ -37,6 +37,8 @@ type PathspecItem: key + shareable + send {
     // Named by its contents, as in `a/` or `a/.`.
     inside: bool,
     magic: List[String],
+    // Whether the word asks to be taken without wildcards.
+    literally: bool,
     // How many folders below `path` it reaches, where nothing in it is a wildcard.
     depth: Option[u64],
     // How many bytes at the end of `path` stand for themselves, after its last wildcard.
@@ -247,7 +249,12 @@ fn word_matches(spec: Pathspec, word: OtherWord, path: Bytes, last: u64, directo
     let item = view spec.items[word.at]
     if word.short && !is_spelled(word, path) {
         return list.len(path) >= word.wild_at
-            && glob.matches_from(item.path, path, word.wild_at, item.pathname, false)
+            && glob.matches(
+                list.slice(item.path, word.wild_at, list.len(item.path)),
+                list.slice(path, word.wild_at, list.len(path)),
+                item.pathname,
+                false,
+            )
     }
     item_matches(item, path, directory)
 }
@@ -531,6 +538,7 @@ pub fn exact_paths(paths: List[object.Path]) -> Pathspec {
                 rooted: Some(string.lossy_utf8(raw)),
                 inside: false,
                 magic: [],
+                literally: false,
                 depth: None,
                 tail: 0,
             ),
@@ -641,6 +649,18 @@ pub fn pathspec_with(
     pathspec_with_defaults(words, prefix, default_pathspec_defaults(), place)
 }
 
+fn check_defaults(defaults: PathspecDefaults) -> Result[(), String] {
+    if defaults.literal && (defaults.glob || defaults.icase) {
+        return Error(
+            "global 'literal' pathspec setting is incompatible with all other global pathspec settings",
+        )
+    }
+    if defaults.glob && defaults.noglob {
+        return Error("global 'glob' and 'noglob' pathspec settings are incompatible")
+    }
+    Ok(())
+}
+
 /// As `pathspec_with`, applying global `--*-pathspecs` defaults.
 pub fn pathspec_with_defaults(
     words: List[String],
@@ -649,14 +669,7 @@ pub fn pathspec_with_defaults(
     place: scoped fn(base: String, body: String) -> Result[String, String],
 ) -> Result[Pathspec, String] {
     if !list.is_empty(words) {
-        if defaults.literal && (defaults.glob || defaults.icase) {
-            return Error(
-                "global 'literal' pathspec setting is incompatible with all other global pathspec settings",
-            )
-        }
-        if defaults.glob && defaults.noglob {
-            return Error("global 'glob' and 'noglob' pathspec settings are incompatible")
-        }
+        check_defaults(defaults)?
     }
     let mut items: List[PathspecItem] = []
     let mut positive = false
@@ -669,22 +682,41 @@ pub fn pathspec_with_defaults(
 }
 
 /// The path a word names where nothing in it is a wildcard, and whether it names a directory by
-/// its contents, as `a/` does.
+/// its contents, as `a/` does. `literal` says whether `:(literal)` may ask for that.
 pub fn plain_path(
     word: String,
     prefix: String,
+    defaults: PathspecDefaults,
+    literal: bool,
     place: scoped fn(base: String, body: String) -> Result[String, String],
 ) -> Result[(Bytes, bool), String] {
-    let item = pathspec_item(word, prefix, default_pathspec_defaults(), place)?
-    if !list.is_empty(item.magic) {
-        let shown = join_magic(item.magic)
+    check_defaults(defaults)?
+    let mut bare = false
+    let item = pathspec_item(
+        word,
+        prefix,
+        defaults,
+        scoped fn(base: String, body: String) -> Result[String, String] {
+            bare = string.is_empty(body)
+            place(base, body)
+        },
+    )?
+    let mut magic: List[String] = []
+    if item.literally && !literal {
+        list.push(mut magic, "'literal'")
+    }
+    for name in item.magic {
+        list.push(mut magic, clone(name))
+    }
+    if !list.is_empty(magic) {
+        let shown = join_magic(magic)
         return Error("\(word): pathspec magic not supported by this command: \(shown)")
     }
     if list.is_empty(item.path) {
         return Ok((clone(b"."), true))
     }
     let PathspecItem(path: take path, inside, ..) = take item
-    Ok((take path, inside))
+    Ok((take path, inside || bare))
 }
 
 fn join_magic(names: List[String]) -> String {
@@ -1006,6 +1038,7 @@ fn pathspec_item(
         rooted: take rooted,
         inside: !string.is_empty(body) && dotted,
         magic: take magic,
+        literally: literal,
         depth: None,
     ))
 }
@@ -1164,9 +1197,10 @@ fn wildcard_matches(item: PathspecItem, path: Bytes) -> bool {
     item.literal < n
         && same_start(item, path, item.literal)
         && same_end(item, path)
+        // Git compares the rest as a pattern of its own, so the stars of `a**` pass slashes.
         && glob.matches(
-            list.slice(item.path, item.exact, n),
-            list.slice(path, item.exact, list.len(path)),
+            list.slice(item.path, item.literal, n),
+            list.slice(path, item.literal, list.len(path)),
             item.pathname,
             item.fold,
         )
@@ -1516,6 +1550,21 @@ pub fn choose_path(
     directory: bool,
     mut used: List[bool],
 ) -> Result[bool, String] waits {
+    choose_spelled(mut repo, spec, path, directory, NoneMatch, mut used)
+}
+
+// Which words such as `x*/` select a folder itself, and not only what is in it.
+type FolderWords: key = NoneMatch | StarsPassSlashes | AnyWord
+
+// As `choose_path`, for a folder whose path ends in a slash where `folders` allows some words more.
+fn choose_spelled(
+    mut repo: Repository,
+    spec: Pathspec,
+    path: Bytes,
+    directory: bool,
+    folders: FolderWords,
+    mut used: List[bool],
+) -> Result[bool, String] waits {
     while list.len(used) < list.len(spec.items) {
         list.push(mut used, false)
     }
@@ -1523,14 +1572,19 @@ pub fn choose_path(
     let mut excluded = false
     let first = first_bytes(path)
     let last = last_bytes(path)
+    let slashed = folders != NoneMatch && list.ends_with(path, b"/")
     for other in spec.rest {
         let near = looks_like(other, path, first, last)
-        if !near && !spec.attributed {
+        if !near && !spec.attributed && !slashed {
             continue
         }
-        let fits = near && word_matches(spec, other, path, last, directory)
         let i = other.at
         let item = view spec.items[i]
+        let fits = near && word_matches(spec, other, path, last, directory)
+            || slashed
+                && item.directory
+                && (folders == AnyWord || !item.pathname)
+                && wildcard_matches(item, list.slice(path, 0, list.len(path) - 1))
         // Git looks up the attributes first, and complains about them whatever the name is.
         if !list.is_empty(item.attributes) && !has_attributes(mut repo, path, item.attributes)?
             || !fits {
@@ -1549,6 +1603,28 @@ pub fn choose_path(
         }
     }
     Ok(found && !excluded)
+}
+
+// Whether some word with `:(glob)` has wildcards.
+fn stars_stop(spec: Pathspec) -> bool {
+    for other in spec.rest {
+        if spec.items[other.at].pathname {
+            return true
+        }
+    }
+    false
+}
+
+// Whether a word such as `x*/` names this folder. `dir` ends in a slash.
+fn named_as_folder(spec: Pathspec, dir: Bytes) -> bool {
+    let folder = list.slice(dir, 0, list.len(dir) - 1)
+    for other in spec.rest {
+        let item = view spec.items[other.at]
+        if !item.exclude && item.directory && wildcard_matches(item, folder) {
+            return true
+        }
+    }
+    false
 }
 
 // The words that include, on their own.
@@ -1615,6 +1691,9 @@ fn selects_only_below(spec: Pathspec, dir: Bytes) -> bool {
             continue
         }
         let n = list.len(item.path)
+        if item.directory && wildcard_matches(item, folder) {
+            return false
+        }
         if item_matches(item, dir, true) {
             let bare = n < long && same_start(item, dir, n)
             if !bare || n == long - 1 && (item.directory || item.inside) {
