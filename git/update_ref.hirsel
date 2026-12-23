@@ -83,12 +83,20 @@ type StagedEdit {
     written: bool,
 }
 
+// A change as the hook hears of it, `links` symbolic references away from the one that was named.
+type ToldEdit {
+    edit: u64,
+    links: u64,
+    name: String,
+    goes: bool,
+}
+
 /// Reference changes that hold every lock and only wait for `commit_edits` or `end_edits`.
 pub opaque type HeldEdits {
     edits: List[RefEdit],
     held: List[HeldRef],
     staged: List[StagedEdit],
-    lines: Bytes,
+    told: ToldRefs,
     packed: Option[lockfile.Lock],
     kinds: Map[object.Id, object.Kind],
 }
@@ -531,7 +539,7 @@ pub fn hold_edits(
         edits: take edits,
         held: [],
         staged: [],
-        lines: [],
+        told: untold(),
         packed: None,
         kinds: map.new(),
     )
@@ -541,7 +549,7 @@ pub fn hold_edits(
             for hint in hints {
                 say(repo, hint, [], "")
             }
-            if let Error(take why) = prepare_edit_hooks(mut repo, mut group) {
+            if let Error(take why) = prepare_edit_hooks(mut repo, mut group, rejected) {
                 end_edits(take group)?
                 return Error(take why)
             }
@@ -558,16 +566,60 @@ pub fn hold_edits(
     }
 }
 
-fn prepare_edit_hooks(mut repo: Repository, mut group: HeldEdits) -> Result[(), String] waits {
+// Asks the hook. As in Git it hears of rejected changes too, and of what symbolic references led to
+// after all the others.
+fn prepare_edit_hooks(
+    mut repo: Repository,
+    mut group: HeldEdits,
+    rejected: Option[List[RefRejection]],
+) -> Result[(), String] waits {
     if !starts_hooks(repo, "update Git references", ["reference-transaction"])? {
         return Ok(())
     }
+    let mut rows: List[ToldEdit] = list.with_capacity(list.len(group.edits))
+    for one in group.staged {
+        let mut links = 0u64
+        for i in one.first .. one.last {
+            if group.held[i].link {
+                links += 1
+            }
+        }
+        let name = clone(group.held[one.last].name)
+        let goes = removes(group.edits[one.edit])
+        list.push(mut rows, ToldEdit(edit: one.edit, links, name: take name, goes))
+    }
+    if let Some(left) = view rejected {
+        for one in left {
+            let asked = view group.edits[one.edit].name
+            let own = one.name == asked || one.name == "HEAD"
+            let name = if own {
+                clone(asked)
+            } else {
+                clone(one.name)
+            }
+            let links = if own {
+                0u64
+            } else {
+                1
+            }
+            list.push(mut rows, ToldEdit(edit: one.edit, links, name: take name, goes: false))
+        }
+    }
+    list.sort_stable(
+        mut rows,
+        scoped fn(a: ToldEdit, b: ToldEdit) -> Order {
+            if a.links != b.links {
+                order.compare(a.links, b.links)
+            } else {
+                order.compare(a.edit, b.edit)
+            }
+        },
+    )
     let zero = zero_id(repo)
     let mut lines = string.new()
-    let mut packed = string.new()
-    for row in group.staged {
+    let mut gone: List[String] = []
+    for row in rows {
         let edit = view group.edits[row.edit]
-        let name = view group.held[row.last].name
         let old = match edit.old {
             At(id) => object.hex(id),
             LinkTo(target) => "ref:\(target)",
@@ -576,25 +628,23 @@ fn prepare_edit_hooks(mut repo: Repository, mut group: HeldEdits) -> Result[(), 
         let next = match edit.next {
             Object(id) => object.hex(id),
             Link(target) => "ref:\(target)",
-            Gone => {
-                if is_shared(group.held[row.last].place) {
-                    string.push(mut packed, "\(zero) \(zero) \(name)\n")
-                }
-                clone(zero)
-            },
-            Kept => clone(zero),
+            Gone | Kept => clone(zero),
         }
-        string.push(mut lines, "\(old) \(next) \(name)\n")
+        string.push(mut lines, "\(old) \(next) \(row.name)\n")
+        if row.goes {
+            list.push(mut gone, clone(row.name))
+        }
     }
-    transaction_hook(mut repo, Aborted, raw_bytes(packed))?
-    group.lines = raw_bytes(lines)
-    transaction_hook(mut repo, Prepared, group.lines)
+    group.told = ask_refs(mut repo, gone, raw_bytes(lines))?
+    Ok(())
 }
 
 pub fn abort_edits(mut repo: Repository, take group: HeldEdits) -> Result[(), String] waits {
-    let lines = clone(group.lines)
+    let mut group = take group
+    let told = replace(mut group.told, untold())
     end_edits(take group)?
-    transaction_hook(mut repo, Aborted, lines)
+    transaction_hook(mut repo, Aborted, told.gone)?
+    transaction_hook(mut repo, Aborted, told.lines)
 }
 
 /// Lets go of held changes without making them.
@@ -812,17 +862,12 @@ fn final_clash(
     Ok(None)
 }
 
-// Whether a change may touch its name. Only a new value may go to one that is neither below `refs/`
-// nor written as those that a checkout keeps for itself.
+// Whether a change may touch its name. Only an object may go to one that is neither below `refs/`
+// nor written as those that a checkout keeps for itself, such as those of another checkout.
 fn safe_name(edit: RefEdit) -> bool {
     match edit.next {
-        Gone | Kept => {
-            string.starts_with(edit.name, "refs/")
-                || string.starts_with(edit.name, "worktrees/")
-                || string.starts_with(edit.name, "main-worktree/")
-                || per_checkout(edit.name)
-        },
-        _ => true,
+        Object(_) => true,
+        _ => string.starts_with(edit.name, "refs/") || per_checkout(edit.name),
     }
 }
 
@@ -1070,13 +1115,14 @@ pub fn commit_edits(
     let mut group = take group
     let outcome = commit_held(mut repo, mut group, committer)
     repo.packed = Searched(0)
-    let lines = replace(mut group.lines, [])
+    let told = replace(mut group.told, untold())
     end_edits(take group)?
     let phase: HookPhase = match outcome {
         Ok(None) => Committed,
         _ => Aborted,
     }
-    transaction_hook(mut repo, phase, lines)?
+    transaction_hook(mut repo, phase, told.gone)?
+    transaction_hook(mut repo, phase, told.lines)?
     outcome
 }
 
