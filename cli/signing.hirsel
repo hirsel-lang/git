@@ -169,7 +169,14 @@ pkg type Verdict {
     key: String,
     fingerprint: String,
     primary: String,
+    /// Whole lines about a check that did not start.
+    trouble: String,
 }
+
+// What ssh-keygen says first of a signature that fits its key.
+const PROVEN: String = "Good \"git\" signature "
+
+const UNKNOWN: String = "bad/incompatible signature"
 
 pkg fn empty() -> Verdict {
     Verdict(
@@ -182,6 +189,7 @@ pkg fn empty() -> Verdict {
         key: "",
         fingerprint: "",
         primary: "",
+        trouble: "",
     )
 }
 
@@ -204,34 +212,10 @@ pkg fn verify(
         return Ok(empty())
     }
     if let Some(a) = view access && option.is_some(a.runner) {
-        return temporary(
-            a,
-            signed.armor,
-            scoped fn(path: String) -> Result[Verdict, String] waits {
-                if list.starts_with(signed.armor, b"-----BEGIN SSH SIGNATURE-----") {
-                    return verify_ssh(a, policy, signed, path)
-                }
-                let x509 = list.starts_with(signed.armor, b"-----BEGIN SIGNED MESSAGE-----")
-                if !x509
-                    && !list.starts_with(signed.armor, b"-----BEGIN PGP SIGNATURE-----")
-                    && !list.starts_with(signed.armor, b"-----BEGIN PGP MESSAGE-----") {
-                    return Error("unsupported signature format")
-                }
-                let program = if x509 {
-                    clone(policy.x509)
-                } else {
-                    clone(policy.openpgp)
-                }
-                let mut args: List[String] = ["--status-fd=1"]
-                if !x509 {
-                    list.push(mut args, "--keyid-format=long")
-                }
-                list.push(mut args, "--verify")
-                list.push(mut args, clone(path))
-                list.push(mut args, "-")
-                Ok(gpg_status(run(a, policy, program, args, signed.payload)?, policy.trust))
-            },
-        )
+        if !string.is_empty(policy.refusal) {
+            return Error(clone(policy.refusal))
+        }
+        return checked(a, policy, signed)
     }
     if policy.ssh != "ssh-keygen"
         || !string.is_empty(policy.revoked)
@@ -268,6 +252,86 @@ pkg fn verify(
     }
     key_fields(mut v, fp)
     Ok(take v)
+}
+
+// Has the program for this kind of signature check it.
+fn checked(
+    a: Access,
+    policy: git.repository.Signing,
+    signed: git.repository.Signed,
+) -> Result[Verdict, String] waits {
+    let ssh = list.starts_with(signed.armor, b"-----BEGIN SSH SIGNATURE-----")
+    let x509 = list.starts_with(signed.armor, b"-----BEGIN SIGNED MESSAGE-----")
+    if !ssh
+        && !x509
+        && !list.starts_with(signed.armor, b"-----BEGIN PGP SIGNATURE-----")
+        && !list.starts_with(signed.armor, b"-----BEGIN PGP MESSAGE-----") {
+        return Error("\(UNKNOWN) '\(string.lossy_utf8(signed.armor))'")
+    }
+    if ssh && string.is_empty(policy.allowed) {
+        let mut v = empty()
+        v
+            .trouble =
+            "error: gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification\n"
+        return Ok(take v)
+    }
+    let made = temporary(
+        a,
+        signed.armor,
+        scoped fn(path: String) -> Result[Verdict, String] waits {
+            if ssh {
+                return verify_ssh(a, policy, signed, path)
+            }
+            let program = if x509 {
+                clone(policy.x509)
+            } else {
+                clone(policy.openpgp)
+            }
+            let mut args: List[String] = ["--status-fd=1"]
+            if !x509 {
+                list.push(mut args, "--keyid-format=long")
+            }
+            list.push(mut args, "--verify")
+            list.push(mut args, clone(path))
+            list.push(mut args, "-")
+            let mut trouble = ""
+            let done = attempt(a, policy, program, args, signed.payload, mut trouble)?
+            let mut v = gpg_status(done, policy.trust)
+            v.trouble = take trouble
+            Ok(take v)
+        },
+    )
+    if let Error(why) = view made && git.repository.unsigned(why) {
+        let mut v = empty()
+        v.trouble = clone(why)
+        return Ok(take v)
+    }
+    take made
+}
+
+/// What a command shows for a check. One that failed is a bad signature, unless Git stops there.
+pkg fn settled(take made: Result[Verdict, String]) -> Result[Verdict, String] {
+    match take made {
+        Ok(take v) => Ok(take v),
+        Error(take why) => {
+            if git.repository.unsigned(why) || string.starts_with(why, UNKNOWN) {
+                return Error(take why)
+            }
+            Ok(refused(why))
+        },
+    }
+}
+
+/// Refuses a check whose program did not start.
+pkg fn started(take v: Verdict) -> Result[Verdict, String] {
+    if string.is_empty(v.trouble) {
+        return Ok(take v)
+    }
+    let line = first_line(v.trouble)
+    if let Some(why) = string.strip_prefix(line, "error: ") {
+        return Error(clone(why))
+    }
+    Error(take line)
 }
 
 pkg fn verify_object(
@@ -327,10 +391,8 @@ pkg fn verify_object(
                 mut diagnostics, "wrong object type for \(words[0])",
             )
         }
-        let verdict = match verify(access, d, policy, kind, git.object.format(id), obj.body) {
-            Ok(take v) => take v,
-            Error(take why) => refused(why),
-        }
+        let verdict = settled(verify(access, d, policy, kind, git.object.format(id), obj.body))?
+        string.push(mut diagnostics.stderr, verdict.trouble)
         ok = ok && verdict.valid
         if verbose {
             if let Some(
@@ -345,7 +407,7 @@ pkg fn verify_object(
             string.push(mut diagnostics.stderr, verdict.raw)
         } else if !string.is_empty(verdict.message) {
             string.push(mut diagnostics.stderr, "\(verdict.message)\n")
-        } else if kind == Tag {
+        } else if kind == Tag && string.is_empty(verdict.trouble) {
             string.push(mut diagnostics.stderr, "error: no signature found\n")
         }
     }
@@ -441,13 +503,11 @@ fn temporary[T](
     } else {
         clone(a.keys.temp)
     }
-    let place = support_location.physical(a.keys.root, ".", path)
-        ?=> |_| "cannot open temporary signature directory"
-    let dir = host.open_dir(a.keys.root, place) ?=> |_| "cannot open temporary signature directory"
+    let place = support_location.physical(a.keys.root, ".", path) ?=> |_| unmade(NotFound)
+    let dir = host.open_dir(a.keys.root, place) ?=> |why| unmade(why)
     let mut name = string.with_capacity(32 + host.TEMP_NAME_SPARE_BYTES)
     string.push(mut name, "git-sign-")
-    let mut file = std.file.create_temp(dir, mut name)
-        ?=> |_| "cannot create temporary signature file"
+    let mut file = std.file.create_temp(dir, mut name) ?=> |why| unmade(why)
     let wrote = host.write(mut file, data)
     let closed = host.close(take file)
     let result = if result.is_ok(wrote) && result.is_ok(closed) {
@@ -457,6 +517,10 @@ fn temporary[T](
     }
     host.remove(dir, name) ?=> |_| "cannot remove temporary signature file"
     take result
+}
+
+fn unmade(why: IoError) -> String {
+    "error: could not create temporary file: \(cmd_format_patch.reason(why))\n"
 }
 
 fn expanded(a: Access, key: String) -> String {
@@ -641,23 +705,26 @@ fn fields(text: String) -> List[String] {
 }
 
 fn gpg_status(done: support_programs.Captured, minimum: String) -> Verdict {
-    let mut v = refused(string.trim_ascii(string.lossy_utf8(done.err)))
+    let mut v = empty()
+    v.message = clone(string.trim_ascii(string.lossy_utf8(done.err)))
     v.raw = string.lossy_utf8(done.out)
     let mut at = 0u64
     let mut seen = false
+    let mut clear = true
     while let Some((line, next)) = string.next_line(v.raw, at) {
         at = next
         let Some(row) = string.strip_prefix(line, "[GNUPG:] ") else {
             continue
         }
-        let Some((code, data)) = string.split_once(row, " ") else {
-            continue
+        let mut code = clone(row)
+        let mut data = ""
+        if let Some((word, rest)) = string.split_once(row, " ") {
+            code = clone(word)
+            data = clone(rest)
         }
         match code {
             "GOODSIG" | "BADSIG" | "ERRSIG" | "EXPSIG" | "EXPKEYSIG" | "REVKEYSIG" => {
-                if seen {
-                    return refused("multiple signatures")
-                }
+                clear = clear && !seen
                 seen = true
                 v.status = match code {
                     "GOODSIG" => "G",
@@ -676,34 +743,31 @@ fn gpg_status(done: support_programs.Captured, minimum: String) -> Verdict {
             },
             "VALIDSIG" => {
                 let info = fields(data)
-                if !string.is_empty(v.fingerprint) || list.len(info) < 9 {
-                    return refused("invalid VALIDSIG")
+                if !list.is_empty(info) {
+                    v.fingerprint = clone(info[0])
                 }
-                v.fingerprint = clone(info[0])
                 if list.len(info) > 9 {
                     v.primary = clone(info[9])
                 }
             },
-            "TRUST_UNDEFINED"
-                | "TRUST_NEVER"
-                | "TRUST_MARGINAL"
-                | "TRUST_FULLY"
-                | "TRUST_ULTIMATE" => {
-                v.trust = clone(string.slice(code, 6, string.byte_len(code)))
+            _ => if let Some(word) = string.strip_prefix(code, "TRUST_") {
+                clear = clear
+                    && list.contains(["UNDEFINED", "NEVER", "MARGINAL", "FULLY", "ULTIMATE"], word)
+                v.trust = clone(word)
                 string.make_ascii_lower(mut v.trust)
             },
-            _ => (),
         }
     }
+    if !clear {
+        let mut unclear = refused(v.message)
+        unclear.raw = clone(v.raw)
+        return take unclear
+    }
     if v.status == "G" {
-        if !done.success || string.is_empty(v.fingerprint) || string.is_empty(v.key) {
-            v.status = "E"
-        } else {
-            v.valid = trusted(v.trust, minimum)
-            if rank(v.trust) < 2 {
-                v.status = "U"
-            }
+        if rank(v.trust) < 2 {
+            v.status = "U"
         }
+        v.valid = done.success && !string.is_empty(v.fingerprint) && trusted(v.trust, minimum)
     }
     take v
 }
@@ -741,70 +805,95 @@ fn verify_ssh(
     signed: git.repository.Signed,
     path: String,
 ) -> Result[Verdict, String] waits {
-    if string.is_empty(policy.allowed) {
-        return Error(
-            "gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification",
-        )
-    }
     let allowed = expanded(a, policy.allowed)
     let moment = verification_time(signed.payload)?
     let mut find: List[String] = ["-Y", "find-principals", "-f", clone(allowed), "-s", clone(path)]
     if let Some(when) = moment {
         list.push(mut find, clone(when))
     }
-    let found = run(a, policy, policy.ssh, find, [])?
-    let principal = first_line(string.lossy_utf8(found.out))
-    let matched = found.success && !string.is_empty(principal)
-    let mut args: List[String] = if matched {
-        [
-            "-Y",
-            "verify",
-            "-n",
-            "git",
-            "-f",
-            clone(allowed),
-            "-I",
-            clone(principal),
-            "-s",
-            clone(path),
-        ]
-    } else {
-        ["-Y", "check-novalidate", "-n", "git", "-s", clone(path)]
-    }
-    if let Some(when) = moment {
-        list.push(mut args, clone(when))
-    }
-    if !string.is_empty(policy.revoked) {
-        list.push(mut args, "-r")
-        list.push(mut args, expanded(a, policy.revoked))
-    }
-    let done = run(a, policy, policy.ssh, args, signed.payload)?
     let mut v = empty()
-    let out = string.lossy_utf8(done.out)
-    let err = string.lossy_utf8(done.err)
-    v.message = clone(string.trim_ascii("\(out)\(err)"))
-    if !matched {
-        string.push(mut v.message, "\nNo principal matched.")
-    }
-    v.raw = "\(v.message)\n"
-    if done.success && string.starts_with(out, "Good \"git\" signature ") {
-        let parts = fields(first_line(out))
-        key_fields(mut v, parts[list.len(parts) - 1])
-        if matched {
-            v.signer = take principal
-            v.status = "G"
-            v.trust = "fully"
-            v.valid = trusted(v.trust, policy.trust)
-        } else {
-            v.status = "U"
+    let found = attempt(a, policy, policy.ssh, find, [], mut v.trouble)?
+    let mut principals: List[String] = []
+    if found.success {
+        let names = string.lossy_utf8(found.out)
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_line(names, at) {
+            at = next
+            let mut name = clone(line)
+            if let Some((start, _)) = string.split_once(line, "\r") {
+                name = clone(start)
+            }
+            if !string.is_empty(name) {
+                list.push(mut principals, take name)
+            }
         }
-    } else {
-        v.status = "B"
-        v.trust = "never"
-        v.message = "Could not verify signature."
+    }
+    let matched = !list.is_empty(principals)
+    if !matched {
+        list.push(mut principals, "")
+    }
+    let mut done = support_programs.Captured(success: false, out: [], err: [])
+    for principal in principals {
+        let mut args: List[String] = if matched {
+            [
+                "-Y",
+                "verify",
+                "-n",
+                "git",
+                "-f",
+                clone(allowed),
+                "-I",
+                clone(principal),
+                "-s",
+                clone(path),
+            ]
+        } else {
+            ["-Y", "check-novalidate", "-n", "git", "-s", clone(path)]
+        }
+        if let Some(when) = moment {
+            list.push(mut args, clone(when))
+        }
+        if !string.is_empty(policy.revoked) {
+            list.push(mut args, "-r")
+            list.push(mut args, expanded(a, policy.revoked))
+        }
+        done = attempt(a, policy, policy.ssh, args, signed.payload, mut v.trouble)?
+        if done.success && list.starts_with(done.out, string.as_bytes(PROVEN)) {
+            break
+        }
+    }
+    let out = string.lossy_utf8(done.out)
+    let said = "\(out)\(string.lossy_utf8(found.err))\(string.lossy_utf8(done.err))"
+    v.message = clone(string.trim_ascii(said))
+    if !string.is_empty(v.message) {
         v.raw = "\(v.message)\n"
     }
+    v.status = "B"
+    v.trust = "never"
+    let line = first_line(out)
+    if let Some(proof) = string.strip_prefix(line, PROVEN) {
+        if let Some(named) = string.strip_prefix(proof, "for ") {
+            if let Some((who, tail)) = string.rsplit_once(named, " with ") {
+                v.signer = clone(who)
+                v.status = "G"
+                v.trust = "fully"
+                key_fields(mut v, after_key(tail))
+            }
+        } else if string.starts_with(proof, "with ") {
+            v.status = "U"
+            v.trust = "undefined"
+            key_fields(mut v, after_key(proof))
+        }
+    }
+    v.valid = matched && done.success && v.status != "B" && trusted(v.trust, policy.trust)
     Ok(take v)
+}
+
+fn after_key(text: String) -> String {
+    if let Some((_, key)) = string.split_once(text, " key ") {
+        return clone(key)
+    }
+    ""
 }
 
 pkg fn select(policy: git.repository.Signing, key: Option[String]) -> git.repository.Signing {
