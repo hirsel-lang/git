@@ -33,4 +33,5 @@ install:
 include tests/stock.mk
 include tests/interop.mk
 include tests/worktree.mk
+include tests/servers.mk
 include tools/verification.mk

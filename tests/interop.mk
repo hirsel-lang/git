@@ -2,7 +2,7 @@ CLIENT ?= target/hirsel-git/hirsel-git
 export CLIENT
 
 .PHONY: interop exchange-interop
-interop: worktree-interop hooks-interop exchange-interop program-trust thin-fetch-interop
+interop: worktree-interop hooks-interop exchange-interop program-trust thin-fetch-interop transport-interop
 
 .PHONY: thin-fetch-interop
 thin-fetch-interop: stock-git

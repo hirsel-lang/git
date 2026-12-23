@@ -1,0 +1,315 @@
+// An HTTPS server for tests: TLS on a free loopback port in front of `git http-backend`, which
+// finds repositories by their absolute path. It writes the port to standard output and ends when
+// its standard input does, so it cannot outlive the test that holds the other end.
+
+const PIECE: u64 = 65536
+
+type Site: send {
+    host: HostExec,
+    err: Stderr,
+    chain: List[Bytes],
+    key: Secret[Bytes],
+}
+
+type Request {
+    method: String,
+    path: String,
+    query: String,
+    variables: List[(String, Bytes)],
+    frame: std.http.Framing,
+    expects: bool,
+}
+
+fn say(err: Stderr, text: String) waits {
+    let _ = stderr.write_line(err, "git_https: \(text)")
+}
+
+fn text(raw: Bytes) -> Result[String, String] {
+    Ok(string.from_utf8(clone(raw)) ?=> |_| "a request that is not UTF-8")
+}
+
+// The CGI variables that http-backend reads.
+fn understand(wire: Bytes, h: std.http1.Head) -> Result[Request, String] {
+    let target = text(list.slice(wire, h.target.start, h.target.end))?
+    let (path, query) = match string.split_once(target, "?") {
+        Some((left, right)) => (clone(left), clone(right)),
+        None => (clone(target), ""),
+    }
+    let frame = std.http.framing(wire, view h, 0xffffffffffffffff)
+        ?=> |_| "a request with an unclear length"
+    let mut variables: List[(String, Bytes)] = []
+    if let ContentLength(n) = frame {
+        list.push(mut variables, ("CONTENT_LENGTH", string.into_bytes("\(n)")))
+    }
+    let mut expects = false
+    for i in 0u64 .. h.count {
+        let name = list.slice(wire, h.fields[i].name.start, h.fields[i].name.end)
+        let value = list.slice(wire, h.fields[i].value.start, h.fields[i].value.end)
+        for (
+            field,
+            variable,
+        ) in [
+            ("content-type", "CONTENT_TYPE"),
+            ("content-encoding", "HTTP_CONTENT_ENCODING"),
+            ("git-protocol", "GIT_PROTOCOL"),
+        ] {
+            if std.http1.equal_ascii(name, string.as_bytes(field)) {
+                list.push(mut variables, (clone(variable), clone(value)))
+            }
+        }
+        if std.http1.equal_ascii(name, b"expect") {
+            expects = true
+        }
+    }
+    Ok(Request(
+        method: text(list.slice(wire, h.method.start, h.method.end))?,
+        path: take path,
+        query: take query,
+        variables: take variables,
+        frame,
+        expects,
+    ))
+}
+
+fn send(mut out: WriteHalf, data: Bytes) -> Result[(), String] waits {
+    std.net.send_all(mut out, data, b"", Never) ?=> |_| "the client went away"
+    Ok(())
+}
+
+fn more(mut input: ReadHalf, mut into: Bytes) -> Result[u64, String] waits {
+    list.reserve(mut into, PIECE)
+    Ok(host.recv_bounded(mut input, mut into, PIECE, Never) ?=> |_| "the connection broke")
+}
+
+// Hands the body of a request to the program. `wire` keeps what follows it.
+fn forward(
+    mut input: ReadHalf,
+    mut wire: Bytes,
+    mut body: std.http.Decoder,
+    mut program: WriteHalf,
+) -> Result[(), String] waits {
+    loop {
+        match std.http.decode(mut body, wire) {
+            Data(span) => {
+                // A program that has seen enough may close its input.
+                let _ = std.net.send_all(
+                    mut program,
+                    list.slice(wire, span.start, span.end),
+                    b"",
+                    Never,
+                )
+                std.list.drop_prefix(mut wire, body.used)
+            },
+            More => {
+                list.clear(mut wire)
+                if more(mut input, mut wire)? == 0 {
+                    return Error("a request that ends too early")
+                }
+            },
+            Done => {
+                std.list.drop_prefix(mut wire, body.used)
+                return Ok(())
+            },
+            Failed(_) => return Error("a malformed request body"),
+        }
+    }
+}
+
+// Sends what the program answers, in chunks, since its length is not known.
+fn answer(mut program: ReadHalf, mut out: WriteHalf) -> Result[(), String] waits {
+    let mut data: Bytes = []
+    let mut start = 0u64
+    let mut status = "200 OK"
+    let mut head = ""
+    loop {
+        let Some(end) = std.list.find_byte(data, start, list.len(data), b'\n') else {
+            if more(mut program, mut data)? == 0 {
+                return Error("http-backend gave no answer")
+            }
+            continue
+        }
+        let line = string.trim(text(list.slice(data, start, end))?)
+        start = end + 1
+        if string.is_empty(line) {
+            break
+        }
+        if let Some(given) = string.strip_prefix(line, "Status: ") {
+            status = clone(given)
+        } else {
+            string.push(mut head, "\(line)\r\n")
+        }
+    }
+    std.list.drop_prefix(mut data, start)
+    send(
+        mut out,
+        string.as_bytes("HTTP/1.1 \(status)\r\n\(head)Transfer-Encoding: chunked\r\n\r\n"),
+    )?
+    let mut prefix: Bytes = []
+    loop {
+        if !list.is_empty(data) {
+            std.http_writer.chunk_prefix(mut prefix, list.len(data))
+            send(mut out, prefix)?
+            list.append(mut data, b"\r\n")
+            send(mut out, data)?
+            list.clear(mut data)
+        }
+        if more(mut program, mut data)? == 0 {
+            return send(mut out, b"0\r\n\r\n")
+        }
+    }
+}
+
+fn define(mut set: List[(String, Bytes)], name: String, value: String) {
+    list.push(mut set, (clone(name), clone(string.as_bytes(value))))
+}
+
+fn run(
+    site: Site,
+    request: Request,
+    h: std.http1.Head,
+    mut input: ReadHalf,
+    mut out: WriteHalf,
+    mut wire: Bytes,
+) -> Result[(), String] waits {
+    let mut set = clone(request.variables)
+    define(mut set, "REQUEST_METHOD", request.method)
+    define(mut set, "PATH_INFO", request.path)
+    define(mut set, "QUERY_STRING", request.query)
+    define(mut set, "GIT_PROJECT_ROOT", "/")
+    define(mut set, "GIT_HTTP_EXPORT_ALL", "1")
+    define(mut set, "REMOTE_ADDR", "127.0.0.1")
+    let command = HostCommand(
+        args: [b"http-backend"],
+        inherit_env: true,
+        set: take set,
+        remove: [],
+        cwd: "",
+        stdin: Pipe,
+        stdout: Pipe,
+        stderr: Inherited,
+        foreground: false,
+    )
+    let Spawned(
+        take child,
+        take to,
+        take from,
+        _,
+    ) = exec.host_search(site.host, "git", command) ?=> |_| "cannot start git http-backend"
+    let mut running = take child
+    if request.expects {
+        send(mut out, b"HTTP/1.1 100 Continue\r\n\r\n")?
+    }
+    {
+        let mut program = option.unwrap(take to)
+        let mut body = std.http.decoder(request.frame, h, 0xffffffffffffffff, std.http1.HEAD_MAX)
+        forward(mut input, mut wire, mut body, mut program)?
+    }
+    let mut replies = option.unwrap(take from)
+    answer(mut replies, mut out)?
+    let _ = exec.wait(mut running, Never)
+    Ok(())
+}
+
+fn converse(site: Site, take socket: Socket) -> Result[(), String] waits {
+    let hello = tls.hello(take socket, Never) ?=> |_| "a connection without TLS"
+    let (
+        take input,
+        take output,
+        _,
+    ) = tls.accept(take hello, site.chain, site.key, ["http/1.1"], Never)
+        ?=> |_| "a TLS handshake that failed"
+    let mut input = take input
+    let mut out = take output
+    let mut wire: Bytes = []
+    loop {
+        let mut h = std.http1.head()
+        match std.http1.request(wire, mut h) {
+            Complete => (),
+            Partial => {
+                let idle = list.is_empty(wire)
+                let got = more(mut input, mut wire)
+                if idle && result.is_err(got) {
+                    // A client may leave between requests without a word.
+                    return Ok(())
+                }
+                if got? == 0 {
+                    return Ok(())
+                }
+                continue
+            },
+            _ => return Error("a malformed request"),
+        }
+        let request = understand(wire, h)?
+        std.list.drop_prefix(mut wire, h.end)
+        run(site, request, h, mut input, mut out, mut wire)?
+    }
+}
+
+fn handle(take job: (Site, Socket)) waits {
+    let (take site, take socket) = take job
+    if let Error(why) = converse(site, take socket) {
+        say(site.err, why)
+    }
+}
+
+fn accept(take job: (Site, Listener, Tasks)) waits {
+    let (take site, take listening, tasks) = take job
+    let mut listener = take listening
+    let mut open: List[Task[()]] = []
+    loop {
+        let Ok((take socket, _)) = host.accept(mut listener, Never) else {
+            return
+        }
+        let own = Site(
+            host: site.host,
+            err: site.err,
+            chain: clone(site.chain),
+            key: secret.share(site.key),
+        )
+        list.push(mut open, task.spawn(tasks, bytes 67108864, (take own, take socket), handle))
+    }
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    net: Net,
+    tasks: Tasks,
+    commands: HostExec,
+) -> Result[(), Exit] waits {
+    if args.len(argv) != 2 {
+        say(err, "expected CERTIFICATE.der and KEY.der")
+        return Error(Exit(status: 2))
+    }
+    let mut files: List[Bytes] = []
+    for i in 0u64 .. 2 {
+        let name = option.unwrap(args.get(argv, i))
+        let mut raw: Bytes = []
+        if result.is_err(std.file.read(d, mut raw, name)) {
+            say(err, "cannot read \(name)")
+            return Error(Exit(status: 2))
+        }
+        list.push(mut files, take raw)
+    }
+    let Ok(take key) = secret.seal(option.unwrap(list.pop(mut files)), "tls_serve") else {
+        say(err, "cannot use the key")
+        return Error(Exit(status: 2))
+    }
+    let Ok((take listener, at)) = host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0), 64) else {
+        say(err, "cannot listen")
+        return Error(Exit(status: 2))
+    }
+    let site = Site(host: commands, err, chain: take files, key: take key)
+    let mut serving = task.spawn(tasks, bytes 2147483648, (take site, take listener, tasks), accept)
+    let _ = stdout.write_line(out, "\(at.port)")
+    let mut rest: Bytes = []
+    list.reserve(mut rest, 64)
+    while result.unwrap_or(stdin.read(input, mut rest, Never), 0) != 0 {
+        list.clear(mut rest)
+    }
+    task.cancel(mut serving)
+    Ok(())
+}
