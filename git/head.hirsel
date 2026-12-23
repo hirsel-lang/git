@@ -28,102 +28,39 @@ fn position_name(at: Position) -> String {
     "HEAD"
 }
 
-/// Holds HEAD and its branch while operation runs. A returned commit is published to the branch,
-/// or to HEAD itself when detached, before the locks are released.
-fn with_head[T](
-    mut repo: Repository,
-    operation: scoped fn(
-        mut repo: Repository,
-        at: Position,
-    ) -> Result[(T, Option[object.Id]), String] waits,
-) -> Result[T, String] waits {
-    let mut lock = lockfile.open(repo.head, "HEAD.lock") ?=> |_| "cannot lock ref 'HEAD'"
-    let mut moved = false
-    let mut lines: Bytes = []
-    let outcome = with_position(
-        mut repo,
-        mut lock.file,
-        mut moved,
-        scoped fn(
-            mut repo: Repository,
-            at: Position,
-        ) -> Result[(T, Option[object.Id]), String] waits {
-            let (take value, take next) = operation(mut repo, at)?
-            if let Some(id) = next {
-                lines = head_lines(repo, at, id)?
-            }
-            Ok((take value, take next))
-        },
-    )
-    let staged: Result[Publication, String] = Ok(
-        if moved && result.is_ok(outcome) {
-            Applied
-        } else {
-            Already
-        },
-    )
-    let finished = finish_ref("HEAD", take lock, take staged, false)
-    let phase: HookPhase = if result.is_ok(finished) && result.is_ok(outcome) {
-        Committed
+// Where HEAD is, for a caller that holds its lock or does not mind that it moves.
+fn head_place(mut repo: Repository) -> Result[Position, String] waits {
+    let branch = symbolic_target(mut repo, "HEAD", true)?
+    let tip = if let Some(name) = branch {
+        let mut packed = Rows(packed_for_edit(repo, name)?)
+        direct_from(repo, name, mut packed)?
     } else {
-        Aborted
+        Some(state_id(repo, "HEAD")?)
     }
-    transaction_hook(mut repo, phase, lines)?
-    let _ = finished?
-    take outcome
+    Ok(Position(branch: take branch, tip: take tip))
 }
 
-fn with_position[T](
-    mut repo: Repository,
-    mut head: HostFile,
-    mut moved: bool,
-    operation: scoped fn(
-        mut repo: Repository,
-        at: Position,
-    ) -> Result[(T, Option[object.Id]), String] waits,
-) -> Result[T, String] waits {
-    let current = head_position(mut repo)?
-    let Some(name) = current.branch else {
-        let (take value, next) = operation(mut repo, current)?
-        if let Some(id) = next {
-            write_ref_lock(repo, mut head, id)?
-            moved = true
+fn check_unmoved(mut repo: Repository, at: Position) -> Result[(), String] waits {
+    let now = head_place(mut repo)?
+    if now.branch != at.branch || now.tip != at.tip {
+        return Error(moved_head(repo, now.tip, at.tip))
+    }
+    Ok(())
+}
+
+// Fails while another program is moving HEAD or its branch, before files that would follow change.
+fn check_free(repo: Repository, at: Position) -> Result[(), String] waits {
+    for name in [clone(option.unwrap_or(at.branch, "HEAD")), "HEAD"] {
+        let dir = if name == "HEAD" {
+            repo.head
+        } else {
+            repo.common
         }
-        return Ok(take value)
+        if let Ok(_) = host.stat(dir, "\(name).lock") {
+            return Error("cannot lock ref '\(name)'")
+        }
     }
-    let mut real = ref_places(repo)
-    ref_folders(repo.common, mut real, name)?
-    let mut lock = ref_lock(repo.common, mut real, name) ?=> |_| "cannot lock ref '\(name)'"
-    let outcome = with_branch(mut repo, name, mut lock.file, operation)
-    let staged: Result[Publication, String] = match view outcome {
-        Ok((_, true)) => Ok(Applied),
-        _ => Ok(Already),
-    }
-    let _ = finish_raw_ref(repo.common, mut real, name, take lock, take staged)?
-    let (take value, _) = take outcome?
-    Ok(take value)
-}
-
-fn with_branch[T](
-    mut repo: Repository,
-    name: String,
-    mut lock: HostFile,
-    operation: scoped fn(
-        mut repo: Repository,
-        at: Position,
-    ) -> Result[(T, Option[object.Id]), String] waits,
-) -> Result[(T, bool), String] waits {
-    let mut packed = Rows(packed_for_edit(repo, name)?)
-    let tip = direct_from(repo, name, mut packed)?
-    let (
-        take value,
-        next,
-    ) = operation(mut repo, Position(branch: Some(clone(name)), tip: take tip))?
-    let Some(id) = next else {
-        return Ok((take value, false))
-    }
-    write_ref_lock(repo, mut lock, id)?
-    Ok((take value, true))
+    Ok(())
 }
 
 fn check_logs(repo: Repository, at: Position) -> Result[(), String] waits {
@@ -182,17 +119,73 @@ fn record_through(
     Ok(())
 }
 
-/// Records each commit HEAD passes through, with one write per log.
+/// Moves the branch HEAD names, or a detached HEAD, from `at` through `moves`, with one write per
+/// log. The locks are held only here, so a hook or program that ran before may have moved HEAD:
+/// then nothing changes and this fails.
 fn log_moves(
     mut repo: Repository,
     at: Position,
     moves: List[(object.Id, String)],
     who: String,
 ) -> Result[(), String] waits {
-    if let Some((id, _)) = list.last(moves) {
-        let lines = head_lines(repo, at, id)?
-        transaction_hook(mut repo, Prepared, lines)?
+    let Some((next, _)) = list.last(moves) else {
+        return Ok(())
     }
+    let mut lock = lockfile.open(repo.head, "HEAD.lock") ?=> |_| "cannot lock ref 'HEAD'"
+    let mut lines: Bytes = []
+    let staged = match at.branch {
+        Some(name) => move_branch(mut repo, name, at, next, moves, who, mut lines),
+        None => stage_move(mut repo, at, next, moves, who, mut lock.file, mut lines),
+    }
+    let finished = finish_ref("HEAD", take lock, take staged, false)
+    let _ = settled_ref(mut repo, lines, take finished)?
+    Ok(())
+}
+
+fn move_branch(
+    mut repo: Repository,
+    name: String,
+    at: Position,
+    next: object.Id,
+    moves: List[(object.Id, String)],
+    who: String,
+    mut lines: Bytes,
+) -> Result[Publication, String] waits {
+    let mut real = ref_places(repo)
+    ref_folders(repo.common, mut real, name)?
+    let mut lock = ref_lock(repo.common, mut real, name) ?=> |_| "cannot lock ref '\(name)'"
+    let staged = stage_move(mut repo, at, next, moves, who, mut lock.file, mut lines)
+    let _ = finish_raw_ref(repo.common, mut real, name, take lock, take staged)?
+    Ok(Already)
+}
+
+fn stage_move(
+    mut repo: Repository,
+    at: Position,
+    next: object.Id,
+    moves: List[(object.Id, String)],
+    who: String,
+    mut lock: HostFile,
+    mut lines: Bytes,
+) -> Result[Publication, String] waits {
+    check_unmoved(mut repo, at)?
+    let prepared = head_lines(repo, at, next)?
+    transaction_hook(mut repo, Prepared, prepared)?
+    lines = take prepared
+    write_moves(mut repo, at, moves, who)?
+    if at.tip == Some(clone(next)) {
+        return Ok(Already)
+    }
+    write_ref_lock(repo, mut lock, next)?
+    Ok(Applied)
+}
+
+fn write_moves(
+    mut repo: Repository,
+    at: Position,
+    moves: List[(object.Id, String)],
+    who: String,
+) -> Result[(), String] waits {
     let mut old = clone(at.tip)
     let mut branch = string.new()
     let mut all = string.new()

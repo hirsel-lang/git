@@ -4,15 +4,25 @@ fn release_guard(take guard: lockfile.Lock) -> Result[(), String] waits {
     Ok(())
 }
 
+fn drop_guard(take guard: Option[lockfile.Lock]) -> Result[(), String] waits {
+    if let Some(take lock) = take guard {
+        release_guard(take lock)?
+    }
+    Ok(())
+}
+
 fn hold_packed(repo: Repository) -> Result[lockfile.Lock, IoError] waits {
     let (dir, file) = ref_spot(repo, "packed-refs")
     lockfile.open(dir, "\(file).lock")
 }
 
+// Removes the loose file of a reference that `packed` holds. Its own lock keeps others from
+// changing the packed value as well.
 fn prune_packed_ref(
     mut repo: Repository,
     mut real: Folders,
     value: NamedRef,
+    mut packed: PackedRefs,
 ) -> Result[(), String] waits {
     let path = view value.name
     let guard = match ref_lock(repo.common, mut real, path) {
@@ -20,31 +30,41 @@ fn prune_packed_ref(
         Error(Exists) | Error(NotFound) => return Ok(()),
         Error(_) => return Error("cannot lock \(path)"),
     }
-    let current = stored_file(repo, repo.common, mut real, path)
-    let same = match view current {
-        Ok(RefText(held)) => held == object.hex(value.id),
-        _ => false,
-    }
-    let removed = if same {
-        let lines = transaction_lines(
-            repo,
-            [HookMove(name: clone(path), old: Some(clone(value.id)), new: None)],
-        )?
-        transaction_hook(mut repo, Prepared, lines)?
-        let deleted = ref_remove(repo.common, mut real, path)
-        let phase: HookPhase = if result.is_ok(deleted) {
-            Committed
-        } else {
-            Aborted
-        }
-        transaction_hook(mut repo, phase, lines)?
-        deleted
-    } else {
-        Ok(())
-    }
+    let mut lines: Bytes = []
+    let removed = prune_held(mut repo, mut real, value, mut packed, mut lines)
     release_guard(take guard)?
-    let _ = current?
-    removed ?=> |_| "cannot remove \(path)"
+    settled_ref(mut repo, lines, take removed)
+}
+
+fn prune_held(
+    mut repo: Repository,
+    mut real: Folders,
+    value: NamedRef,
+    mut packed: PackedRefs,
+    mut lines: Bytes,
+) -> Result[(), String] waits {
+    let path = view value.name
+    let hex = object.hex(value.id)
+    let RefText(held) = stored_file(repo, repo.common, mut real, path)? else {
+        return Ok(())
+    }
+    if packed_version(repo)? != packed.version {
+        packed = packed_refs(repo)?
+    }
+    let at = packed_start(packed, path)
+    let kept = at < list.len(packed.entries)
+        && packed_name(packed, at) == path
+        && packed_hex(packed, repo.width, at) == hex
+    if held != hex || !kept {
+        return Ok(())
+    }
+    let told = transaction_lines(
+        repo,
+        [HookMove(name: clone(path), old: Some(clone(value.id)), new: None)],
+    )?
+    transaction_hook(mut repo, Prepared, told)?
+    lines = take told
+    ref_remove(repo.common, mut real, path) ?=> |_| "cannot remove \(path)"
     Ok(())
 }
 
@@ -110,13 +130,17 @@ fn keep_row(
 }
 
 // Gives the names whose objects are missing. They stay as they are.
-fn pack_locked(mut repo: Repository, all: bool, prune: bool) -> Result[List[String], String] waits {
+// Gives the names whose objects are missing, and the loose references that are packed now.
+fn pack_locked(
+    mut repo: Repository,
+    all: bool,
+) -> Result[(List[String], List[NamedRef]), String] waits {
     let old = packed_refs(repo)?
     let mut real = ref_places(repo)
     let loose_list = ref_files(repo.common, "refs", mut real)?
     if list.is_empty(loose_list) && packed_is_canonical(old) {
         repo.packed = Rows(take old)
-        return Ok([])
+        return Ok(([], []))
     }
     let mut loose: Map[String, ()] = map.new()
     for path in loose_list {
@@ -188,27 +212,13 @@ fn pack_locked(mut repo: Repository, all: bool, prune: bool) -> Result[List[Stri
     }
     transaction_hook(mut repo, Committed, lines)?
     repo.packed = Searched(0)
-    if prune && !map.is_empty(loose) {
-        let mut real = ref_places(repo)
-        for i in selected {
-            if map.contains(loose, refs[i].name) {
-                prune_packed_ref(mut repo, mut real, refs[i])?
-            }
-        }
-        // Their folders go when nothing is left in them.
-        let mut last = ""
-        for i in selected {
-            let folder = match std.path.parent(refs[i].name) {
-                Some(path) => clone(path),
-                None => "",
-            }
-            if folder != last && map.contains(loose, refs[i].name) {
-                prune_ref_parents(repo.common, mut real, refs[i].name)?
-                last = folder
-            }
+    let mut loosened: List[NamedRef] = []
+    for i in selected {
+        if map.contains(loose, refs[i].name) {
+            list.push(mut loosened, clone(refs[i]))
         }
     }
-    Ok(take missing)
+    Ok((take missing, take loosened))
 }
 
 /// Moves loose references to the packed ones. Those that cannot be read stay as they are. Gives the
@@ -221,7 +231,30 @@ pub fn pack_refs(
     check_writable(repo)?
     check_or_start(repo, "pack references", ["reference-transaction"])?
     let lock = hold_packed(repo) ?=> |_| "cannot lock packed-refs"
-    let result = pack_locked(mut repo, all, prune)
+    let packed = pack_locked(mut repo, all)
     release_guard(take lock)?
-    take result
+    let (take missing, take found) = take packed?
+    let mut loose = take found
+    list.reverse(mut loose)
+    if !prune || list.is_empty(loose) {
+        return Ok(take missing)
+    }
+    let mut real = ref_places(repo)
+    let mut rows = packed_refs(repo)?
+    for ref in loose {
+        prune_packed_ref(mut repo, mut real, ref, mut rows)?
+    }
+    // Their folders go when nothing is left in them.
+    let mut last = ""
+    for ref in loose {
+        let folder = match std.path.parent(ref.name) {
+            Some(path) => clone(path),
+            None => "",
+        }
+        if folder != last {
+            prune_ref_parents(repo.common, mut real, ref.name)?
+            last = folder
+        }
+    }
+    Ok(take missing)
 }

@@ -547,156 +547,173 @@ fn option_files(options: ReplayOptions) -> List[(String, String)] {
 
 type HeadMove = Stay | Detach(object.Id) | Attach(String, object.Id)
 
-fn prepare_replay_move(
-    mut repo: Repository,
-    at: Position,
-    tip: Option[object.Id],
-    move: HeadMove,
-    mut lines: Bytes,
-) -> Result[(), String] waits {
-    let mut prepared: Bytes = []
-    match move {
-        Stay | Detach(_) => (),
-        Attach(name, id) => {
-            prepared = transaction_lines(
-                repo,
-                [HookMove(name: clone(name), old: clone(tip), new: Some(clone(id)))],
-            )?
-        },
-    }
-    transaction_hook(mut repo, Prepared, prepared)?
-    lines = take prepared
-    Ok(())
-}
-
-// Holds HEAD and the rebased branch while operation runs, then moves them. The branch moves
-// first: HEAD never names a branch that has not reached the commit.
+// Runs `operation` without a lock on a reference, then moves HEAD and the rebased branch, each
+// under its own lock and only from where it was. The branch moves first: HEAD never names a branch
+// that has not reached the commit. `record` writes the logs under the first lock.
 fn with_replay_head[T](
     mut repo: Repository,
     branch: Option[String],
-    // Whether a branch that is a symbolic link stays one at its old value.
-    keeps_link: bool,
+    // Whether the rebase is given up: a branch that is a symbolic link stays one at its old value.
+    back: bool,
     operation: scoped fn(
         mut repo: Repository,
         at: Position,
         tip: Option[object.Id],
-        mut lines: Bytes,
     ) -> Result[(T, HeadMove), String] waits,
+    record: scoped fn(
+        mut repo: Repository,
+        at: Position,
+        tip: Option[object.Id],
+        value: T,
+    ) -> Result[(), String] waits,
 ) -> Result[T, String] waits {
-    let mut lock = lockfile.open(repo.head, "HEAD.lock") ?=> |_| "cannot lock ref 'HEAD'"
-    let mut lines: Bytes = []
-    let outcome = replay_branch(
-        mut repo,
-        branch,
-        mut lock.file,
-        keeps_link,
-        scoped fn(
-            mut repo: Repository,
-            at: Position,
-            tip: Option[object.Id],
-        ) -> Result[(T, HeadMove), String] waits {
-            operation(mut repo, at, tip, mut lines)
+    let at = head_position(mut repo)?
+    let mut tip: Option[object.Id] = None
+    if let Some(name) = branch {
+        tip = replayed_tip(mut repo, name)?.0
+    }
+    let (take value, move) = operation(mut repo, at, tip)?
+    match move {
+        Stay => (),
+        Detach(id) => {
+            let mut lock = lockfile.open(repo.head, "HEAD.lock") ?=> |_| "cannot lock ref 'HEAD'"
+            let staged = stage_detached(
+                mut repo,
+                at,
+                id,
+                mut lock.file,
+                scoped fn(mut repo: Repository) -> Result[(), String] waits {
+                    record(mut repo, at, tip, value)
+                },
+            )
+            let _ = finish_ref("HEAD", take lock, take staged, false)?
         },
-    )
-    let staged: Result[Publication, String] = match view outcome {
-        Ok((_, true)) => Ok(Applied),
-        _ => Ok(Already),
+        Attach(name, id) => {
+            let mut lines: Bytes = []
+            let mut real = ref_places(repo)
+            ref_folders(repo.common, mut real, name)?
+            let mut lock = ref_lock(repo.common, mut real, name) ?=> |_| "cannot lock ref '\(name)'"
+            let staged = stage_replayed(
+                mut repo,
+                name,
+                at,
+                tip,
+                id,
+                back,
+                mut lock.file,
+                mut lines,
+                scoped fn(mut repo: Repository) -> Result[(), String] waits {
+                    record(mut repo, at, tip, value)
+                },
+            )
+            let finished = finish_raw_ref(repo.common, mut real, name, take lock, take staged)
+            let _ = settled_ref(mut repo, lines, take finished)?
+            attach_head(mut repo, at, name, id)?
+        },
     }
-    let finished = finish_ref("HEAD", take lock, take staged, false)
-    let phase: HookPhase = if result.is_ok(finished) && result.is_ok(outcome) {
-        Committed
-    } else {
-        Aborted
-    }
-    transaction_hook(mut repo, phase, lines)?
-    let _ = finished?
-    let (take value, _) = take outcome?
     Ok(take value)
 }
 
-fn replay_branch[T](
-    mut repo: Repository,
-    branch: Option[String],
-    mut head: HostFile,
-    keeps_link: bool,
-    operation: scoped fn(
-        mut repo: Repository,
-        at: Position,
-        tip: Option[object.Id],
-    ) -> Result[(T, HeadMove), String] waits,
-) -> Result[(T, bool), String] waits {
-    let at = head_position(mut repo)?
-    let Some(name) = branch else {
-        let (take value, move) = operation(mut repo, at, None)?
-        let moved = write_head(repo, mut head, at, move)?
-        return Ok((take value, moved))
-    }
-    let mut real = ref_places(repo)
-    ref_folders(repo.common, mut real, name)?
-    let mut lock = ref_lock(repo.common, mut real, name) ?=> |_| "cannot lock ref '\(name)'"
-    let outcome = replay_moves(mut repo, name, at, mut head, mut lock.file, keeps_link, operation)
-    let staged: Result[Publication, String] = match view outcome {
-        Ok((_, true, _)) => Ok(Applied),
-        _ => Ok(Already),
-    }
-    let _ = finish_raw_ref(repo.common, mut real, name, take lock, take staged)?
-    let (take value, _, moved) = take outcome?
-    Ok((take value, moved))
-}
-
-fn replay_moves[T](
+// Where the rebased branch is, and whether it is a symbolic link.
+fn replayed_tip(
     mut repo: Repository,
     name: String,
-    at: Position,
-    mut head: HostFile,
-    mut lock: HostFile,
-    keeps_link: bool,
-    operation: scoped fn(
-        mut repo: Repository,
-        at: Position,
-        tip: Option[object.Id],
-    ) -> Result[(T, HeadMove), String] waits,
-) -> Result[(T, bool, bool), String] waits {
+) -> Result[(Option[object.Id], bool), String] waits {
     let mut packed = Rows(packed_for_edit(repo, name)?)
     let (last, raw) = follow_ref(repo, repo.head, name, true, mut packed)?
     let mut tip: Option[object.Id] = None
     if let Some(hex) = raw {
         tip = object.parse(repo.format, hex)
     }
-    let (take value, move) = operation(mut repo, at, tip)?
-    let mut published = false
-    if let Attach(_, id) = view move {
-        // As in Git, a rebase that ends turns a symbolic link into a branch of its own.
-        if tip != Some(clone(id)) || last != name && !keeps_link {
-            write_ref_lock(repo, mut lock, id)?
-            published = true
-        }
-    }
-    let moved = write_head(repo, mut head, at, move)?
-    Ok((take value, published, moved))
+    Ok((take tip, last != name))
 }
 
-fn write_head(
-    repo: Repository,
-    mut lock: HostFile,
+fn stage_detached(
+    mut repo: Repository,
     at: Position,
-    move: HeadMove,
-) -> Result[bool, String] waits {
-    match move {
-        Stay => Ok(false),
-        Detach(id) => {
-            if at.branch == None && at.tip == Some(clone(id)) {
-                return Ok(false)
-            }
-            write_ref_lock(repo, mut lock, id)?
-            Ok(true)
-        },
-        Attach(name, _) => {
-            if at.branch == Some(clone(name)) {
-                return Ok(false)
-            }
-            write_ref_line(repo, mut lock, "ref: \(name)")?
-            Ok(true)
-        },
+    id: object.Id,
+    mut lock: HostFile,
+    record: scoped fn(mut repo: Repository) -> Result[(), String] waits,
+) -> Result[Publication, String] waits {
+    check_unmoved(mut repo, at)?
+    record(mut repo)?
+    if at.branch == None && at.tip == Some(clone(id)) {
+        return Ok(Already)
     }
+    write_ref_lock(repo, mut lock, id)?
+    Ok(Applied)
+}
+
+fn stage_replayed(
+    mut repo: Repository,
+    name: String,
+    at: Position,
+    tip: Option[object.Id],
+    id: object.Id,
+    back: bool,
+    mut lock: HostFile,
+    mut lines: Bytes,
+    record: scoped fn(mut repo: Repository) -> Result[(), String] waits,
+) -> Result[Publication, String] waits {
+    check_unmoved(mut repo, at)?
+    let (now, link) = replayed_tip(mut repo, name)?
+    if now != tip {
+        return Error("cannot lock ref '\(name)': it moved while the command ran")
+    }
+    let old = if back {
+        None
+    } else {
+        clone(tip)
+    }
+    let prepared = transaction_lines(
+        repo,
+        [HookMove(name: clone(name), old: take old, new: Some(clone(id)))],
+    )?
+    transaction_hook(mut repo, Prepared, prepared)?
+    lines = take prepared
+    record(mut repo)?
+    // As in Git, a rebase that ends turns a symbolic link into a branch of its own.
+    if tip == Some(clone(id)) && (back || !link) {
+        return Ok(Already)
+    }
+    write_ref_lock(repo, mut lock, id)?
+    Ok(Applied)
+}
+
+// Points HEAD at the branch that has just moved to `id`.
+fn attach_head(
+    mut repo: Repository,
+    at: Position,
+    name: String,
+    id: object.Id,
+) -> Result[(), String] waits {
+    let mut lock = lockfile.open(repo.head, "HEAD.lock") ?=> |_| "cannot lock ref 'HEAD'"
+    let mut lines: Bytes = []
+    let staged = stage_attached(mut repo, at, name, id, mut lock.file, mut lines)
+    let finished = finish_ref("HEAD", take lock, take staged, false)
+    let _ = settled_ref(mut repo, lines, take finished)?
+    Ok(())
+}
+
+fn stage_attached(
+    mut repo: Repository,
+    at: Position,
+    name: String,
+    id: object.Id,
+    mut lock: HostFile,
+    mut lines: Bytes,
+) -> Result[Publication, String] waits {
+    let mut from = clone(at)
+    if at.branch == Some(clone(name)) {
+        from.tip = Some(clone(id))
+    }
+    check_unmoved(mut repo, from)?
+    let prepared = ref_line(repo, "HEAD", "ref: \(name)")?
+    transaction_hook(mut repo, Prepared, prepared)?
+    lines = take prepared
+    if at.branch == Some(clone(name)) {
+        return Ok(Already)
+    }
+    write_ref_line(repo, mut lock, "ref: \(name)")?
+    Ok(Applied)
 }

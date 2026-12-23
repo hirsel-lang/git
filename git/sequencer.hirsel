@@ -287,7 +287,7 @@ fn pick_batch(
             let pick = scoped fn(
                 mut repo: Repository,
                 at: Position,
-            ) -> Result[(PickRun, Option[object.Id]), String] waits {
+            ) -> Result[PickRun, String] waits {
                 check_logs(repo, at)?
                 if request.sequence && !request.resumed {
                     if let Error(take why) = begin_sequence(mut repo, at, request) {
@@ -296,7 +296,7 @@ fn pick_batch(
                     }
                 }
                 let mut changing = false
-                let run = match pick_at(
+                match pick_at(
                     mut repo,
                     worktree,
                     mut index_file,
@@ -308,30 +308,19 @@ fn pick_batch(
                     clean,
                     sign,
                 ) {
-                    Ok(take run) => take run,
+                    Ok(take run) => Ok(take run),
                     Error(take why) => {
                         if request.sequence && !request.resumed && !changing {
                             std.dir.remove_all(repo.head, "sequencer")
                                 ?=> |_| "\(why)\ncannot remove Git sequencer state"
                         }
-                        return Error(take why)
+                        Error(take why)
                     },
                 }
-                let next = if run.head == at.tip {
-                    None
-                } else {
-                    clone(run.head)
-                }
-                Ok((take run, take next))
             }
-            // Without a commit no ref moves, so another command may hold HEAD.
-            let run = if request.options.no_commit {
-                let at = head_position(mut repo)?
-                let (take run, _) = pick(mut repo, at)?
-                run
-            } else {
-                with_head(mut repo, pick)?
-            }
+            let at = head_position(mut repo)?
+            let run = pick(mut repo, at)?
+            release_index(mut repo, mut index_file)?
             if run.closed {
                 remove_merge_ref(mut repo, merge_state())?
             }
@@ -379,38 +368,24 @@ pub fn commit_edited_pick(
             let next_action = Some(log_action(repo, command))
             let saved_action = replace(mut repo.log_action, take next_action)
             let saved_extra = replace(mut repo.hook_extra, author_hook_env(by))
-            let made = with_head(
-                mut repo,
-                scoped fn(
-                    mut repo: Repository,
-                    at: Position,
-                ) -> Result[(object.Id, Option[object.Id]), String] waits {
-                    check_logs(repo, at)?
-                    let mut parents: List[object.Id] = []
-                    if let Some(tip) = at.tip {
-                        list.push(mut parents, clone(tip))
-                    }
-                    for side in sides {
-                        list.push(mut parents, clone(side))
-                    }
-                    let made = write_signed_commit(mut repo, tree, parents, by, who, message, sign)?
-                    let prepared = head_lines(repo, at, made)?
-                    transaction_hook(mut repo, Prepared, prepared)?
-                    let mut line = "\(log_action(repo, command)):"
-                    log_subject(mut line, message)
-                    let note = trim_end(line)
-                    let old = match at.tip {
-                        Some(id) => object.hex(id),
-                        None => zero_id(repo),
-                    }
-                    let row = log_line(old, object.hex(made), who, note)
-                    record_through(mut repo, clone(at.branch), row)?
-                    if let Some(branch) = at.branch {
-                        record_movement(mut repo, branch, row)?
-                    }
-                    Ok((clone(made), Some(take made)))
-                },
-            )
+            release_index(mut repo, mut index_file)?
+            let commit = scoped fn(mut repo: Repository) -> Result[object.Id, String] waits {
+                let at = head_position(mut repo)?
+                check_logs(repo, at)?
+                let mut parents: List[object.Id] = []
+                if let Some(tip) = at.tip {
+                    list.push(mut parents, clone(tip))
+                }
+                for side in sides {
+                    list.push(mut parents, clone(side))
+                }
+                let made = write_signed_commit(mut repo, tree, parents, by, who, message, sign)?
+                let mut line = "\(log_action(repo, command)):"
+                log_subject(mut line, message)
+                log_move(mut repo, at, made, who, trim_end(line))?
+                Ok(take made)
+            }
+            let made = commit(mut repo)
             if let Error(take why) = made {
                 repo.log_action = take saved_action
                 repo.hook_extra = take saved_extra
@@ -575,6 +550,7 @@ fn pick_at(
     let mut tip = clone(at.tip)
     let fixed = clone(repo.attributes.tree)
     let known = staged_attributes(mut repo)?
+    release_index(mut repo, mut index_file)?
     for id in request.commits {
         if let Some(limit) = max_steps && list.len(steps) >= limit {
             break
@@ -762,6 +738,11 @@ fn pick_at(
     }
     rewrite_passed(mut work, mut repo, rows, from, passed, mut plan)?
     if root != start || !list.is_empty(conflicts) || at.tip == None || !list.is_empty(plan.edits) {
+        if !list.is_empty(moves) {
+            check_free(repo, at)?
+            check_unmoved(mut repo, at)?
+        }
+        retake_index(mut repo, mut index_file, input, rows)?
         let mut published = false
         let wrote = publish_commit_work(
             mut work,
@@ -776,6 +757,7 @@ fn pick_at(
         wrote?
     }
     run.last = take last
+    release_index(mut repo, mut index_file)?
     log_moves(mut repo, at, moves, who)?
     Ok(take run)
 }
@@ -975,7 +957,7 @@ fn pick_step(
     let watched = starts_hooks(repo, "update Git references", ["reference-transaction"])?
         || starts_hooks(repo, command, commit_hooks(false, false))?
     if watched && !step.foreign {
-        write_hooked_ref(mut repo, "AUTO_MERGE", object.hex(merged.root))?
+        note_merge_tree(mut repo, merged.root)?
     }
     if watched && picking {
         write_hooked_ref(mut repo, "CHERRY_PICK_HEAD", object.hex(id))?
@@ -1081,7 +1063,10 @@ fn merge_change(
         },
     )
     if !is_foreign_strategy(strategy) {
-        let merged = merge_roots(mut repo, base, root, theirs, names, rules, 0)?
+        let lock = take_index_lock(repo)?
+        let merged = merge_roots(mut repo, base, root, theirs, names, rules, 0)
+        release_guard(take lock)?
+        let merged = merged?
         let mut said: List[String] = []
         for note in merged.messages {
             list.push(mut said, clone(note.text))
@@ -1340,7 +1325,7 @@ fn record_progress(
     }
     if let Some(root) = run.merged {
         if stopped || options.no_commit {
-            write_hooked_ref(mut repo, "AUTO_MERGE", object.hex(root))?
+            note_merge_tree(mut repo, root)?
         } else {
             write_pseudoref(repo, "AUTO_MERGE", object.hex(root))?
         }
@@ -1603,6 +1588,7 @@ pub fn quit_sequence(base: Repository, worktree: Dir) -> Result[(), String] wait
                 std.dir.remove_all(repo.head, "sequencer")
                     ?=> |_| "cannot remove Git sequencer state"
             }
+            release_index(mut repo, mut index)?
             remove_merge_ref(
                 mut repo,
                 [

@@ -74,6 +74,19 @@ attempt() {
 		chmod +x "$file"
 	}
 	seen() { for name; do hook "$name" '#!/bin/sh' 'HOOK=$0 saw "$@"'; done; }
+	# Which lock files exist while a hook runs. Changes of pseudo-references are left out.
+	locks() {
+		for name; do
+			hook "$name" '#!/bin/sh' 'refs=
+				case ${0##*/} in
+				reference-transaction)
+					refs=$(sed "s/.* //" | tr "\n" " ")
+					case $1$refs in aborted*|*_HEAD\ |*AUTO_MERGE\ ) exit 0;; esac;;
+				esac
+				set -- "${0##*/}" $refs $(cd "$CASE" && find . -name "*.lock" | sort)
+				grep -qxF "$*" "$CASE/log" 2>/dev/null || echo "$*" >>"$CASE/log"'
+		done
+	}
 	trace() {
 		for name; do
 			hook "$name" '#!/bin/sh' '{
