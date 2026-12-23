@@ -19,7 +19,7 @@ pub fn pathspec_defaults(repo: Repository) -> PathspecDefaults {
     repo.pathspec_defaults
 }
 
-type PathspecItem: key {
+type PathspecItem: key + shareable + send {
     path: Bytes,
     literal: u64,
     pathname: bool,
@@ -30,9 +30,10 @@ type PathspecItem: key {
     // counts.
     exact: u64,
     attributes: List[(String, AttributeState)],
-    shown: String,
-    // The word as it reads from the root, for a command that Git hands it on to.
-    rooted: String,
+    // The word as it was typed, where that is not `path`.
+    shown: Option[String],
+    // The word as it reads from the root, where `rooted_word` can't tell it from the rest.
+    rooted: Option[String],
     // Named by its contents, as in `a/` or `a/.`.
     inside: bool,
     magic: List[String],
@@ -43,137 +44,243 @@ type PathspecItem: key {
 }
 
 /// Paths a command was given. An empty one selects everything.
+// A word that names one path. `key` sorts like the bytes after those that all of them start with,
+// as far as it goes.
+type NamedWord: key {
+    key: u64,
+    word: u64,
+}
+
 pub opaque type Pathspec: key {
-    items: List[PathspecItem],
+    items: Arc[List[PathspecItem]],
     positive: bool,
     // Where in `items` the words are that each name one path as it is spelled, sorted by path. A
     // path finds these by its own name and the folders above it. Empty where there are few words.
-    named: List[u64],
+    named: List[NamedWord],
+    // How many bytes all of `named` start with.
+    lead: u64,
+    // For each of `named`, the place in it of the nearest word before it that names the same path or
+    // a folder above it, plus 1. 0 where there is none.
+    over: List[u64],
     // Where the others are, which each path is compared with.
     rest: List[u64],
+    // Whether a word asks for attributes.
+    attributed: bool,
 }
 
 // From this many words on, sorting them costs less than comparing each path with all of them.
 const SORTED_WORDS: u64 = 5
 
 fn of_items(take items: List[PathspecItem], positive: bool) -> Pathspec {
-    let mut named: List[u64] = []
+    of_shared(arc.new(take items), positive)
+}
+
+fn spec_items(spec: Pathspec) -> View[List[PathspecItem]] in spec noalloc {
+    spec.items
+}
+
+fn of_shared(take items: Arc[List[PathspecItem]], positive: bool) -> Pathspec {
+    let mut named: List[NamedWord] = []
     let mut rest: List[u64] = []
+    let mut lead = 0u64
+    let mut attributed = false
     let many = list.len(items) >= SORTED_WORDS
     for i in 0u64 .. list.len(items) {
         let item = view items[i]
+        attributed = attributed || !list.is_empty(item.attributes)
         if many
             && is_plain(item)
             && !list.is_empty(item.path)
             && item.path[list.len(item.path) - 1] != b'/' {
-            list.push(mut named, i)
+            lead = if list.is_empty(named) {
+                list.len(item.path)
+            } else {
+                order.min(lead, common_start(items[named[0].word].path, item.path))
+            }
+            list.push(mut named, NamedWord(key: 0, word: i))
         } else {
             list.push(mut rest, i)
         }
     }
-    list.sort(
-        mut named,
-        scoped fn(a: u64, b: u64) -> Order {
-            list.compare_bytes(items[a].path, items[b].path)
-        },
+    let mut sorted = true
+    for i in 0u64 .. list.len(named) {
+        named[i].key = path_key(items[named[i].word].path, lead)
+        sorted = sorted && (i == 0 || compare_named(items, named[i - 1], named[i]) != Greater)
+    }
+    if !sorted {
+        list.sort(
+            mut named,
+            scoped fn(a: NamedWord, b: NamedWord) -> Order {
+                compare_named(items, a, b)
+            },
+        )
+    }
+    let mut over: List[u64] = list.with_capacity(list.len(named))
+    for i in 0u64 .. list.len(named) {
+        let mut at = i
+        while at > 0 && !holds_path(items[named[at - 1].word].path, items[named[i].word].path) {
+            at = over[at - 1]
+        }
+        list.push(mut over, at)
+    }
+    Pathspec(
+        items: take items,
+        positive,
+        named: take named,
+        lead,
+        over: take over,
+        rest: take rest,
+        attributed,
     )
-    Pathspec(items: take items, positive, named: take named, rest: take rest)
+}
+
+fn compare_named(items: List[PathspecItem], a: NamedWord, b: NamedWord) -> Order noalloc {
+    if a.key != b.key {
+        return order.compare(a.key, b.key)
+    }
+    compare_paths(items[a.word].path, items[b.word].path)
+}
+
+// Eight bytes of a path as a number that sorts as `compare_paths` does. A slash and the end of the
+// path are both 0, so equal numbers say nothing.
+fn path_key(path: Bytes, from: u64) -> u64 noalloc {
+    if from + 8 <= list.len(path) {
+        let raw: u64 = list.word_be(path, from)
+        let apart = raw ^ 0x2f2f2f2f2f2f2f2f
+        let low = 0x7f7f7f7f7f7f7f7fu64
+        let slashes = ~((apart & low) + low | apart | low)
+        return raw & ~((slashes >> 7) * 255)
+    }
+    let mut key = 0u64
+    for at in from .. from + 8 {
+        key = key << 8
+            | if at < list.len(path) && path[at] != b'/' {
+                int.widen(path[at])
+            } else {
+                0u64
+            }
+    }
+    key
+}
+
+// How many bytes two paths have in common at their start.
+fn common_start(a: Bytes, b: Bytes) -> u64 noalloc {
+    let long = order.min(list.len(a), list.len(b))
+    let mut at = 0u64
+    while at + 8 <= long {
+        let left: u64 = list.word_le(a, at)
+        let right: u64 = list.word_le(b, at)
+        if left != right {
+            return at + int.widen(int.trailing_zeros(left ^ right)) / 8
+        }
+        at += 8
+    }
+    while at < long && a[at] == b[at] {
+        at += 1
+    }
+    at
+}
+
+// Sorts a slash before every other byte, so that what is in a folder comes right after it.
+fn compare_paths(a: Bytes, b: Bytes) -> Order noalloc {
+    let at = common_start(a, b)
+    if at == list.len(a) || at == list.len(b) {
+        return order.compare(list.len(a), list.len(b))
+    }
+    if a[at] == b'/' {
+        return Less
+    }
+    if b[at] == b'/' {
+        return Greater
+    }
+    order.compare(a[at], b[at])
+}
+
+// Whether `path` is `word`, or lies in the folder it names.
+fn holds_path(word: Bytes, path: Bytes) -> bool noalloc {
+    let n = list.len(word)
+    common_start(word, path) == n && (n == list.len(path) || path[n] == b'/')
 }
 
 // Adds a word, which each path is then compared with. `items` is never pushed to directly: a word
 // that is in neither `named` nor `rest` selects nothing.
 fn add_item(mut spec: Pathspec, take item: PathspecItem) {
     list.push(mut spec.rest, list.len(spec.items))
-    list.push(mut spec.items, take item)
+    spec.attributed = spec.attributed || !list.is_empty(item.attributes)
+    std.arc.update(
+        mut spec.items,
+        scoped fn(mut items: List[PathspecItem]) {
+            list.push(mut items, clone(item))
+        },
+    )
 }
 
 // The same words, with those added since sorted too.
 fn sorted_again(take spec: Pathspec) -> Pathspec {
-    let mut old = take spec
-    let items = replace(mut old.items, [])
-    of_items(take items, old.positive)
+    let old = take spec
+    let Pathspec(items: take items, positive, ..) = old
+    of_shared(take items, positive)
 }
 
-// Whether a word sorts before `path`, or before what is below it.
-fn sorts_before(word: Bytes, path: Bytes, below: bool) -> bool noalloc {
-    let n = list.len(path)
-    if !below {
-        return list.compare_bytes(word, path) == Less
+// How many of the sorted words sort before `path` or are the same.
+fn named_until(spec: Pathspec, path: Bytes) -> u64 noalloc {
+    if list.is_empty(spec.named) {
+        return 0
     }
-    if list.len(word) <= n {
-        return list.compare_bytes(word, path) != Greater
+    let first = view spec.items[spec.named[0].word].path
+    if common_start(first, path) < spec.lead {
+        return if compare_paths(first, path) == Greater {
+            0
+        } else {
+            list.len(spec.named)
+        }
     }
-    match list.compare_bytes(list.slice(word, 0, n), path) {
-        Less => true,
-        Greater => false,
-        Equal => word[n] < b'/',
-    }
-}
-
-// The first of the sorted words, from `start` on, that does not sort before `path`.
-fn first_named(spec: Pathspec, path: Bytes, below: bool, start: u64) -> u64 noalloc {
-    let mut low = start
+    let key = path_key(path, spec.lead)
+    let mut low = 0u64
     let mut high = list.len(spec.named)
     while low < high {
         let middle = low + (high - low) / 2
-        if sorts_before(spec.items[spec.named[middle]].path, path, below) {
-            low = middle + 1
-        } else {
+        let found = spec.named[middle]
+        if found.key > key
+            || found.key == key && compare_paths(spec.items[found.word].path, path) == Greater {
             high = middle
+        } else {
+            low = middle + 1
         }
     }
     low
 }
 
-// The next of the sorted words that selects `path`, from `at` on. `end` is how much of the path
-// has been looked for; both start at 0.
-fn next_named(
-    spec: Pathspec,
-    path: Bytes,
-    directory: bool,
-    mut at: u64,
-    mut end: u64,
-) -> Option[u64] noalloc {
-    let long = list.len(path)
-    while at < list.len(spec.named) {
-        if end > 0 {
-            let word = spec.named[at]
-            let item = view spec.items[word]
-            if item.path == list.slice(path, 0, end) {
-                at += 1
-                if !item.directory || directory || end < long {
-                    return Some(word)
-                }
-                continue
-            }
-        }
-        if end >= long {
-            return None
-        }
-        end = option.unwrap_or(next_slash(path, end + 1), long)
-        at = first_named(spec, list.slice(path, 0, end), false, at)
+// The last of the sorted words that names `path` or a folder above it, as its place plus 1, or 0.
+// `over` leads from it to the others.
+fn nearest_named(spec: Pathspec, path: Bytes) -> u64 noalloc {
+    let mut at = named_until(spec, path)
+    while at > 0 && !holds_path(spec.items[spec.named[at - 1].word].path, path) {
+        at = spec.over[at - 1]
     }
-    None
+    at
+}
+
+// Whether a word that `nearest_named` led to selects `path`: one like `a/` wants a folder.
+fn named_fits(item: PathspecItem, path: Bytes, directory: bool) -> bool noalloc {
+    !item.directory || directory || list.len(item.path) < list.len(path)
 }
 
 fn named_selects(spec: Pathspec, path: Bytes, directory: bool) -> bool noalloc {
-    if list.is_empty(spec.named) {
-        return false
+    let mut at = nearest_named(spec, path)
+    while at > 0 {
+        if named_fits(spec.items[spec.named[at - 1].word], path, directory) {
+            return true
+        }
+        at = spec.over[at - 1]
     }
-    let mut at = 0u64
-    let mut end = 0u64
-    next_named(spec, path, directory, mut at, mut end) != None
+    false
 }
 
 // Whether one of the sorted words is below the folder `path`.
 fn named_below(spec: Pathspec, path: Bytes) -> bool noalloc {
-    let at = first_named(spec, path, true, 0)
-    if at == list.len(spec.named) {
-        return false
-    }
-    let word = view spec.items[spec.named[at]].path
-    let n = list.len(path)
-    list.len(word) > n && word[n] == b'/' && list.slice(word, 0, n) == path
+    let at = named_until(spec, path)
+    at < list.len(spec.named) && holds_path(path, spec.items[spec.named[at].word].path)
 }
 
 // Whether one of the sorted words selects the folder or something in it.
@@ -183,15 +290,15 @@ fn named_reaches(spec: Pathspec, path: Bytes) -> bool noalloc {
 
 // Marks the sorted words that select `path`, and says whether there are any.
 fn mark_sorted(spec: Pathspec, path: Bytes, directory: bool, mut used: List[bool]) -> bool {
-    if list.is_empty(spec.named) {
-        return false
-    }
-    let mut at = 0u64
-    let mut end = 0u64
+    let mut at = nearest_named(spec, path)
     let mut found = false
-    while let Some(word) = next_named(spec, path, directory, mut at, mut end) {
-        used[word] = true
-        found = true
+    while at > 0 {
+        let word = spec.named[at - 1].word
+        if named_fits(spec.items[word], path, directory) {
+            used[word] = true
+            found = true
+        }
+        at = spec.over[at - 1]
     }
     found
 }
@@ -207,12 +314,12 @@ pub fn only_excludes(spec: Pathspec) -> bool {
 
 /// Keeps every path without a wildcard from reaching more than `depth` folders below it.
 pub fn limit_depth(mut spec: Pathspec, depth: u64) {
-    for i in 0u64 .. list.len(spec.items) {
-        if !spec.items[i].exclude && spec.items[i].literal == list.len(spec.items[i].path) {
-            spec.items[i].depth = Some(depth)
+    let mut items: List[PathspecItem] = clone(spec.items)
+    for i in 0u64 .. list.len(items) {
+        if !items[i].exclude && items[i].literal == list.len(items[i].path) {
+            items[i].depth = Some(depth)
         }
     }
-    let items = replace(mut spec.items, [])
     spec = of_items(take items, spec.positive)
 }
 
@@ -237,8 +344,8 @@ pub fn exact_paths(paths: List[object.Path]) -> Pathspec {
                 fold: false,
                 exact: 0,
                 attributes: [],
-                shown: string.lossy_utf8(raw),
-                rooted: string.lossy_utf8(raw),
+                shown: None,
+                rooted: Some(string.lossy_utf8(raw)),
                 inside: false,
                 magic: [],
                 depth: None,
@@ -261,7 +368,7 @@ fn names_path(item: PathspecItem) -> bool noalloc {
 
 // Whether every item is one path below the root, spelled as it is.
 fn names_paths(spec: Pathspec) -> bool noalloc {
-    for item in spec.items {
+    for item in spec_items(spec) {
         if !is_plain(item) || list.is_empty(item.path) {
             return false
         }
@@ -289,7 +396,7 @@ pub fn only_path(spec: Pathspec) -> Option[object.Path] {
 /// The names of the magic that the words use, as Git lists them.
 pub fn magic_names(spec: Pathspec) -> String {
     let mut names: List[String] = []
-    for item in spec.items {
+    for item in spec_items(spec) {
         for name in item.magic {
             list.push(mut names, clone(name))
         }
@@ -304,12 +411,7 @@ pub fn path_count(spec: Pathspec) -> u64 noalloc {
 
 /// Whether what it selects can depend on a file's attributes.
 pub fn follows_attributes(spec: Pathspec) -> bool {
-    for item in spec.items {
-        if !list.is_empty(item.attributes) {
-            return true
-        }
-    }
-    false
+    spec.attributed
 }
 
 pub fn selects_everything(spec: Pathspec) -> bool {
@@ -338,9 +440,9 @@ pub fn pathspec(words: List[String], prefix: String) -> Result[Pathspec, String]
 
 /// Refuses `attr:`, which only `choose_path` follows.
 pub fn without_attributes(take spec: Pathspec) -> Result[Pathspec, String] {
-    for item in spec.items {
+    for item in spec_items(spec) {
         if !list.is_empty(item.attributes) {
-            return Error("unsupported pathspec magic 'attr' in '\(item.shown)'")
+            return Error("unsupported pathspec magic 'attr' in '\(shown_word(item))'")
         }
     }
     Ok(take spec)
@@ -493,7 +595,9 @@ fn pathspec_item(
             "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
         )
     }
-    let mut body = clone(word)
+    let ruled = string.as_bytes(word)[0] == b':' && !defaults.literal
+    // Where the path starts in the word.
+    let mut start = 0u64
     let mut top = false
     let mut exclude = false
     let mut literal = defaults.literal
@@ -502,7 +606,12 @@ fn pathspec_item(
     let mut attributes: List[(String, AttributeState)] = []
     let mut given_exact: Option[u64] = None
     if !defaults.literal {
-        if let Some(magic) = string.strip_prefix(word, ":(") {
+        let bracketed = if ruled {
+            string.strip_prefix(word, ":(")
+        } else {
+            None
+        }
+        if let Some(magic) = bracketed {
             // The words are judged even where the bracket that ends them is missing.
             let closed = string.split_once(magic, ")")
             let names = if let Some((names, _)) = closed {
@@ -560,8 +669,8 @@ fn pathspec_item(
             if literal && pathname {
                 return Error("\(word): 'literal' and 'glob' are incompatible")
             }
-            body = clone(rest)
-        } else if string.starts_with(word, ":") {
+            start = string.byte_len(word) - string.byte_len(rest)
+        } else if ruled {
             let raw = string.as_bytes(word)
             let mut at = 1u64
             while at < list.len(raw) && (raw[at] == b'/' || raw[at] == b'!' || raw[at] == b'^') {
@@ -576,7 +685,7 @@ fn pathspec_item(
                     "Unimplemented pathspec magic '\(string.slice(word, at, at + 1))' in '\(word)'",
                 )
             }
-            body = clone(string.slice(word, at, string.byte_len(word)))
+            start = at
         }
         if defaults.glob && !literal {
             pathname = true
@@ -585,6 +694,7 @@ fn pathspec_item(
             literal = true
         }
     }
+    let body = string.slice(word, start, string.byte_len(word))
     if let Some(length) = given_exact {
         // Git breaks off with an internal error at both.
         if prefix != "." && !string.is_empty(prefix) {
@@ -607,25 +717,18 @@ fn pathspec_item(
     if !list.is_empty(attributes) {
         list.push(mut magic, "'attr'")
     }
-    let last = if let Some((_, end)) = string.rsplit_once(body, "/") {
-        clone(end)
-    } else {
-        clone(body)
-    }
+    let dotted = ends_in_dots(string.as_bytes(body))
     // Git compares a word that starts at the root as it is spelled, so `:/./a` names nothing.
     let lost = (top || given_exact != None) && !is_spelled_out(body)
     let path = if lost {
         "/\(body)"
     } else {
-        place(
-            if top {
-                "."
-            } else {
-                clone(prefix)
-            },
-            body,
-        )
-            ?=> |why| "\(word): \(why)"
+        let found = if top {
+            place(".", body)
+        } else {
+            place(prefix, body)
+        }
+        found ?=> |why| "\(word): \(why)"
     }
     let exact = if let Some(length) = given_exact {
         length
@@ -635,6 +738,7 @@ fn pathspec_item(
         kept_prefix(prefix, body)
     }
     let above = !top
+        && string.byte_len(prefix) >= string.byte_len(path)
         && string.starts_with(prefix, path)
         && (
             string.byte_len(prefix) == string.byte_len(path)
@@ -642,27 +746,33 @@ fn pathspec_item(
         )
     let raw = if path == "." {
         []
+    } else if names_itself(path) {
+        string.into_bytes(take path)
     } else {
         raw_bytes(path)
     }
     let mut plain = list.len(raw)
     if !literal && !above && !lost {
-        for i in exact .. list.len(raw) {
-            let byte = raw[i]
+        let mut at = order.min(exact, plain)
+        for byte in list.slice(raw, at, plain) {
             if byte == b'*' || byte == b'?' || byte == b'[' || byte == b'\\' {
-                plain = i
+                plain = at
                 break
             }
+            at += 1
         }
     }
-    let mut rooted = clone(word)
-    if !defaults.literal {
+    let folder = dotted && !list.is_empty(raw)
+    let mut rooted: Option[String] = None
+    if defaults.literal {
+        rooted = Some(clone(word))
+    } else if ruled || lost || folder {
         let mut place = if lost {
             clone(body)
         } else {
             string.lossy_utf8(raw)
         }
-        if !lost && !list.is_empty(raw) && list.contains(["", ".", ".."], last) {
+        if !lost && folder {
             string.push(mut place, "/")
         }
         let mut given = if top {
@@ -688,14 +798,19 @@ fn pathspec_item(
                 }
             }
         }
-        rooted = ":(\(given)prefix:\(exact))\(place)"
+        rooted = Some(":(\(given)prefix:\(exact))\(place)")
     }
     Ok(PathspecItem(
-        directory: !lost && list.contains(["", ".", ".."], last) && !list.is_empty(raw),
+        directory: !lost && folder,
         tail: if plain < list.len(raw) {
             plain_tail(raw)
         } else {
             0
+        },
+        shown: if raw == string.as_bytes(word) {
+            None
+        } else {
+            Some(clone(word))
         },
         path: take raw,
         literal: plain,
@@ -704,12 +819,36 @@ fn pathspec_item(
         fold,
         exact,
         attributes: take attributes,
-        shown: clone(word),
         rooted: take rooted,
-        inside: !string.is_empty(body) && list.contains(["", ".", ".."], last),
+        inside: !string.is_empty(body) && dotted,
         magic: take magic,
         depth: None,
     ))
+}
+
+/// The word as it was typed.
+fn shown_word(item: PathspecItem) -> String {
+    if let Some(text) = view item.shown {
+        return clone(text)
+    }
+    string.lossy_utf8(item.path)
+}
+
+// The word as it reads from the root, for a command that Git hands it on to.
+fn rooted_word(item: PathspecItem) -> String {
+    if let Some(text) = view item.rooted {
+        return clone(text)
+    }
+    ":(prefix:\(item.exact))\(string.lossy_utf8(item.path))"
+}
+
+// Whether the last name of a path is empty, `.` or `..`.
+fn ends_in_dots(path: Bytes) -> bool noalloc {
+    let long = list.len(path)
+    let size = long - rules.name_start(path)
+    size == 0
+        || size == 1 && path[long - 1] == b'.'
+        || size == 2 && path[long - 1] == b'.' && path[long - 2] == b'.'
 }
 
 // Whether a path reads the way the index records it, but for one slash at its end.
@@ -1208,7 +1347,7 @@ pub fn choose_path(
 // The words that include, on their own.
 fn without_excludes(spec: Pathspec) -> Pathspec {
     let mut items: List[PathspecItem] = []
-    for item in spec.items {
+    for item in spec_items(spec) {
         if !item.exclude {
             list.push(mut items, clone(item))
         }
@@ -1221,7 +1360,7 @@ fn unmatched_rooted(spec: Pathspec, used: List[bool]) -> List[String] {
     let mut out: List[String] = []
     for i in 0u64 .. list.len(spec.items) {
         if i >= list.len(used) || !used[i] {
-            list.push(mut out, clone(spec.items[i].rooted))
+            list.push(mut out, rooted_word(spec.items[i]))
         }
     }
     take out
@@ -1232,7 +1371,7 @@ pub fn unmatched(spec: Pathspec, used: List[bool]) -> List[String] {
     let mut out: List[String] = []
     for i in 0u64 .. list.len(spec.items) {
         if i >= list.len(used) || !used[i] {
-            list.push(mut out, clone(spec.items[i].shown))
+            list.push(mut out, shown_word(spec.items[i]))
         }
     }
     take out
@@ -1255,13 +1394,13 @@ fn selects_only_below(spec: Pathspec, dir: Bytes) -> bool {
     let long = list.len(dir)
     let folder = list.slice(dir, 0, long - 1)
     let mut below = named_below(spec, folder)
-    let mut at = first_named(spec, folder, false, 0)
-    while at < list.len(spec.named) && spec.items[spec.named[at]].path == folder {
-        let item = view spec.items[spec.named[at]]
+    let mut at = nearest_named(spec, folder)
+    while at > 0 && list.len(spec.items[spec.named[at - 1].word].path) == long - 1 {
+        let item = view spec.items[spec.named[at - 1].word]
         if item.directory || item.inside {
             return false
         }
-        at += 1
+        at = spec.over[at - 1]
     }
     for at in spec.rest {
         let item = view spec.items[at]
@@ -1344,7 +1483,7 @@ fn unused_paths(spec: Pathspec, used: List[bool]) -> List[String] {
     let mut out: List[String] = []
     for i in 0u64 .. list.len(spec.items) {
         if !spec.items[i].exclude && (i >= list.len(used) || !used[i]) {
-            list.push(mut out, clone(spec.items[i].shown))
+            list.push(mut out, shown_word(spec.items[i]))
         }
     }
     take out
@@ -1379,7 +1518,7 @@ fn common_folder(spec: Pathspec) -> Option[Bytes] {
         return None
     }
     let mut prefix: Option[Bytes] = None
-    for item in spec.items {
+    for item in spec_items(spec) {
         if item.exclude {
             continue
         }

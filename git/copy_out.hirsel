@@ -36,7 +36,8 @@ pub type CopyResult =
     | Unread(object.Id)
     | Failed(String)
 
-type CopyPick = Copying(List[u64]) | Answer(Bytes, CopyResult)
+// `Copying` holds the first row to copy and where the rows of its path end.
+type CopyPick = Copying(u64, u64) | Answer(Bytes, CopyResult)
 
 type Standing: key = Fine | Free | Taken(bool)
 
@@ -44,6 +45,9 @@ type Standing: key = Fine | Free | Taken(bool)
 type CopyTarget {
     work: WorkFiles,
     lead: String,
+    // Whether the last path had no file. The next one then likely has none either, so it is looked
+    // at before it is opened.
+    absent: bool,
 }
 
 /// Writes files from the index, each path on its own: `told` hears what became of it and the next
@@ -62,16 +66,22 @@ pub fn copy_out(
     let ruled = attribute_rows(draft.base)
     present_attributes(mut repo, ruled)
     let mut target = match view wish.place {
-        Under(dir, lead) => CopyTarget(work: work_files(repo, dir, ".", []), lead: clone(lead)),
-        _ => CopyTarget(work: work_files(repo, draft.worktree, ".", []), lead: ""),
+        Under(
+            dir,
+            lead,
+        ) => CopyTarget(work: work_files(repo, dir, ".", []), lead: clone(lead), absent: false),
+        _ => CopyTarget(work: work_files(repo, draft.worktree, ".", []), lead: "", absent: false),
     }
     let picks = copy_picks(draft.base, wish, below, names)
     if option.is_some(repo.promised) {
         let mut ids: List[object.Id] = []
         for pick in picks {
-            if let Copying(rows) = view pick {
-                for at in rows {
+            if let Copying(first, end) = pick {
+                for at in first .. end {
                     let row = view draft.base[at]
+                    if !list.contains(wish.stages, row.stage) {
+                        continue
+                    }
                     if row.mode != Submodule && would_write(mut target, mut repo, wish, row)? {
                         list.push(mut ids, clone(row.id))
                     }
@@ -86,18 +96,18 @@ pub fn copy_out(
     for pick in picks {
         match view pick {
             Answer(name, result) => told(name, result),
-            Copying(rows) => {
+            Copying(first, end) => {
                 let done = if is_apart(wish) {
-                    copy_apart(mut repo, mut draft, rows, list.len(wish.stages) > 1)
+                    copy_apart(mut repo, mut draft, wish.stages, first, end)
                 } else {
-                    copy_in(mut repo, mut draft, mut target, wish, rows[0], mut stamps)
+                    copy_in(mut repo, mut draft, mut target, wish, first, mut stamps)
                 }
                 match done {
                     Ok(result) => {
                         if let Copied(_) = result {} else {
                             well = false
                         }
-                        let name = object.path_bytes(draft.base[rows[0]].path)
+                        let name = object.path_bytes(draft.base[first].path)
                         told(name, result)
                         if list.ends_with(name, b".gitattributes") {
                             present_attributes(mut repo, ruled)
@@ -148,8 +158,8 @@ fn copy_picks(
     let mut at = first_row(rows, below)
     while at < list.len(rows) && list.starts_with(object.path_bytes(rows[at].path), below) {
         let name = object.path_bytes(rows[at].path)
-        if let Copying(take found) = copy_pick(rows, wish, name, at) {
-            list.push(mut out, Copying(take found))
+        if let Copying(first, end) = copy_pick(rows, wish, name, at) {
+            list.push(mut out, Copying(first, end))
         }
         at += 1
         while at < list.len(rows) && object.path_bytes(rows[at].path) == name {
@@ -160,13 +170,13 @@ fn copy_picks(
 }
 
 fn copy_pick(rows: List[index.Entry], wish: CopyWish, name: Bytes, start: u64) -> CopyPick {
-    let mut found: List[u64] = []
+    let mut found: Option[u64] = None
     let mut merged = false
     let mut end = start
     while end < list.len(rows) && object.path_bytes(rows[end].path) == name {
         merged = merged || rows[end].stage == 0
-        if list.contains(wish.stages, rows[end].stage) {
-            list.push(mut found, end)
+        if found == None && list.contains(wish.stages, rows[end].stage) {
+            found = Some(end)
         }
         end += 1
     }
@@ -177,8 +187,8 @@ fn copy_pick(rows: List[index.Entry], wish: CopyWish, name: Bytes, start: u64) -
     if merged && !several && rows[start].skip_worktree && !wish.skipped_too {
         return Answer(clone(name), SkipWorktree)
     }
-    if !list.is_empty(found) {
-        return Copying(take found)
+    if let Some(first) = found {
+        return Copying(first, end)
     }
     Answer(
         clone(name),
@@ -205,10 +215,17 @@ fn standing(
     row: index.Entry,
     spot: Bytes,
 ) -> Result[Standing, String] waits {
+    if !target.absent && row.mode != Submodule && row.mode != Link {
+        if let Ok(Some(seen)) = observe(mut target.work, spot, row.mode) {
+            return standing_file(mut target, mut repo, wish, row, seen)
+        }
+    }
     // What cannot be looked at cannot be written either, which then says why.
     let Ok(Some(stat)) = look_at(target.work.root, mut target.work.dirs.real, spot) else {
+        target.absent = true
         return Ok(Free)
     }
+    target.absent = false
     let folder = is_directory(stat.kind)
     if row.mode == Submodule {
         return Ok(
@@ -225,6 +242,16 @@ fn standing(
     let Some(seen) = observe(mut target.work, spot, row.mode)? else {
         return Ok(Taken(false))
     }
+    standing_file(mut target, mut repo, wish, row, seen)
+}
+
+fn standing_file(
+    mut target: CopyTarget,
+    mut repo: Repository,
+    wish: CopyWish,
+    row: index.Entry,
+    seen: Seen,
+) -> Result[Standing, String] waits {
     if seen.mode != row.mode || row.intent_to_add {
         return Ok(Taken(false))
     }
@@ -273,17 +300,23 @@ fn copy_in(
     at: u64,
     mut stamps: Map[u64, index.Stat],
 ) -> Result[CopyResult, String] waits {
-    let row = clone(draft.base[at])
-    let name = object.path_bytes(row.path)
-    let spot = copy_spot(target, name)
-    let shown = "\(wish.shown)\(string.lossy_utf8(name))"
-    let found = standing(mut target, mut repo, wish, row, spot)?
+    let found = if target.lead == "" {
+        let spot = object.path_bytes(draft.base[at].path)
+        standing(mut target, mut repo, wish, draft.base[at], spot)?
+    } else {
+        let spot = copy_spot(target, object.path_bytes(draft.base[at].path))
+        standing(mut target, mut repo, wish, draft.base[at], spot)?
+    }
     match found {
         Fine => return Ok(Copied([])),
         Free if !wish.create => return Ok(Copied([])),
         Taken(_) if !wish.force => return Ok(Kept),
         _ => (),
     }
+    let row = clone(draft.base[at])
+    let name = object.path_bytes(row.path)
+    let spot = copy_spot(target, name)
+    let shown = "\(wish.shown)\(string.lossy_utf8(name))"
     let content = if row.mode == Submodule {
         None
     } else {
@@ -412,15 +445,20 @@ fn not_made(
 fn copy_apart(
     mut repo: Repository,
     mut draft: IndexDraft,
-    rows: List[u64],
-    several: bool,
+    stages: List[u16],
+    first: u64,
+    end: u64,
 ) -> Result[CopyResult, String] waits {
+    let several = list.len(stages) > 1
     let mut names: List[String] = if several {
         ["", "", ""]
     } else {
         [""]
     }
-    for at in rows {
+    for at in first .. end {
+        if !list.contains(stages, draft.base[at].stage) {
+            continue
+        }
         let row = clone(draft.base[at])
         let slot = if several {
             int.widen::[u16, u64](row.stage) - 1
