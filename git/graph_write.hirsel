@@ -100,6 +100,7 @@ fn graph_commit(repo: Repository, id: String, obj: Object) -> Result[GraphCommit
 type GraphRows {
     past: Past,
     order: List[u64],
+    names: Bytes,
     levels: List[u64],
 }
 
@@ -164,26 +165,36 @@ fn collect_graph(
             }
         }
     }
-    let order = graph_order(mut past, found)?
-    Ok(GraphRows(past: take past, order: take order, levels: take levels))
+    let (take order, take names) = graph_order(mut past, found)?
+    Ok(GraphRows(past: take past, order: take order, names: take names, levels: take levels))
 }
 
-fn graph_order(mut past: Past, found: List[u64]) -> Result[List[u64], String] waits {
-    let mut names: List[(object.Id, u64)] = list.with_capacity(list.len(found))
+// Sorts commits by name, and gives the names in that order.
+fn graph_order(mut past: Past, found: List[u64]) -> Result[(List[u64], Bytes), String] waits {
+    let count = list.len(found)
+    let width = past.history.graph.width
+    let held = past.history.graph.count
+    let full = "not enough memory for the Git commit-graph"
+    let mut raw: Bytes = []
+    list.try_reserve(mut raw, count * width) ?=> |_| clone(full)
     for pos in found {
-        list.push(mut names, (history_id(mut past.history, pos)?, pos))
+        if pos < held {
+            object.append_raw(mut raw, graph_name(mut past.history.graph, pos)?)
+        } else {
+            list.append(mut raw, history_name(past.history, pos - held))
+        }
     }
-    list.sort_stable(
-        mut names,
-        fn(a: (object.Id, u64), b: (object.Id, u64)) -> Order {
-            object.order(a.0, b.0)
-        },
-    )
-    let mut order: List[u64] = list.with_capacity(list.len(found))
-    for (_, pos) in names {
-        list.push(mut order, pos)
+    let mut keys = name_keys(raw, width, count, 32)
+    wire.settle_keys(mut keys, raw, width)
+    let mut order: List[u64] = list.with_capacity(count)
+    let mut names: Bytes = []
+    list.try_reserve(mut names, count * width) ?=> |_| clone(full)
+    for key in keys {
+        let i = key & wire.ROW
+        list.push(mut order, found[i])
+        list.append(mut names, list.slice(raw, i * width, (i + 1) * width))
     }
-    Ok(take order)
+    Ok((take order, take names))
 }
 
 fn graph_word(mut data: Bytes, value: u64) {
@@ -206,11 +217,20 @@ fn by_level(rows: GraphRows) -> List[u64] {
         sum += count
     }
     let mut sorted = list.filled(sum, 0u64)
-    for pos in rows.order {
-        sorted[starts[rows.levels[pos]]] = pos
-        starts[rows.levels[pos]] += 1
+    for row in 0u64 .. list.len(rows.order) {
+        let level = rows.levels[rows.order[row]]
+        sorted[starts[level]] = row
+        starts[level] += 1
     }
     take sorted
+}
+
+fn links_from(ends: List[u64], row: u64) -> u64 noalloc {
+    if row == 0 {
+        0
+    } else {
+        ends[row - 1]
+    }
 }
 
 // `below` names the layers under this one, whose commits come first in the count of all.
@@ -221,13 +241,13 @@ fn encode_graph(
     base: u64,
 ) -> Result[Bytes, String] waits {
     let format = repo.format
-    let mut parents: List[u64] = []
+    let count = list.len(rows.order)
     let mut places = list.filled(list.len(rows.levels), 0u64)
     for pos in 0u64 .. base {
         places[pos] = pos
     }
-    for i in 0u64 .. list.len(rows.order) {
-        places[rows.order[i]] = base + i
+    for row in 0u64 .. count {
+        places[rows.order[row]] = base + row
     }
     let layers = list.len(below)
     // Git goes by corrected dates only where every layer has them, so none go above one without.
@@ -235,31 +255,48 @@ fn encode_graph(
     for i in 0u64 .. layers {
         dated = dated && rows.past.history.graph.layers[i].dates != 0
     }
-    let mut corrected = list.filled(list.len(rows.levels), 0u64)
+    // The places of each row's parents, up to its end in `ends`.
+    let mut links: List[u64] = list.with_capacity(count + count / 2)
+    let mut ends: List[u64] = list.with_capacity(count)
+    let mut seconds: List[u64] = list.with_capacity(count)
+    let mut parents: List[u64] = []
     let mut extra = 0u64
-    let mut far = 0u64
-    for pos in by_level(rows) {
+    for pos in rows.order {
         history_links(mut repo, mut rows.past.history, pos, mut parents)?
+        for parent in parents {
+            list.push(mut links, places[parent])
+        }
         if list.len(parents) > 2 {
             extra += list.len(parents) - 1
         }
-        if !dated {
-            continue
-        }
-        let date = date_at(mut rows.past, pos)? & 0x3ffffffff
-        let mut value = date
-        for parent in parents {
-            if parent < base && corrected[parent] == 0 {
-                corrected[parent] = graph_corrected(mut rows.past.history.graph, parent)?
+        list.push(mut ends, list.len(links))
+        list.push(mut seconds, date_at(mut rows.past, pos)? & 0x3ffffffff)
+    }
+    let mut corrected: List[u64] = []
+    let mut far = 0u64
+    if dated {
+        corrected = list.filled(base + count, 0u64)
+        for row in by_level(rows) {
+            let date = seconds[row]
+            let from = links_from(ends, row)
+            let mut value = date
+            // Zero would read as no date at all. One past the bits kept here is stored as it is.
+            if date == 0 && from == ends[row] && date_at(mut rows.past, rows.order[row])? == 0 {
+                value = 1
             }
-            value = order.max(value, corrected[parent] + 1)
-        }
-        corrected[pos] = value
-        if value - date >= EXTRA {
-            far += 1
+            for at in from .. ends[row] {
+                let parent = links[at]
+                if parent < base && corrected[parent] == 0 {
+                    corrected[parent] = graph_corrected(mut rows.past.history.graph, parent)?
+                }
+                value = order.max(value, corrected[parent] + 1)
+            }
+            corrected[base + row] = value
+            if value - date >= EXTRA {
+                far += 1
+            }
         }
     }
-    let count = list.len(rows.order)
     let mut chunks = 3u8
     for there in [dated, far > 0, extra > 0, layers > 0] {
         if there {
@@ -307,60 +344,47 @@ fn encode_graph(
     graph_word(mut raw, 0)
     list.put_word_be(mut raw, end)
     let mut fanout = list.filled(256, 0u64)
-    let mut names: Bytes = []
-    list.try_reserve(mut names, count * width) ?=> |_| clone(full)
-    for pos in rows.order {
-        let key = history_id(mut rows.past.history, pos)?
-        let byte: u64 = int.widen(object.raw_bytes(key)[0])
-        fanout[byte] += 1
-        object.append_raw(mut names, key)
+    for row in 0u64 .. count {
+        fanout[int.widen::[u8, u64](rows.names[row * width])] += 1
     }
     let mut sum = 0u64
     for count in fanout {
         sum += count
         graph_word(mut raw, sum)
     }
-    list.append(mut raw, names)
+    list.append(mut raw, rows.names)
     let mut overflow: Bytes = []
     let mut deltas: Bytes = []
     let mut large: Bytes = []
-    for pos in rows.order {
-        let top = tree_at(mut rows.past, pos)?
-        object.append_raw(mut raw, top)
-        history_links(mut repo, mut rows.past.history, pos, mut parents)?
-        let n = list.len(parents)
-        graph_word(
-            mut raw,
-            if n == 0 {
-                NO_PARENT
-            } else {
-                places[parents[0]]
-            },
-        )
-        if n <= 2 {
-            graph_word(
-                mut raw,
-                if n == 2 {
-                    places[parents[1]]
-                } else {
-                    NO_PARENT
-                },
-            )
+    for row in 0u64 .. count {
+        let pos = rows.order[row]
+        let date = seconds[row]
+        object.append_raw(mut raw, tree_at(mut rows.past, pos)?)
+        let from = links_from(ends, row)
+        let end = ends[row]
+        let first = if from == end {
+            NO_PARENT
         } else {
-            graph_word(mut raw, EXTRA + list.len(overflow) / 4)
-            for i in 1u64 .. n {
-                let last = if i + 1 == n {
+            links[from]
+        }
+        let mut second = NO_PARENT
+        if end == from + 2 {
+            second = links[from + 1]
+        } else if end > from + 2 {
+            second = EXTRA + list.len(overflow) / 4
+            for at in from + 1 .. end {
+                let last = if at + 1 == end {
                     EXTRA
                 } else {
                     0u64
                 }
-                graph_word(mut overflow, last + places[parents[i]])
+                graph_word(mut overflow, last + links[at])
             }
         }
-        let date = date_at(mut rows.past, pos)? & 0x3ffffffff
-        list.put_word_be(mut raw, (rows.levels[pos] << 34) | date)
+        list.put_word_be(mut raw, first << 32 | second)
+        list.put_word_be(mut raw, rows.levels[pos] << 34 | date)
         if dated {
-            let delta = corrected[pos] - date
+            let delta = corrected[base + row] - date
             if delta < EXTRA {
                 graph_word(mut deltas, delta)
             } else {
@@ -564,7 +588,9 @@ fn take_layers(mut repo: Repository, mut rows: GraphRows, base: u64) -> Result[b
         list.push(mut found, pos)
     }
     if base < end {
-        rows.order = graph_order(mut rows.past, found)?
+        let (take sorted, take names) = graph_order(mut rows.past, found)?
+        rows.order = take sorted
+        rows.names = take names
     }
     Ok(true)
 }
