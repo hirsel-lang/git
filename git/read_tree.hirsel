@@ -9,27 +9,30 @@ pub fn stage_tree(
     finish_index(mut repo, take lock, take result)
 }
 
-// Git doesn't look at the old index here, so a damaged one is no obstacle.
-fn tree_index(
-    mut repo: Repository,
-    root: Option[(object.Id, Object)],
-    dry_run: bool,
-) -> Result[Option[Bytes], String] waits {
+// The version of an index that starts afresh.
+fn first_version(repo: Repository) -> Result[u32, String] {
     let usual = if settings.flag(repo.settings, "feature.manyfiles", false)
         ?=> |problem| clone(problem.why) {
         4u64
     } else {
         2
     }
-    let version = config_number(repo, "index.version", usual)?
-    let mut next = index.tree_index_in(
-        repo.format,
-        if version == 4 {
+    Ok(
+        if config_number(repo, "index.version", usual)? == 4 {
             4
         } else {
             2
         },
     )
+}
+
+// Git doesn't look at the old index here, so a damaged one is no obstacle.
+fn tree_index(
+    mut repo: Repository,
+    root: Option[(object.Id, Object)],
+    dry_run: bool,
+) -> Result[Option[Bytes], String] waits {
+    let mut next = index.tree_index_in(repo.format, first_version(repo)?)
     let mut record: Option[Bytes] = None
     if let Some((id, obj)) = root {
         let mut folders: List[
@@ -116,55 +119,197 @@ fn tree_files(
     Ok(take files)
 }
 
-/// Merges one tree into the index, optionally updating the worktree and applying sparse patterns.
-pub fn read_tree_merge(
-    mut repo: Repository,
-    worktree: Dir,
-    root: object.Id,
-    tree: Object,
-    update: bool,
-    dry_run: bool,
-) -> Result[List[Block], String] waits {
-    let files = tree_files(mut repo, Some(clone(tree)))?
-    check_names(repo, files)?
-    let mut merge = start_merge(mut repo, worktree, dry_run)?
-    let done = merge_one(mut merge, mut repo, files, update)
-    end_merge(take merge, mut repo, take done, update, Some(root))
-}
-
-/// How `read_tree_merge_three` treats the worktree. `Untouched` checks that a file with changes
-/// of its own isn't passed over, `Updated` writes the result too, and `Ignored` never looks.
+/// How a merge of trees treats the worktree. `Untouched` checks that a file with changes of its own
+/// isn't passed over, `Updated` writes the result too, and `Ignored` never looks.
 pub type MergeWorktree: key = Untouched | Updated | Ignored
 
-/// Merges `theirs` into `ours`, from `base`, in the index. Paths that need their contents merged
-/// get a row for each side that has them. `aggressive` settles paths only one side removed, and
-/// those both sides removed. Nothing changes when a path stops the merge.
-pub fn read_tree_merge_three(
+/// How trees meet the index. `Merged` keeps what is staged and refuses to lose any of it, `Reset`
+/// drops it, and `Below` places the trees in a folder beside what is there.
+pub type TreeWay: key = Merged | Reset | Below(Bytes)
+
+pub type TreeRead {
+    way: TreeWay,
+    files: MergeWorktree,
+    /// Settles paths that only one side removed, and those that both sides removed.
+    aggressive: bool,
+    /// Fails if a path needs its contents merged, rather than leaving a row for each side.
+    trivial: bool,
+    /// Whether a sparse checkout's patterns say which new files the worktree gets.
+    sparse: bool,
+    dry_run: bool,
+    /// The file that gets the new index, in place of the one that was read.
+    output: Option[(Dir, String)],
+}
+
+/// Why nothing changed. `Overlaps` names a new file and the one in the index that is in its way.
+pub type TreeStop = Blocked(Block) | Overlaps(Bytes, Bytes) | Unsettled
+
+/// Reads trees into the index, each given by the name of what leads to it and its content. One tree
+/// replaces the files of the index. Of two, the second does, and the first is what the index came
+/// from. With more, the last two are our side and theirs, and the others are bases.
+pub fn read_trees(
     mut repo: Repository,
     worktree: Dir,
-    base: Object,
-    ours: Object,
-    theirs: Object,
-    files: MergeWorktree,
-    aggressive: bool,
+    roots: List[(object.Id, Object)],
+    read: TreeRead,
+) -> Result[Option[TreeStop], String] waits {
+    let mut output = output_lock(mut repo, read.output, read.dry_run)?
+    let mut patterns: Option[SparseRules] = None
+    if !read.sparse {
+        patterns = replace(mut repo.sparse, None)
+    }
+    let done = read_trees_with(mut repo, worktree, roots, read, mut output)
+    if !read.sparse {
+        repo.sparse = take patterns
+    }
+    take done
+}
+
+fn read_trees_with(
+    mut repo: Repository,
+    worktree: Dir,
+    roots: List[(object.Id, Object)],
+    read: TreeRead,
+    mut output: Option[lockfile.Lock],
+) -> Result[Option[TreeStop], String] waits {
+    let mut merge = start_merge(mut repo, worktree, read)?
+    let done = merge_trees(mut merge, mut repo, roots, read)
+    let mut primed: Option[object.Id] = None
+    if list.len(roots) == 1 {
+        if let Below(_) = read.way {
+            ()
+        } else {
+            primed = Some(clone(roots[0].0))
+        }
+    }
+    end_merge(take merge, mut repo, take done, read, mut output, primed)
+}
+
+/// Makes the index hold the files of several trees. The last tree with a path wins, and a folder
+/// wins over a file.
+pub fn overlay_trees(
+    mut repo: Repository,
+    trees: List[Object],
     dry_run: bool,
-) -> Result[List[Block], String] waits {
+    output: Option[(Dir, String)],
+) -> Result[(), String] waits {
+    let mut other = output_lock(mut repo, output, dry_run)?
+    let lock = index_lock(repo)?
+    let next = overlaid_index(mut repo, trees, dry_run)
+    finish_output(mut repo, take lock, mut other, output, take next)
+}
+
+fn overlaid_index(
+    mut repo: Repository,
+    trees: List[Object],
+    dry_run: bool,
+) -> Result[Option[Bytes], String] waits {
+    if list.len(trees) < 2 {
+        let mut root: Option[(object.Id, Object)] = None
+        for tree in trees {
+            root = Some((object.identify(repo.format, Tree, tree.body), clone(tree)))
+        }
+        return tree_index(mut repo, root, dry_run)
+    }
     let mut sides: List[List[(object.Path, tree.Entry)]] = []
-    list.push(mut sides, side_files(mut repo, base)?)
-    list.push(mut sides, side_files(mut repo, ours)?)
-    list.push(mut sides, side_files(mut repo, theirs)?)
-    let mut merge = start_merge(mut repo, worktree, dry_run)?
-    let done = merge_three(mut merge, mut repo, sides, files, aggressive)
-    end_merge(take merge, mut repo, take done, files == Updated, None)
+    for tree in trees {
+        list.push(mut sides, side_files(mut repo, tree, [])?)
+    }
+    let mut rows: List[index.Entry] = []
+    let mut walk = side_walk(sides)
+    while let Some((path, found)) = next_sides(mut walk, sides, None) {
+        if below_any(sides, object.path_bytes(path)) {
+            continue
+        }
+        let mut last: Option[tree.Entry] = None
+        for entry in found {
+            if option.is_some(entry) {
+                last = clone(entry)
+            }
+        }
+        if let Some(entry) = last {
+            list.push(mut rows, new_row(repo, path, entry.mode, entry.id)?)
+        }
+    }
+    repo.index_form = Whole
+    if dry_run {
+        return Ok(None)
+    }
+    let version = first_version(repo)?
+    Ok(Some(index.write_rows_as(repo.format, None, rows, false, Some(version))?))
+}
+
+fn output_lock(
+    mut repo: Repository,
+    output: Option[(Dir, String)],
+    dry_run: bool,
+) -> Result[Option[lockfile.Lock], String] waits {
+    let Some((dir, name)) = output else {
+        return Ok(None)
+    }
+    if dry_run {
+        return Ok(None)
+    }
+    match host.stat(dir, name) {
+        Ok(Stat(kind: File, ..)) | Error(_) => (),
+        Ok(_) => return Error("unable to write new index file"),
+    }
+    match lockfile.open(dir, "\(name).lock") {
+        Ok(take lock) => Ok(Some(take lock)),
+        Error(Exists) => Error("Git index locked"),
+        Error(_) => Error("unable to write new index file"),
+    }
+}
+
+// Publishes an index in its own place, or in `output` if there is a lock for that.
+fn finish_output(
+    mut repo: Repository,
+    take lock: lockfile.Lock,
+    mut other: Option[lockfile.Lock],
+    output: Option[(Dir, String)],
+    take next: Result[Option[Bytes], String],
+) -> Result[(), String] waits {
+    let Some((dir, name)) = output else {
+        return finish_index_telling(mut repo, take lock, take next, true, false)
+    }
+    let Some(take held) = replace(mut other, None) else {
+        return finish_index(mut repo, take lock, take next)
+    }
+    finish_index(mut repo, take lock, Ok(None))?
+    let usual = replace(
+        mut repo.index_file,
+        Some(IndexFile(dir: Some(dir), name: clone(name), shown: clone(name))),
+    )
+    let done = finish_index_telling(mut repo, take held, take next, true, false)
+    repo.index_file = take usual
+    take done
 }
 
 fn side_files(
     mut repo: Repository,
     side: Object,
+    folder: Bytes,
 ) -> Result[List[(object.Path, tree.Entry)], String] waits {
-    let files = tree_files(mut repo, Some(clone(side)))?
+    let mut files = tree_files(mut repo, Some(clone(side)))?
+    if !list.is_empty(folder) {
+        let plain = take files
+        files = []
+        for take (path, entry) in take plain {
+            list.push(mut files, (path_below(folder, path)?, take entry))
+        }
+    }
     check_names(repo, files)?
     Ok(take files)
+}
+
+// `folder` ends with a slash.
+fn path_below(folder: Bytes, path: object.Path) -> Result[object.Path, String] {
+    let mut name = clone(folder)
+    list.append(mut name, object.path_bytes(path))
+    match object.path(name) {
+        Some(take whole) => Ok(take whole),
+        None => Error("invalid path '\(string.lossy_utf8(name))'"),
+    }
 }
 
 type TreeMerge {
@@ -178,14 +323,14 @@ type TreeMerge {
 fn start_merge(
     mut repo: Repository,
     worktree: Dir,
-    dry_run: bool,
+    read: TreeRead,
 ) -> Result[TreeMerge, String] waits {
-    let lock = if dry_run {
+    let lock = if read.dry_run {
         None
     } else {
         Some(index_lock(repo)?)
     }
-    match merge_input(mut repo) {
+    match merge_input(mut repo, read.way) {
         Ok((take input, take rows)) => {
             let work = work_files(repo, worktree, ".", rows)
             Ok(TreeMerge(lock: take lock, input: take input, rows: take rows, work: take work))
@@ -201,60 +346,286 @@ fn start_merge(
 
 fn merge_input(
     mut repo: Repository,
+    way: TreeWay,
 ) -> Result[(Option[(Bytes, i64)], List[index.Entry]), String] waits {
     let input = index_data(mut repo)?
     let rows = rows_to_edit(repo, input)?
     for row in rows {
-        if row.stage != 0 {
+        if way != Reset && row.stage != 0 {
             return Error("You need to resolve your current index first")
         }
     }
     Ok((take input, take rows))
 }
 
-fn merge_one(
+type MergePlan {
+    plan: WorkPlan,
+    // The rows of the paths in conflict.
+    conflicts: List[index.Entry],
+    stop: Option[TreeStop],
+}
+
+fn stopped_at(stop: TreeStop) -> MergePlan {
+    MergePlan(plan: empty_plan(), conflicts: [], stop: Some(clone(stop)))
+}
+
+fn merge_trees(
+    mut merge: TreeMerge,
+    mut repo: Repository,
+    roots: List[(object.Id, Object)],
+    read: TreeRead,
+) -> Result[MergePlan, String] waits {
+    let count = list.len(roots)
+    let folder: Bytes = if let Below(name) = read.way {
+        clone(name)
+    } else {
+        []
+    }
+    if let Below(_) = read.way && count == 1 {
+        let files = side_files(mut repo, roots[0].1, folder)?
+        return bind_tree(mut merge, mut repo, files, folder, read)
+    }
+    let judged = if count == 1 {
+        let mut whole = nothing_judged()
+        whole.files = side_files(mut repo, roots[0].1, folder)?
+        take whole
+    } else if count == 2 {
+        judge_two(mut repo, merge, roots, folder)?
+    } else {
+        let mut sides: List[List[(object.Path, tree.Entry)]] = []
+        for (_, side) in roots {
+            list.push(mut sides, side_files(mut repo, side, folder)?)
+        }
+        judge_trees(mut merge.work, repo, merge.rows, sides, read)?
+    }
+    merge_judged(mut merge, mut repo, judged, read, count)
+}
+
+// Adds the files of a tree below a folder, where the index may not have any of them.
+fn bind_tree(
     mut merge: TreeMerge,
     mut repo: Repository,
     files: List[(object.Path, tree.Entry)],
-    update: bool,
-) -> Result[(WorkPlan, List[index.Entry]), String] waits {
-    let mode: ReplaceMode = if update {
+    folder: Bytes,
+    read: TreeRead,
+) -> Result[MergePlan, String] waits {
+    let mut rows: List[index.Entry] = []
+    for row in merge.rows {
+        let name = object.path_bytes(row.path)
+        // A file gives way to the folder of its name that the trees go below.
+        let gives_way = list.len(name) < list.len(folder)
+            && list.starts_with(folder, name)
+            && folder[list.len(name)] == b'/'
+        if !gives_way {
+            list.push(mut rows, clone(row))
+        }
+    }
+    let mut all: List[(object.Path, tree.Entry)] = []
+    let mut at = 0u64
+    for (path, entry) in files {
+        let name = object.path_bytes(path)
+        while at < list.len(rows)
+            && list.compare_bytes(object.path_bytes(rows[at].path), name) == Less {
+            list.push(mut all, row_file(rows[at]))
+            at += 1
+        }
+        if at < list.len(rows) && rows[at].path == path {
+            return Ok(stopped_at(Overlaps(clone(name), clone(name))))
+        }
+        let mut start = 0u64
+        while let Some(end) = next_slash(name, start) {
+            let above = list.slice(name, 0, end)
+            if find_row(rows, above) != None {
+                return Ok(stopped_at(Overlaps([], clone(above))))
+            }
+            start = end + 1
+        }
+        // Files of the index in a folder of this name win, unless the worktree is to follow.
+        if read.files == Updated || !has_below(rows, name) {
+            list.push(mut all, (clone(path), clone(entry)))
+        }
+    }
+    while at < list.len(rows) {
+        list.push(mut all, row_file(rows[at]))
+        at += 1
+    }
+    if read.files == Updated {
+        let mut kept: List[(object.Path, tree.Entry)] = []
+        let mut new: Map[Bytes, ()] = map.new()
+        for (path, _) in files {
+            map.insert(mut new, clone(object.path_bytes(path)), ())
+        }
+        for file in all {
+            if !under_any(new, object.path_bytes(file.0)) {
+                list.push(mut kept, clone(file))
+            }
+        }
+        all = take kept
+    }
+    let mode: ReplaceMode = if read.files == Updated {
         KeepLocal
     } else {
         IndexOnly
     }
-    Ok((replace_with(mut merge.work, mut repo, merge.rows, files, mode)?, []))
+    let mut plan = replace_with(mut merge.work, mut repo, rows, all, mode)?
+    let stop = first_stop(plan.blocked)
+    Ok(MergePlan(plan: take plan, conflicts: [], stop: take stop))
+}
+
+fn row_file(row: index.Entry) -> (object.Path, tree.Entry) {
+    let name = clone(object.path_bytes(row.path))
+    (clone(row.path), tree.Entry(mode: row.mode, name: take name, id: clone(row.id)))
+}
+
+// Git stops at the first path in its way.
+fn first_stop(blocked: List[Block]) -> Option[TreeStop] {
+    let mut first: Option[u64] = None
+    for i in 0u64 .. list.len(blocked) {
+        let sooner = match first {
+            Some(at) => list.compare_bytes(blocked[i].path, blocked[at].path) == Less,
+            None => true,
+        }
+        if sooner {
+            first = Some(i)
+        }
+    }
+    let at = first?
+    Some(Blocked(clone(blocked[at])))
+}
+
+fn is_unmerged(row: index.Entry) -> bool {
+    row.stage != 0
+}
+
+// What the index holds after a move from one tree to another that carries staged changes along.
+fn judge_two(
+    mut repo: Repository,
+    merge: TreeMerge,
+    roots: List[(object.Id, Object)],
+    folder: Bytes,
+) -> Result[JudgedSides, String] waits {
+    let mut out = nothing_judged()
+    if option.is_none(merge.input) {
+        out.files = side_files(mut repo, roots[1].1, folder)?
+        return Ok(take out)
+    }
+    let from = tree_below(mut repo, roots[0].0)?
+    let to = tree_below(mut repo, roots[1].0)?
+    let mut changes: List[Change] = []
+    for take change in root_changes(mut repo, Some(take from), Some(take to), whole_tree())? {
+        let mut placed = take change
+        if !list.is_empty(folder) {
+            placed.path = path_below(folder, placed.path)?
+        }
+        list.push(mut changes, take placed)
+    }
+    // Only a reset meets an unmerged index. Its conflicts give way to the second tree.
+    let mut settled: List[(object.Path, tree.Entry)] = []
+    if list.any(merge.rows, is_unmerged) {
+        settled = side_files(mut repo, roots[1].1, folder)?
+    }
+    let mut i = 0u64
+    let mut at = 0u64
+    while i < list.len(merge.rows) || at < list.len(changes) {
+        let side = if i == list.len(merge.rows) {
+            Greater
+        } else if at == list.len(changes) {
+            Less
+        } else {
+            list.compare_bytes(
+                object.path_bytes(merge.rows[i].path),
+                object.path_bytes(changes[at].path),
+            )
+        }
+        if side != Greater && merge.rows[i].stage != 0 {
+            let path = clone(merge.rows[i].path)
+            let found = first_file(settled, object.path_bytes(path))
+            if found < list.len(settled) && settled[found].0 == path {
+                list.push(mut out.files, clone(settled[found]))
+            }
+            while i < list.len(merge.rows) && merge.rows[i].path == path {
+                i += 1
+            }
+            if side == Equal {
+                at += 1
+            }
+            continue
+        }
+        if side == Less {
+            list.push(mut out.files, row_file(merge.rows[i]))
+            i += 1
+            continue
+        }
+        let change = view changes[at]
+        let name = object.path_bytes(change.path)
+        at += 1
+        if side == Equal {
+            let row = view merge.rows[i]
+            i += 1
+            if let Some((mode, id)) = change.after && same_blob(row, mode, id) {
+                list.push(mut out.files, row_file(row))
+                continue
+            }
+            let mut clean = false
+            if let Some((mode, id)) = change.before {
+                clean = same_blob(row, mode, id)
+            }
+            if !clean {
+                block(mut out.stops, name, StagedChange)
+                list.push(mut out.files, row_file(row))
+                continue
+            }
+        } else if change.before != None {
+            if change.after != None {
+                block(mut out.stops, name, StagedChange)
+            } else if let Some((mode, _)) = change.before && mode != Submodule {
+                list.push(mut out.removed, clone(name))
+            }
+            continue
+        }
+        if let Some((mode, id)) = change.after {
+            check_name(repo, name, mode)?
+            list.push(
+                mut out.files,
+                (clone(change.path), tree.Entry(mode, name: clone(name), id: clone(id))),
+            )
+        }
+    }
+    Ok(take out)
 }
 
 // Writes the planned rows and files, with the rows of the paths in conflict.
 fn end_merge(
     take merge: TreeMerge,
     mut repo: Repository,
-    take done: Result[(WorkPlan, List[index.Entry]), String],
-    update: bool,
+    take done: Result[MergePlan, String],
+    read: TreeRead,
+    mut output: Option[lockfile.Lock],
     root: Option[object.Id],
-) -> Result[List[Block], String] waits {
+) -> Result[Option[TreeStop], String] waits {
     let TreeMerge(lock: take lock, input: take input, rows: _, work: take files) = take merge
     let mut work = take files
-    let mut blocked: List[Block] = []
+    let mut stop: Option[TreeStop] = None
     let next = match take done {
-        Ok((take plan, _)) if !list.is_empty(plan.blocked) => {
-            blocked = clone(plan.blocked)
-            Ok(None)
-        },
-        Ok(_) if option.is_none(lock) => Ok(None),
-        Ok((take plan, take conflicts)) => {
-            let mut ready = take plan
-            merged_index(mut work, mut repo, input, mut ready, conflicts, update, root)
+        Ok(take made) => {
+            let MergePlan(plan: take plan, conflicts: take conflicts, stop: take found) = take made
+            stop = take found
+            if option.is_some(stop) || option.is_none(lock) {
+                Ok(None)
+            } else {
+                let mut ready = take plan
+                let update = read.files == Updated
+                merged_index(mut work, mut repo, input, mut ready, conflicts, update, root)
+            }
         },
         Error(take why) => Error(take why),
     }
     if let Some(take held) = take lock {
-        finish_index(mut repo, take held, take next)?
+        finish_output(mut repo, take held, mut output, read.output, take next)?
     } else if let Error(take why) = take next {
         return Error(take why)
     }
-    Ok(take blocked)
+    Ok(take stop)
 }
 
 fn merged_index(
@@ -280,27 +651,79 @@ fn merged_index(
     }
 }
 
-fn merge_three(
+// A reset drops changes of files, but not those that the index says not to look for.
+fn hidden_changes(
     mut merge: TreeMerge,
     mut repo: Repository,
-    sides: List[List[(object.Path, tree.Entry)]],
-    mode: MergeWorktree,
-    aggressive: bool,
-) -> Result[(WorkPlan, List[index.Entry]), String] waits {
-    let judged = judge_three(mut merge.work, repo, merge.rows, sides, aggressive, mode == Updated)?
-    let replace_mode: ReplaceMode = if mode == Ignored {
+    files: List[(object.Path, tree.Entry)],
+    read: TreeRead,
+) -> Result[List[Block], String] waits {
+    let mut hidden: List[Block] = []
+    if read.way != Reset || read.files == Ignored || !list.any(merge.rows, looks_away) {
+        return Ok(take hidden)
+    }
+    let plan = replace_with(mut merge.work, mut repo, merge.rows, files, KeepLocal)?
+    for found in plan.blocked {
+        if let Some(
+            at,
+        ) = find_row(
+            merge.rows,
+            found.path,
+        ) && found.loss == LocalChange && looks_away(merge.rows[at]) {
+            list.push(mut hidden, clone(found))
+        }
+    }
+    Ok(take hidden)
+}
+
+fn looks_away(row: index.Entry) -> bool {
+    row.assume_valid || row.skip_worktree
+}
+
+fn merge_judged(
+    mut merge: TreeMerge,
+    mut repo: Repository,
+    judged: JudgedSides,
+    read: TreeRead,
+    count: u64,
+) -> Result[MergePlan, String] waits {
+    let mode = read.files
+    let replace_mode: ReplaceMode = if mode == Ignored || read.way == Reset && mode != Updated {
         IndexOnly
+    } else if read.way == Reset {
+        Overwrite
     } else {
         KeepLocal
     }
     let mut plan = replace_with(mut merge.work, mut repo, merge.rows, judged.files, replace_mode)?
+    if read.way == Reset && count > 1 {
+        // Files whose row stays as it is keep their changes.
+        let mut edits: List[WorkEdit] = []
+        for edit in plan.edits {
+            let mut stays = false
+            if let (Some(target), Some(at)) = (edit.target, find_row(merge.rows, edit.path)) {
+                let next = view plan.rows[target]
+                let row = view merge.rows[at]
+                stays = row.stage == 0 && same_record(row, next.mode, next.id)
+            }
+            if !stays {
+                list.push(mut edits, clone(edit))
+            }
+        }
+        plan.edits = take edits
+    }
     let mut stops: List[Block] = clone(judged.stops)
+    for take found in hidden_changes(mut merge, mut repo, judged.files, read)? {
+        list.push(mut stops, take found)
+    }
     for found in plan.blocked {
         if mode == Updated || found.loss == LocalChange {
             list.push(mut stops, clone(found))
+        } else if find_row(merge.rows, found.path) != None {
+            block(mut stops, found.path, LocalChange)
         }
     }
-    if mode != Ignored {
+    if mode != Ignored && read.way != Reset {
         for at in judged.contested {
             match replaced_state(mut merge.work, mut repo, merge.rows, at)? {
                 Same(_) => (),
@@ -317,8 +740,21 @@ fn merge_three(
             }
         }
     }
-    if mode == Updated {
+    if mode == Updated && read.way != Reset {
         for name in judged.removed {
+            if count == 2 {
+                let mut found: List[Block] = []
+                check_vacant(mut merge.work, mut repo, [], name, false, mut found)?
+                for row in found {
+                    let loss: Loss = if row.loss == UntrackedFile {
+                        RemovedFile
+                    } else {
+                        row.loss
+                    }
+                    block(mut stops, row.path, loss)
+                }
+                continue
+            }
             let Some(stat) = look(merge.work.root, mut merge.work.dirs.real, name)? else {
                 continue
             }
@@ -334,22 +770,14 @@ fn merge_three(
             }
         }
     }
-    // Git stops at the first path in its way.
-    let mut first: Option[u64] = None
-    for i in 0u64 .. list.len(stops) {
-        let sooner = match first {
-            Some(at) => list.compare_bytes(stops[i].path, stops[at].path) == Less,
-            None => true,
-        }
-        if sooner {
-            first = Some(i)
+    let mut stop = first_stop(stops)
+    if option.is_none(stop) {
+        check_shape(plan.rows)?
+        if read.trivial && !list.is_empty(judged.conflicts) {
+            stop = Some(Unsettled)
         }
     }
-    plan.blocked = match first {
-        Some(at) => [clone(stops[at])],
-        None => [],
-    }
-    Ok((take plan, clone(judged.conflicts)))
+    Ok(MergePlan(plan: take plan, conflicts: clone(judged.conflicts), stop: take stop))
 }
 
 type JudgedSides {
@@ -364,148 +792,263 @@ type JudgedSides {
     removed: List[Bytes],
 }
 
-fn judge_three(
+fn nothing_judged() -> JudgedSides {
+    JudgedSides(files: [], conflicts: [], contested: [], stops: [], removed: [])
+}
+
+// How far a walk of several sorted lists of files is in each.
+fn side_walk(sides: List[List[(object.Path, tree.Entry)]]) -> List[u64] {
+    list.filled(list.len(sides), 0u64)
+}
+
+// The next path of any side, or `beside` if that comes first, with what each side has there.
+fn next_sides(
+    mut at: List[u64],
+    sides: List[List[(object.Path, tree.Entry)]],
+    beside: Option[object.Path],
+) -> Option[(object.Path, List[Option[tree.Entry]])] {
+    let mut next = clone(beside)
+    for i in 0u64 .. list.len(sides) {
+        if at[i] < list.len(sides[i]) {
+            let path = view sides[i][at[i]].0
+            let sooner = match view next {
+                Some(best) => {
+                    list.compare_bytes(object.path_bytes(path), object.path_bytes(best)) == Less
+                },
+                None => true,
+            }
+            if sooner {
+                next = Some(clone(path))
+            }
+        }
+    }
+    let path = (take next)?
+    let mut found: List[Option[tree.Entry]] = []
+    for i in 0u64 .. list.len(sides) {
+        if at[i] < list.len(sides[i]) && sides[i][at[i]].0 == path {
+            list.push(mut found, Some(clone(sides[i][at[i]].1)))
+            at[i] += 1
+        } else {
+            list.push(mut found, None)
+        }
+    }
+    Some((take path, take found))
+}
+
+fn judge_trees(
     mut work: WorkFiles,
     repo: Repository,
     rows: List[index.Entry],
     sides: List[List[(object.Path, tree.Entry)]],
-    aggressive: bool,
-    update: bool,
+    read: TreeRead,
 ) -> Result[JudgedSides, String] waits {
-    let mut out = JudgedSides(files: [], conflicts: [], contested: [], stops: [], removed: [])
-    let mut at: List[u64] = [0, 0, 0]
+    let mut out = nothing_judged()
+    let ours = list.len(sides) - 2
+    let resetting = read.way == Reset
+    let mut walk = side_walk(sides)
     let mut row_at = 0u64
     // The files that stood or come where the index has a folder.
     let mut over: Map[Bytes, ()] = map.new()
     loop {
-        let mut next: Option[object.Path] = None
+        let mut beside: Option[object.Path] = None
         if row_at < list.len(rows) {
-            next = Some(clone(rows[row_at].path))
+            beside = Some(clone(rows[row_at].path))
         }
-        for i in 0u64 .. 3 {
-            if at[i] < list.len(sides[i]) {
-                let path = view sides[i][at[i]].0
-                let sooner = match view next {
-                    Some(best) => {
-                        list.compare_bytes(object.path_bytes(path), object.path_bytes(best)) == Less
-                    },
-                    None => true,
-                }
-                if sooner {
-                    next = Some(clone(path))
-                }
-            }
-        }
-        let Some(take path) = take next else {
+        let Some((take path, take found)) = next_sides(mut walk, sides, beside) else {
             break
         }
         let name = object.path_bytes(path)
         let mut held: Option[u64] = None
         let below = under_any(over, name)
-        if row_at < list.len(rows) && rows[row_at].path == path {
+        let mut unmerged = false
+        while row_at < list.len(rows) && rows[row_at].path == path {
             // What settles above the row takes its place.
-            if !below {
+            if !below && rows[row_at].stage == 0 {
                 held = Some(row_at)
             }
+            unmerged = unmerged || rows[row_at].stage != 0
             row_at += 1
         }
-        let mut found: List[Option[tree.Entry]] = []
-        for i in 0u64 .. 3 {
-            if at[i] < list.len(sides[i]) && sides[i][at[i]].0 == path {
-                list.push(mut found, Some(clone(sides[i][at[i]].1)))
-                at[i] += 1
-            } else {
-                list.push(mut found, None)
-            }
+        if unmerged {
+            block(mut out.stops, name, StagedChange)
+            continue
         }
-        let settled = settled_side(sides, name, found, aggressive)
+        let settled = settled_side(sides, name, found, read.aggressive)
+        let mut kept: Option[u64] = None
         if let Some(at_row) = held {
             let row = view rows[at_row]
-            let as_ours = holds_side(row, found[1])
+            let as_ours = holds_side(row, found[ours])
             let as_settled = match settled {
-                Some(side) => holds_side(row, found[side]),
-                None => false,
+                Side(side) => holds_side(row, found[side]),
+                _ => false,
             }
             let stopped = !as_ours && !as_settled
+            let mut contested = false
+            if let Contested(_) = settled {
+                contested = true
+            }
             if stopped {
                 block(mut out.stops, name, StagedChange)
-            } else if settled == None {
+            } else if contested {
                 list.push(mut out.contested, at_row)
             }
-            if settled == None || stopped {
-                let kept = tree.Entry(mode: row.mode, name: clone(name), id: clone(row.id))
-                list.push(mut out.files, (clone(path), take kept))
+            if stopped || contested {
+                list.push(mut out.files, row_file(row))
             }
             if stopped {
                 continue
             }
         }
-        if let Some(side) = settled {
-            // The file, or its removal from our side, does away with a folder of the index.
-            // Git only sees that folder where the worktree still has it.
-            if update
-                && held == None
-                && (option.is_some(found[side]) || option.is_some(found[1]))
-                && has_below(rows, name) {
-                if let Some(stat) = look(work.root, mut work.dirs.real, name)? {
-                    if is_directory(stat.kind) {
-                        map.insert(mut over, clone(name), ())
-                    }
+        let mut leaves_conflict = false
+        let mut contested_base: Option[u64] = None
+        let mut settled_entry: Option[tree.Entry] = None
+        match settled {
+            Contested(base) => {
+                leaves_conflict = true
+                contested_base = base
+            },
+            Side(side) => {
+                settled_entry = clone(found[side])
+            },
+            Removed => (),
+        }
+        // The file, or its removal from our side, does away with a folder of the index.
+        // Git only sees that folder where the worktree still has it.
+        if !leaves_conflict
+            && read.files == Updated
+            && !resetting
+            && held == None
+            && (option.is_some(settled_entry) || option.is_some(found[ours]))
+            && has_below(rows, name) {
+            if let Some(stat) = look(work.root, mut work.dirs.real, name)? {
+                if is_directory(stat.kind) {
+                    map.insert(mut over, clone(name), ())
                 }
             }
-            if let Some(entry) = view found[side] {
-                list.push(mut out.files, (clone(path), clone(entry)))
-            } else if held == None && option.is_some(found[1]) {
-                list.push(mut out.removed, clone(name))
-            }
+        }
+        if let Some(take entry) = take settled_entry {
+            list.push(mut out.files, (clone(path), take entry))
             continue
         }
-        for i in 0u64 .. 3 {
-            if let Some(entry) = view found[i] {
-                let mut row = new_row(repo, path, entry.mode, entry.id)?
-                row.stage = int.narrow(i + 1)
-                list.push(mut out.conflicts, take row)
+        if leaves_conflict {
+            let mut stages: List[(u64, u16)] = [(ours, 2), (ours + 1, 3)]
+            if let Some(at) = contested_base {
+                stages = [(at, 1), (ours, 2), (ours + 1, 3)]
             }
+            for (side, stage) in stages {
+                if let Some(entry) = view found[side] {
+                    let mut row = new_row(repo, path, entry.mode, entry.id)?
+                    row.stage = stage
+                    list.push(mut out.conflicts, take row)
+                }
+            }
+        } else if !resetting && held == None && option.is_some(found[ours]) {
+            list.push(mut out.removed, clone(name))
         }
     }
     Ok(take out)
 }
 
-// The side whose version of a path the merge takes, or none where the versions are in conflict.
+// What a merge does with a path. `Contested` has the base whose version is recorded, if any.
+type Settled: key = Side(u64) | Removed | Contested(Option[u64])
+
+// What a side has at a path: a file, nothing, a folder, or a file where the path has a folder.
+type SideState: key = Present | Absent | Folder | Below
+
+fn side_state(
+    files: List[(object.Path, tree.Entry)],
+    name: Bytes,
+    entry: Option[tree.Entry],
+) -> SideState {
+    if option.is_some(entry) {
+        return Present
+    }
+    if has_files_below(files, name) {
+        return Folder
+    }
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        let above = list.slice(name, 0, end)
+        let at = first_file(files, above)
+        if at < list.len(files) && object.path_bytes(files[at].0) == above {
+            return Below
+        }
+        start = end + 1
+    }
+    Absent
+}
+
+// The last two sides are ours and theirs, and the others are bases.
 fn settled_side(
     sides: List[List[(object.Path, tree.Entry)]],
     name: Bytes,
     found: List[Option[tree.Entry]],
     aggressive: bool,
-) -> Option[u64] {
-    if !aggressive
-        && option.is_some(found[0])
-        && (option.is_none(found[1]) || option.is_none(found[2])) {
-        return None
+) -> Settled {
+    let ours = list.len(found) - 2
+    let theirs = ours + 1
+    let both_have = option.is_some(found[ours]) && option.is_some(found[theirs])
+    if both_have && same_side(found[ours], found[theirs]) {
+        return Side(ours)
     }
-    if same_side(found[1], found[2]) {
-        return Some(1)
+    let mut first: Option[u64] = None
+    let mut lacking = false
+    for i in 0u64 .. ours {
+        if option.is_none(found[i]) {
+            lacking = true
+        } else if first == None {
+            first = Some(i)
+        }
     }
-    let side = if same_side(found[0], found[2]) {
-        1u64
-    } else if same_side(found[0], found[1]) {
-        2u64
+    if option.is_none(found[ours]) && option.is_none(found[theirs]) {
+        return if lacking || aggressive {
+            Removed
+        } else {
+            Contested(first)
+        }
+    }
+    let our_state = side_state(sides[ours], name, found[ours])
+    let their_state = side_state(sides[theirs], name, found[theirs])
+    let mut as_ours = false
+    let mut as_theirs = false
+    for i in 0u64 .. ours {
+        let base = side_state(sides[i], name, found[i])
+        as_ours = as_ours || stands_as(base, our_state) && same_side(found[i], found[ours])
+        as_theirs = as_theirs || stands_as(base, their_state) && same_side(found[i], found[theirs])
+    }
+    if as_ours && as_theirs {
+        // Each side has the version of a base, so neither changed it alone.
+        return if aggressive && !both_have {
+            Removed
+        } else {
+            Contested(None)
+        }
+    }
+    if !as_ours && !as_theirs {
+        return Contested(first)
+    }
+    let (side, other) = if as_ours {
+        (theirs, our_state)
     } else {
-        return None
+        (ours, their_state)
     }
-    // A removal settles even where a folder and a file meet.
-    if option.is_some(found[side]) && file_and_folder(sides, name) {
-        return None
+    if option.is_none(found[side]) {
+        return if aggressive {
+            Removed
+        } else {
+            Contested(first)
+        }
     }
-    Some(side)
+    if other == Folder || other == Below {
+        return Contested(first)
+    }
+    Side(side)
 }
 
-fn plain_mode(mode: tree.Mode) -> tree.Mode noalloc {
-    if mode == GroupWritable {
-        tree.File
-    } else {
-        mode
-    }
+// Whether one of the last two sides may have what a base has. A side with a folder there or a file
+// above it counts as without the path, but a base only does if it has nothing in the way either.
+fn stands_as(base: SideState, side: SideState) -> bool {
+    base == Absent || base == side && base != Below
 }
 
 fn same_side(a: Option[tree.Entry], b: Option[tree.Entry]) -> bool {
@@ -525,26 +1068,29 @@ fn holds_side(row: index.Entry, side: Option[tree.Entry]) -> bool {
     }
 }
 
-// Whether the path or a folder above it is a file on one side and a folder on another.
-fn file_and_folder(sides: List[List[(object.Path, tree.Entry)]], name: Bytes) -> bool {
-    let mut inside = clone(name)
-    list.push(mut inside, b'/')
+fn plain_mode(mode: tree.Mode) -> tree.Mode noalloc {
+    if mode == GroupWritable {
+        tree.File
+    } else {
+        mode
+    }
+}
+
+// Whether any side has a folder where the path is a file.
+fn below_any(sides: List[List[(object.Path, tree.Entry)]], name: Bytes) -> bool {
     for side in sides {
-        let at = first_file(side, inside)
-        if at < list.len(side) && list.starts_with(object.path_bytes(side[at].0), inside) {
+        if has_files_below(side, name) {
             return true
-        }
-        let mut start = 0u64
-        while let Some(end) = next_slash(name, start) {
-            let above = list.slice(name, 0, end)
-            let at = first_file(side, above)
-            if at < list.len(side) && object.path_bytes(side[at].0) == above {
-                return true
-            }
-            start = end + 1
         }
     }
     false
+}
+
+fn has_files_below(files: List[(object.Path, tree.Entry)], name: Bytes) -> bool {
+    let mut inside = clone(name)
+    list.push(mut inside, b'/')
+    let at = first_file(files, inside)
+    at < list.len(files) && list.starts_with(object.path_bytes(files[at].0), inside)
 }
 
 fn first_file(files: List[(object.Path, tree.Entry)], name: Bytes) -> u64 {
