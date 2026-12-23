@@ -1,0 +1,498 @@
+/// What a path is to hold.
+pub type Next: send =
+    Remove
+    | File(id: directory.Digest, size: u64, executable: bool)
+    /// A link to these bytes, which are the content of its ID.
+    | Link(target: Bytes)
+
+/// One guarded change. All changes of a batch are held against the same base and take effect
+/// together, so their order never matters.
+pub type Change: send =
+/// `old` is the whole entry that the base must have there: a file, a link, or a folder with all
+/// that is in it. None says that the base has no file or link there. Its folder of that name
+/// may be there if the batch empties it.
+    Write(path: Bytes, old: Option[directory.Entry], next: Next)
+    /// Moves an entry, a folder with all that is in it. `old` guards the new place as in `Write`.
+    | Move(from: Bytes, entry: directory.Entry, to: Bytes, old: Option[directory.Entry])
+
+pub type Refusal: send + key =
+/// The path is not valid, or its new content, or the directory there after the batch.
+    At(path: Bytes, why: directory.Refusal)
+    /// The batch names the path twice, or names it and moves, replaces or fills a folder above it.
+    | Overlap(path: Bytes)
+    /// A folder would move to this path inside itself.
+    | IntoItself(path: Bytes)
+    /// The base has something other at the path than the batch says.
+    | Stale(path: Bytes, found: Option[directory.Entry])
+    /// Two things would have this path, such as a file and the folder of another file.
+    | Taken(path: Bytes)
+    /// The directory of this path is not summed up by the one above it as it is.
+    | WrongSummary(path: Bytes)
+    | TooLarge(directory.Limit)
+
+pub type Progress: send =
+/// The new root and the directories that the base lacks at their paths, each after those in it.
+    Applied(root: directory.Digest, delta: List[directory.Directory])
+    /// Directories are missing: `needed` names them.
+    | More(EditWork)
+
+/// A batch under way. It keeps what it has read, so nothing is asked for twice.
+pub opaque type EditWork: send {
+    points: List[Point],
+    // The folders to rebuild, those of one depth together and each depth after the one above.
+    branches: List[Branch],
+    // Where the depth starts that waits for its directories.
+    level: u64,
+    held: u64,
+    limits: directory.Limits,
+}
+
+// One path that the batch names. A move has two.
+type Point: send {
+    path: Bytes,
+    old: Option[directory.Entry],
+    next: Option[directory.Entry],
+    fault: Option[directory.Refusal],
+    // Whether a folder moves here from above.
+    inward: bool,
+}
+
+type Source: send = Wanted(directory.Digest) | Held(directory.Directory)
+
+type Branch: send {
+    // Its points, in order, and how much of their paths is that of the folder and a slash.
+    first: u64,
+    last: u64,
+    prefix: u64,
+    source: Source,
+    claim: Option[directory.Summary],
+    edits: List[directory.Edit],
+    places: List[directory.Place],
+    // For each edit, what the base has there and the branch of the folder with that name.
+    slots: List[Slot],
+    result: Option[directory.Entry],
+}
+
+type Slot: plain {
+    was: Option[directory.Entry],
+    branch: Option[u64],
+}
+
+/// Starts a batch of changes to the tree with this root. Refuses what the changes alone show to be
+/// wrong.
+pub fn edit(
+    base: directory.Digest,
+    take edits: List[Change],
+    limits: directory.Limits,
+) -> Result[EditWork, Refusal] {
+    if list.len(edits) > limits.edits {
+        return Error(TooLarge(Edits))
+    }
+    let mut points: List[Point] = list.with_capacity(2 * list.len(edits))
+    for take change in take edits {
+        match change {
+            Write(path: take path, old: old, next: take next) => {
+                let (entry, fault) = placed(next, limits)
+                list.push(
+                    mut points,
+                    Point(path: take path, old, next: entry, fault, inward: false),
+                )
+            },
+            Move(from: take from, entry: entry, to: take to, old: old) => {
+                let inward = directory.is_folder_entry(entry) && is_below(to, from)
+                list.push(
+                    mut points,
+                    Point(
+                        path: take from,
+                        old: Some(entry),
+                        next: None,
+                        fault: None,
+                        inward: false,
+                    ),
+                )
+                list.push(
+                    mut points,
+                    Point(path: take to, old, next: Some(entry), fault: None, inward),
+                )
+            },
+        }
+    }
+    list.sort_stable(
+        mut points,
+        fn(x: Point, y: Point) -> Order {
+            path_order(x.path, y.path)
+        },
+    )
+    check_points(points, limits)?
+    let last = list.len(points)
+    Ok(EditWork(
+        points: take points,
+        branches: [branch(0, last, 0, Wanted(base), None)],
+        level: 0,
+        held: 0,
+        limits,
+    ))
+}
+
+/// The directories to give to `apply` before it can go on, each once.
+pub fn needed(work: EditWork) -> List[directory.Digest] {
+    let mut ids: List[directory.Digest] = []
+    for i in work.level .. list.len(work.branches) {
+        if let Wanted(id) = work.branches[i].source {
+            list.push(mut ids, id)
+        }
+    }
+    list.sort_ordered(mut ids)
+    list.dedup(mut ids)
+    take ids
+}
+
+/// Goes on with the directories it needs from `have`, which can hold others too. How they are
+/// spread over calls never changes the result.
+pub fn apply(take work: EditWork, have: List[directory.Directory]) -> Result[Progress, Refusal] {
+    // A depth starts when all its directories are there. The first fault is then the same however
+    // they came.
+    while work.level < list.len(work.branches) {
+        if !fill(mut work, have)? {
+            return Ok(More(take work))
+        }
+        let end = list.len(work.branches)
+        for i in work.level .. end {
+            open(mut work, i)?
+        }
+        work.level = end
+    }
+    rebuild(take work)
+}
+
+fn branch(
+    first: u64,
+    last: u64,
+    prefix: u64,
+    take source: Source,
+    claim: Option[directory.Summary],
+) -> Branch {
+    Branch(
+        first,
+        last,
+        prefix,
+        source: take source,
+        claim,
+        edits: [],
+        places: [],
+        slots: [],
+        result: None,
+    )
+}
+
+// The entry of new content, and what is wrong with it.
+fn placed(
+    next: Next,
+    limits: directory.Limits,
+) -> (Option[directory.Entry], Option[directory.Refusal]) {
+    let entry: directory.Entry = match next {
+        Remove => return (None, None),
+        File(id: id, size: size, executable: executable) => {
+            Leaf(
+                kind: if executable {
+                    Executable
+                } else {
+                    Regular
+                },
+                id,
+                size,
+            )
+        },
+        Link(target: target) => {
+            if list.contains(target, 0) {
+                return (None, Some(NulInLink))
+            }
+            Leaf(kind: Link, id: std.sha256.hash(target), size: list.len(target))
+        },
+    }
+    let fault = match directory.check_entry(entry, limits) {
+        Ok(_) => None,
+        Error(why) => Some(why),
+    }
+    (Some(entry), fault)
+}
+
+// Checks sorted points. Each kind of fault is looked for in all of them before the next kind.
+fn check_points(points: List[Point], limits: directory.Limits) -> Result[(), Refusal] {
+    for point in points {
+        check_path(point.path, limits) ?=> |why| At(path: clone(point.path), why)
+    }
+    for point in points {
+        if point.inward {
+            return Error(IntoItself(path: clone(point.path)))
+        }
+    }
+    for i in 1u64 .. list.len(points) {
+        let before = view points[i - 1]
+        let path = view points[i].path
+        if path == before.path || (is_whole(before) && is_below(path, before.path)) {
+            return Error(Overlap(path: clone(path)))
+        }
+    }
+    for point in points {
+        if let Some(why) = point.fault {
+            return Error(At(path: clone(point.path), why))
+        }
+    }
+    Ok(())
+}
+
+// Whether a point takes a folder away or puts one there.
+fn is_whole(point: Point) -> bool noalloc {
+    is_folder(point.old) || is_folder(point.next)
+}
+
+fn is_folder(entry: Option[directory.Entry]) -> bool noalloc {
+    match entry {
+        Some(entry) => directory.is_folder_entry(entry),
+        None => false,
+    }
+}
+
+fn check_path(path: Bytes, limits: directory.Limits) -> Result[(), directory.Refusal] noalloc {
+    if list.len(path) > limits.path {
+        return Error(TooLarge(PathBytes))
+    }
+    let mut start = 0u64
+    loop {
+        let end = name_end(path, start)
+        directory.check_name(list.slice(path, start, end))?
+        if end == list.len(path) {
+            return Ok(())
+        }
+        start = end + 1
+    }
+}
+
+fn name_end(path: Bytes, start: u64) -> u64 noalloc {
+    let end = list.len(path)
+    option.unwrap_or(std.list.find_byte(path, start, end, b'/'), end)
+}
+
+fn is_below(path: Bytes, folder: Bytes) -> bool noalloc {
+    let n = list.len(folder)
+    list.len(path) > n && path[n] == b'/' && list.starts_with(path, folder)
+}
+
+// Orders paths name by name, so that all paths in a folder come right after the folder's own.
+fn path_order(a: Bytes, b: Bytes) -> Order noalloc {
+    let end = order.min(list.len(a), list.len(b))
+    for i in 0u64 .. end {
+        if a[i] != b[i] {
+            if a[i] == b'/' {
+                return Less
+            }
+            if b[i] == b'/' {
+                return Greater
+            }
+            return order.compare(a[i], b[i])
+        }
+    }
+    order.compare(list.len(a), list.len(b))
+}
+
+// Takes what the current depth waits for. Says whether nothing is missing any more.
+fn fill(mut work: EditWork, have: List[directory.Directory]) -> Result[bool, Refusal] {
+    let ids = needed(work)
+    if list.is_empty(ids) {
+        return Ok(true)
+    }
+    let mut at: List[Option[u64]] = list.filled(list.len(ids), None)
+    for i in 0u64 .. list.len(have) {
+        if let Ok(k) = std.list.binary_search(ids, directory.id(have[i])) {
+            at[k] = Some(i)
+        }
+    }
+    let mut complete = true
+    for i in work.level .. list.len(work.branches) {
+        let Wanted(id) = work.branches[i].source else {
+            continue
+        }
+        let Ok(k) = std.list.binary_search(ids, id) else {
+            continue
+        }
+        let Some(found) = at[k] else {
+            complete = false
+            continue
+        }
+        hold(mut work, have[found])?
+        work.branches[i].source = Held(clone(have[found]))
+    }
+    Ok(complete)
+}
+
+fn hold(mut work: EditWork, node: directory.Directory) -> Result[(), Refusal] noalloc {
+    let more = list.len(directory.encoding(node))
+    if more > work.limits.held - work.held {
+        return Error(TooLarge(HeldBytes))
+    }
+    work.held += more
+    Ok(())
+}
+
+// Holds the points in a folder against its directory and adds the folders below that have some.
+fn open(mut work: EditWork, i: u64) -> Result[(), Refusal] {
+    let first = work.branches[i].first
+    let last = work.branches[i].last
+    let prefix = work.branches[i].prefix
+    let mut edits: List[directory.Edit] = []
+    // For each name its own point, if it has one, and the points below it.
+    let mut parts: List[(Option[u64], u64, u64)] = []
+    let mut at = first
+    while at < last {
+        let path = view work.points[at].path
+        let end = name_end(path, prefix)
+        let name = list.slice(path, prefix, end)
+        list.push(mut edits, directory.Edit(name: clone(name), next: None))
+        let own: Option[u64] = if end == list.len(path) {
+            Some(at)
+        } else {
+            None
+        }
+        let below = if option.is_some(own) {
+            at + 1
+        } else {
+            at
+        }
+        at = below
+        while at < last
+            && is_below(
+                list.slice(work.points[at].path, prefix, list.len(work.points[at].path)),
+                name,
+            ) {
+            at += 1
+        }
+        list.push(mut parts, (own, below, at))
+    }
+    let mut slots: List[Slot] = list.filled(list.len(edits), Slot(was: None, branch: None))
+    let Held(node) = view work.branches[i].source else {
+        fail("a folder is opened without its directory")
+    }
+    if let Some(claim) = work.branches[i].claim {
+        if directory.summary(node) != claim {
+            return Error(WrongSummary(path: folder_path(work, i)))
+        }
+    }
+    let places = directory.places(node, edits)
+    for place in places {
+        if let Some(entry) = directory.entry_at(node, place) {
+            slots[place.edit].was = Some(entry)
+        }
+    }
+    for k in 0u64 .. list.len(parts) {
+        let (own, below, end) = parts[k]
+        let was = slots[k].was
+        let mut leaf: Option[directory.Entry] = None
+        let mut folder: Option[directory.Entry] = None
+        if is_folder(was) {
+            folder = was
+        } else {
+            leaf = was
+        }
+        if let Some(p) = own {
+            let point = view work.points[p]
+            if point.old
+                != (
+                    if option.is_some(point.old) {
+                        was
+                    } else {
+                        leaf
+                    }
+                ) {
+                return Error(Stale(path: clone(point.path), found: was))
+            }
+            if is_folder(point.old) {
+                folder = None
+            }
+            leaf = point.next
+        }
+        if below < end {
+            if list.len(work.branches) >= work.limits.folders {
+                return Error(TooLarge(Folders))
+            }
+            slots[k].branch = Some(list.len(work.branches))
+            let more = prefix + list.len(edits[k].name) + 1
+            list.push(
+                mut work.branches,
+                match folder {
+                    Some(Folder(id: id, summary: claim)) => {
+                        branch(below, end, more, Wanted(id), Some(claim))
+                    },
+                    _ => branch(below, end, more, Held(directory.empty()), None),
+                },
+            )
+            edits[k].next = leaf
+        } else if option.is_none(leaf) {
+            edits[k].next = folder
+        } else if option.is_none(folder) {
+            edits[k].next = leaf
+        } else {
+            // Only the name's own point gives it a leaf beside a folder.
+            return Error(Taken(path: clone(work.points[below - 1].path)))
+        }
+    }
+    work.branches[i].edits = take edits
+    work.branches[i].places = take places
+    work.branches[i].slots = take slots
+    Ok(())
+}
+
+// The path of a folder, without a slash at its end.
+fn folder_path(work: EditWork, i: u64) -> Bytes {
+    let prefix = work.branches[i].prefix
+    if prefix == 0 {
+        return []
+    }
+    clone(list.slice(work.points[work.branches[i].first].path, 0, prefix - 1))
+}
+
+// Rebuilds each folder once, those below before those above.
+fn rebuild(take work: EditWork) -> Result[Progress, Refusal] {
+    let mut delta: List[directory.Directory] = []
+    let mut i = list.len(work.branches)
+    let mut root: Option[directory.Digest] = None
+    while i > 0 {
+        i -= 1
+        let mut edits = replace(mut work.branches[i].edits, [])
+        let mut changed = false
+        for k in 0u64 .. list.len(edits) {
+            let slot = work.branches[i].slots[k]
+            if let Some(below) = slot.branch {
+                if let Some(entry) = work.branches[below].result {
+                    if option.is_some(edits[k].next) {
+                        return Error(Taken(path: folder_path(work, below)))
+                    }
+                    edits[k].next = Some(entry)
+                }
+            }
+            changed = changed || edits[k].next != slot.was
+        }
+        let Held(node) = view work.branches[i].source else {
+            fail("a folder is rebuilt without its directory")
+        }
+        let mut id = directory.id(node)
+        let mut summary = directory.summary(node)
+        if changed {
+            let made = directory.rebuild(node, edits, work.branches[i].places, work.limits)
+                ?=> |why| At(path: folder_path(work, i), why)
+            id = directory.id(made)
+            summary = directory.summary(made)
+            if i == 0 || summary.leaves > 0 {
+                hold(mut work, made)?
+                list.push(mut delta, take made)
+            }
+        }
+        if summary.leaves > 0 {
+            work.branches[i].result = Some(Folder(id, summary))
+        }
+        if i == 0 {
+            root = Some(id)
+        }
+    }
+    Ok(Applied(root: option.unwrap(root), delta: take delta))
+}
