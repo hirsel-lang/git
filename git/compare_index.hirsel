@@ -17,31 +17,37 @@ type SteppedTree {
     records: index.FolderRecords,
     // The space of a folder that is done, for the next one.
     spare: Option[(Bytes, List[source_tree.rows.Row])],
+    // Whether the index may have a row for a whole folder.
+    folds: bool,
 }
 
 // `Passed` is a folder whose rows need no look: the index records the same tree for it, with this
 // many rows, or no path below it is asked for. `Reached` is a file, the row before the next one.
-type FolderStep = Ended | Reached(tree.Mode) | Passed(Option[u64])
+// `Met` is a folder that the index may have one row for, with its place among those recorded.
+type FolderStep = Ended | Reached(tree.Mode) | Passed(Option[u64]) | Met(Option[u64])
 
 /// What the index changes since `base`, reading only the folders that may differ. `intents`
-/// takes files that are only meant to be added for staged ones without content.
+/// takes files that are only meant to be added for staged ones without content. With `folded`, the
+/// comparison of a folder outside a sparse index stops at the folders in it, which are listed as
+/// one change each, as `directory_changes` does.
 pub fn index_changes(
     mut repo: Repository,
     base: Option[object.Id],
     roots: Pathspec,
     intents: bool,
+    folded: bool,
 ) -> Result[List[Change], String] waits {
     let counted = replaces_objects(mut repo)
-    if let Some(take found) = plain_index_changes(mut repo, base, roots, intents, counted) {
+    if let Some(take found) = plain_index_changes(mut repo, base, roots, intents, folded, counted) {
         return take found
     }
-    let Some((take data, _, tail)) = index_data_layout(mut repo)? else {
+    let Some((take data, _, tail)) = index_file_layout(mut repo)? else {
         return staged_changes(mut repo, base, [], roots)
     }
     let (
         take found,
         _,
-    ) = compared_in_step(mut repo, base, take data, tail, roots, intents, counted)?
+    ) = compared_in_step(mut repo, base, take data, tail, roots, intents, folded, counted)?
     take found
 }
 
@@ -53,6 +59,7 @@ fn plain_index_changes(
     base: Option[object.Id],
     roots: Pathspec,
     intents: bool,
+    folded: bool,
     counted: bool,
 ) -> Option[Result[List[Change], String]] waits {
     let (take data, _) = result.ok(index_bytes(repo))??
@@ -60,7 +67,17 @@ fn plain_index_changes(
     let (
         take found,
         end,
-    ) = result.ok(compared_in_step(mut repo, base, take data, Some(tail), roots, intents, counted))?
+    ) = result
+        .ok(compared_in_step(
+        mut repo,
+        base,
+        take data,
+        Some(tail),
+        roots,
+        intents,
+        folded,
+        counted,
+    ))?
     if end != tail {
         return None
     }
@@ -79,11 +96,12 @@ fn compared_in_step(
     tail: Option[u64],
     roots: Pathspec,
     intents: bool,
+    folded: bool,
     counted: bool,
 ) -> Result[(Result[List[Change], String], u64), String] waits {
     let opened = stepped_tree(mut repo, base, data, tail)
     let mut out: List[Change] = []
-    let mut rows = index.reader(repo.format, take data)?
+    let mut rows = index.folded_reader(repo.format, take data)?
     let mut more = index.next_row(mut rows)?
     let mut walk = match opened {
         Ok(take ready) => ready,
@@ -110,12 +128,40 @@ fn compared_in_step(
             if met != Less {
                 break
             }
-            more = added_path(mut repo, mut out, mut rows, roots, intents)?
+            more = added_path(mut repo, mut out, mut rows, roots, intents, folded)?
         }
         match take step {
             Ended => break,
             Passed(count) => if more {
                 more = index.next_outside(mut rows, walk.path, count)?
+            },
+            Met(record) => {
+                let was = object.from_bytes(repo.format, held_id(walk))
+                let found = if more && met == Equal {
+                    let now = index.row_object(rows)
+                    folder_row(
+                        mut repo,
+                        mut out,
+                        walk.path,
+                        take was,
+                        Some(take now),
+                        roots,
+                        folded,
+                    )
+                } else if folded
+                    && !(more && list.starts_with(index.row_path(rows), walk.path))
+                    && outside_sparse(repo, walk.path) {
+                    folder_row(mut repo, mut out, walk.path, take was, None, roots, true)
+                } else {
+                    go_below(mut repo, mut walk, record)
+                }
+                if let Error(take why) = found {
+                    pass_rows(mut rows, mut more)?
+                    return Ok((Error(take why), index.rows_end_at(rows)))
+                }
+                if more && met == Equal {
+                    more = index.next_row(mut rows)?
+                }
             },
             Reached(mode) => {
                 let mut status: Option[Status] = Some(Deleted)
@@ -188,6 +234,38 @@ fn unread_tree(id: object.Id, why: String) -> String {
     }
 }
 
+// Adds what differs between two trees of the folder `above`, whose path ends in a slash.
+fn folder_row(
+    mut repo: Repository,
+    mut out: List[Change],
+    above: Bytes,
+    take was: Option[object.Id],
+    take now: Option[object.Id],
+    roots: Pathspec,
+    folded: bool,
+) -> Result[(), String] waits {
+    if was == now {
+        return Ok(())
+    }
+    if !selects_everything(roots)
+        && !may_select_below(roots, list.slice(above, 0, list.len(above) - 1)) {
+        return Ok(())
+    }
+    for take change in paired_changes(
+        mut repo,
+        take was,
+        take now,
+        clone(above),
+        roots,
+        !folded,
+        false,
+        false,
+    )? {
+        list.push(mut out, take change)
+    }
+    Ok(())
+}
+
 // Passes the rows of a path that the tree does not have, and returns whether another row follows.
 fn added_path(
     mut repo: Repository,
@@ -195,8 +273,15 @@ fn added_path(
     mut rows: index.Reader,
     roots: Pathspec,
     intents: bool,
+    folded: bool,
 ) -> Result[bool, String] waits {
     let mut mode = index.row_mode(rows)
+    if mode == Directory {
+        let above = clone(index.row_path(rows))
+        let now = index.row_object(rows)
+        folder_row(mut repo, mut out, above, None, Some(take now), roots, folded)?
+        return index.next_row(mut rows)
+    }
     if index.row_stage(rows) == 0 {
         if (intents || !index.row_added(rows))
             && (
@@ -239,6 +324,7 @@ fn stepped_tree(
         path: [],
         records: index.folder_records(repo.format, data, tail),
         spare: None,
+        folds: index.folds(repo.format, data, tail),
     )
     if let Some(root) = base {
         let obj = read(mut repo, root) ?=> |why| unread_tree(root, why)
@@ -324,31 +410,44 @@ fn next_side(
             list.push(mut walk.path, b'/')
             return Ok(Passed(None))
         }
-        if list.len(walk.folders) > 128 {
-            return Error("Git tree nesting limit")
-        }
-        let (take body, take rows) = option.unwrap_or(replace(mut walk.spare, None), ([], []))
-        let mut body = take body
-        let mut rows = take rows
-        let Some(take id) = object.from_bytes(repo.format, held_id(walk)) else {
-            return Error("invalid Git tree")
-        }
-        let Tree = read_walked_into(mut repo, id, mut body) ?=> |why| unread_tree(id, why) else {
-            return Error("invalid Git tree")
-        }
-        tree.rows_into(repo.format, body, mut rows) ?=> |_| "invalid Git tree"
         list.push(mut walk.path, b'/')
-        list.push(
-            mut walk.folders,
-            SteppedFolder(
-                prefix: list.len(walk.path),
-                body: take body,
-                rows: take rows,
-                next: 0,
-                recorded: index.recorded_below(walk.records, record),
-                passed: 0,
-            ),
-        )
+        if walk.folds {
+            return Ok(Met(record))
+        }
+        go_below(mut repo, mut walk, record)?
     }
     Ok(Ended)
+}
+
+// Goes into the folder of the last step.
+fn go_below(
+    mut repo: Repository,
+    mut walk: SteppedTree,
+    record: Option[u64],
+) -> Result[(), String] waits {
+    if list.len(walk.folders) > 128 {
+        return Error("Git tree nesting limit")
+    }
+    let (take body, take rows) = option.unwrap_or(replace(mut walk.spare, None), ([], []))
+    let mut body = take body
+    let mut rows = take rows
+    let Some(take id) = object.from_bytes(repo.format, held_id(walk)) else {
+        return Error("invalid Git tree")
+    }
+    let Tree = read_walked_into(mut repo, id, mut body) ?=> |why| unread_tree(id, why) else {
+        return Error("invalid Git tree")
+    }
+    tree.rows_into(repo.format, body, mut rows) ?=> |_| "invalid Git tree"
+    list.push(
+        mut walk.folders,
+        SteppedFolder(
+            prefix: list.len(walk.path),
+            body: take body,
+            rows: take rows,
+            next: 0,
+            recorded: index.recorded_below(walk.records, record),
+            passed: 0,
+        ),
+    )
+    Ok(())
 }
