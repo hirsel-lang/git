@@ -12,6 +12,11 @@ pub type ReceiveRules {
     unpack: u64,
     // The largest pack it takes.
     most: u64,
+    checks: ArrivalRules,
+    // Whether a push brings the lists for simple servers up to date.
+    lists: bool,
+    // Whether a push may move the boundary of a shallow repository.
+    deepens: bool,
 }
 
 const LOCK_ADVICE: String =
@@ -33,45 +38,14 @@ fn denial(repo: Repository, key: String) -> Result[Denial, String] {
         _ => match config_flag(Some(clone(word))) {
             Some(true) => Ok(Denied),
             Some(false) => Ok(Allowed),
-            None => Error("unsupported Git peer configuration '\(key)=\(text)'"),
+            None => Error("bad boolean config value '\(text)' for '\(key)'"),
         },
     }
 }
 
-/// Reads how a repository takes pushes. Refuses one whose settings would have an effect
-/// that this program does not have.
+/// Reads how a repository takes pushes.
 pub fn receiver(repo: Repository) -> Result[ReceiveRules, String] waits {
-    receive_rules(repo, false)
-}
-
-fn receive_rules(repo: Repository, serving: bool) -> Result[ReceiveRules, String] waits {
     check_writable(repo)?
-    for row in repo.settings.rows {
-        let known = !string.starts_with(row.key, "receive.") && row.key != "transfer.fsckobjects"
-            || string.starts_with(row.key, "receive.deny")
-            || string.starts_with(row.key, "receive.fsck.")
-            || serving
-                && (
-                    row.key == "receive.updateserverinfo"
-                        || row.key == "receive.shallowupdate"
-                        || row.key == "receive.fsckobjects"
-                        || row.key == "transfer.fsckobjects"
-                )
-            || row.key == "receive.advertiseatomic"
-            || row.key == "receive.advertisepushoptions"
-            || row.key == "receive.procreceiverefs"
-            || row.key == "receive.autogc"
-            || row.key == "receive.certnonceseed"
-            || row.key == "receive.certnonceslop"
-            || row.key == "receive.hiderefs"
-            || row.key == "receive.keepalive"
-            || row.key == "receive.maxinputsize"
-            || row.key == "receive.unpacklimit"
-        let off = config_flag(clone(row.value)) == Some(false) || row.value == Some("0")
-        if !known && !off && settings.last(repo.settings, row.key) == Some(clone(row)) {
-            return Error("unsupported Git peer configuration '\(row.key)'")
-        }
-    }
     let mut unpack = 100u64
     for key in ["transfer.unpacklimit", "receive.unpacklimit"] {
         if let Some(text) = config_value(repo, key) {
@@ -90,7 +64,31 @@ fn receive_rules(repo: Repository, serving: bool) -> Result[ReceiveRules, String
         deny_delete_current: denial(repo, "receive.denydeletecurrent")?,
         unpack,
         most: input_limit(repo)?,
+        lists: config_switch(repo, "receive.updateserverinfo")? == Some(true),
+        checks: arrival_rules(repo, "receive")?,
+        deepens: config_switch(repo, "receive.shallowupdate")? == Some(true),
     ))
+}
+
+// What Git says of a push that is over the receiver's limit.
+fn push_fault(why: String) -> String {
+    if string.starts_with(why, "over the limit of ") && string.ends_with(why, " pack") {
+        return "pack exceeds maximum allowed size"
+    }
+    clone(why)
+}
+
+fn refresh_info(
+    mut repo: Repository,
+    rules: ReceiveRules,
+    done: protocol.Pushed,
+    mut notes: String,
+) waits {
+    if rules.lists && done.unpack == None {
+        for failure in update_server_info(mut repo) {
+            string.push(mut notes, "error: unable to update \(failure.path)\n")
+        }
+    }
 }
 
 fn input_limit(repo: Repository) -> Result[u64, String] {
@@ -481,17 +479,46 @@ fn unfit(mut repo: Repository, change: RefChange) -> Result[bool, String] waits 
     Ok(string.starts_with(change.name, "refs/heads/") && object_kind(mut repo, id)? != Some(Commit))
 }
 
+// The new values of the references that the receiver does not hide.
+fn shown_ids(
+    how: ReceiveRules,
+    prefix: String,
+    commands: List[protocol.Command],
+) -> List[object.Id] {
+    let mut shown: List[object.Id] = []
+    for command in commands {
+        if let Some(id) = command.new && !hidden_name(how.hidden, prefix, command.name) {
+            list.push(mut shown, clone(id))
+        }
+    }
+    take shown
+}
+
+type Incoming {
+    accepted: bool,
+    // Whether a reference may still change, so that the objects are kept.
+    kept: bool,
+}
+
+// Tries a push in a store of its own when a hook has to accept it or when it may be refused whole.
 fn check_incoming(
     mut source: Repository,
     mut peer: Repository,
+    how: ReceiveRules,
+    shown: List[object.Id],
+    shallow: bool,
     wants: List[object.Id],
     reach: FetchReach,
     moves: List[HookMove],
     options: List[String],
     place: HookPlace,
-) -> Result[bool, String] waits {
-    if !starts_hooks(peer, "push", ["pre-receive"])? {
-        return Ok(true)
+    mut check: Option[Screen],
+    mut notes: String,
+) -> Result[Incoming, String] waits {
+    let hooked = starts_hooks(peer, "push", ["pre-receive"])?
+    let mut kept = !list.is_empty(shown)
+    if !hooked && !shallow && kept {
+        return Ok(Incoming(accepted: true, kept))
     }
     let objects = if string.is_empty(peer.base) {
         peer.store
@@ -505,11 +532,29 @@ fn check_incoming(
     peer.store = dir
     peer.base = ""
     read_first(mut peer, dir)
-    let copied = copy_objects(mut source, mut peer, [], wants, false, reach)
+    let mut copied = copy_checked(mut source, mut peer, [], wants, false, reach, mut check)
+    if shallow && kept && result.is_ok(copied) {
+        kept = false
+        let edge = boundary(peer)?
+        for id in shown {
+            if result.is_ok(complete(mut peer, [clone(id)], [], edge, edge, None)) {
+                kept = true
+            } else if how.deepens {
+                copied = Error("unsupported Git peer configuration 'receive.shallowupdate'")
+                break
+            }
+        }
+    }
     use_stores(mut peer, take original)
     let result = match copied {
         Error(take why) => Error(take why),
+        Ok(_) if !hooked => Ok(true),
         Ok(_) => {
+            if let Some(mut rules) = check {
+                string.push(mut notes, string.lossy_utf8(rules.log.report.err))
+                list.clear(mut rules.log.report.err)
+                say_notes(peer, true, mut notes)
+            }
             let site = option.unwrap(clone(peer.hook_site))
             let base = "\(site.whole_git_dir)/./objects"
             let incoming = Some(("\(base)/\(name)", clone(base)))
@@ -522,12 +567,14 @@ fn check_incoming(
         },
     }
     host.remove_tree(objects, name) ?=> |_| "cannot remove object quarantine"
-    take result
+    Ok(Incoming(accepted: result?, kept))
 }
 
 /// Moves objects from `repo` into a receiver on this machine and changes its refs. `notes` gets
-/// what the receiver has to say and no runner of hooks has shown. Nothing it refuses is changed. `open_tree` opens the worktree that
-/// `receive.denyCurrentBranch=updateInstead` updates: the main one, or the one whose record it names.
+/// what the receiver has to say and no runner of hooks has shown. Nothing it refuses is changed.
+/// `open_tree` opens the worktree that `receive.denyCurrentBranch=updateInstead` updates: the main
+/// one, or the one whose record it names.
+/// `committer` and `read_list` are as for `receive_pack_with_files`.
 pub fn push_into(
     mut repo: Repository,
     mut peer: Repository,
@@ -535,8 +582,9 @@ pub fn push_into(
     commands: List[protocol.Command],
     options: List[String],
     atomic: bool,
-    committer: Signature,
+    committer: scoped fn() -> Result[Signature, String],
     open_tree: scoped fn(Option[String]) -> Result[PushedTree, String] waits,
+    read_list: scoped fn(String) -> Result[Bytes, String] waits,
     mut notes: String,
 ) -> Result[protocol.Pushed, String] waits {
     if repo.format != peer.format {
@@ -545,6 +593,7 @@ pub fn push_into(
     if !list.is_empty(commands) {
         peer.warn = warner(repo)
     }
+    let shallow = map.len(boundary(repo)?) > 0
     let moves = before_push(peer, how, commands)?
     let place = hook_place(peer)
     let wants = new_ids(commands)
@@ -578,27 +627,53 @@ pub fn push_into(
                 "unpacker error",
             ))
         }
-        let accepted = match check_incoming(
+        let mut check = screen(how.checks, how.unpack)
+        if let Some(mut rules) = check {
+            if let Error(why) = ready_check(peer, mut rules.log, how.checks.fault, read_list) {
+                rules.fault = Some(clone(why))
+            }
+        }
+        let incoming = match check_incoming(
             mut repo,
             mut peer,
+            how,
+            shown_ids(how, "", commands),
+            shallow,
             wants,
             reach,
             moves,
             options,
             place,
+            mut check,
+            mut notes,
         ) {
-            Ok(accepted) => accepted,
-            Error(why) => return unindexed(peer, commands, why, mut notes),
+            Ok(incoming) => incoming,
+            Error(why) => return unindexed(peer, commands, why, check, mut notes),
         }
-        if !accepted {
+        if !incoming.accepted {
             return Ok(all_refused(commands, None, "pre-receive hook declined"))
         }
         reach.progress = option.is_some(repo.measure)
-        let copied = match copy_objects(mut repo, mut peer, [], wants, false, reach) {
-            Ok(copied) => copied,
-            Error(why) => return unindexed(peer, commands, why, mut notes),
+        if incoming.kept {
+            let copied = match copy_checked(
+                mut repo,
+                mut peer,
+                [],
+                wants,
+                false,
+                reach,
+                mut check,
+            ) {
+                Ok(copied) => copied,
+                Error(why) => return unindexed(peer, commands, why, check, mut notes),
+            }
+            whole = result.is_ok(complete(mut peer, wants, [], edge, edge, copied.arrived))
+        } else {
+            whole = false
         }
-        whole = result.is_ok(complete(mut peer, wants, [], edge, edge, copied.arrived))
+        if let Some(rules) = check {
+            string.push(mut notes, string.lossy_utf8(rules.log.report.err))
+        }
     } else if !list.is_empty(commands)
         && !run_hook(mut peer, "push", PreReceive(clone(moves), clone(options), None), place)? {
         return Ok(all_refused(commands, None, "pre-receive hook declined"))
@@ -613,18 +688,17 @@ pub fn push_into(
         atomic,
         false,
         true,
-        scoped fn() -> Result[Signature, String] {
-            Ok(clone(committer))
-        },
+        committer,
         open_tree,
         mut notes,
         whole,
-        map.len(boundary(repo)?) > 0,
+        shallow,
         "",
         place,
     )?
     say_notes(peer, true, mut notes)
     after_push(mut peer, done, moves, options, place, accepted)?
+    refresh_info(mut peer, how, done, mut notes)
     Ok(take done)
 }
 
@@ -645,11 +719,26 @@ fn unindexed(
     peer: Repository,
     commands: List[protocol.Command],
     why: String,
+    check: Option[Screen],
     mut notes: String,
 ) -> Result[protocol.Pushed, String] {
     if let Error(bad) = index_form(peer, None) && why == "fatal: \(bad)\(NO_INDEX)" {
         string.push(mut notes, "fatal: \(bad)\n")
         return Ok(all_refused(commands, Some(UNINDEXED), "unpacker error"))
+    }
+    if let Some(Screen(log, failed: Some(end), indexed, ..)) = check {
+        string.push(mut notes, "\(string.lossy_utf8(log.report.err))fatal: \(end)\n")
+        let unpack = if indexed {
+            UNINDEXED
+        } else {
+            UNPACKED
+        }
+        return Ok(all_refused(commands, Some(unpack), "unpacker error"))
+    }
+    let said = push_fault(why)
+    if said != why {
+        string.push(mut notes, "fatal: \(said)\n")
+        return Ok(all_refused(commands, Some(UNPACKED), "unpacker error"))
     }
     Error(clone(why))
 }
@@ -754,7 +843,8 @@ fn receive_changes(
     let seen = Welcome(prefix: clone(prefix), used: take used, head: take head)
     let mut trees: Map[String, PushedTree] = map.new()
     let mut changes: List[RefChange] = []
-    // A hidden reference is turned down apart from the others, even in an atomic push.
+    // A reference that is hidden or cut short is turned down apart from the others, even in an atomic
+    // push.
     let mut apart = 0u64
     let order = update_order(commands, atomic)
     for i in order {
@@ -795,6 +885,7 @@ fn receive_changes(
         if let Some(id) = command.new && !whole {
             if result.is_err(complete(mut peer, [clone(id)], [], edge, edge, None)) {
                 let why = if shallow {
+                    apart += 1
                     "shallow update not allowed"
                 } else {
                     "missing necessary objects"

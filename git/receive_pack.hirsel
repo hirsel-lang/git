@@ -226,21 +226,25 @@ fn push_status(
 
 const UNINDEXED: String = "index-pack abnormal exit"
 
+const UNPACKED: String = "unpack-objects abnormal exit"
+
 type PushBoundary {
     before: Map[object.Id, ()],
     after: Map[object.Id, ()],
+    // Whether every reference the pusher may see is refused before the changes.
     all_cut: bool,
 }
 
 fn push_boundary(
     mut repo: Repository,
     wants: List[object.Id],
+    shown: List[object.Id],
     shallow: List[object.Id],
 ) -> Result[PushBoundary, String] waits {
     let before = boundary(repo)?
     let mut after = clone(before)
-    let mut all_cut = !list.is_empty(shallow)
-    if all_cut {
+    let mut all_cut = list.is_empty(shown) || !list.is_empty(shallow)
+    if !list.is_empty(shallow) {
         let mut cuts: Map[object.Id, ()] = map.new()
         for id in shallow {
             map.insert(mut cuts, clone(id), ())
@@ -278,7 +282,7 @@ fn push_boundary(
                 }
             }
             if !cut {
-                all_cut = false
+                all_cut = all_cut && !list.contains(shown, tip)
                 for (id, _) in seen {
                     map.insert(mut clear, clone(id), ())
                 }
@@ -288,75 +292,30 @@ fn push_boundary(
     Ok(PushBoundary(before: take before, after: take after, all_cut))
 }
 
-fn receive_checks(repo: Repository) -> Result[FsckLog, String] waits {
-    let mut log = strict_object_log()
-    log.receive = true
-    log
-        .strict = option.unwrap_or(
-        config_switch(repo, "receive.fsckobjects")?,
-        config_switch(repo, "transfer.fsckobjects")? == Some(true),
-    )
-    for row in repo.settings.rows {
-        let Some(id) = string.strip_prefix(row.key, "receive.fsck.") else {
-            continue
-        }
-        if id == "skiplist" {
-            continue
-        }
-        let value = settings.given(repo.settings, row) ?=> |failure| clone(failure.why)
-        if let Error(failure) = change_rule(mut log, id, value) {
-            if string.starts_with(failure.why, "Unhandled message id:") {
-                say(repo, "warning: skipping unknown msg id '\(id)'", b"", "")
-            } else {
-                return Error(clone(failure.why))
-            }
-        }
-    }
-    Ok(take log)
-}
-
 fn inspect_push(
     mut repo: Repository,
     mut pack: wire.Pack,
     ask: PushRequest,
     wants: List[object.Id],
+    shown: List[object.Id],
     mut log: FsckLog,
+    indexed: bool,
 ) -> Result[PushBoundary, String] waits {
-    let edge = push_boundary(mut repo, wants, ask.shallow)?
+    let edge = push_boundary(mut repo, wants, shown, ask.shallow)?
     let mut roots: Map[String, ()] = map.new()
     for (id, _) in edge.after {
         map.insert(mut roots, object.hex(id), ())
     }
-    let mut files: List[(object.Id, SpecialFile)] = []
+    let mut files: Map[(object.Id, SpecialFile), ()] = map.new()
     for (id, expected) in check_pack_links(mut pack, repo.format, roots, mut log, mut files)? {
         let Some(found) = object_kind(mut repo, id)? else {
             return Error("did not receive expected object \(object.hex(id))")
         }
         check_kind(id, found, expected)?
     }
-    let mut checked: Map[(object.Id, SpecialFile), ()] = map.new()
-    for (id, file) in files {
-        if map.contains(checked, (clone(id), clone(file))) {
-            continue
-        }
-        map.insert(mut checked, (clone(id), clone(file)), ())
+    for ((id, file), _) in files {
         let obj = load_once(mut repo, id, 0, NO_LIMIT, Unverified) ?=> |why| load_error(why)
-        if obj.kind == Blob {
-            check_special(mut log, id, file, obj.body)
-        } else if file == Modules {
-            object_fault(mut log, obj.kind, id, "gitmodulesBlob", "non-blob found at .gitmodules")
-        } else {
-            object_fault(
-                mut log,
-                obj.kind,
-                id,
-                "gitattributesBlob",
-                "non-blob found at .gitattributes",
-            )
-        }
-        if log.report.status != 0 {
-            return Error("fsck error in packed object")
-        }
+        inspect_special(mut log, id, file, obj) ?=> |_| bad_special(indexed)
     }
     complete(mut repo, wants, [], edge.before, edge.after, None)?
     Ok(take edge)
@@ -443,15 +402,7 @@ fn stage_push(
         },
     )?
     indexed = wire.count(pack) >= rules.unpack
-    if log.strict {
-        for row in repo.settings.rows {
-            if row.key == "receive.fsck.skiplist" {
-                let path = settings.given(repo.settings, row) ?=> |bad| clone(bad.why)
-                let raw = read_list(path)?
-                skip_objects(mut log, repo.format, raw) ?=> |bad| clone(bad.why)
-            }
-        }
-    }
+    ready_check(repo, mut log, rules.checks.fault, read_list)?
     wire.refuse_copies(mut pack)?
     let form = if indexed {
         index_form(repo, None)?
@@ -468,12 +419,20 @@ fn stage_push(
     host.rename(packed, index, "\(stem).idx") ?=> |_| "cannot quarantine index"
     let original = stores(repo)
     read_first(mut repo, dir)
-    let checked = inspect_push(mut repo, mut pack, ask, new_ids(ask.commands), mut log)
+    let shown = shown_ids(rules, repo.serving_namespace, ask.commands)
+    let checked = inspect_push(
+        mut repo,
+        mut pack,
+        ask,
+        new_ids(ask.commands),
+        shown,
+        mut log,
+        indexed,
+    )
     use_stores(mut repo, take original)
     let edge = checked?
     push_tick(ask.band, talk)?
-    let deepen = !same_ids(edge.before, edge.after)
-        && config_switch(repo, "receive.shallowupdate")? == Some(true)
+    let deepen = !same_ids(edge.before, edge.after) && rules.deepens
     let incoming = if let Some(site) = view repo.hook_site {
         let base = "\(site.whole_git_dir)/./objects"
         Some(("\(base)/\(name)", clone(base)))
@@ -496,7 +455,7 @@ fn stage_push(
         return Ok(Some(clone(reason)))
     }
     push_tick(ask.band, talk)?
-    if !deepen && edge.all_cut {
+    if edge.all_cut && (!deepen || list.is_empty(shown)) {
         return Ok(None)
     }
     if let Some(cert) = view ask.certificate {
@@ -590,11 +549,11 @@ fn take_push(
         match outcome {
             Ok(take reason) => take reason,
             Error(why) => {
-                string.push(mut notes, "fatal: \(why)\n")
+                string.push(mut notes, "fatal: \(push_fault(why))\n")
                 let unpack = if indexed {
                     UNINDEXED
                 } else {
-                    "unpack-objects abnormal exit"
+                    UNPACKED
                 }
                 return Ok(all_refused(ask.commands, Some(take unpack), "unpacker error"))
             },
@@ -697,11 +656,9 @@ pub fn receive_pack_with_files(
     if version > 2 {
         return Error("unsupported protocol version \(version)")
     }
-    let rules = receive_rules(repo, true)?
+    let rules = receiver(repo)?
     let level = receive_level(repo)?
-    let refresh = config_switch(repo, "receive.updateserverinfo")? == Some(true)
-    let mut log = receive_checks(repo)?
-    let _ = config_switch(repo, "receive.shallowupdate")?
+    let mut log = clone(rules.checks.log)
     let _ = config_number(repo, "receive.certnonceslop", 0)?
     if serving != Request {
         greet_with(talk, push_greeting(mut repo, version, rules)?, bad_hooks_path(repo))?
@@ -740,11 +697,7 @@ pub fn receive_pack_with_files(
             )
         },
     )?
-    if refresh && done.unpack == None {
-        for failure in update_server_info(mut repo) {
-            string.push(mut notes, "error: unable to update \(failure.path)\n")
-        }
-    }
+    refresh_info(mut repo, rules, done, mut notes)
     let _ = say_remote(repo, [])
     push_status(accepted, talk, ask, done, notes)?
     if map.len(done.refused) < list.len(ask.commands) {
