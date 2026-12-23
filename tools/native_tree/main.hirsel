@@ -1,0 +1,624 @@
+// Takes trees of a Git repository into native trees, works on them there and writes what comes out
+// back as Git trees.
+
+fn usage() -> List[String] {
+    [
+        "usage: native-tree [--count] GIT-DIR COMMAND",
+        "  import TREE               take a tree in and write it back",
+        "  edit TREE                 apply the changes on standard input, all or none:",
+        "                            MODE ID<tab>PATH, with mode 0 to remove, or",
+        "                            move<tab>FROM<tab>TO",
+        "  compare TREE TREE         list the files that differ, as diff-tree -r does",
+        "  merge BASE OURS THEIRS    merge by whole files, without renames",
+        "--count tells how many files and folders were read and made.",
+    ]
+}
+
+type File: plain {
+    id: source_tree.directory.Digest,
+    size: u64,
+    // Whether it can be the target of a link.
+    points: bool,
+}
+
+type Count: plain {
+    folders: u64,
+    bytes: u64,
+}
+
+type Work {
+    repo: git.repository.Repository,
+    limits: source_tree.directory.Limits,
+    folders: Map[source_tree.directory.Digest, source_tree.directory.Directory],
+    // What has been taken in, by Git's name.
+    files: Map[git.object.Id, File],
+    trees: Map[git.object.Id, (source_tree.directory.Digest, source_tree.directory.Summary)],
+    // Git's names of files and folders.
+    blobs: Map[source_tree.directory.Digest, git.object.Id],
+    written: Map[source_tree.directory.Digest, git.object.Id],
+    file_bytes: u64,
+    // The directories that a command was given and those that were made.
+    lent: Count,
+    made: Count,
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Result[(), Exit] waits {
+    let mut words: List[String] = []
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut words, clone(option.unwrap(args.get(argv, i))))
+    }
+    let count = list.first(words) == Some("--count")
+    if count {
+        let _ = list.remove(mut words, 0)
+    }
+    let operands: u64 = match list.get(words, 1) {
+        Some("import") => 1,
+        Some("edit") => 1,
+        Some("compare") => 2,
+        Some("merge") => 3,
+        _ => 0,
+    }
+    if operands == 0 || list.len(words) != operands + 2 {
+        for line in usage() {
+            let _ = stderr.write_line(err, line)
+        }
+        return Error(Exit(status: 2))
+    }
+    let mut said: Bytes = []
+    let ended = run(d, words, input, mut said, count, err)
+    stdout.write_bytes(out, said) ?=> |_| Exit(status: 2)
+    match ended {
+        Ok(true) => Ok(()),
+        Ok(false) => Error(Exit(status: 1)),
+        Error(why) => {
+            let _ = stderr.write_line(err, "error: \(why)")
+            Error(Exit(status: 2))
+        },
+    }
+}
+
+// Whether the command left no conflict.
+fn run(
+    d: Dir,
+    words: List[String],
+    input: Stdin,
+    mut out: Bytes,
+    count: bool,
+    err: Stderr,
+) -> Result[bool, String] waits {
+    let place = host.open_dir(d, words[0]) ?=> |_| "cannot open \(words[0])"
+    let mut work = Work(
+        repo: git.repository.open(place, place, Verified)?,
+        limits: source_tree.directory.Limits(
+            path: 4096,
+            link: 4096,
+            file: 1 << 40,
+            charge: 1 << 40,
+            directory: 1 << 32,
+            edits: 1 << 20,
+            folders: 1 << 24,
+            held: 1 << 40,
+        ),
+        folders: map.new(),
+        files: map.new(),
+        trees: map.new(),
+        blobs: map.new(),
+        written: map.new(),
+        file_bytes: 0,
+        lent: Count(folders: 0, bytes: 0),
+        made: Count(folders: 0, bytes: 0),
+    )
+    let mut roots: List[source_tree.directory.Digest] = []
+    for i in 2u64 .. list.len(words) {
+        let id = git.repository.resolve_root(mut work.repo, words[i])
+            ?=> |why| git.repository.resolution_error(why)
+        let (root, _) = take_in(mut work, [], id)?
+        list.push(mut roots, root)
+    }
+    let taken = replace(mut work.made, Count(folders: 0, bytes: 0))
+    let mut clean = true
+    match words[1] {
+        "import" => {
+            // Nothing that was read may answer for what is written.
+            work.written = map.new()
+            put_name(mut out, mut work, roots[0])?
+        },
+        "edit" => {
+            let mut text: Bytes = []
+            std.io.read_all(input, mut text) ?=> |_| "cannot read the changes"
+            let edits = changes(mut work, roots[0], text)?
+            let root = edited(mut work, roots[0], take edits)?
+            put_name(mut out, mut work, root)?
+        },
+        "compare" => {
+            for difference in differences(mut work, roots[0], roots[1])? {
+                put_difference(mut out, work, difference)
+            }
+        },
+        _ => match merged(mut work, roots[0], roots[1], roots[2])? {
+            Ok(root) => put_name(mut out, mut work, root)?,
+            Error(conflicts) => {
+                clean = false
+                for conflict in conflicts {
+                    let why = match conflict.why {
+                        BothChanged => "both changed",
+                        FileAgainstFolder => "file against folder",
+                    }
+                    list.append(mut out, string.as_bytes("\(why)\t\(shown(conflict.path))\n"))
+                }
+            },
+        },
+    }
+    if count {
+        let read = "read \(map.len(work.files)) files of \(work.file_bytes) bytes"
+        let built = "built \(taken.folders) folders of \(taken.bytes) bytes"
+        let asked = "asked for \(work.lent.folders) of \(work.lent.bytes)"
+        let made = "made \(work.made.folders) of \(work.made.bytes)"
+        let _ = stderr.write_line(err, "\(read), \(built), \(asked), \(made)")
+    }
+    Ok(clean)
+}
+
+fn shown(path: Bytes) -> String {
+    if list.is_empty(path) {
+        return "the top folder"
+    }
+    let mut out: Bytes = []
+    git.tree.quote_name(mut out, path, false, true)
+    string.lossy_utf8(out)
+}
+
+fn joined(folder: Bytes, name: Bytes) -> Bytes {
+    let mut path = clone(folder)
+    if !list.is_empty(folder) {
+        list.push(mut path, b'/')
+    }
+    list.append(mut path, name)
+    take path
+}
+
+// Builds the native folder of a Git tree from the finished folders in it, so that no summary is
+// taken on trust.
+fn take_in(
+    mut work: Work,
+    path: Bytes,
+    id: git.object.Id,
+) -> Result[(source_tree.directory.Digest, source_tree.directory.Summary), String] waits {
+    if let Some(known) = map.get(work.trees, id) {
+        return Ok(copy known)
+    }
+    if list.len(path) > work.limits.path {
+        return Error("\(shown(path)): the path is too long")
+    }
+    let object = git.repository.read(mut work.repo, id)?
+    if object.kind != Tree {
+        return Error("\(shown(path)): \(git.object.hex(id)) is not a tree")
+    }
+    let format = git.object.format(id)
+    let entries = match git.tree.decode(format, object.body) {
+        Ok(take entries) => take entries,
+        Error(Duplicate(name)) => {
+            return Error("\(shown(joined(path, name))): the name is there twice")
+        },
+        Error(_) => {
+            return Error("\(shown(path)): \(git.object.hex(id)) is not a tree that Git reads")
+        },
+    }
+    check_form(path, format, object.body, entries)?
+    let mut edits: List[source_tree.directory.Edit] = list.with_capacity(list.len(entries))
+    for entry in entries {
+        let next = taken_entry(mut work, path, entry)?
+        list.push(mut edits, source_tree.directory.Edit(name: clone(entry.name), next: Some(next)))
+    }
+    let node = source_tree.directory.splice(source_tree.directory.empty(), take edits, work.limits)
+        ?=> |why| "\(shown(path)): \(directory_fault(why))"
+    let found = (source_tree.directory.id(node), source_tree.directory.summary(node))
+    map.insert(mut work.trees, clone(id), found)
+    map.insert(mut work.written, found.0, clone(id))
+    keep(mut work, take node)
+    Ok(found)
+}
+
+fn taken_entry(
+    mut work: Work,
+    folder: Bytes,
+    entry: git.tree.Entry,
+) -> Result[source_tree.directory.Entry, String] waits {
+    let path = joined(folder, entry.name)
+    if option.is_none(string.view_utf8(entry.name)) {
+        return Error("\(shown(path)): the name is not valid UTF-8")
+    }
+    let kind: source_tree.directory.Kind = match entry.mode {
+        File => Regular,
+        Executable => Executable,
+        Link => Link,
+        Directory => {
+            let (id, summary) = take_in(mut work, path, entry.id)?
+            if summary.leaves == 0 {
+                return Error("\(shown(path)): the folder is empty")
+            }
+            return Ok(Folder(id, summary))
+        },
+        GroupWritable => return Error("\(shown(path)): mode 100664 has no native form"),
+        Submodule => return Error("\(shown(path)): a submodule has no native form"),
+    }
+    let file = file_of(mut work, path, entry.id)?
+    if kind == Link && !file.points {
+        return Error("\(shown(path)): the link's target is empty, too long or has a NUL")
+    }
+    Ok(Leaf(kind, id: file.id, size: file.size))
+}
+
+// Git reads old trees that it would write in another way today. Such a tree would not come back
+// under its name.
+fn check_form(
+    path: Bytes,
+    format: git.object.Format,
+    body: Bytes,
+    entries: List[git.tree.Entry],
+) -> Result[(), String] {
+    if let Ok(again) = git.tree.encode(format, entries) {
+        if again == body {
+            return Ok(())
+        }
+    }
+    let mut at = 0u64
+    for entry in entries {
+        let row = git.tree.encode(format, [clone(entry)])
+            ?=> |_| "\(shown(joined(path, entry.name))): Git would not write this name"
+        if !list.starts_with(list.slice(body, at, list.len(body)), row) {
+            return Error("\(shown(joined(path, entry.name))): Git would write another mode")
+        }
+        at += list.len(row)
+    }
+    Error("\(shown(path)): its names are out of order")
+}
+
+fn blob(mut work: Work, path: Bytes, id: git.object.Id) -> Result[Bytes, String] waits {
+    let object = git.repository.read(mut work.repo, id)?
+    if object.kind != Blob {
+        return Error("\(shown(path)): \(git.object.hex(id)) is not a file")
+    }
+    let git.repository.Object(body: take body, ..) = take object
+    Ok(take body)
+}
+
+// Reads each file once, at however many paths it is.
+fn file_of(mut work: Work, path: Bytes, id: git.object.Id) -> Result[File, String] waits {
+    if let Some(known) = map.get(work.files, id) {
+        return Ok(copy known)
+    }
+    let body = blob(mut work, path, id)?
+    let size = list.len(body)
+    let points = size > 0 && size <= work.limits.link && !list.contains(body, 0)
+    let file = File(id: std.sha256.hash(body), size, points)
+    work.file_bytes += size
+    map.insert(mut work.files, clone(id), file)
+    map.insert(mut work.blobs, file.id, clone(id))
+    Ok(file)
+}
+
+fn keep(mut work: Work, take node: source_tree.directory.Directory) {
+    work.made.folders += 1
+    work.made.bytes += list.len(source_tree.directory.encoding(node))
+    map.insert(mut work.folders, source_tree.directory.id(node), take node)
+}
+
+fn node_of(
+    work: Work,
+    id: source_tree.directory.Digest,
+) -> View[source_tree.directory.Directory] in work noalloc {
+    match map.get(work.folders, id) {
+        Some(node) => node,
+        None => fail("a folder is used that was neither read nor made"),
+    }
+}
+
+fn lend(
+    mut work: Work,
+    ids: List[source_tree.directory.Digest],
+) -> List[source_tree.directory.Directory] {
+    let mut nodes: List[source_tree.directory.Directory] = list.with_capacity(list.len(ids))
+    for id in ids {
+        let node = clone(node_of(work, id))
+        work.lent.folders += 1
+        work.lent.bytes += list.len(source_tree.directory.encoding(node))
+        list.push(mut nodes, take node)
+    }
+    take nodes
+}
+
+// The change of each line, held against what the tree has at its paths now.
+fn changes(
+    mut work: Work,
+    root: source_tree.directory.Digest,
+    text: Bytes,
+) -> Result[List[source_tree.tree.Change], String] waits {
+    let format = git.repository.format(work.repo)
+    let mut edits: List[source_tree.tree.Change] = []
+    let mut start = 0u64
+    while start < list.len(text) {
+        let end = option.unwrap_or(
+            std.list.find_byte(text, start, list.len(text), b'\n'),
+            list.len(text),
+        )
+        let line = list.slice(text, start, end)
+        start = end + 1
+        let bad = "not a change: \(string.lossy_utf8(line))"
+        let Some(tab) = std.list.find_byte(line, 0, list.len(line), b'\t') else {
+            return Error(take bad)
+        }
+        let rest = list.slice(line, tab + 1, list.len(line))
+        let head = list.slice(line, 0, tab)
+        if head == b"move" {
+            let Some(middle) = std.list.find_byte(rest, 0, list.len(rest), b'\t') else {
+                return Error(take bad)
+            }
+            let from = git.tree.decode_name(list.slice(rest, 0, middle), false)?
+            let to = git.tree.decode_name(list.slice(rest, middle + 1, list.len(rest)), false)?
+            let Some(entry) = entry_at(work, root, from) else {
+                return Error("\(shown(from)): there is nothing to move")
+            }
+            let old = leaf_at(work, root, to)
+            list.push(mut edits, Move(from: take from, entry, to: take to, old))
+            continue
+        }
+        let path = git.tree.decode_name(rest, false)?
+        let Some((mode, hex)) = string.split_once(string.lossy_utf8(head), " ") else {
+            return Error(take bad)
+        }
+        let Some(take id) = git.object.parse(format, hex) else {
+            return Error(take bad)
+        }
+        let next: source_tree.tree.Next = match mode {
+            "0" => Remove,
+            "120000" => {
+                let _ = file_of(mut work, path, id)?
+                Link(target: blob(mut work, path, id)?)
+            },
+            "100644" => written_file(file_of(mut work, path, id)?, false),
+            "100755" => written_file(file_of(mut work, path, id)?, true),
+            _ => return Error(take bad),
+        }
+        let old = leaf_at(work, root, path)
+        list.push(mut edits, Write(path: take path, old, next: take next))
+    }
+    Ok(take edits)
+}
+
+fn written_file(file: File, executable: bool) -> source_tree.tree.Next {
+    File(id: file.id, size: file.size, executable)
+}
+
+fn entry_at(
+    work: Work,
+    root: source_tree.directory.Digest,
+    path: Bytes,
+) -> Option[source_tree.directory.Entry] {
+    let mut folder = root
+    let mut start = 0u64
+    loop {
+        let slash = std.list.find_byte(path, start, list.len(path), b'/')
+        let name = list.slice(path, start, option.unwrap_or(slash, list.len(path)))
+        let found = source_tree.directory.find(node_of(work, folder), name)
+        let Some(at) = slash else {
+            return found
+        }
+        let Some(Folder(id: below, ..)) = found else {
+            return None
+        }
+        folder = below
+        start = at + 1
+    }
+}
+
+fn leaf_at(
+    work: Work,
+    root: source_tree.directory.Digest,
+    path: Bytes,
+) -> Option[source_tree.directory.Entry] {
+    match entry_at(work, root, path) {
+        Some(Folder(..)) => None,
+        found => found,
+    }
+}
+
+fn edited(
+    mut work: Work,
+    base: source_tree.directory.Digest,
+    take edits: List[source_tree.tree.Change],
+) -> Result[source_tree.directory.Digest, String] {
+    let mut step = source_tree.tree.edit(base, take edits, work.limits) ?=> |why| tree_fault(why)
+    loop {
+        let have = lend(mut work, source_tree.tree.needed(step))
+        match source_tree.tree.apply(take step, have) ?=> |why| tree_fault(why) {
+            Applied(root: root, delta: take delta) => {
+                keep_all(mut work, take delta)
+                return Ok(root)
+            },
+            More(take rest) => {
+                step = take rest
+            },
+        }
+    }
+}
+
+fn keep_all(mut work: Work, take delta: List[source_tree.directory.Directory]) {
+    for take node in take delta {
+        keep(mut work, take node)
+    }
+}
+
+fn differences(
+    mut work: Work,
+    left: source_tree.directory.Digest,
+    right: source_tree.directory.Digest,
+) -> Result[List[source_tree.tree.Difference], String] {
+    let mut step = source_tree.tree.compare(left, right, work.limits)
+    let mut all: List[source_tree.tree.Difference] = []
+    loop {
+        let have = lend(mut work, source_tree.tree.needed_to_diff(step))
+        let (
+            take found,
+            take rest,
+        ) = source_tree.tree.diff(take step, have) ?=> |why| tree_fault(why)
+        for take difference in take found {
+            list.push(mut all, take difference)
+        }
+        match take rest {
+            Some(take more) => {
+                step = take more
+            },
+            None => break,
+        }
+    }
+    list.sort_stable(
+        mut all,
+        fn(a: source_tree.tree.Difference, b: source_tree.tree.Difference) -> Order {
+            list.compare_bytes(a.path, b.path)
+        },
+    )
+    Ok(take all)
+}
+
+fn merged(
+    mut work: Work,
+    base: source_tree.directory.Digest,
+    ours: source_tree.directory.Digest,
+    theirs: source_tree.directory.Digest,
+) -> Result[Result[source_tree.directory.Digest, List[source_tree.tree.Conflict]], String] {
+    let mut step = source_tree.tree.combine(base, ours, theirs, work.limits)
+    loop {
+        let have = lend(mut work, source_tree.tree.needed_to_merge(step))
+        match source_tree.tree.merge(take step, have) ?=> |why| tree_fault(why) {
+            Merged(root: root, delta: take delta) => {
+                keep_all(mut work, take delta)
+                return Ok(Ok(root))
+            },
+            Conflicted(conflicts: take conflicts, ..) => return Ok(Error(take conflicts)),
+            MoreToMerge(take rest) => {
+                step = take rest
+            },
+        }
+    }
+}
+
+fn put_name(
+    mut out: Bytes,
+    mut work: Work,
+    root: source_tree.directory.Digest,
+) -> Result[(), String] waits {
+    let id = write_back(mut work, root)?
+    list.append(mut out, string.as_bytes("\(git.object.hex(id))\n"))
+    Ok(())
+}
+
+// Writes the Git trees of a folder and of those in it that Git does not have.
+fn write_back(
+    mut work: Work,
+    folder: source_tree.directory.Digest,
+) -> Result[git.object.Id, String] waits {
+    if let Some(known) = map.get(work.written, folder) {
+        return Ok(clone(known))
+    }
+    let mut rows: List[git.tree.Entry] = []
+    let listed = source_tree.directory.entries(node_of(work, folder))
+    for take row in take listed {
+        let (take name, entry) = take row
+        let (mode, take id): (git.tree.Mode, git.object.Id) = match entry {
+            Leaf(kind: kind, id: file, ..) => (mode_of(kind), blob_name(work, file)),
+            Folder(id: below, ..) => (Directory, write_back(mut work, below)?),
+        }
+        list.push(mut rows, git.tree.Entry(mode, name: take name, id: take id))
+    }
+    let body = git.tree.encode(git.repository.format(work.repo), rows)
+        ?=> |_| "Git has no tree with these names"
+    let id = git.object.identify(git.repository.format(work.repo), Tree, body)
+    if git.repository.object_kind(mut work.repo, id)? == None {
+        let _ = git.repository.write_cached(mut work.repo, Tree, body)?
+    }
+    map.insert(mut work.written, folder, clone(id))
+    Ok(take id)
+}
+
+fn blob_name(work: Work, file: source_tree.directory.Digest) -> git.object.Id {
+    clone(option.unwrap(map.get(work.blobs, file)))
+}
+
+fn mode_of(kind: source_tree.directory.Kind) -> git.tree.Mode {
+    match kind {
+        Regular => File,
+        Executable => Executable,
+        Link => Link,
+    }
+}
+
+fn put_difference(mut out: Bytes, work: Work, difference: source_tree.tree.Difference) {
+    let left = side(work, difference.left)
+    let right = side(work, difference.right)
+    let what = if option.is_none(left) {
+        "A"
+    } else if option.is_none(right) {
+        "D"
+    } else if is_link(difference.left) != is_link(difference.right) {
+        "T"
+    } else {
+        "M"
+    }
+    let zeros = string
+        .lossy_utf8(list.filled(2 * git.object.width(git.repository.format(work.repo)), b'0'))
+    let none = ("000000", take zeros)
+    let (old_mode, old_id) = view option.unwrap_or(left, clone(none))
+    let (new_mode, new_id) = view option.unwrap_or(right, clone(none))
+    list.append(mut out, string.as_bytes(":\(old_mode) \(new_mode) \(old_id) \(new_id) \(what)\t"))
+    git.tree.quote_name(mut out, difference.path, false, true)
+    list.push(mut out, b'\n')
+}
+
+fn is_link(entry: Option[source_tree.directory.Entry]) -> bool {
+    match entry {
+        Some(Leaf(kind: Link, ..)) => true,
+        _ => false,
+    }
+}
+
+// The mode and name of a file. A folder has rows of its own for the files in it.
+fn side(work: Work, entry: Option[source_tree.directory.Entry]) -> Option[(String, String)] {
+    let Some(Leaf(kind: kind, id: id, ..)) = entry else {
+        return None
+    }
+    let mode = match kind {
+        Regular => "100644",
+        Executable => "100755",
+        Link => "120000",
+    }
+    Some((mode, git.object.hex(blob_name(work, id))))
+}
+
+fn directory_fault(why: source_tree.directory.Refusal) -> String {
+    match why {
+        TooLarge(PathBytes) => "a path is too long",
+        TooLarge(FileBytes) => "a file is too large",
+        TooLarge(_) => "it is too large",
+        EmptyName => "a name is empty",
+        DotName => "`.` and `..` are not names",
+        NulInName => "a name has a NUL",
+        NameNotUtf8 => "a name is not valid UTF-8",
+        RepeatedName => "a file and a folder have one name",
+        EmptyLink => "the link's target is empty",
+        NulInLink => "the link's target has a NUL",
+        _ => "not a valid folder",
+    }
+}
+
+fn tree_fault(why: source_tree.tree.Refusal) -> String {
+    match why {
+        At(path: path, why: why) => "\(shown(path)): \(directory_fault(why))",
+        Overlap(path: path) => "\(shown(path)): the changes name it more than once",
+        IntoItself(path: path) => "\(shown(path)): a folder cannot move into itself",
+        Stale(path: path, ..) => "\(shown(path)): the tree has something else there",
+        Taken(path: path) => "\(shown(path)): a file and a folder would have this path",
+        WrongSummary(path: path) => "\(shown(path)): the folder is not summed up as it is",
+        TooLarge(_) => "the work is too large",
+    }
+}

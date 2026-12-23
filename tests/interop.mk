@@ -168,7 +168,7 @@ hooks-interop: stock-git $(if $(WORDING),,wording)
 	sh tests/hook_runs.sh "$$client" "$$PWD/tests/hook_runs.txt" sha256 "$$wording" & second=$$!; \
 	wait $$first || code=1; wait $$second || code=1; exit $$code
 
-.PHONY: narrow-refusal pack-reader pack-interop
+.PHONY: narrow-refusal pack-reader native-tree native-interop pack-interop
 
 # A client built for one folder works in it and must not touch a repository outside it. Its build stays in target/.
 narrow-refusal: stock-git
@@ -220,16 +220,22 @@ collision:
 	cd "$$work"; "$$HIRSEL" lock .; \
 	"$$HIRSEL" test git --all --frozen --rerun --test-timeout 300 --exact hirsel.ai/git@1/wire/git_collision_detection
 
-pack-reader:
+pack-reader: PROGRAM := tests/pack
+native-tree: PROGRAM := tools/native_tree
+pack-reader native-tree:
 	@set -eu; \
 	mkdir -p target; \
-	work=$$(mktemp -d target/pack-test.XXXXXXXX); \
+	work=$$(mktemp -d target/program.XXXXXXXX); \
 	trap 'rm -rf -- "$$work"' EXIT; \
-	cp -R source_tree "$$work/source_tree"; cp -R git "$$work/git"; cp -R tests/pack "$$work/pack"; \
+	cp -R source_tree "$$work/source_tree"; cp -R git "$$work/git"; cp -R $(PROGRAM) "$$work/program"; \
 	mkdir -p "$$work/cli/vendor"; cp cli/vendor/regex.hpkg cli/vendor/tz.hpkg "$$work/cli/vendor/"; \
-	echo 'pkg_v1.Workspace(members: ["source_tree", "git", "pack"])' > "$$work/hirsel.hdata"; \
-	(cd "$$work" && "$$HIRSEL" lock . && "$$HIRSEL" build pack --release --frozen $(if $(TRIPLE),--target $(TRIPLE)) -o pack-reader); \
-	mv "$$work/pack-reader" target/pack-reader
+	echo 'pkg_v1.Workspace(members: ["source_tree", "git", "program"])' > "$$work/hirsel.hdata"; \
+	(cd "$$work" && "$$HIRSEL" lock . && "$$HIRSEL" build program --release --frozen $(if $(TRIPLE),--target $(TRIPLE)) -o $@); \
+	mv "$$work/$@" target/$@
+
+# Native trees against stock Git's trees, comparisons and merges.
+native-interop:
+	@$(MAKE) --no-print-directory worktree-interop TABLES=native PART=1/1 CLIENT=target/native-tree
 
 pack-interop: stock-git
 	@set -eu; \
