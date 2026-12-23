@@ -1,0 +1,225 @@
+pub type NamedRef {
+    name: String,
+    id: object.Id,
+    target: Option[String],
+    kind: Option[object.Kind],
+}
+
+type RefValue {
+    id: object.Id,
+    target: Option[String],
+}
+
+type RefFilter {
+    full: bool,
+    common: String,
+    literal: Map[String, bool],
+    children: Map[String, ()],
+}
+
+fn pattern_prefix(names: List[String]) -> String {
+    if list.is_empty(names) {
+        return ""
+    }
+    let first = view names[0]
+    let base = string.as_bytes(first)
+    let mut n = list.len(base)
+    if string.ends_with(first, "/*") {
+        n -= 1
+    }
+    for name in names {
+        let other = string.as_bytes(name)
+        let mut i = 0u64
+        while i < n && i < list.len(other) && other[i] == base[i] {
+            i += 1
+        }
+        n = i
+    }
+    clone(string.slice(first, 0, string.floor_boundary(first, n)))
+}
+
+fn ref_filter(scope: RefScope, names: List[String]) -> Result[RefFilter, String] {
+    let mut filter = RefFilter(
+        full: scope == AllRefs,
+        common: pattern_prefix(names),
+        literal: map.new(),
+        children: map.new(),
+    )
+    for name in names {
+        if scope == AllRefs {
+            let child = string.strip_suffix(name, "/*")
+            let path = if let Some(prefix) = child {
+                clone(prefix)
+            } else if let Some(prefix) = string.strip_suffix(name, "/") {
+                clone(prefix)
+            } else {
+                clone(name)
+            }
+            if path != "refs" && !valid_ref(path) {
+                return Error("unsupported reference pattern '\(name)'")
+            }
+            if option.is_some(child) {
+                map.insert(mut filter.children, take path, ())
+            } else {
+                let exact = !string.ends_with(name, "/")
+                    || option.unwrap_or(option.copied(map.get(filter.literal, path)), false)
+                map.insert(mut filter.literal, take path, exact)
+            }
+        } else {
+            map.insert(mut filter.literal, clone(name), true)
+        }
+    }
+    Ok(take filter)
+}
+
+fn ref_selected(filter: RefFilter, full: String, name: String) -> bool {
+    if !filter.full {
+        return map.len(filter.literal) == 0 || map.contains(filter.literal, name)
+    }
+    if map.len(filter.literal) == 0 && map.len(filter.children) == 0 {
+        return true
+    }
+    if let Some(parent) = std.path.parent(full) && map.contains(filter.children, parent) {
+        return true
+    }
+    let mut at = 0u64
+    while let Some((_, next)) = string.next_split(full, at, "/") {
+        if let Some(exact) = map.get(filter.literal, string.slice(full, 0, next - 1)) {
+            if exact || next <= string.byte_len(full) {
+                return true
+            }
+        }
+        at = next
+    }
+    false
+}
+
+fn loose_refs(
+    repo: Repository,
+    dir: Dir,
+    root: String,
+    prefix: String,
+    filter: RefFilter,
+    mut packed: Option[PackedRefs],
+    mut names: Map[String, RefValue],
+) -> Result[(), String] waits {
+    let mut walker = std.dir.walk(dir, Some(clone(root)))
+    loop {
+        let file = match std.dir.next(mut walker) {
+            Ok(Some(take item)) => take item,
+            Ok(None) => break,
+            Error(e) => {
+                if let Io(NotFound) = e.error && e.path == root {
+                    break
+                }
+                return Error("cannot list Git refs at \(e.path)")
+            },
+        }
+        if root == "refs"
+            && (
+                file.name == "refs/bisect"
+                    || file.name == "refs/worktree"
+                    || file.name == "refs/rewritten"
+            )
+            || string.starts_with(std.path.name(file.name), ".")
+            || string.ends_with(file.name, ".lock") {
+            std.dir.skip(mut walker)
+            continue
+        }
+        if let Directory = file.kind {
+            continue
+        }
+        let name = option.unwrap(string.strip_prefix(file.name, prefix))
+        if !ref_selected(filter, file.name, name) {
+            continue
+        }
+        let (take resolved, value) = follow_ref(repo, repo.head, file.name, true, mut packed)?
+        let Some(raw) = value else {
+            if root != "refs/tags" && resolved != file.name {
+                let _ = map.remove(mut names, name)
+                continue
+            }
+            return Error("missing Git reference target \(file.name)")
+        }
+        let target = if resolved == file.name {
+            None
+        } else {
+            Some(take resolved)
+        }
+        map.insert(
+            mut names,
+            clone(name),
+            RefValue(id: option.unwrap(object.parse(repo.format, raw)), target: take target),
+        )
+    }
+    Ok(())
+}
+
+fn references_from(
+    repo: Repository,
+    root: String,
+    filter: RefFilter,
+    mut packed: Option[PackedRefs],
+) -> Result[Map[String, RefValue], String] waits {
+    let prefix = "\(root)/"
+    let mut names: Map[String, RefValue] = map.new()
+    if let Some(rows) = view packed {
+        let start = if filter.full && !string.is_empty(filter.common) {
+            clone(filter.common)
+        } else {
+            "\(prefix)\(filter.common)"
+        }
+        for i in packed_start(rows, start) .. list.len(rows.entries) {
+            let path = packed_name(rows, i)
+            if !string.starts_with(path, start) {
+                break
+            }
+            let Some(name) = string.strip_prefix(path, prefix) else {
+                break
+            }
+            if !private_ref(path) && ref_selected(filter, path, name) {
+                let id = option.unwrap(object.parse(repo.format, packed_hex(rows, repo.width, i)))
+                map.insert(mut names, clone(name), RefValue(id: take id, target: None))
+            }
+        }
+    }
+    loose_refs(repo, repo.common, root, prefix, filter, mut packed, mut names)?
+    if root == "refs" {
+        for private in ["refs/bisect", "refs/worktree", "refs/rewritten"] {
+            loose_refs(repo, repo.head, private, prefix, filter, mut packed, mut names)?
+        }
+    }
+    Ok(take names)
+}
+
+pub fn tags(repo: Repository) -> Result[List[NamedRef], String] waits {
+    let mut packed = Some(packed_refs(repo)?)
+    let tags = references_from(repo, "refs/tags", ref_filter(Tags, [])?, mut packed)?
+    Ok(sorted_refs(take tags, Tags))
+}
+
+fn sorted_refs(take names: Map[String, RefValue], scope: RefScope) -> List[NamedRef] {
+    let mut result: List[NamedRef] = []
+    for (name, value) in names {
+        list.push(
+            mut result,
+            NamedRef(
+                name: if scope == AllRefs {
+                    "refs/\(name)"
+                } else {
+                    clone(name)
+                },
+                id: clone(value.id),
+                target: clone(value.target),
+                kind: None,
+            ),
+        )
+    }
+    list.sort_stable(
+        mut result,
+        fn(a: NamedRef, b: NamedRef) -> Order {
+            order.compare(a.name, b.name)
+        },
+    )
+    take result
+}

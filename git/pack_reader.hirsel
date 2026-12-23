@@ -1,0 +1,313 @@
+type Base = Full(object.Kind) | Back(u64) | ById(object.Id)
+
+// Reads the type code and size, and returns where the base or the stream starts.
+fn record_size(b: Bytes, start: u64) -> Result[(u8, u64, u64), String] {
+    if start >= list.len(b) {
+        return Error("empty Git pack record")
+    }
+    let kind = (b[start] / 16) % 8
+    let mut size: u64 = int.widen(b[start] % 16)
+    let mut at = start + 1
+    let mut factor = 16u64
+    while b[at - 1] >= 128 {
+        if at == list.len(b) || factor > OBJECT_LIMIT {
+            return Error("invalid Git record size")
+        }
+        size += int.widen::[u8, u64](b[at] % 128) * factor
+        at += 1
+        factor *= 128
+    }
+    if size > OBJECT_LIMIT {
+        return Error("Git record too large")
+    }
+    Ok((kind, size, at))
+}
+
+fn pack_header(b: Bytes, pos: u64, width: u64) -> Result[(Base, u64, u64), String] {
+    let (kind, size, start) = record_size(b, 0)?
+    let mut at = start
+    let base = match kind {
+        1 => Full(Commit),
+        2 => Full(Tree),
+        3 => Full(Blob),
+        4 => Full(Tag),
+        6 => {
+            let Some((distance, next)) = object.decode_offset(b, at, pos) else {
+                return Error("invalid Git back reference")
+            }
+            if distance == 0 {
+                return Error("invalid Git back reference")
+            }
+            at = next
+            Back(pos - distance)
+        }
+        7 => {
+            if at + width > list.len(b) {
+                return Error("truncated Git base id")
+            }
+            at += width
+            let format: object.Format = if width == 20 {
+                Sha1
+            } else {
+                Sha256
+            }
+            ById(option.unwrap(object.from_bytes(format, list.slice(b, at - width, at))))
+        }
+        _ => return Error("unsupported Git record type"),
+    }
+    Ok((take base, size, at))
+}
+
+type PackPage {
+    input: Bytes,
+    start: u64,
+    last: bool,
+}
+
+type PackReader {
+    file: HostFile,
+    scan: u64,
+    pack: u64,
+    // The most recently used page is last.
+    pages: List[PackPage],
+    limit: u64,
+    size: u64,
+    record: (u64, u64),
+    bases: Map[u64, (Object, u64)],
+    room: u64,
+}
+
+const PACK_PAGE: u64 = 262144
+
+const RECORD_SPARE: u64 = 278
+
+fn open_pack(repo: Repository, pack: u64, pages: u64) -> Result[PackReader, LoadFault] waits {
+    let Some(available) = view repo.indexes else {
+        return Error(PackGone)
+    }
+    let source = view available[pack]
+    let file = match host.open(source.db, clone(source.path), Read) {
+        Ok(take handle) => take handle,
+        Error(NotFound) => return Error(PackGone),
+        Error(_) => return Error(Invalid("cannot open Git pack")),
+    }
+    Ok(PackReader(
+        file: take file,
+        scan: repo.scans,
+        pack,
+        pages: [],
+        limit: pages,
+        size: PACK_PAGE,
+        record: (0, 0),
+        bases: map.new(),
+        room: 8388608,
+    ))
+}
+
+fn covers(page: PackPage, pos: u64) -> bool noalloc {
+    // Leave room for the variable-length size and the longest base object ID.
+    let need = if page.last {
+        1u64
+    } else {
+        48
+    }
+    pos >= page.start && pos - page.start + need <= list.len(page.input)
+}
+
+fn fill_page(mut file: HostFile, mut page: PackPage, start: u64) -> Result[(), String] waits {
+    page.start = start
+    list.clear(mut page.input)
+    let n = host.read_at(mut file, start, mut page.input) ?=> |_| "cannot read Git pack"
+    page.last = n < list.capacity(page.input)
+    Ok(())
+}
+
+// Leaves the page that holds pos last, so the least recently used page is first.
+fn page_at(mut reader: PackReader, pos: u64) -> Result[u64, String] waits {
+    let mut i = list.len(reader.pages)
+    while i > 0 {
+        i -= 1
+        if covers(reader.pages[i], pos) {
+            let last = list.len(reader.pages) - 1
+            if i < last {
+                let page = std.list.remove(mut reader.pages, i)
+                list.push(mut reader.pages, take page)
+            }
+            return Ok(last)
+        }
+    }
+    let page = if list.len(reader.pages) < reader.limit {
+        PackPage(input: list.with_capacity(reader.size), start: 0, last: false)
+    } else {
+        std.list.remove(mut reader.pages, 0)
+    }
+    list.push(mut reader.pages, take page)
+    let last = list.len(reader.pages) - 1
+    if reader.limit > 1 {
+        fill_page(mut reader.file, mut reader.pages[last], pos - pos % (reader.size / 2))?
+        if covers(reader.pages[last], pos) {
+            return Ok(last)
+        }
+    }
+    fill_page(mut reader.file, mut reader.pages[last], pos)?
+    Ok(last)
+}
+
+fn read_record(
+    mut reader: PackReader,
+    pos: u64,
+    width: u64,
+    mut decoder: std.flate.Decoder,
+) -> Result[(Base, Bytes), String] waits {
+    if pos < 12 || pos > 0x7fffffffffffffffu64 {
+        return Error("invalid Git pack offset")
+    }
+    let page = page_at(mut reader, pos)?
+    let mut at = pos - reader.pages[page].start
+    let mut have = list.len(reader.pages[page].input)
+    let (
+        base,
+        size,
+        start,
+    ) = pack_header(list.slice(reader.pages[page].input, at, have), pos, width)?
+    let most = start + size + 64
+    if !reader.pages[page].last && at + most > have && most <= reader.size {
+        fill_page(mut reader.file, mut reader.pages[page], pos)?
+        at = 0
+        have = list.len(reader.pages[page].input)
+    }
+    let mut from = at + start
+    let mut whole = true
+    // The decoder copies in wide steps only while the output has this much spare room.
+    let mut out: Bytes = []
+    list.try_reserve(mut out, size + RECORD_SPARE) ?=> |_| "not enough memory for a Git object"
+    loop {
+        let step = std.flate.decode_step(mut decoder, mut out, reader.pages[page].input, from, have)
+            ?=> |_| "invalid Git pack stream"
+        match step.stop {
+            Done => {
+                reader.record = if whole {
+                    (at, from + step.consumed)
+                } else {
+                    (0, 0)
+                }
+                break
+            },
+            NeedOutput => return Error("excess Git pack data"),
+            NeedInput => {
+                whole = false
+                let next = reader.pages[page].start + from + step.consumed
+                from = 0
+                fill_page(mut reader.file, mut reader.pages[page], next)?
+                have = list.len(reader.pages[page].input)
+                if have == 0 {
+                    return Error("truncated Git pack stream")
+                }
+            }
+        }
+    }
+    if list.len(out) != size {
+        return Error("wrong Git pack record size")
+    }
+    Ok((take base, take out))
+}
+
+// The most deltas between an object and the whole one it starts from, as `git index-pack`
+// allows in one pack.
+const CHAIN: u64 = 4095
+
+fn unpack(
+    mut repo: Repository,
+    mut reader: PackReader,
+    pos: u64,
+    depth: u64,
+) -> Result[(Object, u64), LoadFault] waits {
+    if depth > 128 {
+        return Error(Invalid("Git delta chain too deep"))
+    }
+    let mut chain: List[(u64, Bytes)] = []
+    let mut at = pos
+    let (mut obj, mut height, mut own) = loop {
+        if !list.is_empty(chain) {
+            if let Some((take source, height)) = map.remove(mut reader.bases, at) {
+                reader.room += list.len(source.body) + 128
+                break (take source, height, true)
+            }
+        }
+        let mut decoder = stream(mut repo.decoder)
+        let read = read_record(mut reader, at, repo.width, mut decoder)
+        let (base, take data) = take read ?=> |why| Invalid(clone(why))
+        std.flate.next_member(mut decoder)
+        repo.decoder = Some(take decoder)
+        let next = match base {
+            Full(kind) => break (Object(kind: clone(kind), body: take data), 0u64, true),
+            Back(offset) => offset,
+            ById(id) => match locate(mut repo, id) {
+                Ok((pack, offset)) if pack == reader.pack => offset,
+                _ => {
+                    list.push(mut chain, (at, take data))
+                    break (load_once(mut repo, id, depth + 1)?, 0u64, false)
+                },
+            },
+        }
+        list.push(mut chain, (at, take data))
+        if list.len(chain) > CHAIN {
+            return Error(Invalid("Git delta chain too deep"))
+        }
+        at = next
+    }
+    if list.len(chain) + height > CHAIN {
+        return Error(Invalid("Git delta chain too deep"))
+    }
+    while let Some((place, take data)) = list.pop(mut chain) {
+        let next = apply_delta(obj, data)?
+        let source = replace(mut obj, take next)
+        let cost = list.len(source.body) + 128
+        if own && cost <= reader.room {
+            reader.room -= cost
+            map.insert(mut reader.bases, at, (take source, height))
+        }
+        own = true
+        at = place
+        height += 1
+    }
+    Ok((take obj, height))
+}
+
+fn load_packed(
+    mut repo: Repository,
+    key: object.Id,
+    depth: u64,
+) -> Result[Object, LoadFault] waits {
+    ensure_indexes(mut repo)?
+    let (pack, pos) = locate(mut repo, key)?
+    let mut reader = open_pack(repo, pack, 1)?
+    reader.size = 65536
+    reader.room = 0
+    let mut input = replace(mut repo.pack_input, [])
+    list.reserve(mut input, reader.size)
+    list.push(mut reader.pages, PackPage(input: take input, start: 0, last: false))
+    let (take obj, _) = unpack(mut repo, mut reader, pos, depth)?
+    let checked = verified(key, take obj) ?=> |why| Invalid(clone(why))
+    if let Some(PackPage(input: take used, ..)) = list.pop(mut reader.pages) {
+        repo.pack_input = take used
+        list.clear(mut repo.pack_input)
+    }
+    Ok(take checked)
+}
+
+fn apply_delta(source: Object, data: Bytes) -> Result[Object, LoadFault] {
+    let body = delta.apply(source.body, data, OBJECT_LIMIT)
+        ?=> |why| Invalid(
+            match why {
+                Size => "invalid Git delta size",
+                Base => "wrong Git delta base",
+                Insertion => "invalid Git delta insertion",
+                Truncated => "truncated Git delta",
+                Copy => "invalid Git delta copy",
+                Short => "short Git delta",
+                Memory => "not enough memory for a Git delta",
+            },
+        )
+    Ok(Object(kind: clone(source.kind), body: take body))
+}

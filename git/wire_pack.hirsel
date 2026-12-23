@@ -1,0 +1,483 @@
+const OBJECT_LIMIT: u64 = 536870912
+
+const LARGE: String = "over the limit of 512 MiB object"
+
+const PACKED_COUNT: u64 = 4194304
+
+const NONE: u32 = 0xffffffff
+
+const NO_MEMORY: String = "not enough memory to index the pack"
+
+// A pack is at most 512 MiB, so every position and size fits in 32 bits.
+type Entry: plain {
+    offset: u32,
+    size: u32,
+    result: u32,
+    // The entry a delta applies to, or NONE for a whole object. While `kind` is 7 it is
+    // the row of the base's ID instead.
+    base: u32,
+    crc: u32,
+    depth: u16,
+    // The bytes before the compressed stream.
+    head: u8,
+    // The object's type, or 6 or 7 until its base is known.
+    kind: u8,
+}
+
+/// A verified pack. Its bytes stay in the file the caller supplied.
+pub opaque type Pack: send {
+    format: object.Format,
+    file: HostFile,
+    size: u64,
+    sum: Bytes,
+    entries: List[Entry],
+    // One ID for each entry, in pack order.
+    ids: Bytes,
+    // The entries by ID. See `sort_key`.
+    names: List[u64],
+    // Part of the file, which starts at byte `input_at`.
+    input: Bytes,
+    input_at: u64,
+    decoder: std.flate.Decoder,
+    bases: Map[u32, Bytes],
+    room: u64,
+}
+
+fn header(raw: Bytes) -> Result[u64, String] {
+    if list.len(raw) >= 4 && list.slice(raw, 0, 4) != b"PACK" {
+        return Error("bad header")
+    }
+    if list.len(raw) < 12 {
+        return Error("truncated at \(list.len(raw))")
+    }
+    let version: u32 = list.word_be(raw, 4)
+    if version != 2 && version != 3 {
+        return Error("bad header")
+    }
+    let count: u64 = int.widen(list.word_be::[u32](raw, 8))
+    if count > PACKED_COUNT {
+        return Error("over the limit of \(PACKED_COUNT) objects")
+    }
+    Ok(count)
+}
+
+fn base_offset(distance: u64, offset: u64, entries: List[Entry]) -> Result[u64, String] {
+    if distance > offset {
+        return Error("delta base at -\(distance - offset) is not an earlier entry")
+    }
+    let target = offset - distance
+    let mut low: u64 = 0
+    let mut high = list.len(entries)
+    while low < high {
+        let mid = (low + high) / 2
+        let found: u64 = int.widen(entries[mid].offset)
+        if found == target {
+            return Ok(mid)
+        }
+        if found < target {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    Error("delta base at \(target) is not an earlier entry")
+}
+
+fn add_size(mut total: u64, result: u64) -> Result[(), String] {
+    if result > OBJECT_LIMIT {
+        return Error(LARGE)
+    }
+    total += result
+    if total > 4294967296 {
+        return Error("over the limit of 4 GiB inflated")
+    }
+    Ok(())
+}
+
+type Scan: key = Header | Object | Size | Distance | Identity | Body | Trailer | Verified
+
+type PackSum = Sha1Sum(std.sha1.Sha1) | Sha256Sum(std.sha256.Sha256)
+
+type Stream {
+    format: object.Format,
+    file: HostFile,
+    phase: Scan,
+    count: u64,
+    total: u64,
+    // The bytes of the pack received before the current chunk.
+    before: u64,
+    sum: PackSum,
+    // A header, base ID or trailer that may arrive in parts.
+    held: Bytes,
+    entries: List[Entry],
+    ids: Bytes,
+    asked: Bytes,
+    naming: Naming,
+    offset: u64,
+    kind: u8,
+    size: u64,
+    shift: u64,
+    distance: u64,
+    more: bool,
+    crc: u32,
+    // Where the part of the chunk not yet in `crc` starts.
+    crc_from: u64,
+    written: u64,
+    measured: bool,
+    // The last refusal was about the file, not the pack.
+    unstored: bool,
+    prefix: Bytes,
+    decoder: std.flate.Decoder,
+    out: Bytes,
+}
+
+fn stream(format: object.Format, take file: HostFile) -> Stream {
+    Stream(
+        format: clone(format),
+        file: take file,
+        phase: Header,
+        count: 0,
+        total: 0,
+        before: 0,
+        sum: new_sum(format),
+        held: [],
+        entries: [],
+        ids: [],
+        asked: [],
+        naming: naming(format),
+        offset: 0,
+        kind: 0,
+        size: 0,
+        shift: 0,
+        distance: 0,
+        more: false,
+        crc: 0,
+        crc_from: 0,
+        written: 0,
+        measured: false,
+        unstored: false,
+        prefix: [],
+        decoder: std.flate.decoder(Zlib),
+        out: list.with_capacity(65536),
+    )
+}
+
+/// Creates an empty file to receive a pack in, and appends its name to `name`. The caller
+/// removes it.
+pub fn spool(d: Dir, mut name: String) -> Result[HostFile, String] waits {
+    let _ = std.file.create_temp(d, mut name) ?=> |_| "cannot create a file to store the pack in"
+    match host.open(d, name, ReadWrite) {
+        Ok(take file) => Ok(take file),
+        Error(_) => match host.remove(d, name) {
+            Ok(()) => Error("cannot open the file to store the pack in"),
+            Error(_) => Error("cannot open or remove \(name)"),
+        },
+    }
+}
+
+fn new_sum(format: object.Format) -> PackSum {
+    match format {
+        Sha1 => Sha1Sum(std.sha1.start()),
+        Sha256 => Sha256Sum(std.sha256.start()),
+    }
+}
+
+fn add_sum(mut sum: PackSum, data: Bytes, end: u64) {
+    match sum {
+        Sha1Sum(mut state) => std.sha1.add(mut state, data, 0, end),
+        Sha256Sum(mut state) => std.sha256.add(mut state, data, 0, end),
+    }
+}
+
+fn sum_of(sum: PackSum) -> Bytes {
+    let mut out: Bytes = []
+    match sum {
+        Sha1Sum(state) => list.append(mut out, inline.as_list(std.sha1.finish(state))),
+        Sha256Sum(state) => list.append(mut out, inline.as_list(std.sha256.finish(state))),
+    }
+    take out
+}
+
+fn start_body(mut s: Stream, at: u64, base: u32, depth: u16) -> Result[(), String] {
+    if depth > 4095 {
+        return Error("over the limit of 4095 delta links")
+    }
+    if s.size > OBJECT_LIMIT {
+        return Error(LARGE)
+    }
+    s.measured = s.kind <= 4
+    if s.measured {
+        add_size(mut s.total, s.size)?
+        name_start(mut s.naming, kind(s.kind), s.size)
+    }
+    list.try_reserve(mut s.entries, 1) ?=> |_| NO_MEMORY
+    list.push(
+        mut s.entries,
+        Entry(
+            offset: int.narrow(s.offset),
+            size: int.narrow(s.size),
+            result: int.narrow(s.size),
+            base,
+            crc: 0,
+            depth,
+            head: int.narrow(s.before + at - s.offset),
+            kind: s.kind,
+        ),
+    )
+    s.written = 0
+    list.clear(mut s.prefix)
+    s.phase = Body
+    Ok(())
+}
+
+fn after_size(mut s: Stream, at: u64) -> Result[(), String] {
+    match s.kind {
+        1 | 2 | 3 | 4 => start_body(mut s, at, NONE, 0)?,
+        6 => {
+            s.phase = Distance
+            s.distance = 0
+            s.more = false
+        },
+        7 => {
+            s.phase = Identity
+        },
+        _ => return Error("object at \(s.offset) has an unknown type"),
+    }
+    Ok(())
+}
+
+fn finish_body(mut s: Stream, chunk: Bytes, at: u64) -> Result[(), String] {
+    if s.written != s.size {
+        return Error("object at \(s.offset) inflates to \(s.written) bytes, not \(s.size)")
+    }
+    if !s.measured {
+        return Error("delta at \(s.offset) does not apply to its base")
+    }
+    std.flate.next_member(mut s.decoder)
+    let width = object.width(s.format)
+    list.try_reserve(mut s.ids, width) ?=> |_| NO_MEMORY
+    if s.kind <= 4 {
+        name_finish(mut s.naming, mut s.ids)?
+    } else {
+        list.fill(mut s.ids, width, 0)
+    }
+    let last = list.len(s.entries) - 1
+    s.entries[last].crc = std.crc32.update(s.crc, chunk, s.crc_from, at)
+    s.phase = Object
+    Ok(())
+}
+
+// Inflates one step of the current object. False means the chunk is used up.
+fn inflate_chunk(mut s: Stream, chunk: Bytes, mut at: u64) -> Result[bool, String] {
+    list.clear(mut s.out)
+    let step = std.flate.decode_step(mut s.decoder, mut s.out, chunk, at, list.len(chunk))
+        ?=> |_| "object at \(s.offset) does not inflate"
+    at += step.consumed
+    if s.kind <= 4 {
+        name_add(mut s.naming, s.out)
+    } else if !s.measured {
+        let keep = order.min(20 - list.len(s.prefix), list.len(s.out))
+        list.append(mut s.prefix, list.slice(s.out, 0, keep))
+        let mut pos: u64 = 0
+        if let Ok((_, n)) = delta.sizes(s.prefix, mut pos) {
+            add_size(mut s.total, n)?
+            let last = list.len(s.entries) - 1
+            s.entries[last].result = int.narrow(n)
+            s.measured = true
+        }
+    }
+    s.written += step.produced
+    if s.written > OBJECT_LIMIT {
+        return Error(LARGE)
+    }
+    match step.stop {
+        NeedInput => return Ok(false),
+        NeedOutput => {},
+        Done => finish_body(mut s, chunk, at)?,
+    }
+    Ok(true)
+}
+
+// Moves bytes from the chunk until `held` has `size` of them.
+fn hold(mut held: Bytes, chunk: Bytes, mut at: u64, size: u64) -> bool {
+    let n = order.min(size - list.len(held), list.len(chunk) - at)
+    list.append(mut held, list.slice(chunk, at, at + n))
+    at += n
+    list.len(held) == size
+}
+
+fn store_error(e: WriteError) -> String {
+    match e.error {
+        // ENOSPC.
+        Other(28) => "not enough disk space to store the pack",
+        _ => "cannot store the pack",
+    }
+}
+
+fn scan(mut s: Stream, chunk: Bytes, mut at: u64) -> Result[(), String] {
+    let end = list.len(chunk)
+    loop {
+        if at == end && s.phase != Object && s.phase != Body {
+            break
+        }
+        match s.phase {
+            Header => {
+                if !hold(mut s.held, chunk, mut at, 12) {
+                    break
+                }
+                s.count = header(s.held)?
+                list.clear(mut s.held)
+                s.phase = Object
+            },
+            Object => {
+                if list.len(s.entries) == s.count {
+                    add_sum(mut s.sum, chunk, at)
+                    s.phase = Trailer
+                    continue
+                }
+                if at == end {
+                    break
+                }
+                s.offset = s.before + at
+                s.crc = 0
+                s.crc_from = at
+                let b = chunk[at]
+                at += 1
+                s.kind = (b >> 4) & 7
+                s.size = int.widen(b & 15)
+                s.shift = 4
+                if b >= 128 {
+                    s.phase = Size
+                } else {
+                    after_size(mut s, at)?
+                }
+            },
+            Size => {
+                let b = chunk[at]
+                at += 1
+                if s.shift > 57 {
+                    return Error(LARGE)
+                }
+                let part: u64 = int.widen(b & 127)
+                s.size |= part << s.shift
+                s.shift += 7
+                if b < 128 {
+                    after_size(mut s, at)?
+                }
+            },
+            Distance => {
+                let b = chunk[at]
+                at += 1
+                let carry: u64 = if s.more {
+                    1
+                } else {
+                    0
+                }
+                s.more = true
+                s.distance = if s.distance > 0x01ffffffffffffff - carry {
+                    0xffffffffffffffff
+                } else {
+                    ((s.distance + carry) << 7) | int.widen(b & 127)
+                }
+                if b < 128 || s.distance > s.offset {
+                    let index = base_offset(s.distance, s.offset, s.entries)?
+                    let depth = s.entries[index].depth + 1
+                    start_body(mut s, at, int.narrow(index), depth)?
+                }
+            },
+            Identity => {
+                if !hold(mut s.held, chunk, mut at, object.width(s.format)) {
+                    break
+                }
+                let row = list.len(s.asked) / object.width(s.format)
+                list.try_reserve(mut s.asked, list.len(s.held)) ?=> |_| NO_MEMORY
+                list.append(mut s.asked, s.held)
+                list.clear(mut s.held)
+                start_body(mut s, at, int.narrow(row), 0)?
+            },
+            Body => if !inflate_chunk(mut s, chunk, mut at)? {
+                break
+            },
+            Trailer => {
+                if !hold(mut s.held, chunk, mut at, object.width(s.format)) {
+                    break
+                }
+                if sum_of(s.sum) != s.held {
+                    return Error("checksum mismatch")
+                }
+                s.phase = Verified
+            },
+            Verified => return Error("trailing bytes at \(s.before + at)"),
+        }
+    }
+    Ok(())
+}
+
+// Checks the next part of the pack.
+fn check(mut s: Stream, chunk: Bytes) -> Result[(), String] {
+    if s.before + list.len(chunk) > OBJECT_LIMIT {
+        return Error("over the limit of 512 MiB pack")
+    }
+    let mut at = 0u64
+    s.crc_from = 0
+    scan(mut s, chunk, mut at)?
+    match s.phase {
+        Trailer | Verified => {},
+        Object => add_sum(mut s.sum, chunk, at),
+        _ => {
+            add_sum(mut s.sum, chunk, at)
+            s.crc = std.crc32.update(s.crc, chunk, s.crc_from, at)
+        },
+    }
+    s.before += at
+    Ok(())
+}
+
+// Checks the next part of the pack and stores it.
+fn feed(mut s: Stream, chunk: Bytes) -> Result[(), String] waits {
+    check(mut s, chunk)?
+    if let Error(e) = host.write(mut s.file, chunk) {
+        s.unstored = true
+        return Error(store_error(e))
+    }
+    Ok(())
+}
+
+fn close_pack(take s: Stream) -> Result[Pack, String] waits {
+    if s.phase == Header {
+        let _ = header(s.held)?
+    }
+    if s.phase != Verified {
+        return Error("truncated at \(s.before)")
+    }
+    let Stream(
+        format: take format,
+        file: take file,
+        before,
+        held: take sum,
+        entries: take entries,
+        ids: take ids,
+        asked: take asked,
+        naming: take names,
+        decoder: take decoder,
+        ..,
+    ) = take s
+    let mut p = Pack(
+        format: take format,
+        file: take file,
+        size: before,
+        sum: take sum,
+        entries: take entries,
+        ids: take ids,
+        names: [],
+        input: list.with_capacity(32768),
+        input_at: 0,
+        decoder: take decoder,
+        bases: map.new(),
+        room: BASE_ROOM,
+    )
+    let mut naming = take names
+    resolve(mut p, take asked, mut naming)?
+    sort_names(mut p)?
+    Ok(take p)
+}

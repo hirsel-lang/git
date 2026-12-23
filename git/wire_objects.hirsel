@@ -1,0 +1,513 @@
+fn kind(code: u8) -> object.Kind {
+    match code {
+        1 => Commit,
+        2 => Tree,
+        3 => Blob,
+        4 => Tag,
+        _ => fail("unresolved object"),
+    }
+}
+
+fn apply_delta(base: Bytes, program: Bytes, offset: u64) -> Result[Bytes, String] {
+    let data = delta.apply(base, program, OBJECT_LIMIT)
+        ?=> |why| match why {
+            Memory => no_room(offset),
+            _ => "delta at \(offset) does not apply to its base",
+        }
+    Ok(take data)
+}
+
+fn no_room(offset: u64) -> String {
+    "not enough memory to inflate the object at \(offset)"
+}
+
+fn width(p: Pack) -> u64 noalloc {
+    object.width(p.format)
+}
+
+fn entry_id(p: Pack, i: u64) -> View[Bytes] in p noalloc {
+    let n = width(p)
+    list.slice(p.ids, i * n, i * n + n)
+}
+
+// Makes `input` hold the file from `at`, up to `end` or as much as fits.
+fn load(mut p: Pack, at: u64, end: u64) -> Result[(), String] waits {
+    let have = p.input_at + list.len(p.input)
+    if at >= p.input_at && at < have && (end <= have || at == p.input_at) {
+        return Ok(())
+    }
+    list.clear(mut p.input)
+    p.input_at = at
+    let n = host.read_at(mut p.file, at, mut p.input) ?=> |_| "cannot read the stored pack"
+    if n == 0 {
+        return Error("the stored pack is too short")
+    }
+    Ok(())
+}
+
+fn entry_end(p: Pack, i: u64) -> u64 noalloc {
+    if i + 1 == list.len(p.entries) {
+        p.size - width(p)
+    } else {
+        int.widen(p.entries[i + 1].offset)
+    }
+}
+
+fn inflate_entry(mut p: Pack, i: u64) -> Result[Bytes, String] waits {
+    let e = p.entries[i]
+    let offset: u64 = int.widen(e.offset)
+    let size: u64 = int.widen(e.size)
+    let end = entry_end(p, i)
+    let mut out: Bytes = []
+    // The decoder copies in wide steps only while the output has spare room.
+    list.try_reserve(mut out, size + 278) ?=> |_| no_room(offset)
+    if size > ROOMY {
+        spare(ROOMY) ?=> |_| no_room(offset)
+    }
+    std.flate.next_member(mut p.decoder)
+    let mut at = offset + int.widen(e.head)
+    loop {
+        load(mut p, at, end)?
+        let from = at - p.input_at
+        let to = order.min(list.len(p.input), end - p.input_at)
+        let step = std.flate.decode_step(mut p.decoder, mut out, p.input, from, to)
+            ?=> |_| "object at \(offset) does not inflate"
+        at += step.consumed
+        match step.stop {
+            Done => break,
+            NeedInput if at < end => {},
+            _ => return Error("object at \(offset) does not inflate"),
+        }
+    }
+    if list.len(out) != size || at != end {
+        return Error("object at \(offset) does not inflate")
+    }
+    Ok(take out)
+}
+
+// The first 42 bits of an ID above a 22-bit row number, so a plain sort of the keys groups
+// equal IDs. IDs that share those 42 bits stay in row order.
+fn sort_key(id: Bytes, row: u64) -> u64 noalloc {
+    list.word_be::[u64](id, 0) >> 22 << 22 | row
+}
+
+fn first_key(keys: List[u64], id: Bytes) -> u64 noalloc {
+    let key = sort_key(id, 0)
+    let mut low = 0u64
+    let mut high = list.len(keys)
+    while low < high {
+        let mid = (low + high) / 2
+        if keys[mid] < key {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+// The rows of `raw`, which holds one ID after another, by ID.
+fn sorted_rows(raw: Bytes, width: u64) -> Result[List[u64], String] {
+    let count = list.len(raw) / width
+    let mut keys: List[u64] = []
+    list.try_reserve(mut keys, count) ?=> |_| NO_MEMORY
+    for i in 0 .. count {
+        list.push(mut keys, sort_key(list.slice(raw, i * width, i * width + width), i))
+    }
+    list.sort_ordered(mut keys)
+    Ok(take keys)
+}
+
+const ROW: u64 = 4194303
+
+// Finds the first row at or after `low` that holds `id`, given the keys and the rows' IDs.
+fn find_row(keys: List[u64], raw: Bytes, id: Bytes) -> Option[u64] noalloc {
+    let n = list.len(id)
+    let mut at = first_key(keys, id)
+    let end = sort_key(id, ROW)
+    while at < list.len(keys) && keys[at] <= end {
+        let row = keys[at] & ROW
+        if list.slice(raw, row * n, row * n + n) == id {
+            return Some(at)
+        }
+        at += 1
+    }
+    None
+}
+
+fn find(p: Pack, id: Bytes) -> Option[u64] noalloc {
+    if list.len(id) != width(p) {
+        return None
+    }
+    let Some(at) = find_row(p.names, p.ids, id) else {
+        return None
+    }
+    Some(p.names[at] & ROW)
+}
+
+fn sort_names(mut p: Pack) -> Result[(), String] {
+    p.names = sorted_rows(p.ids, width(p))?
+    Ok(())
+}
+
+// The deltas whose bases are not known yet, and the ones that follow from each entry.
+type Links {
+    first: List[u32],
+    next: List[u32],
+    asked: Bytes,
+    keys: List[u64],
+    waiting: List[u32],
+}
+
+fn link(mut links: Links, parent: u64, child: u64) noalloc {
+    links.next[child] = links.first[parent]
+    links.first[parent] = int.narrow(child)
+}
+
+// Links the deltas that name entry `i` as their base by its ID.
+fn adopt(mut p: Pack, mut links: Links, i: u64) {
+    if list.is_empty(links.keys) {
+        return
+    }
+    let n = width(p)
+    let id = clone(entry_id(p, i))
+    let Some(start) = find_row(links.keys, links.asked, id) else {
+        return
+    }
+    let end = sort_key(id, ROW)
+    let mut at = start
+    while at < list.len(links.keys) && links.keys[at] <= end {
+        let row = links.keys[at] & ROW
+        at += 1
+        if list.slice(links.asked, row * n, row * n + n) != id {
+            continue
+        }
+        let child: u64 = int.widen(links.waiting[row])
+        if p.entries[child].kind != 7 {
+            // An earlier entry with the same ID has them.
+            return
+        }
+        p.entries[child].kind = 6
+        p.entries[child].base = int.narrow(i)
+        link(mut links, i, child)
+    }
+}
+
+// Refuses work that needs about `size` bytes in smaller pieces, unless they are free now.
+fn spare(size: u64) -> Result[(), Capacity] {
+    let mut probe: Bytes = []
+    list.try_reserve(mut probe, size)
+}
+
+// One delta base on the path from a whole object to the current delta.
+type Frame {
+    index: u64,
+    next: u32,
+    // None once dropped to save memory.
+    data: Option[Bytes],
+}
+
+// What the receiver's small allocations need at most. A large object must leave this much.
+const ROOMY: u64 = 1048576
+
+const PATH_ROOM: u64 = 67108864
+
+type Path {
+    frames: List[Frame],
+    held: u64,
+    // Frames before this one have dropped their data.
+    oldest: u64,
+}
+
+fn data_size(f: Frame) -> u64 noalloc {
+    match view f.data {
+        Some(data) => list.len(data),
+        None => 0,
+    }
+}
+
+fn keep(mut path: Path, at: u64, take data: Bytes) {
+    path.held += list.len(data)
+    path.frames[at].data = Some(take data)
+    path.oldest = order.min(path.oldest, at)
+    while path.held > PATH_ROOM && path.oldest < at {
+        path.held -= data_size(path.frames[path.oldest])
+        path.frames[path.oldest].data = None
+        path.oldest += 1
+    }
+}
+
+// Takes the last frame's data, rebuilt from the nearest frame that still has its own.
+fn take_base(mut p: Pack, mut path: Path) -> Result[Bytes, String] waits {
+    let last = list.len(path.frames) - 1
+    path.held -= data_size(path.frames[last])
+    if let Some(take kept) = replace(mut path.frames[last].data, None) {
+        return Ok(take kept)
+    }
+    let mut at = last
+    while at > 0 && path.frames[at].data == None {
+        at -= 1
+    }
+    let mut data: Bytes = []
+    if let Some(kept) = view path.frames[at].data {
+        list.try_reserve(mut data, list.len(kept))
+            ?=> |_| no_room(int.widen(p.entries[path.frames[last].index].offset))
+        list.append(mut data, kept)
+    } else {
+        data = inflate_entry(mut p, path.frames[at].index)?
+    }
+    while at < last {
+        let i = path.frames[at + 1].index
+        let program = inflate_entry(mut p, i)?
+        let next = apply_delta(data, program, int.widen(p.entries[i].offset))?
+        if path.frames[at].next != NONE && path.frames[at].data == None {
+            keep(mut path, at, replace(mut data, take next))
+        } else {
+            data = take next
+        }
+        at += 1
+    }
+    Ok(take data)
+}
+
+// Rebuilds and names every delta that depends on `root`, holding only the bases on the path
+// to the current one.
+fn resolve_from(
+    mut p: Pack,
+    mut links: Links,
+    mut naming: Naming,
+    root: u64,
+) -> Result[(), String] waits {
+    let code = p.entries[root].kind
+    let family = kind(code)
+    let mut path = Path(frames: [], held: 0, oldest: 0)
+    list.push(mut path.frames, Frame(index: root, next: links.first[root], data: None))
+    keep(mut path, 0, inflate_entry(mut p, root)?)
+    while !list.is_empty(path.frames) {
+        let top = list.len(path.frames) - 1
+        if path.frames[top].next == NONE {
+            path.held -= data_size(path.frames[top])
+            let _ = list.pop(mut path.frames)
+            path.oldest = order.min(path.oldest, list.len(path.frames))
+            continue
+        }
+        let child: u64 = int.widen(path.frames[top].next)
+        path.frames[top].next = links.next[child]
+        let depth = p.entries[path.frames[top].index].depth + 1
+        if depth > 4095 {
+            return Error("over the limit of 4095 delta links")
+        }
+        let base = take_base(mut p, mut path)?
+        let program = inflate_entry(mut p, child)?
+        let data = apply_delta(base, program, int.widen(p.entries[child].offset))?
+        if path.frames[top].next != NONE {
+            keep(mut path, top, take base)
+        }
+        p.entries[child].depth = depth
+        p.entries[child].kind = code
+        let mut id: Bytes = list.with_capacity(32)
+        name_start(mut naming, family, list.len(data))
+        name_add(mut naming, data)
+        name_finish(mut naming, mut id)?
+        list.copy_from_slice(mut p.ids, child * width(p), id)
+        adopt(mut p, mut links, child)
+        if links.first[child] != NONE {
+            list.push(mut path.frames, Frame(index: child, next: links.first[child], data: None))
+            keep(mut path, top + 1, take data)
+        }
+    }
+    Ok(())
+}
+
+fn resolve(mut p: Pack, take asked: Bytes, mut naming: Naming) -> Result[(), String] waits {
+    let count = list.len(p.entries)
+    let mut deltas = 0u64
+    for e in p.entries {
+        if e.kind > 4 {
+            deltas += 1
+        }
+    }
+    if deltas == 0 {
+        return Ok(())
+    }
+    let mut links = Links(
+        first: [],
+        next: [],
+        keys: sorted_rows(asked, width(p))?,
+        asked: take asked,
+        waiting: [],
+    )
+    list.try_reserve(mut links.first, count) ?=> |_| NO_MEMORY
+    list.fill(mut links.first, count, NONE)
+    list.try_reserve(mut links.next, count) ?=> |_| NO_MEMORY
+    list.fill(mut links.next, count, NONE)
+    list.try_reserve(mut links.waiting, list.len(links.keys)) ?=> |_| NO_MEMORY
+    for i in 0 .. count {
+        let e = p.entries[i]
+        if e.kind == 6 {
+            link(mut links, int.widen(e.base), i)
+        } else if e.kind == 7 {
+            list.push(mut links.waiting, int.narrow(i))
+        }
+    }
+    for i in 0 .. count {
+        if p.entries[i].kind <= 4 && p.entries[i].base == NONE {
+            adopt(mut p, mut links, i)
+        }
+    }
+    for i in 0 .. count {
+        if p.entries[i].base == NONE && links.first[i] != NONE {
+            resolve_from(mut p, mut links, mut naming, i)?
+        }
+    }
+    for first in 0 .. count {
+        if p.entries[first].kind <= 4 {
+            continue
+        }
+        let mut i = first
+        while p.entries[i].kind == 6 {
+            i = int.widen(p.entries[i].base)
+        }
+        let row: u64 = int.widen(p.entries[i].base)
+        let n = width(p)
+        let id = list.slice(links.asked, row * n, row * n + n)
+        return Error("delta base \(id_hex(id)) is not in the pack")
+    }
+    Ok(())
+}
+
+const BASE_ROOM: u64 = 16777216
+
+fn keep_base(mut p: Pack, i: u32, take data: Bytes) {
+    let cost = list.len(data) + 128
+    if cost > BASE_ROOM / 4 {
+        return
+    }
+    if cost > p.room {
+        p.bases = map.new()
+        p.room = BASE_ROOM
+    }
+    p.room -= cost
+    map.insert(mut p.bases, i, take data)
+}
+
+fn materialize(mut p: Pack, index: u64) -> Result[Bytes, String] waits {
+    let mut chain: List[u32] = []
+    let mut i: u32 = int.narrow(index)
+    let mut data: Bytes = loop {
+        if let Some(take kept) = map.remove(mut p.bases, i) {
+            p.room += list.len(kept) + 128
+            break take kept
+        }
+        let base = p.entries[int.widen(i)].base
+        if base == NONE {
+            break inflate_entry(mut p, int.widen(i))?
+        }
+        list.push(mut chain, i)
+        i = base
+    }
+    while let Some(child) = list.pop(mut chain) {
+        let program = inflate_entry(mut p, int.widen(child))?
+        let next = apply_delta(data, program, int.widen(p.entries[int.widen(child)].offset))?
+        keep_base(mut p, i, replace(mut data, take next))
+        i = child
+    }
+    Ok(take data)
+}
+
+pub fn metadata(p: Pack, id: Bytes) -> Option[(object.Kind, u64)] {
+    let Some(i) = find(p, id) else {
+        return None
+    }
+    let e = p.entries[i]
+    Some((kind(e.kind), int.widen(e.result)))
+}
+
+pub fn object(mut p: Pack, id: Bytes, expected: object.Kind) -> Result[Bytes, String] waits {
+    let Some(i) = find(p, id) else {
+        return Error("object \(id_hex(id)) is not in the pack")
+    }
+    let found = kind(p.entries[i].kind)
+    if expected != found {
+        return Error(
+            "object \(id_hex(id)) is a \(object.name(found)), not a \(object.name(expected))",
+        )
+    }
+    materialize(mut p, i)
+}
+
+pub fn root(mut p: Pack, rev: String) -> Result[Bytes, String] waits {
+    let mut id: Bytes = list.new()
+    if !std.hex.decode(mut id, string.as_bytes(rev)) || find(p, id) == None {
+        return Error("commit \(rev) is not in the pack")
+    }
+    let commit = object(mut p, id, Commit)?
+    let end = 5 + 2 * width(p)
+    if list.len(commit) <= end || !std.list.starts_with(commit, b"tree ") || commit[end] != 10 {
+        return Error("object \(rev) is not a well-formed commit")
+    }
+    let raw = list.slice(commit, 5, end)
+    let mut tree: Bytes = list.new()
+    if !oid(raw) || !std.hex.decode(mut tree, raw) {
+        return Error("object \(rev) is not a well-formed commit")
+    }
+    let _ = tree_entries(mut p, tree)?
+    Ok(take tree)
+}
+
+pub fn decode_tree(data: Bytes, id: Bytes, size: u64) -> Result[List[tree.Entry], String] {
+    let bad = "object \(id_hex(id)) is not a well-formed tree"
+    let format: object.Format = match size {
+        20 => Sha1,
+        32 => Sha256,
+        _ => return Error(bad),
+    }
+    Ok(
+        tree.decode(format, data)
+            ?=> |why| match why {
+                Malformed => clone(bad),
+                UnknownMode(mode) => "tree \(id_hex(id)) has mode \(quote(mode))",
+                Duplicate(name) => "tree \(id_hex(id)) names \"\(quote(name))\" twice",
+            },
+    )
+}
+
+pub fn tree_entries(mut p: Pack, id: Bytes) -> Result[List[tree.Entry], String] waits {
+    let body = object(mut p, id, Tree)?
+    spare(list.len(body) * 16) ?=> |_| "not enough memory to read the tree \(id_hex(id))"
+    decode_tree(body, id, width(p))
+}
+
+pub fn count(p: Pack) -> u64 {
+    list.len(p.entries)
+}
+
+/// The pack's own checksum, which names its files in a repository.
+pub fn checksum(p: Pack) -> Bytes {
+    clone(p.sum)
+}
+
+// Puts the names in the order of the whole IDs. Refuses an object held twice.
+fn order_names(mut p: Pack) -> Result[(), String] {
+    let count = list.len(p.names)
+    for i in 1 .. count {
+        let mut at = i
+        while at > 0 && p.names[at - 1] >> 22 == p.names[at] >> 22 {
+            let order = list.compare_bytes(
+                entry_id(p, p.names[at - 1] & ROW),
+                entry_id(p, p.names[at] & ROW),
+            )
+            if order == Equal {
+                return Error(
+                    "the pack holds object \(id_hex(entry_id(p, p.names[at] & ROW))) twice",
+                )
+            }
+            if order == Less {
+                break
+            }
+            list.swap(mut p.names, at - 1, at)
+            at -= 1
+        }
+    }
+    Ok(())
+}

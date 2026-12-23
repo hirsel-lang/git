@@ -1,0 +1,378 @@
+const REF_FORBIDDEN: Inline[u8, 256] = ref_forbidden()
+
+fn ref_forbidden() -> Inline[u8, 256] noalloc {
+    let mut bad: Inline[u8, 256] = [0; 256]
+    for b in 0u8 .. 33 {
+        bad[b] = 1
+    }
+    bad[127] = 1
+    bad[b'~'] = 1
+    bad[b'^'] = 1
+    bad[b':'] = 1
+    bad[b'?'] = 1
+    bad[b'*'] = 1
+    bad[b'['] = 1
+    bad[b'\\'] = 1
+    bad
+}
+
+pub fn valid_ref(name: String) -> bool {
+    valid_ref_bytes(string.as_bytes(name))
+}
+
+fn valid_ref_bytes(raw: Bytes) -> bool {
+    if !list.starts_with(raw, b"refs/") {
+        return false
+    }
+    let mut high = 0u8
+    let mut previous = b'/'
+    for i in 5u64 .. list.len(raw) {
+        let b = raw[i]
+        high |= b
+        if REF_FORBIDDEN[b] != 0 {
+            return false
+        }
+        if b == b'/'
+            && (previous == b'/' || previous == b'k' && list.slice(raw, i - 5, i) == b".lock")
+            || b == b'.' && (previous == b'/' || previous == b'.')
+            || b == b'{' && previous == b'@' {
+            return false
+        }
+        previous = b
+    }
+    previous != b'/'
+        && previous != b'.'
+        && !list.ends_with(raw, b".lock")
+        && (high < 128 || string.is_utf8(raw))
+}
+
+fn private_ref(name: String) -> bool {
+    name == "HEAD"
+        || string.starts_with(name, "refs/bisect/")
+        || string.starts_with(name, "refs/rewritten/")
+        || string.starts_with(name, "refs/worktree/")
+}
+
+type PackedRefs {
+    version: Option[(u64, u64, i64)],
+    raw: Bytes,
+    entries: List[(u64, u64)],
+}
+
+fn packed_name(rows: PackedRefs, i: u64) -> View[String] in rows {
+    let (a, b) = rows.entries[i]
+    option.unwrap(string.view_utf8(list.slice(rows.raw, a, b)))
+}
+
+fn packed_hex(rows: PackedRefs, width: u64, i: u64) -> View[String] in rows {
+    let end = rows.entries[i].0 - 1
+    option.unwrap(string.view_utf8(list.slice(rows.raw, end - 2 * width, end)))
+}
+
+fn packed_start(rows: PackedRefs, name: String) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(rows.entries)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let (a, b) = rows.entries[mid]
+        if list.compare_bytes(list.slice(rows.raw, a, b), string.as_bytes(name)) == Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn packed_version(common: Dir) -> Result[Option[(u64, u64, i64)], String] waits {
+    match host.stat(common, "packed-refs") {
+        Ok(Stat(kind: File, inode, size, modified_ns)) => Ok(Some((inode, size, modified_ns))),
+        Error(NotFound) => Ok(None),
+        _ => Error("cannot read Git packed references"),
+    }
+}
+
+fn cached_refs(mut repo: Repository) -> Option[PackedRefs] waits {
+    let cached = replace(mut repo.packed, None)
+    let Some(take rows) = take cached else {
+        return None
+    }
+    if packed_version(repo.common) == Ok(rows.version) {
+        return Some(take rows)
+    }
+    None
+}
+
+fn follows(raw: Bytes, entries: List[(u64, u64)], from: u64, to: u64) -> bool noalloc {
+    if list.is_empty(entries) {
+        return true
+    }
+    let (a, b) = entries[list.len(entries) - 1]
+    list.compare_bytes(list.slice(raw, a, b), list.slice(raw, from, to)) == Less
+}
+
+// Each byte class sets one bit in both nibble tables. A byte is unusual when
+// Git refuses it in a reference name, or when a pair rule or UTF-8 may apply.
+const ODD_LOW: Inline[u8, 16] = [3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 7, 25, 9, 1, 25, 21]
+
+const ODD_HIGH: Inline[u8, 16] = [1, 1, 2, 4, 0, 8, 0, 16, 1, 1, 1, 1, 1, 1, 1, 1]
+
+const HEX_LOW: Inline[u8, 16] = [1, 3, 3, 3, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0]
+
+const HEX_HIGH: Inline[u8, 16] = [0, 0, 0, 1, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+fn class32(raw: Bytes, at: u64, low: Simd[u8, 16], high: Simd[u8, 16]) -> u64 noalloc {
+    let v: Simd[u8, 32] = list.lanes(raw, at)
+    let nibble: Simd[u8, 32] = simd.splat(15)
+    let zero: Simd[u8, 32] = simd.splat(0)
+    let outside = simd.eq(simd.swizzle(low, v & nibble) & simd.swizzle(high, v >> 4), zero)
+    simd.bitmask(outside) ^ 0xffffffff
+}
+
+// Returns the newline ending an "<id> refs/<name>" row when wide comparisons alone
+// prove it valid, or 0 to leave the row to the exact checks.
+fn plain_row(raw: Bytes, start: u64, digits: u64) -> u64 noalloc {
+    let name = start + digits + 1
+    if list.len(raw) < 40 || name > list.len(raw) - 40 || raw[name - 1] != b' ' {
+        return 0
+    }
+    let hex_low = simd.from(HEX_LOW)
+    let hex_high = simd.from(HEX_HIGH)
+    if class32(raw, start, hex_low, hex_high) & class32(raw, start + digits - 32, hex_low, hex_high)
+        != 0xffffffff {
+        return 0
+    }
+    let prefix: u32 = list.word_le(raw, name)
+    if prefix != 0x73666572 || raw[name + 4] != b'/' {
+        return 0
+    }
+    let odd_low = simd.from(ODD_LOW)
+    let odd_high = simd.from(ODD_HIGH)
+    let slash: Simd[u8, 32] = simd.splat(b'/')
+    let dot: Simd[u8, 32] = simd.splat(b'.')
+    let kay: Simd[u8, 32] = simd.splat(b'k')
+    let mut at = name
+    let mut before_slash = 0u64
+    let mut before_dot = 0u64
+    while at + 32 <= list.len(raw) {
+        let v: Simd[u8, 32] = list.lanes(raw, at)
+        let odd = class32(raw, at, odd_low, odd_high)
+        let slashes = simd.bitmask(simd.eq(v, slash))
+        let dots = simd.bitmask(simd.eq(v, dot))
+        // A 'k' may end ".lock".
+        let ends = simd.bitmask(simd.eq(v, kay)) | slashes
+        let no_slash = ends << 1 | before_slash
+        let no_dot = (slashes | dots) << 1 | before_dot
+        let refused = odd | slashes & no_slash | dots & no_dot
+        if refused != 0 {
+            let first: u64 = int.widen(int.trailing_zeros(refused))
+            if raw[at + first] == b'\n' && (no_slash | no_dot) >> first & 1 == 0 {
+                return at + first
+            }
+            return 0
+        }
+        before_slash = no_slash >> 32
+        before_dot = no_dot >> 32
+        at += 32
+    }
+    0
+}
+
+fn packed_refs(repo: Repository) -> Result[PackedRefs, String] waits {
+    let version = packed_version(repo.common)?
+    let Some((_, size, _)) = version else {
+        return Ok(PackedRefs(version: None, raw: [], entries: []))
+    }
+    let mut packed: Bytes = []
+    std.file.read_bounded(repo.common, mut packed, "packed-refs", OBJECT_LIMIT)
+        ?=> |_| "cannot read Git packed references"
+    if list.len(packed) != size || packed_version(repo.common)? != version {
+        return Error("Git packed references changed while reading")
+    }
+    let digits = repo.width * 2
+    let mut entries: List[(u64, u64)] = list.with_capacity(size / (digits + 8))
+    let mut at = 0u64
+    let mut peelable = false
+    let mut sorted = true
+    while at < size {
+        let start = at
+        let plain = plain_row(packed, start, digits)
+        if plain != 0 {
+            at = plain + 1
+            sorted = sorted && follows(packed, entries, start + digits + 1, plain)
+            list.push(mut entries, (start + digits + 1, plain))
+            peelable = true
+            continue
+        }
+        let mut end = option.unwrap_or(std.list.find_byte(packed, start, size, b'\n'), size)
+        at = end
+        if end < size {
+            at += 1
+            if end > start && packed[end - 1] == b'\r' {
+                end -= 1
+            }
+        }
+        if packed[start] == b'#' {
+            if !string.is_utf8(list.slice(packed, start, end)) {
+                return Error("cannot read Git packed references")
+            }
+            peelable = false
+            continue
+        }
+        if packed[start] == b'^' {
+            if !peelable || !oid_bytes(repo.width, list.slice(packed, start + 1, end)) {
+                return Error("invalid peeled Git reference")
+            }
+            peelable = false
+            continue
+        }
+        let Some(space) = std.list.find_byte(packed, start, end, b' ') else {
+            return Error("invalid packed Git reference")
+        }
+        let offset = space + 1
+        let key = list.slice(packed, offset, end)
+        if !oid_bytes(repo.width, list.slice(packed, start, space)) || !valid_ref_bytes(key) {
+            let Some(name) = string.view_utf8(key) else {
+                return Error("cannot read Git packed references")
+            }
+            return Error("invalid packed Git reference \(name)")
+        }
+        sorted = sorted && follows(packed, entries, offset, end)
+        list.push(mut entries, (offset, end))
+        peelable = true
+    }
+    if !sorted {
+        list.sort_stable(
+            mut entries,
+            scoped fn(a: (u64, u64), b: (u64, u64)) -> Order {
+                list.compare_bytes(list.slice(packed, a.0, a.1), list.slice(packed, b.0, b.1))
+            },
+        )
+        for i in 1u64 .. list.len(entries) {
+            let (a, b) = entries[i - 1]
+            let (c, d) = entries[i]
+            if list.slice(packed, a, b) == list.slice(packed, c, d) {
+                let key = option.unwrap(string.view_utf8(list.slice(packed, c, d)))
+                return Error("invalid packed Git reference \(key)")
+            }
+        }
+    }
+    Ok(PackedRefs(version, raw: take packed, entries: take entries))
+}
+
+fn ref_value(
+    repo: Repository,
+    path: String,
+    mut packed: Option[PackedRefs],
+) -> Result[Option[String], String] waits {
+    value_at(repo, repo.head, path, mut packed)
+}
+
+fn value_at(
+    repo: Repository,
+    head: Dir,
+    path: String,
+    mut packed: Option[PackedRefs],
+) -> Result[Option[String], String] waits {
+    if path != "HEAD" && !valid_ref(path) {
+        return Error("invalid Git reference")
+    }
+    let dir = if private_ref(path) {
+        head
+    } else {
+        repo.common
+    }
+    match host.stat(dir, path) {
+        Ok(meta) => {
+            if let File = meta.kind {
+                let Some(take raw) = text(dir, path)? else {
+                    return Error("Git reference disappeared")
+                }
+                if oid(repo.width, raw) || string.starts_with(raw, "ref: ") {
+                    return Ok(Some(take raw))
+                }
+            }
+            return Error("invalid Git reference \(path)")
+        },
+        Error(NotFound) => (),
+        Error(_) => return Error("cannot inspect Git reference \(path)"),
+    }
+    packed_value(repo, path, mut packed)
+}
+
+fn packed_value(
+    repo: Repository,
+    path: String,
+    mut packed: Option[PackedRefs],
+) -> Result[Option[String], String] waits {
+    if private_ref(path) {
+        return Ok(None)
+    }
+    if let None = view packed {
+        packed = Some(packed_refs(repo)?)
+    }
+    if let Some(rows) = view packed {
+        let i = packed_start(rows, path)
+        if i < list.len(rows.entries) && packed_name(rows, i) == path {
+            let mut id = clone(packed_hex(rows, repo.width, i))
+            string.make_ascii_lower(mut id)
+            return Ok(Some(take id))
+        }
+    }
+    Ok(None)
+}
+
+pub fn direct(repo: Repository, name: String) -> Result[Option[object.Id], String] waits {
+    let mut packed: Option[PackedRefs] = None
+    direct_from(repo, name, mut packed)
+}
+
+fn direct_from(
+    repo: Repository,
+    name: String,
+    mut packed: Option[PackedRefs],
+) -> Result[Option[object.Id], String] waits {
+    let Some(raw) = ref_value(repo, name, mut packed)? else {
+        return Ok(None)
+    }
+    let Some(take id) = object.parse(repo.format, raw) else {
+        return Error("symbolic Git reference \(name)")
+    }
+    Ok(Some(take id))
+}
+
+fn follow_ref(
+    repo: Repository,
+    head: Dir,
+    name: String,
+    recurse: bool,
+    mut packed: Option[PackedRefs],
+) -> Result[(String, Option[String]), String] waits {
+    let mut path = clone(name)
+    for _ in 0u64 .. 16 {
+        let Some(take raw) = value_at(repo, head, path, mut packed)? else {
+            return Ok((take path, None))
+        }
+        if let Some(next) = string.strip_prefix(raw, "ref: ") {
+            if !valid_ref(next) {
+                return Error("invalid Git reference")
+            }
+            if !recurse {
+                return Ok((clone(next), None))
+            }
+            path = clone(next)
+            continue
+        }
+        return Ok((take path, Some(take raw)))
+    }
+    Error("too many symbolic Git references")
+}
+
+fn ref_id(
+    repo: Repository,
+    name: String,
+    mut packed: Option[PackedRefs],
+) -> Result[Option[String], String] waits {
+    let (_, take id) = follow_ref(repo, repo.head, name, true, mut packed)?
+    Ok(take id)
+}

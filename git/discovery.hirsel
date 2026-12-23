@@ -1,0 +1,252 @@
+fn repository_at(
+    root: Dir,
+    path: String,
+    open_dir: scoped fn(String) -> Result[Dir, String] waits,
+) -> Result[Option[(Dir, Dir, String)], String] waits {
+    if let Ok(git) = host.open_dir(root, ".git") {
+        return Ok(Some((git, git, "\(path)/.git")))
+    }
+    let mut raw = string.new()
+    match std.file.read_string_bounded(root, mut raw, ".git", 8192) {
+        Error(ReadError(Io(NotFound))) => return Ok(None),
+        Error(_) => return Error("cannot read .git"),
+        Ok(()) => (),
+    }
+    let Some(target) = string.strip_prefix(string.trim_ascii(raw), "gitdir: ") else {
+        return Error("invalid Git directory pointer")
+    }
+    let head_path = if string.starts_with(target, "/") {
+        clone(target)
+    } else {
+        "\(path)/\(target)"
+    }
+    let head = open_dir(head_path)?
+    let mut shared = string.new()
+    match std.file.read_string_bounded(head, mut shared, "commondir", 8192) {
+        Error(ReadError(Io(NotFound))) => Ok(Some((head, head, take head_path))),
+        Error(_) => Error("cannot read Git common directory"),
+        Ok(()) => {
+            let name = string.trim_ascii(shared)
+            let common = if string.starts_with(name, "/") {
+                clone(name)
+            } else {
+                "\(head_path)/\(name)"
+            }
+            Ok(Some((head, open_dir(common)?, take common)))
+        }
+    }
+}
+
+pub fn find(
+    d: Dir,
+    path: String,
+    trust: Trust,
+    open_dir: scoped fn(String) -> Result[Dir, String] waits,
+    current: scoped fn() -> Result[String, String] waits,
+) -> Result[(Repository, String), String] waits {
+    let mut relative = string.new()
+    let mut parent = clone(path)
+    loop {
+        let root = if parent == "." {
+            d
+        } else {
+            open_dir(parent)?
+        }
+        if let Some((head, common, _)) = repository_at(root, parent, open_dir)? {
+            return Ok((
+                open(head, common, trust)?,
+                if string.is_empty(relative) {
+                    "."
+                } else {
+                    take relative
+                },
+            ))
+        }
+        if parent == "." {
+            parent = current()?
+        }
+        let name = clone(std.path.name(parent))
+        if string.is_empty(name) {
+            return Error("no enclosing Git repository")
+        }
+        relative = if string.is_empty(relative) {
+            take name
+        } else {
+            "\(name)/\(relative)"
+        }
+        let next = if let Some(prefix) = std.path.parent(parent) {
+            if string.is_empty(prefix) {
+                return Error("no enclosing Git repository")
+            }
+            clone(prefix)
+        } else {
+            "."
+        }
+        parent = take next
+    }
+}
+
+pub fn pinned(mut repo: Repository, expected: object.Id) -> Result[Revision, String] waits {
+    let obj = read(mut repo, expected)?
+    if obj.kind != Commit {
+        return Error("Git object is not a commit")
+    }
+    let Some(take tree) = object.parse(repo.format, field(obj.body, "tree ", 1)?) else {
+        return Error("invalid Git tree")
+    }
+    Ok(Revision(id: clone(expected), tree: take tree))
+}
+
+fn octal(raw: Bytes, at: u64) -> Option[u8] {
+    if at + 3 > list.len(raw) {
+        return None
+    }
+    let mut value = 0u64
+    for i in at .. at + 3 {
+        if raw[i] < b'0' || raw[i] > b'7' {
+            return None
+        }
+        value = value * 8 + int.widen(raw[i] - b'0')
+    }
+    if value > 255 {
+        return None
+    }
+    Some(int.narrow(value))
+}
+
+fn unquote(raw: Bytes, start: u64) -> Option[(Bytes, u64)] {
+    let mut out: Bytes = []
+    let mut at = start + 1
+    while at < list.len(raw) {
+        let byte = raw[at]
+        at += 1
+        if byte == b'"' {
+            return Some((take out, at))
+        }
+        if byte != b'\\' {
+            list.push(mut out, byte)
+            continue
+        }
+        if at == list.len(raw) {
+            return None
+        }
+        let code = raw[at]
+        if let Some(value) = octal(raw, at) {
+            list.push(mut out, value)
+            at += 3
+            continue
+        }
+        at += 1
+        list.push(
+            mut out,
+            match code {
+                b'a' => 7,
+                b'b' => 8,
+                b't' => 9,
+                b'n' => 10,
+                b'v' => 11,
+                b'f' => 12,
+                b'r' => 13,
+                b'"' | b'\\' => code,
+                _ => return None,
+            },
+        )
+    }
+    None
+}
+
+fn alternates(dir: Dir, base: String) -> Result[List[String], String] waits {
+    let mut lines = string.new()
+    match std.file.read_string_bounded(dir, mut lines, "\(base)info/alternates", 1048576) {
+        Error(ReadError(Io(NotFound))) => Ok([]),
+        Error(_) => Error("cannot read Git alternate object directories"),
+        Ok(()) => store_names(lines, "\n"),
+    }
+}
+
+fn store_names(text: String, separator: String) -> Result[List[String], String] {
+    let mut names: List[String] = []
+    let input = string.as_bytes(text)
+    let stop = list.len(input)
+    if string.is_empty(separator) {
+        return Ok(take names)
+    }
+    let delimiter = string.as_bytes(separator)[0]
+    let mut start: u64 = 0
+    while start < stop {
+        if input[start] == b'"' {
+            if let Some((take decoded, after)) = unquote(input, start) {
+                if !list.is_empty(decoded) {
+                    let Ok(take path) = string.from_utf8(take decoded) else {
+                        return Error("cannot read Git alternate object directories")
+                    }
+                    list.push(mut names, take path)
+                }
+                start = after + 1
+                continue
+            }
+        }
+        let mut end = start
+        while end < stop && input[end] != delimiter {
+            end += 1
+        }
+        if end > start && input[start] != b'#' {
+            let path = string.from_utf8(clone(list.slice(input, start, end)))
+                ?=> |_| "cannot read Git alternate object directories"
+            list.push(mut names, take path)
+        }
+        start = end + 1
+    }
+    Ok(take names)
+}
+
+fn lender_path(from: String, path: String) -> String {
+    if string.starts_with(path, "/") || string.is_empty(from) {
+        clone(path)
+    } else {
+        "\(from)/\(path)"
+    }
+}
+
+pub fn local(
+    path: String,
+    trust: Trust,
+    open_dir: scoped fn(String) -> Result[(Dir, u64, u64), String] waits,
+) -> Result[Repository, String] waits {
+    let (base, _, _) = open_dir(path)?
+    let layout = repository_at(
+        base,
+        path,
+        scoped fn(p: String) -> Result[Dir, String] waits {
+            let (dir, _, _) = open_dir(p)?
+            Ok(dir)
+        },
+    )?
+    let (head, common, common_path) = match take layout {
+        Some(take dirs) => take dirs,
+        None => {
+            if option.is_none(text(base, "HEAD")?) {
+                return Error("not a Git repository")
+            }
+            (base, base, clone(path))
+        },
+    }
+    let mut repo = open(head, common, trust)?
+    let mut seen: Map[(u64, u64), ()] = map.new()
+    let mut paths: List[String] = ["\(common_path)/objects"]
+    let mut index = 0u64
+    while index < list.len(paths) {
+        let (dir, prefix) = clone(repo.databases[index])
+        for name in alternates(dir, prefix)? {
+            let place = lender_path(paths[index], name)
+            let (db, dev, ino) = open_dir(place)?
+            if !map.contains(seen, (dev, ino)) {
+                map.insert(mut seen, (dev, ino), ())
+                list.push(mut repo.databases, (db, ""))
+                list.push(mut paths, take place)
+            }
+        }
+        index += 1
+    }
+    Ok(take repo)
+}

@@ -1,0 +1,141 @@
+pub type Publication: key + send = Applied | Already | Busy | Stale(Option[object.Id])
+
+fn durable_parent(root: Dir, path: String) -> Result[Dir, String] waits {
+    let mut parent = root
+    let mut start = 0u64
+    while let Some(end) = string.find(path, start, "/") {
+        let part = string.slice(path, start, end)
+        ensure_child(parent, part)?
+        parent = durable_child(parent, part)?
+        start = end + 1
+    }
+    Ok(parent)
+}
+
+fn ensure_child(parent: Dir, part: String) -> Result[(), String] waits {
+    match host.mkdir(parent, part) {
+        Ok(()) | Error(Exists) => Ok(()),
+        Error(_) => Error("cannot create Git directory \(part)"),
+    }
+}
+
+fn durable_child(parent: Dir, part: String) -> Result[Dir, String] waits {
+    let child = host.open_dir(parent, part) ?=> |_| "cannot open Git directory \(part)"
+    host.sync_dir(parent) ?=> |_| "cannot sync Git directory containing \(part)"
+    Ok(child)
+}
+
+fn write_parent(
+    root: Dir,
+    path: String,
+    mut dirs: Map[String, (u64, Dir)],
+) -> Result[Dir, String] waits {
+    let mut parent = root
+    let mut start = 0u64
+    while let Some(end) = string.find(path, start, "/") {
+        let part = string.slice(path, start, end)
+        let prefix = string.slice(path, 0, end)
+        if let Some((inode, child)) = map.get(dirs, prefix) {
+            if let Ok(
+                Stat(kind: Directory, inode: current, ..),
+            ) = host.stat(parent, part) && current == inode {
+                parent = child
+                start = end + 1
+                continue
+            }
+        }
+        ensure_child(parent, part)?
+        let before = host.stat(parent, part) ?=> |_| "cannot inspect Git directory \(part)"
+        let child = durable_child(parent, part)?
+        let Ok(Stat(kind: Directory, inode: inode, ..)) = host.stat(parent, part) else {
+            return Error("cannot inspect Git directory \(part)")
+        }
+        if before.inode != inode {
+            return Error("Git directory changed while opening \(part)")
+        }
+        map.insert(mut dirs, clone(prefix), (inode, child))
+        parent = child
+        start = end + 1
+    }
+    Ok(parent)
+}
+
+// Refuses to write from what a structural open read.
+fn check_writable(repo: Repository) -> Result[(), String] {
+    match repo.trust {
+        Verified => Ok(()),
+        Structural => Error("this repository is open for reading only"),
+    }
+}
+
+pub fn write(repo: Repository, kind: object.Kind, body: Bytes) -> Result[object.Id, String] waits {
+    check_writable(repo)?
+    let (take id, path, raw) = loose_object(repo.format, kind, body)?
+    let parent = durable_parent(repo.common, path)?
+    install_loose(parent, path, id, raw)?
+    Ok(take id)
+}
+
+pub fn write_entries(
+    mut repo: Repository,
+    entries: List[tree.Entry],
+) -> Result[object.Id, String] waits {
+    let body = tree.encode(repo.format, entries) ?=> |_| "invalid Git tree"
+    write_cached(mut repo, Tree, body)
+}
+
+pub fn write_cached(
+    mut repo: Repository,
+    kind: object.Kind,
+    body: Bytes,
+) -> Result[object.Id, String] waits {
+    check_writable(repo)?
+    let (take id, path, raw) = loose_object(repo.format, kind, body)?
+    let parent = write_parent(repo.common, path, mut repo.write_dirs)?
+    install_loose(parent, path, id, raw)?
+    Ok(take id)
+}
+
+fn loose_object(
+    format: object.Format,
+    kind: object.Kind,
+    body: Bytes,
+) -> Result[(object.Id, String, Bytes), String] {
+    let header = "\(object.name(kind)) \(list.len(body))\0"
+    if list.len(body) > OBJECT_LIMIT - string.byte_len(header) {
+        return Error("Git object too large")
+    }
+    let id = object.identify(format, kind, body)
+    let hex = object.hex(id)
+    let path = "objects/\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, string.byte_len(hex)))"
+    let mut raw = string.into_bytes(take header)
+    list.append(mut raw, body)
+    Ok((take id, take path, take raw))
+}
+
+fn install_loose(parent: Dir, path: String, id: object.Id, raw: Bytes) -> Result[(), String] waits {
+    let leaf = std.path.name(path)
+    let mut previous: Bytes = []
+    match std.file.read_bounded(parent, mut previous, leaf, OBJECT_LIMIT) {
+        Ok(()) => {
+            let mut decoded: Bytes = []
+            std.flate.decode(mut decoded, Zlib, previous, OBJECT_LIMIT)
+                ?=> |_| "invalid existing Git object"
+            if decoded != raw {
+                return Error("existing Git object differs")
+            }
+            host.sync_dir(parent) ?=> |_| "cannot sync Git object directory"
+        },
+        Error(ReadError(Io(NotFound))) => {
+            let mut packed: Bytes = []
+            std.flate.encode(mut packed, Zlib, raw, option.unwrap(std.flate.checked_level(6)))
+            if list.len(packed) > OBJECT_LIMIT {
+                return Error("compressed Git object too large")
+            }
+            std.file.replace(parent, leaf, packed)
+                ?=> |_| "cannot durably install Git object \(object.hex(id))"
+        },
+        Error(_) => return Error("cannot read existing Git object \(object.hex(id))"),
+    }
+    Ok(())
+}
