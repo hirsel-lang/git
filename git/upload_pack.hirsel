@@ -124,6 +124,7 @@ fn greeting(
     repo: Repository,
     rules: UploadRules,
     refs: List[protocol.Ref],
+    alone: bool,
 ) -> Result[Bytes, String] waits {
     let mut out: Bytes = []
     let version = rules.version
@@ -160,13 +161,17 @@ fn greeting(
         if rules.reachable {
             string.push(mut caps, " allow-reachable-sha1-in-want")
         }
-        if rules.filters {
-            string.push(mut caps, " filter")
+        // Meant for clients that ask by separate requests, and those see the greeting alone.
+        if alone {
+            string.push(mut caps, " no-done")
         }
         if !list.is_empty(refs) && refs[0].name == "HEAD" {
             if let Some(target) = view refs[0].target {
                 string.push(mut caps, " symref=HEAD:\(target)")
             }
+        }
+        if rules.filters {
+            string.push(mut caps, " filter")
         }
         string.push(mut caps, " object-format=\(format) agent=hirsel-git")
         if list.is_empty(refs) {
@@ -355,6 +360,8 @@ type UploadAsk {
     band: u64,
     multi: u64,
     wait_done: bool,
+    // Whether the pack may follow "ready" at once.
+    no_done: bool,
     done: bool,
 }
 
@@ -388,6 +395,7 @@ fn new_upload(v2: bool) -> UploadAsk {
         },
         multi: 0,
         wait_done: false,
+        no_done: false,
         done: false,
     )
 }
@@ -412,6 +420,9 @@ fn upload_feature(mut ask: UploadAsk, rules: UploadRules, word: String) -> Resul
         },
         "wait-for-done" if v2 => {
             ask.wait_done = true
+        },
+        "no-done" if !v2 => {
+            ask.no_done = true
         },
         "multi_ack" if !v2 => {
             ask.multi = 1
@@ -1366,6 +1377,170 @@ fn fetch_response(
     Ok(true)
 }
 
+// What the common commits found so far spare the client.
+type CommonGround {
+    history: History,
+    // The commits that must each lead to a common one.
+    starts: List[u64],
+    // Where the history ends that either side has.
+    edge: Map[u64, ()],
+    leads: Bytes,
+    oldest: u64,
+    // How many common commits this knows, and whether they were enough.
+    known: u64,
+    enough: bool,
+}
+
+fn new_ground(
+    mut repo: Repository,
+    ask: UploadAsk,
+    bounds: Boundary,
+) -> Result[CommonGround, String] waits {
+    let mut history = open_history(mut repo)?
+    let mut starts: List[u64] = []
+    for id in ask.wants {
+        if let Some(pos) = history_ref(mut repo, mut history, id)? {
+            list.push(mut starts, pos)
+        }
+    }
+    let mut edge: Map[u64, ()] = map.new()
+    for (id, _) in ask.old {
+        map.insert(mut edge, history_add(mut history, id)?, ())
+    }
+    for id in bounds.shallow {
+        map.insert(mut edge, history_add(mut history, id)?, ())
+    }
+    // The client has these commits, but nothing below them.
+    let mut parents: List[u64] = []
+    for id in bounds.unshallow {
+        let pos = history_add(mut history, id)?
+        history_links(mut repo, mut history, pos, mut parents)?
+        list.append(mut starts, parents)
+    }
+    Ok(CommonGround(
+        history: take history,
+        starts: take starts,
+        edge: take edge,
+        leads: [],
+        oldest: 0xffffffffffffffff,
+        known: 0,
+        enough: false,
+    ))
+}
+
+fn history_date(mut repo: Repository, mut history: History, pos: u64) -> Result[u64, String] waits {
+    if pos < history.graph.count {
+        return graph_date(mut history.graph, pos)
+    }
+    let at = pos - history.graph.count
+    read_missing(mut repo, mut history, at)?
+    Ok(history.dates[at])
+}
+
+// Whether a pack made now would spare the client all it can.
+fn is_enough(
+    mut repo: Repository,
+    mut ground: CommonGround,
+    common: List[object.Id],
+) -> Result[bool, String] waits {
+    if ground.known == list.len(common) {
+        return Ok(ground.enough)
+    }
+    let mut parents: List[u64] = []
+    for id in list.slice(common, ground.known, list.len(common)) {
+        let pos = history_add(mut ground.history, id)?
+        let date = history_date(mut repo, mut ground.history, pos)?
+        ground.oldest = order.min(ground.oldest, date)
+        // Whoever has a commit has its parents too, except where their history ends.
+        list.clear(mut parents)
+        if !map.contains(ground.edge, pos) {
+            history_links(mut repo, mut ground.history, pos, mut parents)?
+        }
+        cover(mut ground.leads, ground.history)
+        ground.leads[pos] = 1
+        for parent in parents {
+            ground.leads[parent] = 1
+        }
+    }
+    ground.known = list.len(common)
+    ground.enough = false
+    let mut seen: Bytes = []
+    for i in 0u64 .. list.len(ground.starts) {
+        let start = ground.starts[i]
+        if !leads_to_common(mut repo, mut ground, mut seen, start)? {
+            return Ok(false)
+        }
+    }
+    ground.enough = true
+    Ok(true)
+}
+
+// Past the start it follows no commit older than every common one, so it can miss one behind a wrong date. The
+// client then only goes on naming what it has.
+fn leads_to_common(
+    mut repo: Repository,
+    mut ground: CommonGround,
+    mut seen: Bytes,
+    start: u64,
+) -> Result[bool, String] waits {
+    // The commits between the start and the current one, each with the length of `open` at which
+    // all its parents are done.
+    let mut path: List[(u64, u64)] = []
+    let mut open: List[u64] = [start]
+    let mut parents: List[u64] = []
+    while let Some(pos) = list.pop(mut open) {
+        cover(mut seen, ground.history)
+        cover(mut ground.leads, ground.history)
+        if ground.leads[pos] != 0 {
+            for (above, _) in path {
+                ground.leads[above] = 1
+            }
+            return Ok(true)
+        }
+        if pos == start || seen[pos] == 0 {
+            seen[pos] = 1
+            if !map.contains(ground.edge, pos)
+                && (pos == start
+                    || history_date(mut repo, mut ground.history, pos)? >= ground.oldest) {
+                history_links(mut repo, mut ground.history, pos, mut parents)?
+                list.push(mut path, (pos, list.len(open)))
+                let mut i = list.len(parents)
+                while i > 0 {
+                    i -= 1
+                    list.push(mut open, parents[i])
+                }
+            }
+        }
+        while !list.is_empty(path) && path[list.len(path) - 1].1 == list.len(open) {
+            let _ = list.pop(mut path)
+        }
+    }
+    Ok(false)
+}
+
+// History that cannot be read here is no reason to end the talk: "not yet" is always safe to say.
+fn enough(
+    mut repo: Repository,
+    ask: UploadAsk,
+    bounds: Boundary,
+    mut ground: Option[CommonGround],
+    common: List[object.Id],
+) -> bool waits {
+    if list.is_empty(common) {
+        return false
+    }
+    if option.is_none(ground) {
+        let Ok(take made) = new_ground(mut repo, ask, bounds) else {
+            return false
+        }
+        ground = Some(take made)
+    }
+    if let Some(mut held) = ground {
+        return result.unwrap_or(is_enough(mut repo, mut held, common), false)
+    }
+    false
+}
+
 fn old_upload(
     mut repo: Repository,
     rules: UploadRules,
@@ -1400,6 +1575,7 @@ fn old_upload(
         transmit(talk, out)?
     }
     let mut common: List[object.Id] = []
+    let mut ground: Option[CommonGround] = None
     loop {
         list.clear(mut ask.haves)
         loop {
@@ -1420,17 +1596,33 @@ fn old_upload(
                 _ => return Error("incomplete negotiation"),
             }
         }
-        let shared = confirmed(mut repo, rules, mut offer, ask.haves)?
+        let found = confirmed(mut repo, rules, mut offer, ask.haves)?
+        let mut ready = false
+        let mut missed = false
+        let mut next = 0u64
         list.clear(mut out)
-        for id in shared {
-            if ask.multi == 2 {
-                wire.line(mut out, "ACK \(object.hex(id)) common")
-            } else if ask.multi == 1 {
-                wire.line(mut out, "ACK \(object.hex(id)) continue")
-            } else if list.is_empty(common) {
-                wire.line(mut out, "ACK \(object.hex(id))")
+        for id in ask.haves {
+            if next < list.len(found) && found[next] == id {
+                next += 1
+                if ask.multi == 2 {
+                    wire.line(mut out, "ACK \(object.hex(id)) common")
+                } else if ask.multi == 1 {
+                    wire.line(mut out, "ACK \(object.hex(id)) continue")
+                } else if list.is_empty(common) {
+                    wire.line(mut out, "ACK \(object.hex(id))")
+                }
+                list.push(mut common, clone(id))
+                continue
             }
-            list.push(mut common, clone(id))
+            missed = true
+            if ask.multi > 0 && enough(mut repo, ask, bounds, mut ground, common) {
+                if ask.multi == 2 {
+                    ready = true
+                    wire.line(mut out, "ACK \(object.hex(id)) ready")
+                } else {
+                    wire.line(mut out, "ACK \(object.hex(id)) continue")
+                }
+            }
         }
         if ask.done {
             if list.is_empty(common) {
@@ -1439,10 +1631,18 @@ fn old_upload(
                 wire.line(mut out, "ACK \(object.hex(common[list.len(common)-1]))")
             }
         } else if ask.multi > 0 || list.is_empty(common) {
-            if ask.multi == 2 && !list.is_empty(common) {
+            if ask.multi == 2
+                && !missed
+                && !list.is_empty(ask.haves)
+                && enough(mut repo, ask, bounds, mut ground, common) {
+                ready = true
                 wire.line(mut out, "ACK \(object.hex(common[list.len(common)-1])) ready")
             }
             wire.line(mut out, "NAK")
+            if ready && ask.no_done {
+                ask.done = true
+                wire.line(mut out, "ACK \(object.hex(common[list.len(common)-1]))")
+            }
         }
         if !list.is_empty(out) {
             transmit(talk, out)?
@@ -1489,7 +1689,7 @@ fn upload_conversation(
         } else {
             bad_hooks_path(repo)
         }
-        greet_with(talk, greeting(repo, rules, offer.refs)?, why)?
+        greet_with(talk, greeting(repo, rules, offer.refs, mode == Advertise)?, why)?
     }
     if mode == Advertise {
         return Ok(())
