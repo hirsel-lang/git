@@ -105,7 +105,7 @@ fn reset_tree(
             && mode == Mixed
             && !request.announce
             && !index.any_flagged(repo.format, data) {
-            return reset_in_parts(mut repo, worktree, mut index_file, input, request)
+            return reset_mixed_stream(mut repo, worktree, mut index_file, input, request)
         }
     }
     let rows = rows_to_edit(repo, input)?
@@ -816,19 +816,19 @@ fn reset_hard_stream(
     Ok(Done([], false))
 }
 
-// As `reset_tree` for `Hard` and `Mixed`, without holding every row.
-fn reset_in_parts(
+// As `reset_tree` for `Mixed`, copying the rows that stay instead of holding every row.
+fn reset_mixed_stream(
     mut repo: Repository,
     worktree: Dir,
     mut index_file: Option[lockfile.Lock],
     input: Option[(Bytes, i64)],
     request: ResetRequest,
 ) -> Result[ResetOutcome, String] waits {
-    let mut work = work_files(repo, worktree, request.here, [])
-    let mixed = request.mode == Mixed
-    if mixed {
-        work.sizes = Reading
+    let Some((data, modified_ns)) = input else {
+        return Error("cannot read Git index")
     }
+    let mut work = work_files(repo, worktree, request.here, [])
+    work.sizes = Reading
     let root = if let Some(tip) = request.target {
         Some(clone(tip.tree))
     } else {
@@ -838,92 +838,141 @@ fn reset_in_parts(
     let mut files = tree_beside(mut repo, root, take known)?
     let mut next = index.draft(repo.format, input, room_beside(input))?
     let mut unstaged: List[Unstaged] = []
-    // Only the rows that the edits and the attributes need, and where each is in `next`.
-    let mut plan = empty_plan()
-    let mut places: List[u64] = []
-    let Some((data, modified_ns)) = input else {
-        return Error("cannot read Git index")
-    }
+    let mut folder: Bytes = []
+    let mut count = 0u64
     let mut from = index.scan(repo.format, data, modified_ns)?
-    let mut held: Option[index.Entry] = None
-    let mut more = true
-    while more {
-        let mut rows: List[index.Entry] = list.with_capacity(ROWS_AT_ONCE + 3)
-        if let Some(take row) = replace(mut held, None) {
-            list.push(mut rows, take row)
+    let v4 = index.scan_version(from) == 4
+    let mut has_row = index.scan_step(mut from, data)?
+    while has_row || files.next != None {
+        count += 1
+        if count % ROWS_AT_ONCE == 0 {
+            forget_directory(mut work)
+            forget_plain_scopes(mut repo)
         }
-        while index.scan_next(mut from, data)? {
-            let row = index.scan_row(from, data)?
-            // The versions of an unmerged path stay together.
-            if list.len(rows) >= ROWS_AT_ONCE && rows[list.len(rows) - 1].path != row.path {
-                held = Some(take row)
-                break
+        // A folder that the index and the target have alike.
+        let mut alike = false
+        if let Some((path, entry)) = view files.next && entry.mode == Directory {
+            alike = true
+            let name = object.path_bytes(path)
+            if list.len(folder) != list.len(name) + 1 || !list.starts_with(folder, name) {
+                list.clear(mut folder)
+                list.append(mut folder, name)
+                list.push(mut folder, b'/')
             }
-            list.push(mut rows, take row)
         }
-        more = held != None
-        check_rows(rows)?
-        let beside = files_upto(mut files, mut repo, rows, !more)?
-        let mut part = replace_with(
-            mut work,
-            mut repo,
-            rows,
-            beside,
-            if mixed {
-                IndexOnly
+        let mut side = Greater
+        let mut same = false
+        if has_row {
+            let name = if v4 {
+                index.scan_path(from)
             } else {
-                Overwrite
-            },
-        )?
-        if mixed && request.refresh {
-            for take row in unstaged_rows(mut work, mut repo, mut part.rows)? {
+                index.scan_name(from, data)
+            }
+            if !object.is_index_path(name) {
+                return Error("invalid Git index path")
+            }
+            let mode = index.scan_mode(from)
+            if mode == Submodule {
+                let _ = row_name(index.scan_row_in(from, data)?)?
+            }
+            if alike {
+                side = if list.starts_with(name, folder) {
+                    Equal
+                } else {
+                    list.compare_bytes(name, folder)
+                }
+                same = side == Equal && index.scan_stage(from) == 0
+            } else if let Some((path, entry)) = view files.next {
+                side = list.compare_bytes(name, object.path_bytes(path))
+                let wanted: tree.Mode = if entry.mode == GroupWritable {
+                    File
+                } else {
+                    entry.mode
+                }
+                same = side == Equal
+                    && index.scan_stage(from) == 0
+                    && mode == wanted
+                    && index.scan_id(from, data) == entry.id
+            } else {
+                side = Less
+            }
+            if same && request.refresh {
+                let recorded = index.scan_raw_stat(from, data)
+                let racy = index.scan_racy(from, data)
+                let mut stat = clone(recorded)
+                if racy {
+                    index.doubt(mut stat)
+                }
+                let state = scan_entry_state(mut work, mut repo, name, mode, stat, from, data)?
+                let intent = index.scan_intent_to_add(from)
+                if let Some(status) = unstaged_status(mut work, name, intent, state)? {
+                    let index.Entry(path: take path, ..) = index.scan_row_in(from, data)?
+                    list.push(mut unstaged, Unstaged(path: take path, status))
+                }
+                let mut fresh = clone(stat)
+                if let Same(seen) = state && mode != Submodule && !intent {
+                    fresh = record_stat(work, stat, seen)
+                }
+                if racy || fresh != recorded {
+                    let mut row = index.scan_row_in(from, data)?
+                    row.stat = take fresh
+                    let _ = index.add_row(mut next, input, row)?
+                } else {
+                    let _ = index.copy_row(mut next, input, from, data)?
+                }
+            } else if same {
+                let _ = index.copy_row(mut next, input, from, data)?
+            }
+        }
+        if alike && side == Greater {
+            pass_file(mut files, mut repo)?
+            continue
+        }
+        if same || side == Less {
+            has_row = index.scan_step(mut from, data)?
+            if same && !alike {
+                pass_file(mut files, mut repo)?
+            }
+            continue
+        }
+        if alike {
+            // A folder with an unmerged file has no recorded tree.
+            return Error("unsorted Git index")
+        }
+        let Some((path, entry)) = replace(mut files.next, None) else {
+            break
+        }
+        pass_file(mut files, mut repo)?
+        let mut fresh: List[index.Entry] = [new_row(repo, path, entry.mode, entry.id)?]
+        if side == Equal {
+            index.keep_bits(mut fresh[0], index.scan_row_in(from, data)?, true)
+        }
+        if request.refresh {
+            for take row in unstaged_rows(mut work, mut repo, mut fresh)? {
                 list.push(mut unstaged, take row)
             }
         }
-        let WorkPlan(rows: take after, edits: take edits, blocked: take blocked, ..) = take part
-        // The edits that write are in the order of their rows.
-        let mut first = list.len(plan.edits)
-        for take edit in take edits {
-            list.push(mut plan.edits, take edit)
-        }
-        for i in 0u64 .. list.len(after) {
-            let place = index.add_row(mut next, input, after[i])?
-            while first < list.len(plan.edits) && plan.edits[first].target == None {
-                first += 1
-            }
-            let written = first < list.len(plan.edits) && plan.edits[first].target == Some(i)
-            if written {
-                plan.edits[first].target = Some(list.len(plan.rows))
-                first += 1
-            }
-            if written || list.ends_with(object.path_bytes(after[i].path), b".gitattributes") {
-                list.push(mut plan.rows, clone(after[i]))
-                list.push(mut places, place)
+        let _ = index.add_row(mut next, input, fresh[0])?
+        // The other versions of an unmerged path go with the first.
+        while side == Equal && has_row {
+            has_row = index.scan_step(mut from, data)?
+            if has_row
+                && (
+                    if v4 {
+                        index.scan_path(from)
+                    } else {
+                        index.scan_name(from, data)
+                    }
+                )
+                    != object.path_bytes(path) {
+                break
             }
         }
-        for take found in take blocked {
-            list.push(mut plan.blocked, take found)
-        }
-        // The rows are in order, so few folders come back. A small record kept for each would
-        // hold a whole block of the memory that its rows had.
-        forget_directory(mut work)
-        forget_plain_scopes(mut repo)
     }
-    if !list.is_empty(plan.blocked) {
-        return Ok(Refused(clone(plan.blocked)))
-    }
-    apply_work(mut work, mut repo, mut plan, None)?
-    for i in 0u64 .. list.len(places) {
-        index.restate(mut next, places[i], plan.rows[i].stat)
-    }
-    let raw = index.sealed(take next, input, mixed)?
-    let records = if mixed {
-        KeepTrees
-    } else {
-        AddTrees(clone(root))
-    }
+    check_index_hook(repo)?
+    let raw = index.sealed(take next, input, true)?
     let file = option.unwrap(replace(mut index_file, None))
-    finish_index_with_tree(mut repo, take file, take raw, records, mixed)?
+    finish_index_with_tree(mut repo, take file, take raw, KeepTrees, true)?
     Ok(Done(take unstaged, false))
 }
 
