@@ -34,14 +34,16 @@ pub fn decode(format: object.Format, input: Bytes) -> Result[List[Entry], String
 
 // Only `Folders` accepts a sparse index, whose rows of mode `Directory` stand for whole folders.
 /// As `decode`, but leaves out the rows below `folders`, which end in a slash and are in the order
-/// of the index. Those rows are still checked.
+/// of the index. Those rows are still checked. Also returns where the extensions start.
 pkg fn decode_outside(
     format: object.Format,
     input: Bytes,
     folders: List[Bytes],
-) -> Result[List[Entry], String] {
+) -> Result[(List[Entry], u64), String] {
     let mut extra: List[(object.Id, object.Kind)] = []
-    parse_entries(format, input, Inspect, folders, [], false, mut extra)
+    let mut tail = 0u64
+    let rows = parse_entries(format, input, Inspect, folders, [], false, mut extra, mut tail)?
+    Ok((take rows, tail))
 }
 
 /// As `decode_outside`, with one row of mode `Directory` for each of `folders` that has rows, which
@@ -53,7 +55,8 @@ pkg fn decode_folding(
     trees: List[object.Id],
 ) -> Result[List[Entry], String] {
     let mut extra: List[(object.Id, object.Kind)] = []
-    parse_entries(format, input, Folders, folders, trees, false, mut extra)
+    let mut tail = 0u64
+    parse_entries(format, input, Folders, folders, trees, false, mut extra, mut tail)
 }
 
 // `Half` is for either file of a split index, whose rows need not be sorted or have a path.
@@ -61,7 +64,8 @@ type IndexUse: key = Inspect | Rewrite | Folders | Half
 
 fn parse(format: object.Format, input: Bytes, usage: IndexUse) -> Result[List[Entry], String] {
     let mut extra: List[(object.Id, object.Kind)] = []
-    parse_entries(format, input, usage, [], [], false, mut extra)
+    let mut tail = 0u64
+    parse_entries(format, input, usage, [], [], false, mut extra, mut tail)
 }
 
 /// The entries, then the objects that the cache tree and the resolve-undo records name. Only the
@@ -72,7 +76,8 @@ pkg fn all_named(
 ) -> Result[(List[Entry], List[(object.Id, object.Kind)]), String] {
     check_trailer(format, input)?
     let mut ids: List[(object.Id, object.Kind)] = []
-    let rows = parse_entries(format, input, Folders, [], [], true, mut ids)?
+    let mut tail = 0u64
+    let rows = parse_entries(format, input, Folders, [], [], true, mut ids, mut tail)?
     Ok((take rows, take ids))
 }
 
@@ -559,7 +564,10 @@ fn skip_below(mut c: Cursor, format: object.Format, data: Bytes, folder: Bytes) 
     let width = object.width(format)
     let end = c.end
     let above = list.len(folder)
-    let mut plain = object.is_plain(list.slice(data, c.from, c.to))
+    let slash: Simd[u8, 32] = simd.splat(b'/')
+    let dot: Simd[u8, 32] = simd.splat(b'.')
+    let zero: Simd[u8, 32] = simd.splat(0u8)
+    let (mut low, mut high) = dotted_part(list.slice(data, c.from, c.to))
     let mut left = c.left
     let mut at = c.at
     let mut row = c.row
@@ -583,8 +591,7 @@ fn skip_below(mut c: Cursor, format: object.Format, data: Bytes, folder: Bytes) 
         // A whole block can be read from any byte of the name.
         if next > end
             || nul + 32 > list.len(data)
-            || list.word_be::[u64](data, next - 8) << (8 * (8 - (next - nul))) != 0
-            || data[nul - 1] == b'/' {
+            || list.word_be::[u64](data, next - 8) << (8 * (8 - (next - nul))) != 0 {
             break
         }
         let old = to - from
@@ -606,14 +613,30 @@ fn skip_below(mut c: Cursor, format: object.Format, data: Bytes, folder: Bytes) 
             || shared < old && data[from + shared] > data[name + shared] {
             break
         }
-        plain = plain && plain_until(data, name + shared - order.min(shared, 1), nul)
-        if !plain {
+        // The name before this one is good, so only what differs and the part it is in count.
+        let changed = name + shared - 1
+        let block: Simd[u8, 32] = list.lanes(data, changed)
+        let slashes: u64 = int.widen(simd.bitmask(simd.eq(block, slash)))
+        let dots: u64 = int.widen(simd.bitmask(simd.eq(block, dot)))
+        let zeros: u64 = int.widen(simd.bitmask(simd.eq(block, zero)))
+        let faults = slashes & ((slashes | dots | zeros) >> 1)
+        let good = if zeros != 0 {
+            let stop: u64 = int.widen(int.trailing_zeros(zeros))
+            changed + stop == nul && faults & ((1u64 << stop) - 1) == 0
+        } else {
+            faults == 0 && plain_until(data, changed + 31, nul)
+        }
+        if !good || shared > low && shared <= high {
             // Another name can be good too, such as one that starts with a dot.
             let path = list.slice(data, name, nul)
             if !object.is_index_path(path) {
                 break
             }
-            plain = object.is_plain(path)
+            let dotted = dotted_part(path)
+            low = dotted.0
+            high = dotted.1
+        } else if shared <= low {
+            low = NO_PART
         }
         left -= 1
         row = at
@@ -639,8 +662,30 @@ fn skip_below(mut c: Cursor, format: object.Format, data: Bytes, folder: Bytes) 
     }
 }
 
-// Whether the first zero byte is at `nul` and no slash ahead of it comes before another or a dot.
-// The text goes on for a block behind `nul`.
+const NO_PART: u64 = 0xffffffffffffffff
+
+// Where the first part of a path that starts with a dot starts, and where the last one ends.
+fn dotted_part(path: Bytes) -> (u64, u64) noalloc {
+    let mut low = NO_PART
+    let mut high = 0u64
+    if object.is_plain(path) {
+        return (low, high)
+    }
+    let mut start = 0u64
+    for at in 0u64 .. list.len(path) + 1 {
+        if at == list.len(path) || path[at] == b'/' {
+            if start < at && path[start] == b'.' {
+                low = order.min(low, start)
+                high = at
+            }
+            start = at + 1
+        }
+    }
+    (low, high)
+}
+
+// Whether the first zero byte is at `nul` and no slash ahead of it comes before another, a dot or
+// that byte. The text goes on for a block behind `nul`.
 fn plain_until(data: Bytes, start: u64, nul: u64) -> bool noalloc {
     let slash: Simd[u8, 32] = simd.splat(b'/')
     let dot: Simd[u8, 32] = simd.splat(b'.')
@@ -651,7 +696,7 @@ fn plain_until(data: Bytes, start: u64, nul: u64) -> bool noalloc {
         let slashes: u64 = int.widen(simd.bitmask(simd.eq(block, slash)))
         let dots: u64 = int.widen(simd.bitmask(simd.eq(block, dot)))
         let zeros: u64 = int.widen(simd.bitmask(simd.eq(block, zero)))
-        let faults = slashes & ((slashes | dots) >> 1)
+        let faults = slashes & ((slashes | dots | zeros) >> 1)
         if zeros != 0 {
             let stop: u64 = int.widen(int.trailing_zeros(zeros))
             return at + stop == nul && faults & ((1u64 << stop) - 1) == 0
@@ -673,6 +718,7 @@ fn parse_entries(
     trees: List[object.Id],
     collect: bool,
     mut extra_ids: List[(object.Id, object.Kind)],
+    mut tail: u64,
 ) -> Result[List[Entry], String] {
     let mut c = start(format, input)?
     let mut rows: List[Entry] = list.with_capacity(
@@ -723,6 +769,7 @@ fn parse_entries(
         list.push(mut rows, entry_at(c, format, input, take path))
     }
     finish(c, format, input, usage, collect, mut extra_ids)?
+    tail = c.at
     Ok(take rows)
 }
 
