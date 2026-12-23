@@ -98,6 +98,8 @@ pub type Resumption: key = Continue | Skip
 type Trip {
     head: object.Id,
     root: object.Id,
+    // The empty commit that stands for no commit, once a step needs one.
+    nothing: Option[object.Id],
     moves: List[(object.Id, String)],
     notes: List[ReplayNote],
     labels: Map[String, object.Id],
@@ -134,10 +136,11 @@ type Trip {
     end: ReplayEnd,
 }
 
-fn new_trip(head: Revision, total: u64) -> Trip {
+fn new_trip(state: Replaying, head: Revision, total: u64) -> Trip {
     Trip(
         head: clone(head.id),
         root: clone(head.tree),
+        nothing: clone(state.squash_onto),
         moves: [],
         notes: [],
         labels: map.new(),
@@ -300,7 +303,7 @@ fn travel(
                 trip.end = Paused(clone(trip.head))
             },
             LabelStep => map.insert(mut trip.labels, clone(step.rest), clone(trip.head)),
-            ResetStep => replay_reset(mut repo, state, tools, mut trip, step)?,
+            ResetStep => replay_reset(mut repo, tools, mut trip, step)?,
             MergeStep => replay_merge(mut repo, state, tools, mut trip, step, clean, sign)?,
             UpdateRefStep => {
                 if starts_hooks(repo, "update Git references", ["reference-transaction"])? {
@@ -390,12 +393,31 @@ fn replay_line(repo: Repository, tools: ReplayTools, verb: String, message: Stri
     clone(trim_end(line))
 }
 
-fn replay_parents(state: Replaying, head: object.Id) -> List[object.Id] {
-    if state.squash_onto == Some(clone(head)) {
+fn on_nothing(trip: Trip) -> bool {
+    trip.nothing == Some(clone(trip.head))
+}
+
+fn replay_parents(trip: Trip) -> List[object.Id] {
+    if on_nothing(trip) {
         []
     } else {
-        [clone(head)]
+        [clone(trip.head)]
     }
+}
+
+// What Git tells the hook that watches references before a step moves HEAD. A reset names no old
+// commit.
+fn announce_step(
+    mut repo: Repository,
+    old: Option[object.Id],
+    next: object.Id,
+) -> Result[(), String] waits {
+    if starts_hooks(repo, "update Git references", ["reference-transaction"])? {
+        remove_merge_ref(mut repo, ["AUTO_MERGE"])?
+        clear_refs(mut repo, ["REBASE_HEAD"], ["REBASE_HEAD"])?
+        replay_head_tx(mut repo, old, next)?
+    }
+    Ok(())
 }
 
 fn replay_pick(
@@ -418,13 +440,14 @@ fn replay_pick(
         return Error("commit \(object.hex(id)) is a merge but no -m option was given.")
     }
     let adds = melds(step.verb)
+    if adds && on_nothing(trip) {
+        trip.repeat = true
+        trip.end = Broken(clone(step), "error: cannot fixup root commit\n")
+        return Ok(())
+    }
     let word = todo_word(step.verb)
-    if !adds && !rewrites_all(state, tools) && from.parents == replay_parents(state, trip.head) {
-        if starts_hooks(repo, "update Git references", ["reference-transaction"])? {
-            remove_merge_ref(mut repo, ["AUTO_MERGE"])?
-            clear_refs(mut repo, ["REBASE_HEAD"], ["REBASE_HEAD"])?
-            replay_head_tx(mut repo, Some(clone(trip.head)), clone(id))?
-        }
+    if !adds && !rewrites_all(state, tools) && from.parents == replay_parents(trip) {
+        announce_step(mut repo, Some(clone(trip.head)), id)?
         trip.root = clone(from.tree)
         move_to(mut trip, id, "\(log_action(repo, tools.action)): fast-forward")
         if step.verb == EditStep {
@@ -558,7 +581,7 @@ fn replay_pick(
         )
     }
     let (author, who) = replay_people(state, tools, from.author)?
-    let parents = replay_parents(state, trip.head)
+    let parents = replay_parents(trip)
     let tree = index_tree(mut repo, clone(merged.root), trip.known)?
     let had_msg_hooks = starts_hooks(repo, "rebase", commit_hooks(false, false))?
     let has_tx_hook = starts_hooks(repo, "update Git references", ["reference-transaction"])?
@@ -813,32 +836,42 @@ fn labelled(
 
 fn replay_reset(
     mut repo: Repository,
-    state: Replaying,
     tools: ReplayTools,
     mut trip: Trip,
     step: TodoStep,
 ) -> Result[(), String] waits {
-    let mut name = clone(step.rest)
-    if name != "[new root]" && !string.starts_with(name, "[new root] ") {
-        let (word, _) = first_word(step.rest)
-        name = take word
-    } else {
-        let Some(empty) = state.squash_onto else {
-            return Error("cannot rebase with 'reset [new root]' without --root")
+    let action = log_action(repo, tools.action)
+    if step.rest == "[new root]" {
+        let empty = if let Some(id) = view trip.nothing {
+            clone(id)
+        } else {
+            empty_commit(mut repo, tools.author, tools.committer)?
         }
-        name = "[new root]"
+        trip.nothing = Some(clone(empty))
+        announce_step(mut repo, None, empty)?
         trip.root = write_entries(mut repo, [])?
-        move_to(mut trip, empty, "\(log_action(repo, tools.action)) (reset): '\(name)'")
+        move_to(mut trip, empty, "\(action) (reset): '\(step.rest)'")
         return Ok(())
     }
+    let (name, _) = first_word(step.rest)
     let Some(id) = labelled(mut repo, trip, name)? else {
         trip.repeat = true
         trip.end = Broken(clone(step), "error: could not resolve '\(name)'\n")
         return Ok(())
     }
+    announce_step(mut repo, None, id)?
     trip.root = clone(pinned(mut repo, id)?.tree)
-    move_to(mut trip, id, "\(log_action(repo, tools.action)) (reset): '\(name)'")
+    move_to(mut trip, id, "\(action) (reset): '\(name)'")
     Ok(())
+}
+
+// A merge that needs no new commit still counts as rewritten.
+fn forward(mut trip: Trip, step: TodoStep, id: object.Id, action: String) {
+    if let Some(old) = step.commit {
+        trip.pending = [clone(old)]
+    }
+    move_to(mut trip, id, "\(action): fast-forward")
+    settle_pending(mut trip)
 }
 
 fn replay_merge(
@@ -881,8 +914,20 @@ fn replay_merge(
         }
         list.push(mut sides, take id)
     }
-    if state.squash_onto == Some(clone(trip.head)) {
-        return Error("cannot rebase a merge onto a new root commit")
+    if on_nothing(trip) {
+        if list.len(sides) > 1 {
+            trip.repeat = true
+            trip
+                .end = Broken(
+                clone(step),
+                "error: octopus merge cannot be executed on top of a [new root]\n",
+            )
+            return Ok(())
+        }
+        announce_step(mut repo, Some(clone(trip.head)), sides[0])?
+        trip.root = clone(pinned(mut repo, sides[0])?.tree)
+        forward(mut trip, step, sides[0], log_action(repo, tools.action))
+        return Ok(())
     }
     let mut from: Option[CommitDetails] = None
     if let Some(id) = step.commit {
@@ -893,8 +938,9 @@ fn replay_merge(
             list.push(mut parents, clone(side))
         }
         if found.parents == parents && step.flag == "-C" && !rewrites_all(state, tools) {
+            announce_step(mut repo, Some(clone(trip.head)), id)?
             trip.root = clone(found.tree)
-            move_to(mut trip, id, "\(log_action(repo, tools.action)): fast-forward")
+            forward(mut trip, step, id, log_action(repo, tools.action))
             return Ok(())
         }
         from = Some(take found)
@@ -912,9 +958,6 @@ fn replay_merge(
     if let Some(found) = view from {
         message = clone(found.message)
         author = clone(found.author)
-    }
-    if state.options.signoff {
-        message = signed_off(message, tools.committer)
     }
     let strategy = view state.options.strategy
     let foreign = is_foreign_strategy(strategy)
@@ -1120,7 +1163,7 @@ pub fn begin_rebase(
                 mut repo,
                 option.unwrap_or(clone(state.squash_onto), clone(state.onto)),
             )?
-            let mut first = new_trip(start, step_count(steps))
+            let mut first = new_trip(state, start, step_count(steps))
             let mut line = "\(log_action(repo, tools.action)) (start): checkout \(request.shown)"
             // Leading picks that already stand in place belong to where the rebase starts.
             while first.next < list.len(steps)
@@ -1137,7 +1180,7 @@ pub fn begin_rebase(
                     break
                 }
                 let from = details_of(mut repo, option.unwrap(clone(step.commit)))?
-                if from.parents != replay_parents(state, first.head) {
+                if from.parents != replay_parents(first) {
                     break
                 }
                 first.head = clone(from.id)
@@ -1532,6 +1575,9 @@ fn finish_replay(
     if state.options.patches != None {
         save_patches(mut repo, trip, tools, went.over)?
     } else {
+        if let Some(id) = trip.nothing && state.squash_onto == None && !went.over {
+            put_state(repo, "rebase-merge/squash-onto", object.hex(id))?
+        }
         save_replay(mut repo, steps, trip, done, went.over)?
     }
     if let Some(id) = view trip.original {
@@ -2144,7 +2190,7 @@ pub fn resume_rebase(
                 let (steps, count, total) = left_patches(repo, stopped)?
                 check_patch_hooks(repo, steps, how == Continue)?
                 let head = pinned(mut repo, tip)?
-                let mut trip = new_trip(head, total)
+                let mut trip = new_trip(state, head, total)
                 trip.count = count
                 trip.merging = !stopped
                 let mut from = clone(head.tree)
@@ -2197,7 +2243,7 @@ pub fn resume_rebase(
             check_replay_hooks(repo, steps, how == Continue, state.options.strategy)?
             release_index(mut repo, mut index_file)?
             let head = pinned(mut repo, tip)?
-            let mut trip = new_trip(head, step_count(steps))
+            let mut trip = new_trip(state, head, step_count(steps))
             trip.count = done_count(done)
             trip.total += trip.count
             restore_chain(mut repo, mut trip)?
@@ -2295,7 +2341,7 @@ pub fn resume_rebase(
                     if string.is_empty(message) {
                         message = option.unwrap_or(replay_file(repo, "message")?, "")
                     }
-                    let mut parents = replay_parents(state, tip)
+                    let mut parents: List[object.Id] = [clone(tip)]
                     let mut author = string.new()
                     if amending {
                         let top = details_of(mut repo, tip)?
@@ -2545,7 +2591,7 @@ pub fn pause_invalid_rebase(
                 mut repo,
                 option.unwrap_or(clone(state.squash_onto), clone(state.onto)),
             )?
-            let mut first = new_trip(start, 0)
+            let mut first = new_trip(state, start, 0)
             let line = "\(log_action(repo, tools.action)) (start): checkout \(shown)"
             let head = clone(first.head)
             move_to(mut first, head, line)
