@@ -212,11 +212,11 @@ collision:
 	got=$$(if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi <"$$work/file" | cut -d' ' -f1); \
 	test "$$got" = "$$digest" || { echo "$$url has digest $$got, not $$digest" >&2; exit 1; }; \
 	bytes=$$(head -c 320 "$$work/file" | od -An -v -tx1 | tr -d ' \n'); \
-	cp -R git "$$work/git"; mkdir -p "$$work/cli/vendor"; \
+	cp -R source_tree "$$work/source_tree"; cp -R git "$$work/git"; mkdir -p "$$work/cli/vendor"; \
 	cp cli/vendor/regex.hpkg cli/vendor/tz.hpkg "$$work/cli/vendor/"; \
 	sed "s/@BYTES@/$$bytes/" tests/collision.hirsel >"$$work/git/collision_laws.hirsel"; \
 	awk '{ print } /"wire_laws.hirsel", "wire"/ { sub("wire_laws", "collision_laws"); print }' git/hirsel.hdata >"$$work/git/hirsel.hdata"; \
-	echo 'pkg_v1.Workspace(members: ["git"])' >"$$work/hirsel.hdata"; \
+	echo 'pkg_v1.Workspace(members: ["source_tree", "git"])' >"$$work/hirsel.hdata"; \
 	cd "$$work"; "$$HIRSEL" lock .; \
 	"$$HIRSEL" test git --all --frozen --rerun --test-timeout 300 --exact hirsel.ai/git@1/wire/git_collision_detection
 
@@ -225,9 +225,9 @@ pack-reader:
 	mkdir -p target; \
 	work=$$(mktemp -d target/pack-test.XXXXXXXX); \
 	trap 'rm -rf -- "$$work"' EXIT; \
-	cp -R git "$$work/git"; cp -R tests/pack "$$work/pack"; \
+	cp -R source_tree "$$work/source_tree"; cp -R git "$$work/git"; cp -R tests/pack "$$work/pack"; \
 	mkdir -p "$$work/cli/vendor"; cp cli/vendor/regex.hpkg cli/vendor/tz.hpkg "$$work/cli/vendor/"; \
-	echo 'pkg_v1.Workspace(members: ["git", "pack"])' > "$$work/hirsel.hdata"; \
+	echo 'pkg_v1.Workspace(members: ["source_tree", "git", "pack"])' > "$$work/hirsel.hdata"; \
 	(cd "$$work" && "$$HIRSEL" lock . && "$$HIRSEL" build pack --release --frozen $(if $(TRIPLE),--target $(TRIPLE)) -o pack-reader); \
 	mv "$$work/pack-reader" target/pack-reader
 
