@@ -15,17 +15,11 @@ pub type HookSite {
 /// The commands are in HookCall.input. Return the payloads in wire order.
 pub type ProcReceiveCall: send {
     atomic: bool,
-    sideband: bool,
     push_options: List[String],
     reply: Sender[Result[List[Bytes], String]],
 }
 
-pub type HookJob: send =
-    Ask
-    | Run
-    | ProcReceive(ProcReceiveCall)
-    /// Starts nothing: text to show among what receiving hooks say. Empty text ends their last line.
-    | Say(Bytes)
+pub type HookJob: send = Ask | Run | ProcReceive(ProcReceiveCall)
 
 /// A hook to start, and where to say whether it passed.
 pub type HookRun: send {
@@ -36,13 +30,22 @@ pub type HookRun: send {
     cwd: String,
     call: HookCall,
     job: HookJob,
+    // Where what the hook prints goes for the pusher, as it arrives. Empty text says that nothing came
+    // for `receive.keepAlive`. Without this the hook prints to the command's own error output.
+    said: Option[Sender[Bytes]],
     passed: Sender[bool],
 }
 
 type HookRunner: send {
     refresh: bool,
     ask: Sender[HookRun],
-    wait: fn(Sender[HookRun], take HookRun, Receiver[bool]) -> bool waits,
+    wait: fn(
+        Sender[HookRun],
+        take HookRun,
+        Receiver[Bytes],
+        Receiver[bool],
+        scoped fn(Bytes) waits,
+    ) -> bool waits,
 }
 
 /// Says how the hooks of `repo` are started. Without this and `use_runner`, what would run a hook
@@ -330,42 +333,39 @@ pub fn run_event(
 pub fn use_runner(
     mut repo: Repository,
     ask: Sender[HookRun],
-    wait: fn(Sender[HookRun], take HookRun, Receiver[bool]) -> bool waits,
+    wait: fn(
+        Sender[HookRun],
+        take HookRun,
+        Receiver[Bytes],
+        Receiver[bool],
+        scoped fn(Bytes) waits,
+    ) -> bool waits,
 ) {
     repo.runner = Some(HookRunner(refresh: false, ask: channel.sender(ask), wait: wait))
 }
 
 /// Asks for a hook to be started and waits until it ended. Only callers name this, as with
 /// `ask_and_wait`.
-pub fn ask_to_run(ask: Sender[HookRun], take run: HookRun, answer: Receiver[bool]) -> bool waits {
+pub fn ask_to_run(
+    ask: Sender[HookRun],
+    take run: HookRun,
+    said: Receiver[Bytes],
+    answer: Receiver[bool],
+    tell: scoped fn(Bytes) waits,
+) -> bool waits {
     if result.is_err(channel.send(ask, take run)) {
         return false
+    }
+    while let Ok(text) = channel.receive(said) {
+        tell(text)
     }
     result.unwrap_or(channel.receive(answer), false)
 }
 
-/// Has the runner of `repo` show `text` as the receiver's, after what its hooks said. Hook text whose
-/// last line has no end goes on in the next text, and empty text ends it. False without a runner.
-pub fn say_remote(repo: Repository, text: Bytes) -> bool waits {
-    let Some(runner) = runner_of(repo) else {
-        return false
-    }
-    let (passed, answer) = channel.new::[bool](1)
-    let run = HookRun(
-        dir: repo.head,
-        file: "",
-        shown: "",
-        cwd: "",
-        call: HookCall(name: "", args: [], input: [], set: [], in_git_dir: true),
-        job: Say(clone(text)),
-        passed: take passed,
-    )
-    runner.wait(runner.ask, take run, answer)
-}
-
-// Shows what the receiver has to say so far, where its hooks run beside the pusher.
-fn say_notes(peer: Repository, near: bool, mut notes: String) waits {
-    if near && !string.is_empty(notes) && say_remote(peer, string.as_bytes(notes)) {
+// Says the receiver's own words so far, before something else speaks.
+fn say_notes(tell: scoped fn(Bytes) waits, mut notes: String) waits {
+    if !string.is_empty(notes) {
+        tell(string.as_bytes(notes))
         string.clear(mut notes)
     }
 }
@@ -423,7 +423,18 @@ fn run_hook(
     event: HookEvent,
     place: HookPlace,
 ) -> Result[bool, String] waits {
-    start_hook(mut repo, doing, hook_call(event, place), Run)
+    start_hook(mut repo, doing, hook_call(event, place), Run, false, scoped fn(_: Bytes) waits {})
+}
+
+// Runs a hook whose words are for the pusher. They go to `tell` if it `hears`.
+fn run_receiving(
+    mut repo: Repository,
+    event: HookEvent,
+    place: HookPlace,
+    hears: bool,
+    tell: scoped fn(Bytes) waits,
+) -> Result[bool, String] waits {
+    start_hook(mut repo, "push", hook_call(event, place), Run, hears, tell)
 }
 
 fn start_hook(
@@ -431,6 +442,8 @@ fn start_hook(
     doing: String,
     call: HookCall,
     take job: HookJob,
+    hears: bool,
+    tell: scoped fn(Bytes) waits,
 ) -> Result[bool, String] waits {
     let names: List[String] = [clone(call.name)]
     let mut folder = hook_folder(repo, names) ?=> |why| "cannot \(doing): \(why)"
@@ -480,9 +493,12 @@ fn start_hook(
             cwd: clone(cwd),
             call: clone(args),
             job: Ask,
+            said: None,
             passed: take passed,
         )
-        if !runner.wait(runner.ask, take run, answer) {
+        let (saying, nothing) = channel.new::[Bytes](1)
+        drop(take saying)
+        if !runner.wait(runner.ask, take run, nothing, answer, tell) {
             for i in 0u64 .. list.len(folder.files) {
                 if folder.files[i].name == call.name {
                     folder.files[i].state = Idle
@@ -493,6 +509,7 @@ fn start_hook(
         }
     }
     let (passed, answer) = channel.new::[bool](1)
+    let (saying, said) = channel.new::[Bytes](1)
     let run = HookRun(
         dir,
         file: take file,
@@ -500,9 +517,15 @@ fn start_hook(
         cwd: take cwd,
         call: take args,
         job: take job,
+        said: if hears {
+            Some(take saying)
+        } else {
+            drop(take saying)
+            None
+        },
         passed: take passed,
     )
-    let went = runner.wait(runner.ask, take run, answer)
+    let went = runner.wait(runner.ask, take run, said, answer, tell)
     if option.is_some(folder.inside) || option.is_none(repo.hooks) {
         repo.hooks = Some(read_again(folder)?)
     } else {

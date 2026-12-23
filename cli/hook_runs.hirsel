@@ -2,11 +2,12 @@
 pkg type Errand: send {
     host: HostExec,
     clock: Clock,
-    out: Stdout,
     err: Stderr,
     tasks: Tasks,
-    interval: Option[u64],
-    look: support_server_text.Look,
+    // How long a receiving hook may be silent before the pusher hears so. Zero is for ever.
+    silence: u64,
+    // Whether a hook may answer for the references of a push.
+    answers: bool,
     wanted: Receiver[git.repository.HookRun],
 }
 
@@ -15,8 +16,6 @@ pkg type Errand: send {
 pkg type Starter: send {
     host: HostExec,
     clock: Clock,
-    out: Stdout,
-    vars: Env,
     run: fn(take Errand) waits,
 }
 
@@ -24,7 +23,7 @@ pkg type Starter: send {
 const PROC_BYTES: u64 = 4 * PROC_REPLY_BYTES
 
 pkg fn budget(errand: Errand) -> u64 {
-    if option.is_some(errand.interval) {
+    if errand.answers {
         return PROC_BYTES + 1048576
     }
     1048576
@@ -184,18 +183,12 @@ pkg fn attach(
     }
     let (ask, wanted) = channel.new::[git.repository.HookRun](1)
     git.repository.use_runner(mut repo, ask, git.repository.ask_to_run)
-    let interval = if option.is_some(git.repository.config_value(repo, "receive.procreceiverefs")) {
-        Some(result.unwrap_or(keep_alive(repo), 0) * 1000000000)
-    } else {
-        None
-    }
     Some(Errand(
         host: starter.host,
         clock: starter.clock,
-        out: starter.out,
-        interval,
-        look: support_server_text.look(git.repository.repository_settings(repo), err, starter.vars),
         err,
+        silence: result.unwrap_or(keep_alive(repo), 0) * 1000000000,
+        answers: option.is_some(git.repository.config_value(repo, "receive.procreceiverefs")),
         tasks,
         wanted: take wanted,
     ))
@@ -233,15 +226,7 @@ const START_KEEP_OUT: String =
     "if test -d \"$0\"; then set -- 'Permission denied'; elif test -n \"$1\" && ! test -e \"$1\"; then set -- 'No such file or directory'; elif test -n \"$1\" && ! test -x \"$1\"; then set -- 'Permission denied'; else shift; exec \"$0\" \"$@\"; fi\necho \"fatal: cannot exec '$0': $1\" >&2; exit 1"
 
 const START_REMOTE: String =
-    "if test -d \"$0\"; then set -- 'Permission denied'; elif test -n \"$1\" && ! test -e \"$1\"; then set -- 'No such file or directory'; elif test -n \"$1\" && ! test -x \"$1\"; then set -- 'Permission denied'; else shift; exec \"$0\" \"$@\" 2>&1; fi\necho \"fatal: cannot exec '$0': $1\" 2>&1; exit 1"
-
-// Git marks what a receiving hook says as the server's, except where the hook updates the worktree
-// or hears of changed references.
-fn shown_as_remote(run: git.repository.HookRun) -> bool {
-    run.call.in_git_dir
-        && run.call.name != "push-to-checkout"
-        && run.call.name != "reference-transaction"
-}
+    "if test -d \"$0\"; then set -- 'Permission denied'; elif test -n \"$1\" && ! test -e \"$1\"; then set -- 'No such file or directory'; elif test -n \"$1\" && ! test -x \"$1\"; then set -- 'Permission denied'; else shift; exec \"$0\" \"$@\" 2>&1; fi\necho \"fatal: cannot exec '$0': $1\" >&2; exit 1"
 
 fn start(
     host: HostExec,
@@ -256,11 +241,15 @@ fn start(
     for (name, value) in run.call.set {
         list.push(mut set, (clone(name), clone(string.as_bytes(value))))
     }
+    let replies = match view run.job {
+        ProcReceive(_) => true,
+        _ => false,
+    }
     let script = if let Ask = view run.job {
         "test -x \"$0\""
-    } else if let ProcReceive(_) = view run.job {
+    } else if replies {
         START_KEEP_OUT
-    } else if shown_as_remote(run) {
+    } else if option.is_some(run.said) {
         START_REMOTE
     } else if run.call.name == "pre-push" {
         START_KEEP_OUT
@@ -288,12 +277,12 @@ fn start(
             } else {
                 Pipe
             },
-            stdout: if shown_as_remote(run) {
+            stdout: if replies || option.is_some(run.said) {
                 Pipe
             } else {
                 Inherited
             },
-            stderr: if let ProcReceive(_) = view run.job {
+            stderr: if replies && option.is_some(run.said) {
                 Pipe
             } else {
                 Inherited
@@ -314,34 +303,31 @@ fn feed_stdin(take given: (WriteHalf, Bytes)) waits {
     let _ = std.net.send_all(mut w, [], data, Never)
 }
 
-fn hook_diagnostics(
-    take input: (ReadHalf, support_server_text.Shown),
-) -> support_server_text.Shown waits {
-    let (take stream, take before) = input
-    let mut reader = take stream
-    let mut shown = before
-    forward_remote(mut reader, mut shown)
-    take shown
-}
-
-// Shows a piece of what the receiver says. Wrong color settings are named once.
-fn show_remote(mut shown: support_server_text.Shown, text: Bytes) waits {
-    if let Error(why) = support_server_text.add(mut shown, text) {
-        let _ = stderr.write_line(shown.err, why)
-        shown.look.words = Ok([])
-        let _ = support_server_text.add(mut shown, text)
-    }
-}
-
-fn forward_remote(mut reader: ReadHalf, mut shown: support_server_text.Shown) waits {
+// Hands on what a hook prints as it comes, and empty text for each `silence` without any.
+fn hand_on(clock: Clock, silence: u64, said: Sender[Bytes], mut reader: ReadHalf) waits {
     let mut buf: Bytes = list.with_capacity(4096)
     loop {
         list.clear(mut buf)
-        match host.recv_bounded(mut reader, mut buf, 4096, Never) {
-            Ok(0) | Error(_) => break,
-            Ok(_) => show_remote(mut shown, buf),
+        let until = if silence == 0 {
+            Never
+        } else {
+            At(clock, host.mono_ns(clock) + silence)
+        }
+        match host.recv_bounded(mut reader, mut buf, 4096, until) {
+            Ok(0) => break,
+            Ok(_) | Error(TimedOut) => (),
+            Error(_) => break,
+        }
+        if result.is_err(channel.send(said, clone(buf))) {
+            break
         }
     }
+}
+
+fn hand_on_errors(take given: (Clock, u64, Sender[Bytes], ReadHalf)) waits {
+    let (clock, silence, said, take stream) = given
+    let mut reader = take stream
+    hand_on(clock, silence, said, mut reader)
 }
 
 fn told(why: ExecError) -> String {
@@ -359,24 +345,14 @@ pkg fn report_signal(n: u8) -> bool {
     n != 2 && n != 3 && n != 13
 }
 
-// Hands on the text state, with an unfinished line, to a task that gives it back.
-fn fresh(mut shown: support_server_text.Shown) -> support_server_text.Shown {
-    let err = shown.err
-    let look = clone(shown.look)
-    replace(mut shown, support_server_text.begin(err, take look))
-}
-
 type Outcome: key = Passed | Failed
 
 const NO_TERMINAL: u32 = 25
 
-fn outcome(
-    commands: HostExec,
-    err: Stderr,
-    tasks: Tasks,
-    run: git.repository.HookRun,
-    mut shown: support_server_text.Shown,
-) -> Outcome waits {
+fn outcome(errand: Errand, take run: git.repository.HookRun) -> Outcome waits {
+    let commands = errand.host
+    let err = errand.err
+    let tasks = errand.tasks
     let front = !run.call.in_git_dir
         && match view run.job {
             Run => true,
@@ -398,12 +374,15 @@ fn outcome(
         },
     }
     if let ProcReceive(request) = view run.job {
-        let messages = task.spawn(
-            tasks,
-            bytes 65536,
-            (option.unwrap(take stderr_pipe), fresh(mut shown)),
-            hook_diagnostics,
-        )
+        let mut messages: Option[Task[()]] = None
+        if let (Some(said), Some(take pipe)) = (view run.said, take stderr_pipe) {
+            messages = Some(task.spawn(
+                tasks,
+                bytes 65536,
+                (errand.clock, errand.silence, channel.sender(said), take pipe),
+                hand_on_errors,
+            ))
+        }
         let reply = match proc_exchange(
             option.unwrap(take stdin_pipe),
             option.unwrap(take stdout_pipe),
@@ -417,7 +396,9 @@ fn outcome(
                         "proc-receive reply exceeds 256 MiB budget (including 128 bytes per packet)",
                     ),
                 )
-                let _ = task.cancel_join(take messages)
+                if let Some(take job) = messages {
+                    let _ = task.cancel_join(take job)
+                }
                 return Failed
             },
             Error(ExchangeError(take why)) => Error(take why),
@@ -426,8 +407,8 @@ fn outcome(
         let failed = result.is_err(reply)
         let status = exec.wait(mut hook, Never)
         let _ = channel.send(request.reply, take reply)
-        if let Ok(take after) = task.join(take messages) {
-            shown = take after
+        if let Some(take job) = messages {
+            let _ = task.join(take job)
         }
         if let Ok(Signalled(n)) = status && report_signal(n) {
             let _ = stderr.write_line(err, "error: \(run.shown) died of signal \(n)")
@@ -441,9 +422,9 @@ fn outcome(
     if let Some(take w) = stdin_pipe {
         feeder = Some(task.spawn(tasks, bytes 65536, (take w, clone(run.call.input)), feed_stdin))
     }
-    if let Some(take r) = stdout_pipe {
-        let mut reader = take r
-        forward_remote(mut reader, mut shown)
+    if let (Some(said), Some(take pipe)) = (view run.said, take stdout_pipe) {
+        let mut reader = take pipe
+        hand_on(errand.clock, errand.silence, said, mut reader)
     }
     let res = match exec.wait(mut hook, Never) {
         Ok(Exited(0)) => Passed,
@@ -468,85 +449,10 @@ fn outcome(
     res
 }
 
-fn monitored(
-    commands: HostExec,
-    err: Stderr,
-    tasks: Tasks,
-    take wanted: git.repository.HookRun,
-    take done: Sender[bool],
-    take before: support_server_text.Shown,
-) -> support_server_text.Shown waits {
-    let mut shown = before
-    let how = outcome(commands, err, tasks, wanted, mut shown)
-    let _ = channel.send(done, how == Passed)
-    take shown
-}
-
-fn run_one(
-    errand: Errand,
-    take wanted: git.repository.HookRun,
-    mut shown: support_server_text.Shown,
-) -> bool waits {
-    let interval = keep_alive_interval(errand, wanted)
-    if interval == 0 {
-        return outcome(errand.host, errand.err, errand.tasks, wanted, mut shown) == Passed
-    }
-    let (done, answer) = channel.new::[bool](1)
-    let job = task.spawn(
-        errand.tasks,
-        bytes PROC_BYTES,
-        errand.host,
-        errand.err,
-        errand.tasks,
-        take wanted,
-        take done,
-        fresh(mut shown),
-        monitored,
-    )
-    loop {
-        let next = At(errand.clock, host.mono_ns(errand.clock) + interval)
-        match channel.receive_until(answer, next) {
-            Ok(passed) => {
-                if let Ok(take after) = task.join(take job) {
-                    shown = take after
-                }
-                return passed
-            },
-            Error(Empty) => {
-                if result.is_err(stdout.write_bytes(errand.out, b"0005\x01")) {
-                    break
-                }
-            },
-            Error(_) => break,
-        }
-    }
-    let _ = task.cancel_join(take job)
-    false
-}
-
-fn keep_alive_interval(errand: Errand, wanted: git.repository.HookRun) -> u64 {
-    if let ProcReceive(request) = view wanted.job && request.sideband {
-        return option.unwrap_or(errand.interval, 0)
-    }
-    0
-}
-
 /// Starts the hooks that are asked for until the command ends.
 pkg fn run(take errand: Errand) waits {
-    let mut shown = support_server_text.begin(errand.err, clone(errand.look))
     while let Ok(take wanted) = channel.receive(errand.wanted) {
         let answer = channel.sender(wanted.passed)
-        if let Say(text) = view wanted.job {
-            if list.is_empty(text) {
-                let _ = support_server_text.finish(mut shown)
-            } else {
-                show_remote(mut shown, text)
-            }
-            let _ = channel.send(answer, true)
-            continue
-        }
-        let passed = run_one(errand, take wanted, mut shown)
-        let _ = channel.send(answer, passed)
+        let _ = channel.send(answer, outcome(errand, take wanted) == Passed)
     }
-    let _ = support_server_text.finish(mut shown)
 }
