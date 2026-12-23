@@ -28,6 +28,8 @@ type Shape {
     // "" shows the mode, type, ID and name.
     only: String,
     format: Option[String],
+    // What the format says, once there is a row to show.
+    pieces: Option[List[support_print_format.Piece]],
     width: support_print_format.IdWidth,
 }
 
@@ -42,101 +44,223 @@ pkg fn render_tree(
     mut diagnostics: support_errors.Diagnostics,
 ) -> Result[Bytes, String] waits {
     let style = support_print_format.name_style(repo, ".", false)?
-    let shape = Shape(only: "", format: None, width: Whole)
-    render(mut repo, obj, tree_selection(), shape, style, mut diagnostics)
+    let shape = Shape(only: "", format: None, pieces: None, width: Whole)
+    render(mut repo, obj, tree_selection(), take shape, style, mut diagnostics)
 }
+
+// The rows that wait for their sizes, so that one pass through the packs finds many.
+type Waiting {
+    paths: Bytes,
+    // Where each path ends.
+    ends: List[u64],
+    modes: List[git.tree.Mode],
+    ids: List[git.object.Id],
+}
+
+const WAITING_ROWS: u64 = 16384
 
 fn render(
     mut repo: git.repository.Repository,
     obj: git.repository.Object,
     take selection: git.repository.TreeSelection,
-    shape: Shape,
+    take shape: Shape,
     style: support_print_format.NameStyle,
     mut diagnostics: support_errors.Diagnostics,
 ) -> Result[Bytes, String] waits {
+    let mut shape = take shape
     let mut walk = git.repository.walk_tree(repo, obj, take selection)?
     let mut out: Bytes = []
-    let mut pieces: Option[List[support_print_format.Piece]] = None
+    let mut step = git.repository.step_tree(mut repo, mut walk)
+    if let (Ok(Some(_)), Some(format)) = (view step, view shape.format) {
+        match support_print_format.pieces("ls-tree", format, atoms()) {
+            Ok(take found) => {
+                shape.pieces = Some(take found)
+            },
+            Error(why) => return support_path_query.fatal(mut diagnostics, why),
+        }
+    }
+    if !shows_sizes(shape) {
+        while let Some(row) = step? {
+            let path = git.repository.walked_path(walk)
+            show_row(
+                mut out,
+                mut repo,
+                path,
+                row.mode,
+                row.id,
+                None,
+                mut shape,
+                style,
+                mut diagnostics,
+            )?
+            step = git.repository.step_tree(mut repo, mut walk)
+        }
+        return Ok(take out)
+    }
+    let mut found = git.repository.no_headers()
+    let mut waiting = Waiting(paths: [], ends: [], modes: [], ids: [])
+    let mut names: Bytes = []
+    loop {
+        if let Ok(Some(row)) = view step {
+            list.append(mut waiting.paths, git.repository.walked_path(walk))
+            list.push(mut waiting.ends, list.len(waiting.paths))
+            list.push(mut waiting.modes, row.mode)
+            list.push(mut waiting.ids, clone(row.id))
+            if row.mode != Directory && row.mode != Submodule {
+                git.object.append_raw(mut names, row.id)
+            }
+            if list.len(waiting.ends) < WAITING_ROWS {
+                step = git.repository.step_tree(mut repo, mut walk)
+                continue
+            }
+        }
+        git.repository.unverified_headers(mut repo, names, mut found)
+        let mut start = 0u64
+        let mut asked = 0u64
+        for i in 0u64 .. list.len(waiting.ends) {
+            let mode = waiting.modes[i]
+            let mut size: Option[u64] = None
+            if mode != Directory && mode != Submodule {
+                if let Some((_, known)) = git.repository.found_header(found, asked) {
+                    size = Some(known)
+                }
+                asked += 1
+            }
+            let path = list.slice(waiting.paths, start, waiting.ends[i])
+            start = waiting.ends[i]
+            show_row(
+                mut out,
+                mut repo,
+                path,
+                mode,
+                waiting.ids[i],
+                size,
+                mut shape,
+                style,
+                mut diagnostics,
+            )?
+        }
+        if option.is_none(step?) {
+            return Ok(take out)
+        }
+        list.clear(mut waiting.paths)
+        list.clear(mut waiting.ends)
+        list.clear(mut waiting.modes)
+        list.clear(mut waiting.ids)
+        list.clear(mut names)
+        step = git.repository.step_tree(mut repo, mut walk)
+    }
+}
+
+fn shows_sizes(shape: Shape) -> bool {
+    if let Some(pieces) = view shape.pieces {
+        for piece in pieces {
+            if let Atom("objectsize" | "objectsize:padded") = piece {
+                return true
+            }
+        }
+        return false
+    }
+    shape.only == "long"
+}
+
+// `known` is the size where it has been found already.
+fn show_row(
+    mut out: Bytes,
+    mut repo: git.repository.Repository,
+    path: Bytes,
+    mode: git.tree.Mode,
+    id: git.object.Id,
+    known: Option[u64],
+    mut shape: Shape,
+    style: support_print_format.NameStyle,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
     let end = if style.nul {
         0u8
     } else {
         b'\n'
     }
-    while let Some(row) = git.repository.next_tree(mut repo, mut walk)? {
-        let raw = git.object.path_bytes(row.path)
-        if let Some(format) = shape.format {
-            if option.is_none(pieces) {
-                match support_print_format.pieces("ls-tree", format, atoms()) {
-                    Ok(take found) => {
-                        pieces = Some(take found)
-                    },
-                    Error(why) => return support_path_query.fatal(mut diagnostics, why),
-                }
+    if let Some(pieces) = view shape.pieces {
+        for piece in pieces {
+            match piece {
+                Text(text) => list.append(mut out, text),
+                Atom(
+                    "objectmode",
+                ) => list.append(mut out, string.as_bytes(support_output.file_mode(mode))),
+                Atom(
+                    "objecttype",
+                ) => list.append(mut out, string.as_bytes(support_print_format.kind_name(mode))),
+                Atom("objectname") => append_id(mut out, mut repo, id, mut shape.width)?,
+                Atom("path") => support_print_format.append_name(mut out, style, path),
+                Atom(name) => {
+                    let size = if mode == Directory || mode == Submodule {
+                        "-"
+                    } else if let Some(n) = size_of(mut repo, id, known)? {
+                        "\(n)"
+                    } else {
+                        return support_path_query.fatal(
+                            mut diagnostics, "could not get object info about '\(git.object.hex(id))'",
+                        )
+                    }
+                    if name == "objectsize" {
+                        list.append(mut out, string.as_bytes(size))
+                    } else {
+                        support_print_format.append_padded(mut out, size)
+                    }
+                },
             }
-            let Some(shown) = view pieces else {
-                continue
-            }
-            for piece in shown {
-                match piece {
-                    Text(text) => list.append(mut out, text),
-                    Atom(
-                        "objectmode",
-                    ) => list.append(mut out, string.as_bytes(support_output.file_mode(row.mode))),
-                    Atom(
-                        "objecttype",
-                    ) => list.append(
-                        mut out,
-                        string.as_bytes(support_print_format.kind_name(row.mode)),
-                    ),
-                    Atom(
-                        "objectname",
-                    ) => support_print_format.append_id(mut out, mut repo, row.id, shape.width)?,
-                    Atom("path") => support_print_format.append_name(mut out, style, raw),
-                    Atom(name) => {
-                        let size = if row.mode == Directory || row.mode == Submodule {
-                            "-"
-                        } else if let Some(n) = support_print_format.blob_size(mut repo, row.id)? {
-                            "\(n)"
-                        } else {
-                            return support_path_query.fatal(
-                                mut diagnostics, "could not get object info about '\(git.object.hex(row.id))'",
-                            )
-                        }
-                        if name == "objectsize" {
-                            list.append(mut out, string.as_bytes(size))
-                        } else {
-                            support_print_format.append_padded(mut out, size)
-                        }
-                    },
-                }
-            }
-            list.push(mut out, end)
-            continue
         }
-        if shape.only == "object-only" {
-            support_print_format.append_id(mut out, mut repo, row.id, shape.width)?
-            list.push(mut out, end)
-            continue
-        }
-        if shape.only != "name-only" {
-            list.append(mut out, string.as_bytes(row_head(row.mode)))
-            support_print_format.append_id(mut out, mut repo, row.id, shape.width)?
-            if shape.only == "long" {
-                list.push(mut out, b' ')
-                if row.mode == Directory || row.mode == Submodule {
-                    support_print_format.append_padded(mut out, "-")
-                } else if let Some(size) = support_print_format.blob_size(mut repo, row.id)? {
-                    support_print_format.append_padded(mut out, "\(size)")
-                } else {
-                    support_print_format.append_padded(mut out, "BAD")
-                }
-            }
-            list.push(mut out, b'\t')
-        }
-        support_print_format.append_name(mut out, style, raw)
         list.push(mut out, end)
+        return Ok(())
     }
-    Ok(take out)
+    if shape.only == "object-only" {
+        append_id(mut out, mut repo, id, mut shape.width)?
+        list.push(mut out, end)
+        return Ok(())
+    }
+    if shape.only != "name-only" {
+        list.append(mut out, string.as_bytes(row_head(mode)))
+        append_id(mut out, mut repo, id, mut shape.width)?
+        if shape.only == "long" {
+            list.push(mut out, b' ')
+            if mode == Directory || mode == Submodule {
+                support_print_format.append_padded(mut out, "-")
+            } else if let Some(size) = size_of(mut repo, id, known)? {
+                support_print_format.append_padded(mut out, "\(size)")
+            } else {
+                support_print_format.append_padded(mut out, "BAD")
+            }
+        }
+        list.push(mut out, b'\t')
+    }
+    support_print_format.append_name(mut out, style, path)
+    list.push(mut out, end)
+    Ok(())
+}
+
+fn size_of(
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+    known: Option[u64],
+) -> Result[Option[u64], String] waits {
+    if option.is_some(known) {
+        return Ok(known)
+    }
+    support_print_format.blob_size(mut repo, id)
+}
+
+// Settles the width with the first ID, as the setting and the packs give the same for every row.
+fn append_id(
+    mut out: Bytes,
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+    mut width: support_print_format.IdWidth,
+) -> Result[(), String] waits {
+    if let Least(None) = view width {
+        width = Least(Some(git.repository.short_width(mut repo, None)?))
+    }
+    support_print_format.append_id(mut out, mut repo, id, width)
 }
 
 // What a row starts with: the mode and the type, each with the space after it.
@@ -171,6 +295,7 @@ pkg fn ls_tree(
     let mut shape = Shape(
         only: "",
         format: None,
+        pieces: None,
         width: support_print_format.id_width(parsed, words, mut diagnostics)?,
     )
     let mut chosen = ""
@@ -287,7 +412,7 @@ pkg fn ls_tree(
         shown_from,
         support_flags.enabled(parsed, "z", ""),
     )?
-    render(mut repo, tree, take selection, shape, style, mut diagnostics)
+    render(mut repo, tree, take selection, take shape, style, mut diagnostics)
 }
 
 fn shown_option(name: String) -> String {

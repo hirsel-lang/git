@@ -420,7 +420,6 @@ pkg opaque type Draft {
     shortened: Bytes,
     unmerged: Map[Bytes, ()],
     old: Option[Beside],
-    nested: Nested,
 }
 
 /// Starts an index in the version the old one uses. `room` is how many bytes it may take.
@@ -449,7 +448,6 @@ pkg fn draft(
         shortened: [],
         unmerged: map.new(),
         old: take old,
-        nested: nested(),
     ))
 }
 
@@ -523,29 +521,6 @@ pkg fn copy_row(
     d.stage = from.cursor.stage
     d.count += 1
     Ok(at)
-}
-
-/// Adds a file of a tree, which has no recorded times.
-pkg fn add_file(
-    mut d: Draft,
-    input: Option[(Bytes, i64)],
-    take path: object.Path,
-    take file: tree.Entry,
-) -> Result[(), String] {
-    if !object.is_index_path(object.path_bytes(path)) {
-        return Error("invalid Git index path")
-    }
-    let mode: tree.Mode = if file.mode == GroupWritable {
-        File
-    } else {
-        file.mode
-    }
-    let row = new_entry(d.format, take path, mode, file.id)?
-    if under_file(mut d.nested, object.path_bytes(row.path)) {
-        return Error("Git index file and directory conflict")
-    }
-    let _ = add_row(mut d, input, row)?
-    Ok(())
 }
 
 /// Records what is now known about the file of a row that is already there.
@@ -665,6 +640,144 @@ pkg fn sealed(
     Ok(take raw)
 }
 
+/// An index made from one tree alone, whose files come in order and have no recorded times.
+pkg opaque type TreeIndex {
+    format: object.Format,
+    version: u32,
+    raw: Bytes,
+    count: u64,
+    // Where the last path stands in `raw`. Version 4 shortens it there, and has it in `last`.
+    from: u64,
+    to: u64,
+    last: Bytes,
+}
+
+pkg fn tree_index_in(format: object.Format, version: u32) -> TreeIndex {
+    let mut raw: Bytes = list.with_capacity(65536)
+    list.append(mut raw, b"DIRC\0\0\0\0\0\0\0\0")
+    TreeIndex(format, version, raw: take raw, count: 0, from: 0, to: 0, last: [])
+}
+
+/// Adds the next file. The walk through one tree gives each path once, and none below a file.
+pkg fn add_tree_file(
+    mut d: TreeIndex,
+    path: Bytes,
+    mode: tree.Mode,
+    id: object.Id,
+) -> Result[(), String] {
+    if object.is_zero(id) {
+        return Error("invalid staged object name")
+    }
+    let kept: tree.Mode = if mode == GroupWritable {
+        File
+    } else {
+        mode
+    }
+    let Some(word) = mode_word(kept) else {
+        return Error("unsupported Git index mode")
+    }
+    let before = if d.version == 4 {
+        list.slice(d.last, 0, list.len(d.last))
+    } else {
+        list.slice(d.raw, d.from, d.to)
+    }
+    if d.count != 0 && list.compare_bytes(before, path) != Less {
+        return Error("unsorted Git index")
+    }
+    let at = list.len(d.raw)
+    list.fill(mut d.raw, 40, 0)
+    list.set_word_be(mut d.raw, at + 24, word)
+    object.append_raw(mut d.raw, id)
+    list.put_word_be(mut d.raw, int.narrow::[u64, u16](order.min(list.len(path), 4095)))
+    if d.version == 4 {
+        append_prefix(mut d.raw, d.last, path)
+        list.clear(mut d.last)
+        list.append(mut d.last, path)
+    } else {
+        d.from = list.len(d.raw)
+        list.append(mut d.raw, path)
+        d.to = list.len(d.raw)
+        list.fill(mut d.raw, 8 - (d.to - at) % 8, 0)
+    }
+    d.count += 1
+    Ok(())
+}
+
+/// Finishes the index with what `folder_record` made of the folders, if there is a tree at all.
+pkg fn sealed_tree(take d: TreeIndex, folders: Option[Bytes]) -> Bytes {
+    let TreeIndex(format, version, raw: take body, count, ..) = take d
+    let mut raw = take body
+    list.set_word_be(mut raw, 4, version)
+    list.set_word_be(mut raw, 8, int.narrow::[u64, u32](count))
+    if let Some(record) = view folders {
+        list.append(mut raw, b"TREE")
+        list.put_word_be(mut raw, int.narrow::[u64, u32](list.len(record)))
+        list.append(mut raw, record)
+    }
+    let digest = object.checksum(format, raw)
+    list.append(mut raw, result.unwrap(std.hex.decode_string(digest)))
+    take raw
+}
+
+/// A folder of a tree, after the one it is in.
+pkg type Folder {
+    name: Bytes,
+    id: object.Id,
+    parent: u64,
+    // How many files are in it, not counting those further below.
+    files: u64,
+}
+
+/// What an index records about the folders of its tree, the first of which is the root.
+pkg fn folder_record(take all: List[Folder]) -> Bytes {
+    let mut folders = take all
+    let count = list.len(folders)
+    let mut inside: List[u64] = []
+    list.fill(mut inside, count, 0)
+    let mut order_of: List[u64] = list.with_capacity(count)
+    let mut at = count
+    while at > 1 {
+        at -= 1
+        let parent = folders[at].parent
+        let files = folders[at].files
+        folders[parent].files += files
+        inside[parent] += 1
+        list.push(mut order_of, at)
+    }
+    // Each folder's own come together, in the reverse of the order they are listed in: by the
+    // length of their names first.
+    list.sort(
+        mut order_of,
+        fn(a: u64, b: u64) -> Order {
+            let (x, y) = (view folders[a], view folders[b])
+            if x.parent != y.parent {
+                order.compare(x.parent, y.parent)
+            } else if list.len(x.name) != list.len(y.name) {
+                order.compare(list.len(y.name), list.len(x.name))
+            } else {
+                list.compare_bytes(y.name, x.name)
+            }
+        },
+    )
+    let mut starts: List[u64] = list.with_capacity(count)
+    let mut start = 0u64
+    for own in inside {
+        list.push(mut starts, start)
+        start += own
+    }
+    let mut out: Bytes = []
+    let mut open: List[u64] = [0]
+    while let Some(at) = list.pop(mut open) {
+        let here = view folders[at]
+        list.append(mut out, here.name)
+        list.push(mut out, 0)
+        list.append(mut out, string.as_bytes("\(here.files) \(inside[at])\n"))
+        object.append_raw(mut out, here.id)
+        list.append(mut open, list.slice(order_of, starts[at], starts[at] + inside[at]))
+    }
+    take out
+}
+
 /// Starts an index whose rows keep the same paths, objects, modes and stages as `data`.
 pkg fn draft_same(format: object.Format, data: Bytes, room: u64) -> Result[Draft, String] {
     let version: u32 = list.word_be(data, 4)
@@ -682,7 +795,6 @@ pkg fn draft_same(format: object.Format, data: Bytes, room: u64) -> Result[Draft
         shortened: [],
         unmerged: map.new(),
         old: None,
-        nested: nested(),
     ))
 }
 

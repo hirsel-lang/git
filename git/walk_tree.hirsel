@@ -11,7 +11,8 @@ pub type TreeSelection {
 }
 
 type Frame {
-    prefix: Bytes,
+    // How much of the walk's path stands before the names in here, with the slash.
+    prefix: u64,
     body: Bytes,
     rows: List[tree.Row],
     next: u64,
@@ -24,6 +25,8 @@ type Frame {
 
 pub opaque type TreeWalk {
     frames: List[Frame],
+    // The path of the last row that was not passed over.
+    path: Bytes,
     selection: TreeSelection,
     // Folders whose content the caller knows, which come out as one row each if they still match.
     known: Map[Bytes, object.Id],
@@ -31,13 +34,15 @@ pub opaque type TreeWalk {
     spec: Pathspec,
     // Whether the folders are read this once, so that none is kept with the recent ones.
     once: bool,
+    // The space of a folder that is done, for the next one.
+    spare: Option[(Bytes, List[tree.Row])],
 }
 
 fn frame(
     format: object.Format,
     kind: object.Kind,
     take body: Bytes,
-    take prefix: Bytes,
+    prefix: u64,
     from: u64,
     until: u64,
     inside: bool,
@@ -46,7 +51,7 @@ fn frame(
         return Error("invalid Git tree")
     }
     let rows = tree.rows(format, body) ?=> |_| "invalid Git tree"
-    Ok(Frame(prefix: take prefix, body: take body, rows: take rows, next: 0, from, until, inside))
+    Ok(Frame(prefix, body: take body, rows: take rows, next: 0, from, until, inside))
 }
 
 pub fn walk_tree(
@@ -56,7 +61,7 @@ pub fn walk_tree(
 ) -> Result[TreeWalk, String] {
     let mut selection = take selection
     let all = list.is_empty(selection.roots)
-    let root = frame(repo.format, obj.kind, clone(obj.body), [], 0, list.len(selection.roots), all)?
+    let root = frame(repo.format, obj.kind, clone(obj.body), 0, 0, list.len(selection.roots), all)?
     list.sort(
         mut selection.roots,
         fn(a: TreePath, b: TreePath) -> Order {
@@ -65,23 +70,27 @@ pub fn walk_tree(
     )
     Ok(TreeWalk(
         frames: [take root],
+        path: [],
         selection: take selection,
         known: map.new(),
         spec: whole_tree(),
         once: false,
+        spare: None,
     ))
 }
 
 // Every file below a folder, with paths that start with `prefix`.
 fn walk_folder(repo: Repository, obj: Object, take prefix: Bytes) -> Result[TreeWalk, String] {
-    let root = frame(repo.format, obj.kind, clone(obj.body), take prefix, 0, 0, true)?
+    let root = frame(repo.format, obj.kind, clone(obj.body), list.len(prefix), 0, 0, true)?
     let all = TreeSelection(recursive: true, show_trees: false, only_trees: false, roots: [])
     Ok(TreeWalk(
         frames: [take root],
+        path: take prefix,
         selection: take all,
         known: map.new(),
         spec: whole_tree(),
         once: false,
+        spare: None,
     ))
 }
 
@@ -202,21 +211,53 @@ pub fn next_tree(
     mut repo: Repository,
     mut walk: TreeWalk,
 ) -> Result[Option[TreeRow], String] waits {
+    let Some(take step) = step_tree(mut repo, mut walk)? else {
+        return Ok(None)
+    }
+    let WalkedRow(name, mode, id: take id) = take step
+    Ok(Some(TreeRow(path: object.path_below_valid([], walk.path), name, mode, id: take id)))
+}
+
+/// A file or folder that a walk came to, whose path is in `walked_path`.
+pub type WalkedRow {
+    /// Where its own name starts in the path.
+    name: u64,
+    mode: tree.Mode,
+    id: object.Id,
+}
+
+/// The path of the last row, until the next step.
+pub fn walked_path(walk: TreeWalk) -> View[Bytes] in walk noalloc {
+    view walk.path
+}
+
+/// Moves to the next row as `next_tree` does, without a path of its own for it.
+pub fn step_tree(
+    mut repo: Repository,
+    mut walk: TreeWalk,
+) -> Result[Option[WalkedRow], String] waits {
     while !list.is_empty(walk.frames) {
         let top = list.len(walk.frames) - 1
         let next = walk.frames[top].next
         if next == list.len(walk.frames[top].rows) {
-            let _ = list.pop(mut walk.frames)
+            if let Some(take done) = list.pop(mut walk.frames) {
+                let Frame(body: take body, rows: take rows, ..) = take done
+                walk.spare = Some((take body, take rows))
+            }
             continue
         }
         walk.frames[top].next += 1
         let row = walk.frames[top].rows[next]
-        let name = list.len(walk.frames[top].prefix)
-        let shown = tree.row_name(walk.frames[top].body, row)
-        if !object.is_path(shown) {
-            let mut whole = clone(walk.frames[top].prefix)
-            list.append(mut whole, shown)
-            return Error("invalid path '\(string.lossy_utf8(whole))'")
+        let name = walk.frames[top].prefix
+        list.truncate(mut walk.path, name)
+        if list.len(walk.path) < name {
+            // The folder these rows are in was the last one shown.
+            list.push(mut walk.path, b'/')
+        }
+        let own = tree.row_name(walk.frames[top].body, row)
+        if !object.is_path(own) {
+            list.append(mut walk.path, own)
+            return Error("invalid path '\(string.lossy_utf8(walk.path))'")
         }
         let mode = tree.row_mode(walk.frames[top].body, row) ?=> |_| "invalid Git tree"
         let (from, until) = (walk.frames[top].from, walk.frames[top].until)
@@ -224,28 +265,27 @@ pub fn next_tree(
             named,
             emit,
             descend,
-        ) = visit(walk.selection, from, until, walk.frames[top].inside, name, shown, mode)
+        ) = visit(walk.selection, from, until, walk.frames[top].inside, name, own, mode)
         let every = selects_everything(walk.spec)
         if !emit && !descend && every && map.is_empty(walk.known) {
             continue
         }
-        let path = object.path_below_valid(walk.frames[top].prefix, shown)
+        list.append(mut walk.path, own)
         let (
             _,
             take id,
         ) = tree.row_version(repo.format, walk.frames[top].body, row) ?=> |_| "invalid Git tree"
-        let raw = object.path_bytes(path)
         if mode == Directory && !map.is_empty(walk.known) {
-            if let Some(same) = map.get(walk.known, raw) && same == id {
-                return Ok(Some(TreeRow(path: take path, name, mode, id: take id)))
+            if let Some(same) = map.get(walk.known, walk.path) && same == id {
+                return Ok(Some(WalkedRow(name, mode, id: take id)))
             }
         }
         if !every
             && !(
                 if mode == Directory {
-                    may_select_below(walk.spec, raw)
+                    may_select_below(walk.spec, walk.path)
                 } else {
-                    selected_in(mut repo, path, mode, walk.spec)?
+                    selected_in(mut repo, object.path_below_valid([], walk.path), mode, walk.spec)?
                 }
             ) {
             continue
@@ -254,23 +294,40 @@ pub fn next_tree(
             if list.len(walk.frames) > 128 {
                 return Error("Git tree nesting limit")
             }
-            let mut prefix: Bytes = list.with_capacity(list.len(raw) + 1)
-            list.append(mut prefix, raw)
-            list.push(mut prefix, b'/')
-            let Object(kind: take kind, body: take body) = if walk.once {
-                read_walked(mut repo, id)?
+            let (take body, take rows) = option.unwrap_or(replace(mut walk.spare, None), ([], []))
+            let mut body = take body
+            let mut rows = take rows
+            if walk.once {
+                let Tree = read_walked_into(mut repo, id, mut body)? else {
+                    return Error("invalid Git tree")
+                }
             } else {
-                Object(kind: Tree, body: folder_body(mut repo, id)?)
+                body = folder_body(mut repo, id)?
             }
-            let first = first_root(walk.selection.roots, from, until, 0, raw, true)
-            let last = roots_end(walk.selection.roots, first, until, prefix)
+            tree.rows_into(repo.format, body, mut rows) ?=> |_| "invalid Git tree"
+            let prefix = list.len(walk.path) + 1
+            let first = first_root(walk.selection.roots, from, until, 0, walk.path, true)
+            let mut last = first
+            if first < until {
+                list.push(mut walk.path, b'/')
+                last = roots_end(walk.selection.roots, first, until, walk.path)
+                list.truncate(mut walk.path, prefix - 1)
+            }
             list.push(
                 mut walk.frames,
-                frame(repo.format, kind, take body, take prefix, first, last, named)?,
+                Frame(
+                    prefix,
+                    body: take body,
+                    rows: take rows,
+                    next: 0,
+                    from: first,
+                    until: last,
+                    inside: named,
+                ),
             )
         }
         if emit {
-            return Ok(Some(TreeRow(path: take path, name, mode, id: take id)))
+            return Ok(Some(WalkedRow(name, mode, id: take id)))
         }
     }
     Ok(None)
