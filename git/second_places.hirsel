@@ -1,0 +1,365 @@
+// A multi-pack index, as lookups use it.
+type Joint {
+    table: Table,
+    file: Option[HostFile],
+    count: u64,
+    fanout: u64,
+    first: u64,
+    places: u64,
+    far: (u64, u64),
+    // Where each of its packs is in `repo.indexes`.
+    packs: List[Option[u64]],
+}
+
+// The parts of a multi-pack index.
+type JointParts {
+    count: u64,
+    names: (u64, u64),
+    fanout: u64,
+    first: u64,
+    places: u64,
+    far: (u64, u64),
+    order: (u64, u64),
+}
+
+// None if its parts don't fit together.
+fn joint_parts(
+    mut table: Table,
+    mut file: Option[HostFile],
+    width: u64,
+) -> Result[Option[JointParts], LoadFault] waits {
+    if table.size < 12 + 12 + width || table_word(mut table, mut file, 0)? != 0x4d494458 {
+        return Ok(None)
+    }
+    let head = table_word(mut table, mut file, 4)?
+    let kind = if width == 20 {
+        1u64
+    } else {
+        2u64
+    }
+    let version = head >> 24
+    let parts = (head >> 8) & 0xff
+    let end = table.size - width
+    if version != 1 && version != 2 || (head >> 16) & 0xff != kind || 12 + 12 * (parts + 1) > end {
+        return Ok(None)
+    }
+    let mut spans: List[(u64, u64)] = list.filled(6, (0u64, 0u64))
+    for i in 0u64 .. parts {
+        let at = 12 + 12 * i
+        let id = table_word(mut table, mut file, at)?
+        let from = table_long(mut table, mut file, at + 4)?
+        let stop = table_long(mut table, mut file, at + 16)?
+        if from > stop || stop > end {
+            return Ok(None)
+        }
+        let which = match id {
+            0x504e414d => 0u64,
+            0x4f494446 => 1,
+            0x4f49444c => 2,
+            0x4f4f4646 => 3,
+            0x4c4f4646 => 4,
+            0x52494458 => 5,
+            _ => continue,
+        }
+        spans[which] = (from, stop)
+    }
+    if spans[1].1 - spans[1].0 != 1024 {
+        return Ok(None)
+    }
+    let count = table_word(mut table, mut file, spans[1].0 + 1020)?
+    if spans[2].1 - spans[2].0 != count * width
+        || spans[3].1 - spans[3].0 != count * 8
+        || !check_fanout(mut table, mut file, spans[1].0, count)? {
+        return Ok(None)
+    }
+    Ok(Some(JointParts(
+        count,
+        names: spans[0],
+        fanout: spans[1].0,
+        first: spans[2].0,
+        places: spans[3].0,
+        far: spans[4],
+        order: spans[5],
+    )))
+}
+
+// Which packs a multi-pack index lists, by their number in `repo.indexes`. None if its names can't
+// be read.
+fn joint_packs(
+    repo: Repository,
+    mut table: Table,
+    mut file: Option[HostFile],
+    parts: JointParts,
+    store: u64,
+) -> Result[Option[List[Option[u64]]], LoadFault] waits {
+    let mut names: Bytes = []
+    let (from, stop) = parts.names
+    read_part(table.db, table.path, mut file, from, stop - from, mut names)?
+    let mut packs: List[Option[u64]] = []
+    let mut at = 0u64
+    let many = table_word(mut table, mut file, 8)?
+    for _ in 0u64 .. many {
+        let Some(nul) = list.find_byte(names, at, list.len(names), 0) else {
+            return Ok(None)
+        }
+        let Some(name) = string.view_utf8(list.slice(names, at, nul)) else {
+            return Ok(None)
+        }
+        let Some(stem) = string.strip_suffix(name, ".idx") else {
+            return Ok(None)
+        }
+        let mut known: Option[u64] = None
+        if let Some(available) = view repo.indexes {
+            for i in 0u64 .. list.len(available) {
+                if available[i].store == store && string.ends_with(available[i].stem, stem) {
+                    known = Some(i)
+                    break
+                }
+            }
+        }
+        list.push(mut packs, known)
+        at = nul + 1
+    }
+    Ok(Some(take packs))
+}
+
+fn open_joint(
+    repo: Repository,
+    dir: Dir,
+    path: String,
+    store: u64,
+) -> Result[Option[Joint], LoadFault] waits {
+    let mut file: Option[HostFile] = None
+    let mut table = open_table(dir, path, SMALL_TABLE, mut file)?
+    let Some(parts) = joint_parts(mut table, mut file, repo.width)? else {
+        return Ok(None)
+    }
+    let Some(take packs) = joint_packs(repo, mut table, mut file, parts, store)? else {
+        return Ok(None)
+    }
+    Ok(Some(Joint(
+        table: take table,
+        file: take file,
+        count: parts.count,
+        fanout: parts.fanout,
+        first: parts.first,
+        places: parts.places,
+        far: parts.far,
+        packs: take packs,
+    )))
+}
+
+fn ensure_joints(mut repo: Repository) waits {
+    if option.is_some(repo.joints) {
+        return
+    }
+    let mut found: List[Joint] = []
+    let used = switch_value(repo.settings, "core.multipackindex")
+    if used != Ok(Some(false)) && pack_count(repo) > 0 {
+        for store in 0u64 .. list.len(repo.databases) {
+            let Some(place) = clone(repo.pack_places[store]) else {
+                continue
+            }
+            let (dir, path) = placed(place, "multi-pack-index")
+            if let Ok(Some(take joint)) = open_joint(repo, dir, path, store) {
+                list.push(mut found, take joint)
+            }
+        }
+    }
+    repo.joints = Some(take found)
+}
+
+// The pack and the position there that the multi-pack index gives for a name.
+fn joint_row(
+    mut joint: Joint,
+    width: u64,
+    raw: Bytes,
+) -> Result[Option[(u64, u64)], LoadFault] waits {
+    let row = table_find(
+        mut joint.table,
+        mut joint.file,
+        joint.fanout,
+        joint.first,
+        width,
+        joint.count,
+        raw,
+    )?
+    let Some(i) = row else {
+        return Ok(None)
+    }
+    let at = joint.places + 8 * i
+    let number = table_word(mut joint.table, mut joint.file, at)?
+    let mut pos = table_word(mut joint.table, mut joint.file, at + 4)?
+    if pos >= FAR_OFFSET && joint.far.1 > joint.far.0 {
+        let from = joint.far.0 + 8 * (pos - FAR_OFFSET)
+        if from + 8 > joint.far.1 {
+            return Ok(None)
+        }
+        pos = table_long(mut joint.table, mut joint.file, from)?
+    }
+    if number >= list.len(joint.packs) {
+        return Ok(None)
+    }
+    match joint.packs[number] {
+        Some(pack) => Ok(Some((pack, pos))),
+        None => Ok(None),
+    }
+}
+
+// Adds the names that start with a prefix, which is `lower` with a zero for a missing digit.
+fn add_joint_names(
+    mut repo: Repository,
+    prefix: String,
+    lower: Bytes,
+    mut names: List[String],
+) waits {
+    ensure_joints(mut repo)
+    let width = repo.width
+    if let Some(mut joints) = repo.joints {
+        for i in 0u64 .. list.len(joints) {
+            // What can't be read adds nothing.
+            let _ = add_names_like(mut joints[i], width, prefix, lower, mut names)
+        }
+    }
+}
+
+fn add_names_like(
+    mut joint: Joint,
+    width: u64,
+    prefix: String,
+    lower: Bytes,
+    mut names: List[String],
+) -> Result[(), LoadFault] waits {
+    let start = table_search(
+        mut joint.table,
+        mut joint.file,
+        joint.fanout,
+        joint.first,
+        width,
+        lower,
+    )?
+    for row in start .. joint.count {
+        let at = joint.first + row * width
+        let (page, from) = hold(mut joint.table, mut joint.file, at, width)?
+        let id = std.hex.encode_slice(joint.table.pages[page], from, from + width)
+        if !string.starts_with(id, prefix) {
+            break
+        }
+        list.push(mut names, take id)
+    }
+    Ok(())
+}
+
+// Where a multi-pack index has an object. Like Git, a lookup asks it before the packs' own indexes.
+fn joint_place(mut repo: Repository, raw: Bytes) -> Result[Option[(u64, u64)], LoadFault] waits {
+    // Those indexes were checked whole.
+    if repo.trust == Verified {
+        return Ok(None)
+    }
+    ensure_joints(mut repo)
+    for i in 0u64 .. joint_count(repo) {
+        let Some((pack, pos)) = joint_spot(mut repo, i, raw) else {
+            continue
+        }
+        judge(mut repo, pack)?
+        if let Some(available) = view repo.indexes {
+            match view available[pack].fitness {
+                Unfit(_) => (),
+                Shut(_) => {
+                    let shown = pack_shown(
+                        store_shown(repo, available[pack].store),
+                        available[pack],
+                    )
+                    let line = "error: packfile \(shown).pack index unavailable\n"
+                    pass_on(repo, string.into_bytes(take line))
+                },
+                _ => return Ok(Some((pack, pos))),
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn joint_count(repo: Repository) -> u64 {
+    if let Some(joints) = view repo.joints {
+        list.len(joints)
+    } else {
+        0
+    }
+}
+
+// None if this one lacks the name or can't be read.
+fn joint_spot(mut repo: Repository, i: u64, raw: Bytes) -> Option[(u64, u64)] waits {
+    if let Some(mut joints) = repo.joints {
+        if let Ok(found) = joint_row(mut joints[i], repo.width, raw) {
+            return found
+        }
+    }
+    None
+}
+
+// The pack of each key whose name a multi-pack index has, in order, with the position there and the
+// key's low bits as `locate_sorted` gives them. It leaves the other keys.
+fn joint_steps(
+    mut repo: Repository,
+    names: Bytes,
+    mut keys: List[u64],
+    bits: u64,
+) -> List[(u64, u64)] waits {
+    let mut steps: List[(u64, u64)] = []
+    ensure_joints(mut repo)
+    if repo.trust == Verified || joint_count(repo) == 0 {
+        return take steps
+    }
+    let width = repo.width
+    let low = (1u64 << bits) - 1
+    let mut kept = 0u64
+    for k in 0u64 .. list.len(keys) {
+        let key = keys[k]
+        let at = (key & low) * width
+        let name = list.slice(names, at, at + width)
+        let mut there: Option[(u64, u64)] = None
+        for i in 0u64 .. joint_count(repo) {
+            there = joint_spot(mut repo, i, name)
+            if option.is_some(there) {
+                break
+            }
+        }
+        if let Some((pack, pos)) = there && pos >> (64 - bits) == 0 {
+            list.push(mut steps, (pack, pos << bits | key & low))
+        } else {
+            keys[kept] = key
+            kept += 1
+        }
+    }
+    list.truncate(mut keys, kept)
+    list.sort_ordered(mut steps)
+    take steps
+}
+
+// Looks for another copy of an object, or another word on where it is, after the place that
+// `locate` gave turned out to be damaged. If there is one, `locate` gives that place from then on.
+fn found_elsewhere(mut repo: Repository, id: object.Id) -> bool waits {
+    if repo.trust == Verified || map.contains(repo.moved, id) {
+        return false
+    }
+    let stored = object.raw_bytes(id)
+    let raw = list.slice(inline.as_list(stored), 0, object.size(id))
+    let mut bad: Option[(u64, u64)] = None
+    if let Ok(place) = locate(mut repo, id) {
+        bad = Some(place)
+    }
+    let mut good: Option[(u64, u64)] = None
+    for pack in 0u64 .. pack_count(repo) {
+        if let Ok(Some(pos)) = locate_in(mut repo, pack, raw) && Some((pack, pos)) != bad {
+            good = Some((pack, pos))
+            break
+        }
+    }
+    let Some(place) = good else {
+        return false
+    }
+    map.insert(mut repo.moved, clone(id), place)
+    repo.expected = nothing_expected()
+    true
+}

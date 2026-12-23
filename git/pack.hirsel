@@ -34,8 +34,9 @@ const STRETCH_ROWS: u64 = 16384
 // Checking a whole stretch costs about as much as this many offsets read on their own.
 const STRETCH_PATIENCE: u8 = 6
 
-// Whether the pack is the one its index describes, or what Git says is wrong with it.
-type Fitness: key = Unchecked | Fit | Unfit(String)
+// Whether the pack is the one its index describes, or what Git says is wrong with it. `Shut` says
+// why the index itself can't be used, and then it lists nothing.
+type Fitness: key = Unchecked | Fit | Unfit(String) | Shut(String)
 
 // Later packs open their index for each lookup, so that many packs cannot use up the descriptors.
 const OPEN_INDEXES: u64 = 16
@@ -205,11 +206,11 @@ fn open_index(
     )?
     let n = idx.table.size
     if n < 1024 + width * 2 {
-        return Error(Invalid("truncated Git pack index"))
+        return Error(Invalid(TOO_SMALL))
     }
     idx.v1 = table_word(mut idx.table, mut file, 0)? != 0xff744f63
     if !idx.v1 && table_word(mut idx.table, mut file, 4)? != 2 {
-        return Error(Invalid("unsupported Git pack index"))
+        return Error(Invalid(UNKNOWN_VERSION))
     }
     let start = fanout_start(idx)
     idx.count = table_word(mut idx.table, mut file, start + 1020)?
@@ -218,9 +219,19 @@ fn open_index(
     } else {
         8u64
     }
+    let ordered = check_fanout(mut idx.table, mut file, start, idx.count)?
+    if !ordered && !whole {
+        return Error(Invalid(UNORDERED))
+    }
     let size = start + 1024 + idx.count * (width + extra) + width * 2
-    if size > n || (idx.v1 && n != size) || (n - size) % 8 != 0 {
-        return Error(Invalid("invalid Git pack index size"))
+    let most = if idx.v1 || idx.count == 0 {
+        size
+    } else {
+        // All but one of the offsets may be large.
+        size + (idx.count - 1) * 8
+    }
+    if n < size || n > most {
+        return Error(Invalid(WRONG_SIZE))
     }
     let paged = !idx.table.whole
     if whole && !paged {
@@ -235,8 +246,8 @@ fn open_index(
             return Error(Invalid("wrong Git pack index checksum"))
         }
     }
-    if !check_fanout(mut idx.table, mut file, start, idx.count)? {
-        return Error(Invalid("invalid Git pack fanout"))
+    if !ordered {
+        return Error(Invalid(UNORDERED))
     }
     if whole && paged {
         check_long_index(mut idx, mut file, width)?
@@ -245,6 +256,77 @@ fn open_index(
     }
     idx.ready = true
     Ok(())
+}
+
+const TOO_SMALL: String = "truncated Git pack index"
+
+const UNKNOWN_VERSION: String = "unsupported Git pack index"
+
+const UNORDERED: String = "invalid Git pack fanout"
+
+const WRONG_SIZE: String = "invalid Git pack index size"
+
+// As `open_index`, for a lookup. Unless the indexes have to be sound, one that can't be used shuts,
+// and what the other packs hold is still found.
+fn open_or_shut(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    trust: Trust,
+) -> Result[(), LoadFault] waits {
+    let opened = open_index(mut idx, mut file, width, trust)
+    if let Error(Invalid(why)) = view opened {
+        if trust != Verified
+            && list.contains([TOO_SMALL, UNKNOWN_VERSION, UNORDERED, WRONG_SIZE], why) {
+            idx.fitness = Shut(clone(why))
+            shut(mut idx, width)
+            file = None
+            return Ok(())
+        }
+    }
+    take opened
+}
+
+// Puts an index without rows in place of the file.
+fn shut(mut idx: Index, width: u64) {
+    let size = 1032 + 2 * width
+    idx.table.size = size
+    idx.table.whole = true
+    idx.table.paged = false
+    idx.table.pages = [list.filled(size, 0u8)]
+    idx.table.starts = []
+    idx.table.places = []
+    idx.count = 0
+    idx.ready = true
+}
+
+// Opens a pack's index for a lookup, and reports each time that it can't be used.
+fn may_look(mut repo: Repository, pack: u64) -> Result[bool, LoadFault] waits {
+    if let Some(mut available) = repo.indexes {
+        if !available[pack].ready {
+            let mut file = replace(mut available[pack].file, None)
+            open_or_shut(mut available[pack], mut file, repo.width, repo.trust)?
+            if pack < OPEN_INDEXES {
+                available[pack].file = take file
+            }
+        }
+        let Shut(_) = view available[pack].fitness else {
+            return Ok(true)
+        }
+    }
+    tell_shut(repo, pack)
+    Ok(false)
+}
+
+fn tell_shut(repo: Repository, pack: u64) waits {
+    if let Some(available) = view repo.indexes {
+        let idx = view available[pack]
+        if let Shut(why) = view idx.fitness {
+            let shown = pack_shown(store_shown(repo, idx.store), idx)
+            let line = index_fault(idx, Invalid(clone(why)), shown)
+            pass_on(repo, string.into_bytes("error: \(line)\n"))
+        }
+    }
 }
 
 // Checks the checksum and the order of the names in one pass that holds only a part.
@@ -432,20 +514,29 @@ fn ensure_indexes(mut repo: Repository) -> Result[(), LoadFault] waits {
             }
         }
         repo.indexes = Some(take found)
+        repo.joints = None
+        repo.moved = map.new()
         repo.scans += 1
         repo.held = []
     }
     Ok(())
 }
 
-// Opens every index, for work that needs their counts.
+// Opens every index, for work that needs their counts, and reports those that can't be used.
 fn open_indexes(mut repo: Repository) -> Result[(), LoadFault] waits {
     ensure_indexes(mut repo)?
+    let mut useless: List[u64] = []
     if let Some(mut available) = repo.indexes {
         for i in 0u64 .. list.len(available) {
             let mut file: Option[HostFile] = None
-            open_index(mut available[i], mut file, repo.width, repo.trust)?
+            open_or_shut(mut available[i], mut file, repo.width, repo.trust)?
+            if let Shut(_) = view available[i].fitness {
+                list.push(mut useless, i)
+            }
         }
+    }
+    for pack in useless {
+        tell_shut(repo, pack)
     }
     Ok(())
 }
@@ -465,8 +556,8 @@ fn pack_position_whole(
         return Ok(offset)
     }
     let at = offsets + idx.count * 4 + (offset - 2147483648) * 8
-    if at + 8 + width * 2 > idx.table.size {
-        return Error(Invalid("invalid large Git pack offset"))
+    if at + 8 >= idx.table.size {
+        return Error(Invalid(FAR_OUT))
     }
     Ok(list.word_be(raw, at))
 }
@@ -481,6 +572,9 @@ fn find_position_whole(
     }
     placed_at(pack_position_whole(idx, idx.table.pages[0], width, row)?)
 }
+
+// A large offset that would stand outside the index.
+const FAR_OUT: String = "invalid large Git pack offset"
 
 // Git takes offset 0 for an object that isn't here.
 fn placed_at(pos: u64) -> Result[Option[u64], LoadFault] noalloc {
@@ -560,6 +654,14 @@ fn locate(mut repo: Repository, id: object.Id) -> Result[(u64, u64), LoadFault] 
     if let Some(spot) = expected_spot(repo, raw) {
         return Ok(spot)
     }
+    if !map.is_empty(repo.moved) {
+        if let Some(place) = map.get(repo.moved, id) {
+            return Ok(place)
+        }
+    }
+    if let Some(place) = joint_place(mut repo, raw)? {
+        return Ok(place)
+    }
     if let Some(available) = view repo.indexes {
         let mut all_whole = true
         for pack in 0u64 .. list.len(available) {
@@ -568,8 +670,13 @@ fn locate(mut repo: Repository, id: object.Id) -> Result[(u64, u64), LoadFault] 
                 && idx.table.whole
                 && !list.is_empty(idx.table.pages[0])
                 && (idx.fitness == Fit || repo.trust == Verified) {
-                if let Some(pos) = find_position_whole(idx, repo.width, raw)? {
-                    return Ok((pack, pos))
+                match find_position_whole(idx, repo.width, raw) {
+                    Ok(Some(pos)) => return Ok((pack, pos)),
+                    Ok(None) => (),
+                    Error(_) => {
+                        all_whole = false
+                        break
+                    },
                 }
             } else {
                 all_whole = false
@@ -580,7 +687,7 @@ fn locate(mut repo: Repository, id: object.Id) -> Result[(u64, u64), LoadFault] 
             return Error(MissingObject(object.hex(id)))
         }
     }
-    match locate_name(mut repo, raw)? {
+    match locate_listed(mut repo, raw)? {
         Some(found) => Ok(found),
         None => Error(MissingObject(object.hex(id))),
     }
@@ -597,10 +704,16 @@ fn is_listed(mut repo: Repository, id: object.Id) -> Result[bool, LoadFault] wai
     if option.is_some(expected_spot(repo, raw)) {
         return Ok(true)
     }
+    if option.is_some(joint_place(mut repo, raw)?) {
+        return Ok(true)
+    }
     for pack in 0u64 .. pack_count(repo) {
+        if !may_look(mut repo, pack)? {
+            continue
+        }
         let mut here: Option[bool] = Some(false)
         if let Some(mut available) = repo.indexes {
-            here = lists(mut available[pack], pack < OPEN_INDEXES, repo.width, repo.trust, raw)?
+            here = lists(mut available[pack], pack < OPEN_INDEXES, repo.width, raw)?
         }
         match here {
             Some(false) => (),
@@ -618,10 +731,9 @@ fn lists(
     mut idx: Index,
     keep: bool,
     width: u64,
-    trust: Trust,
     raw: Bytes,
 ) -> Result[Option[bool], LoadFault] waits {
-    if idx.ready && idx.table.whole && !list.is_empty(idx.table.pages[0]) {
+    if idx.table.whole && !list.is_empty(idx.table.pages[0]) {
         let mut file: Option[HostFile] = None
         return match find_row_whole(idx, width, raw) {
             Some(row) => has_place(mut idx, mut file, width, row),
@@ -629,7 +741,6 @@ fn lists(
         }
     }
     let mut file = replace(mut idx.file, None)
-    open_index(mut idx, mut file, width, trust)?
     let mut none = idx.count
     let here = match row_near(mut idx, mut file, width, mut none, raw)? {
         Some(row) => has_place(mut idx, mut file, width, row)?,
@@ -735,6 +846,14 @@ fn all_plain(words: Bytes) -> bool noalloc {
 }
 
 fn locate_name(mut repo: Repository, raw: Bytes) -> Result[Option[(u64, u64)], LoadFault] waits {
+    if let Some(place) = joint_place(mut repo, raw)? {
+        return Ok(Some(place))
+    }
+    locate_listed(mut repo, raw)
+}
+
+// As the packs' own indexes have it.
+fn locate_listed(mut repo: Repository, raw: Bytes) -> Result[Option[(u64, u64)], LoadFault] waits {
     for pack in 0u64 .. pack_count(repo) {
         if let Some(pos) = locate_in(mut repo, pack, raw)? {
             return Ok(Some((pack, pos)))
@@ -771,9 +890,13 @@ fn is_fit(mut repo: Repository, pack: u64) -> Result[bool, LoadFault] waits {
     }
     judge(mut repo, pack)?
     if let Some(available) = view repo.indexes {
-        if let Unfit(line) = view available[pack].fitness {
-            pass_on(repo, string.into_bytes("error: \(line)\n"))
-            return Ok(false)
+        match view available[pack].fitness {
+            Unfit(line) => {
+                pass_on(repo, string.into_bytes("error: \(line)\n"))
+                return Ok(false)
+            },
+            Shut(_) => return Ok(false),
+            _ => (),
         }
     }
     Ok(true)
@@ -801,7 +924,10 @@ fn judge(mut repo: Repository, pack: u64) -> Result[(), LoadFault] waits {
         let mut body = handle
         let shown = pack_shown(place, available[pack])
         let mut file = replace(mut available[pack].file, None)
-        open_index(mut available[pack], mut file, repo.width, repo.trust)?
+        open_or_shut(mut available[pack], mut file, repo.width, repo.trust)?
+        if available[pack].fitness != Unchecked {
+            return Ok(())
+        }
         let fault = pack_fault(repo.format, mut body, mut available[pack], mut file, shown)
         if pack < OPEN_INDEXES {
             available[pack].file = take file
@@ -837,21 +963,25 @@ fn store_shown(repo: Repository, store: u64) -> String {
 }
 
 fn listed_in(mut repo: Repository, pack: u64, raw: Bytes) -> Result[Option[u64], LoadFault] waits {
-    if let Some(mut available) = repo.indexes {
-        if available[pack].ready
-            && available[pack].table.whole
-            && !list.is_empty(available[pack].table.pages[0]) {
-            return find_position_whole(available[pack], repo.width, raw)
-        }
-        let mut file = replace(mut available[pack].file, None)
-        open_index(mut available[pack], mut file, repo.width, repo.trust)?
-        let found = find_position(mut available[pack], mut file, repo.width, raw)?
-        if pack < OPEN_INDEXES {
-            available[pack].file = take file
-        }
-        return Ok(found)
+    if !may_look(mut repo, pack)? {
+        return Ok(None)
     }
-    Ok(None)
+    let mut found: Result[Option[u64], LoadFault] = Ok(None)
+    if let Some(mut available) = repo.indexes {
+        if available[pack].table.whole && !list.is_empty(available[pack].table.pages[0]) {
+            found = find_position_whole(available[pack], repo.width, raw)
+        } else {
+            let mut file = replace(mut available[pack].file, None)
+            found = find_position(mut available[pack], mut file, repo.width, raw)
+            if pack < OPEN_INDEXES {
+                available[pack].file = take file
+            }
+        }
+    }
+    if let Error(Invalid(why)) = view found && why == FAR_OUT {
+        return Error(Invalid(outside_index(repo, pack)))
+    }
+    take found
 }
 
 // The first pack that holds an object, and the object's row in the pack's index.
@@ -859,10 +989,12 @@ fn locate_row(mut repo: Repository, id: object.Id) -> Result[Option[(u64, u64)],
     let stored = object.raw_bytes(id)
     let raw = list.slice(inline.as_list(stored), 0, object.size(id))
     for pack in 0u64 .. pack_count(repo) {
+        if !may_look(mut repo, pack)? {
+            continue
+        }
         let mut found: Option[u64] = None
         if let Some(mut available) = repo.indexes {
             let mut file = replace(mut available[pack].file, None)
-            open_index(mut available[pack], mut file, repo.width, repo.trust)?
             let mut none = available[pack].count
             found = row_near(mut available[pack], mut file, repo.width, mut none, raw)?
             if pack < OPEN_INDEXES {
@@ -1082,8 +1214,8 @@ fn pack_position(
         return Ok(offset)
     }
     let at = offsets + idx.count * 4 + (offset - 2147483648) * 8
-    if at + 8 + width * 2 > idx.table.size {
-        return Error(Invalid("invalid large Git pack offset"))
+    if at + 8 >= idx.table.size {
+        return Error(Invalid(FAR_OUT))
     }
     table_long(mut idx.table, mut file, at)
 }
