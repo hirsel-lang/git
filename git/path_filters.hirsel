@@ -1,0 +1,322 @@
+// The hashes of gitformat-commit-graph(5).
+const FIRST_SEED: u32 = 0x293ae76f
+
+const SECOND_SEED: u32 = 0x7e646e2c
+
+// The version, the number of hashes and the bits for each name come before the filters.
+const FILTER_HEAD: u64 = 12
+
+// More hashes than this for a name are damage, and could take for ever.
+const MOST_HASHES: u64 = 255
+
+// A file, or a folder above one, as every filter of the graph looks for it.
+type FilterName: key {
+    first: u32,
+    second: u32,
+    // Version 1 hashed other bytes differently from one kind of computer to the next.
+    ascii: bool,
+}
+
+// Where the filters of one graph file are. No hashes means that they are not used.
+type FilterLayer: key {
+    ends: u64,
+    filters: u64,
+    size: u64,
+    version: u64,
+    hashes: u64,
+}
+
+type PathFilters {
+    // One for each layer of the graph.
+    layers: List[FilterLayer],
+    // What a word selects can only have changed if all of its names have. They end where `ends` says,
+    // the longest first.
+    names: List[FilterName],
+    ends: List[u64],
+}
+
+fn murmur3(name: Bytes, seed: u32) -> u32 noalloc {
+    let size = list.len(name)
+    let mut hash = seed
+    let mut at = 0u64
+    while at < size {
+        let mut word = 0u32
+        for i in 0u64 .. order.min(size - at, 4) {
+            word |= int.widen::[u8, u32](name[at + i]) << int.narrow(8 * i)
+        }
+        word = int.wrapping_mul(word, 0xcc9e2d51)
+        hash ^= int.wrapping_mul(int.rotate_left(word, 15), 0x1b873593)
+        if size - at >= 4 {
+            hash = int.wrapping_add(int.wrapping_mul(int.rotate_left(hash, 13), 5), 0xe6546b64)
+        }
+        at += 4
+    }
+    hash ^= int.narrow::[u64, u32](size & 0xffffffff)
+    hash = int.wrapping_mul(hash ^ (hash >> 16), 0x85ebca6b)
+    hash = int.wrapping_mul(hash ^ (hash >> 13), 0xc2b2ae35)
+    hash ^ (hash >> 16)
+}
+
+fn filter_name(name: Bytes) -> FilterName noalloc {
+    let mut ascii = true
+    for byte in name {
+        ascii = ascii && byte < 0x80
+    }
+    FilterName(first: murmur3(name, FIRST_SEED), second: murmur3(name, SECOND_SEED), ascii)
+}
+
+// Adds what must have changed along with anything the word selects: the path itself, unless it has
+// wildcards, and the folders above. Returns false if that is nothing.
+fn add_filter_names(item: PathspecItem, mut names: List[FilterName]) -> bool {
+    let path = view item.path
+    let sure = if item.fold {
+        order.min(item.exact, item.literal)
+    } else {
+        item.literal
+    }
+    if list.is_empty(path) || path[0] == b'/' {
+        return false
+    }
+    let before = list.len(names)
+    if sure == list.len(path) && !item.fold {
+        list.push(mut names, filter_name(path))
+    }
+    let mut end = sure
+    while end > 0 {
+        end -= 1
+        if path[end] == b'/' {
+            list.push(mut names, filter_name(list.slice(path, 0, end)))
+        }
+    }
+    list.len(names) > before
+}
+
+// Which versions of the filters `commitGraph.changedPathsVersion` allows.
+fn filter_versions(repo: Repository) -> Result[(bool, bool), String] {
+    let key = "commitgraph.changedpathsversion"
+    let mut chosen = -1i64
+    if let Some(row) = settings.last(repo.settings, key) {
+        let value = option.unwrap_or(clone(row.value), "")
+        chosen = settings.number(value)
+            ?=> |why| clone(
+                settings.number_problem(value, key, settings.origin(repo.settings, row), why).why,
+            )
+    } else if switch_value(repo.settings, "commitgraph.readchangedpaths")? == Some(false) {
+        chosen = 0
+    }
+    Ok((chosen == -1 || chosen == 1, chosen == -1 || chosen == 2))
+}
+
+fn filter_layer(mut layer: Layer, versions: (bool, bool)) -> Result[FilterLayer, LoadFault] waits {
+    let (ends, ends_end) = layer.filter_ends
+    let (from, end) = layer.filters
+    let unused = FilterLayer(ends, filters: 0, size: 0, version: 0, hashes: 0)
+    if ends == 0 || from == 0 || ends_end - ends != 4 * layer.count || end - from < FILTER_HEAD {
+        return Ok(unused)
+    }
+    let version = table_word(mut layer.table, mut layer.file, from)?
+    if !(version == 1 && versions.0 || version == 2 && versions.1) {
+        return Ok(unused)
+    }
+    let hashes = table_word(mut layer.table, mut layer.file, from + 4)?
+    if hashes > MOST_HASHES {
+        return Ok(unused)
+    }
+    Ok(FilterLayer(
+        ends,
+        filters: from + FILTER_HEAD,
+        size: end - from - FILTER_HEAD,
+        version,
+        hashes,
+    ))
+}
+
+// What to ask the filters of a graph about these paths, or none if they can't help.
+fn path_filters(
+    repo: Repository,
+    mut graph: Graph,
+    roots: Pathspec,
+) -> Result[Option[PathFilters], String] waits {
+    let versions = filter_versions(repo)?
+    let mut names: List[FilterName] = []
+    let mut ends: List[u64] = []
+    for item in spec_items(roots) {
+        // Git reads no filters if a word leaves paths out.
+        if item.exclude || !add_filter_names(item, mut names) {
+            return Ok(None)
+        }
+        list.push(mut ends, list.len(names))
+    }
+    if list.is_empty(ends) {
+        return Ok(None)
+    }
+    let mut layers: List[FilterLayer] = []
+    let mut any = false
+    for i in 0u64 .. list.len(graph.layers) {
+        let layer = filter_layer(mut graph.layers[i], versions) ?=> |fault| load_error(fault)
+        any = any || layer.hashes != 0
+        list.push(mut layers, layer)
+    }
+    if !any {
+        return Ok(None)
+    }
+    Ok(Some(PathFilters(layers: take layers, names: take names, ends: take ends)))
+}
+
+// Git warns once for each graph file about filters that it can't use.
+fn warn_of_filters(repo: Repository, graph: Graph) waits {
+    for layer in graph.layers {
+        let (ends, ends_end) = layer.filter_ends
+        let (from, end) = layer.filters
+        if ends != 0 && ends_end - ends != 4 * layer.count {
+            say(repo, "warning: commit-graph changed-path index chunk is too small", b"", "")
+        }
+        if from != 0 && end - from < FILTER_HEAD {
+            let size = end - from
+            say(
+                repo, "warning: ignoring too-small changed-path chunk (\(size) < 12) in commit-graph file",
+                b"",
+                "",
+            )
+        }
+    }
+}
+
+// How Git speaks of a graph file.
+fn graph_shown(repo: Repository, layer: Layer) -> String {
+    for i in 0u64 .. list.len(repo.databases) {
+        if let Some(rest) = string.strip_prefix(layer.table.path, repo.databases[i].1) {
+            return "\(store_shown(repo, i))/\(rest)"
+        }
+    }
+    clone(layer.table.path)
+}
+
+// Where the filter of a commit starts and ends, or none if it has none that can be trusted.
+fn filter_span(
+    repo: Repository,
+    mut layer: Layer,
+    at: FilterLayer,
+    row: u64,
+) -> Result[Option[(u64, u64)], String] waits {
+    // The ends beside those two show most damage that would lead to the bits of another commit.
+    let low = row - order.min(row, 2)
+    let high = order.min(row + 1, layer.count - 1)
+    let (
+        page,
+        from,
+    ) = layer_spot(mut layer, at.ends + 4 * low, 4 * (high - low + 1)) ?=> |fault| load_error(fault)
+    let raw = view layer.table.pages[page]
+    let end = be32(raw, from + 4 * (row - low))
+    let start = if row == 0 {
+        0
+    } else {
+        be32(raw, from + 4 * (row - 1 - low))
+    }
+    let before = if row < 2 {
+        0
+    } else {
+        be32(raw, from)
+    }
+    let after = be32(raw, from + 4 * (high - low))
+    if before <= start && start <= end && end <= after && end <= at.size {
+        return Ok(Some((start, end)))
+    }
+    for (place, offset) in [(row, end), (int.wrapping_sub(row, 1), start)] {
+        if offset > at.size {
+            let shown = graph_shown(repo, layer)
+            let size = at.size + FILTER_HEAD
+            say(
+                repo, "warning: ignoring out-of-range offset (\(offset)) for changed-path filter at pos \(place) of \(shown) (chunk size: \(size))",
+                b"",
+                "",
+            )
+            return Ok(None)
+        }
+    }
+    if start > end {
+        let shown = graph_shown(repo, layer)
+        say(
+            repo, "warning: ignoring decreasing changed-path index offsets (\(start) > \(end)) for positions \(row - 1) and \(row) of \(shown)",
+            b"",
+            "",
+        )
+    }
+    Ok(None)
+}
+
+// Whether the filter of a graph row shows that it and this parent have the same at the paths. That
+// can only be the first parent, or none for a row that has none.
+fn filter_rules_out(
+    repo: Repository,
+    mut graph: Graph,
+    asked: PathFilters,
+    pos: u64,
+    parent: u64,
+) -> Result[bool, String] waits {
+    let i = layer_at(graph, pos)
+    let at = asked.layers[i]
+    if at.hashes == 0 {
+        return Ok(false)
+    }
+    let (pair, _) = layer_words(mut graph.layers[i], graph.width, pos) ?=> |fault| load_error(fault)
+    if pair >> 32 != parent {
+        return Ok(false)
+    }
+    let row = pos - graph.layers[i].base
+    let Some((start, end)) = filter_span(repo, mut graph.layers[i], at, row)? else {
+        return Ok(false)
+    }
+    if start == end {
+        return Ok(false)
+    }
+    let mut k = 0u64
+    for last in asked.ends {
+        let mut changed = true
+        while k < last && changed {
+            let name = asked.names[k]
+            k += 1
+            if name.ascii || at.version == 2 {
+                changed = in_filter(mut graph.layers[i], at, start, end, name)
+                    ?=> |fault| load_error(fault)
+            }
+        }
+        if changed {
+            return Ok(false)
+        }
+        k = last
+    }
+    Ok(true)
+}
+
+// Whether all bits of a name are set in the filter between `start` and `end`, as they are if it was
+// put in.
+fn in_filter(
+    mut layer: Layer,
+    at: FilterLayer,
+    start: u64,
+    end: u64,
+    name: FilterName,
+) -> Result[bool, LoadFault] waits {
+    let bits = 8 * (end - start)
+    let step = int.widen::[u32, u64](name.second)
+    let mut sum = int.widen::[u32, u64](name.first)
+    // The part of the file that was read last, and where it starts.
+    let mut page = 0u64
+    let mut origin = layer.table.size
+    for _ in 0u64 .. at.hashes {
+        let bit = sum % bits
+        let place = at.filters + start + bit / 8
+        if place < origin || place - origin >= list.len(layer.table.pages[page]) {
+            let (found, from) = layer_spot(mut layer, place, 1)?
+            page = found
+            origin = place - from
+        }
+        let byte = int.widen::[u8, u64](layer.table.pages[page][place - origin])
+        if (byte >> (bit % 8)) & 1 == 0 {
+            return Ok(false)
+        }
+        sum = (sum + step) & 0xffffffff
+    }
+    Ok(true)
+}
