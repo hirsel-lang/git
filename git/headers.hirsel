@@ -726,6 +726,23 @@ fn locate_sorted(
         let mut file = replace(mut available[pack].file, None)
         open_index(mut available[pack], mut file, width, repo.trust)?
         let asked = list.len(keys)
+        if !available[pack].table.whole
+            && !available[pack].v1
+            && asked >= available[pack].table.size / GROUP_SPREAD {
+            let done = locate_group(
+                mut available[pack],
+                mut file,
+                width,
+                names,
+                mut keys,
+                bits,
+                mut steps,
+            )
+            if pack < OPEN_INDEXES {
+                available[pack].file = take file
+            }
+            return take done
+        }
         let mut kept = 0u64
         let mut done: Result[(), LoadFault] = Ok(())
         for k in 0u64 .. asked {
@@ -755,6 +772,175 @@ fn locate_sorted(
             available[pack].file = take file
         }
         return take done
+    }
+    Ok(())
+}
+
+// With a name for each stretch of this size, reading the index from start to end costs less than two
+// short reads for each name.
+const GROUP_SPREAD: u64 = 12288
+
+const GROUP_READ: u64 = 65536
+
+// How many rows before the guess for a name a part starts, as the guess for the next may be low.
+const GROUP_LEAD: u64 = 200
+
+// How far from the guess a name is looked for before the ordinary search takes over.
+const GROUP_STEPS: u64 = 64
+
+type Near: key = InRow(u64) | NoRow | Unsure
+
+// Looks for a name in the rows from `first` to `end` that `part` holds, near row `guess`. Rows
+// `low` to `high` have names with the same first byte.
+fn near_guess(
+    part: Bytes,
+    first: u64,
+    end: u64,
+    low: u64,
+    high: u64,
+    guess: u64,
+    name: Bytes,
+) -> Near noalloc {
+    let width = list.len(name)
+    let from = order.max(low, first)
+    let to = order.min(high, end)
+    if guess < from || guess >= to {
+        return Unsure
+    }
+    let word: u64 = list.word_be(name, 0)
+    let there: u64 = list.word_be(part, (guess - first) * width)
+    let gap = if there < word {
+        word - there
+    } else {
+        there - word
+    }
+    let far = (order.min(gap, 0xffffffffffffffu64) >> 24) * order.min(high - low, 0xffffffff) >> 32
+    let mut row = if there < word {
+        order.min(guess + far, to - 1)
+    } else {
+        guess - order.min(guess - from, far)
+    }
+    let mut left = GROUP_STEPS
+    while row > from && list.word_be::[u64](part, (row - first) * width) >= word && left > 0 {
+        row -= 1
+        left -= 1
+    }
+    while row < to && list.word_be::[u64](part, (row - first) * width) < word && left > 0 {
+        row += 1
+        left -= 1
+    }
+    if left == 0 || row == from && from > low || row == to && to < high {
+        return Unsure
+    }
+    if row == to {
+        return NoRow
+    }
+    let at = (row - first) * width
+    if list.word_be::[u64](part, at) != word {
+        return NoRow
+    }
+    if list.compare_bytes(list.slice(part, at, at + width), name) == Equal {
+        InRow(row)
+    } else {
+        Unsure
+    }
+}
+
+// As `locate_sorted` for so many names that the index is read from start to end: first the names,
+// then the offsets.
+fn locate_group(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    names: Bytes,
+    mut keys: List[u64],
+    bits: u64,
+    mut steps: List[u64],
+) -> Result[(), LoadFault] waits {
+    let mask = (1u64 << bits) - 1
+    let start = index_offset(idx, width, 0)
+    let mut part: Bytes = list.with_capacity(GROUP_READ)
+    let mut first = 0u64
+    let mut end = 0u64
+    let mut byte: Option[u8] = None
+    let mut low = 0u64
+    let mut high = 0u64
+    let mut rows: List[u64] = list.with_capacity(list.len(keys))
+    let mut kept = 0u64
+    for k in 0u64 .. list.len(keys) {
+        let key = keys[k]
+        let at = (key & mask) * width
+        let name = list.slice(names, at, at + width)
+        if byte != Some(name[0]) {
+            let (before, through) = fan_range(mut idx.table, mut file, fanout_start(idx), name[0])?
+            low = before
+            high = through
+            byte = Some(name[0])
+        }
+        let mut near = NoRow
+        if low < high {
+            let share = (list.word_be::[u64](name, 0) >> 24) & 0xffffffff
+            let guess = low + ((high - low) * share >> 32)
+            if guess >= end {
+                first = guess - order.min(guess, GROUP_LEAD)
+                end = order.min(first + GROUP_READ / width, idx.count)
+                read_index_part(
+                    mut idx,
+                    mut file,
+                    start + first * width,
+                    (end - first) * width,
+                    mut part,
+                )?
+            }
+            near = near_guess(part, first, end, low, high, guess, name)
+        }
+        if near == Unsure {
+            let found = table_find(
+                mut idx.table,
+                mut file,
+                fanout_start(idx),
+                start,
+                width,
+                idx.count,
+                name,
+            )?
+            near = if let Some(row) = found {
+                InRow(row)
+            } else {
+                NoRow
+            }
+        }
+        if let InRow(row) = near {
+            list.push(mut rows, row << bits | key & mask)
+        } else {
+            keys[kept] = key
+            kept += 1
+        }
+    }
+    list.truncate(mut keys, kept)
+    let offsets = 1032 + idx.count * (width + 4)
+    first = 0
+    end = 0
+    for found in rows {
+        let row = found >> bits
+        if row >= end {
+            first = row
+            end = order.min(first + GROUP_READ / 4, idx.count)
+            read_index_part(mut idx, mut file, offsets + first * 4, (end - first) * 4, mut part)?
+        }
+        let mut pos = be32(part, (row - first) * 4)
+        if pos >= 2147483648 {
+            pos = pack_position(mut idx, mut file, width, row)?
+        }
+        let i = found & mask
+        if pos != 0 && pos >> (64 - bits) == 0 {
+            list.push(mut steps, pos << bits | i)
+        } else {
+            list.push(mut keys, list.word_be::[u64](names, i * width) & ~mask | i)
+        }
+    }
+    if list.len(keys) > kept {
+        list.sort_ordered(mut keys)
     }
     Ok(())
 }
