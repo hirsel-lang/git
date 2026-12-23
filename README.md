@@ -42,7 +42,21 @@ Set `HIRSEL=/absolute/path/to/hirsel` on that command if the kit isn't on PATH. 
 
 Run `hirsel-git` from any folder of a repository, or name a folder with `-C`. The process receives its current directory, arguments, standard streams, the wall clock, Git identity variables, and an optional user configuration path. **It can read and write every file that your account can**, as Git can: its directory grant is `/`, which `hirsel inspect --binary hirsel-git --json` shows. The grant also allows reading link targets, inspecting the owner execute bit, and creating symbolic links and executable files. It can connect to any host over HTTPS.
 
-**It also starts programs that your settings and hooks name**, as Git does: hooks, editors, pagers, signing programs, shell aliases, `git-NAME` programs on `PATH`, clean and smudge filters, external diff programs and text converters, and the commands of `submodule foreach`, `submodule update`, `bisect run`, `rebase --exec`, `merge-index` and `trailer.*`. The `Exec=host` grant in `make install` allows this. A client built without that grant refuses each of them by name before it changes anything. Merge drivers, `core.fsmonitor`, askpass programs, `core.sshCommand` and credential helpers other than `store` are never started.
+**It also starts programs that your settings, hooks and environment name**, as Git does. The `Exec=host` grant in `make install` allows this. A client built without that grant refuses each of them by name before it changes anything. It starts:
+
+- Hooks: those of Git 2.53, `proc-receive` included, in the repository or the folder `core.hooksPath` names, and those of a local repository you push to. Also `gc.recentObjectsHook`, and `uploadpack.packObjectsHook` when it serves a fetch.
+- Editors and pagers: `GIT_EDITOR`, `core.editor`, `VISUAL`, `EDITOR` or `vi`, `GIT_SEQUENCE_EDITOR`, `sequence.editor`, `GIT_PAGER`, `pager.<command>`, `core.pager`, `PAGER` or a default pager, and the program of `grep -O`.
+- Programs for file contents: `filter.<name>.clean`, `smudge` and `process`, `merge.<name>.driver`, `diff.<name>.textconv` and `command`, `diff.external`, `GIT_EXTERNAL_DIFF`, `interactive.diffFilter`, and the tools of `difftool` and `mergetool`.
+- Commands of your own: shell aliases, `git-NAME` programs on `PATH`, `git-merge-NAME` strategies in `merge`, `trailer.<name>.command` and `cmd`, and what you give `submodule foreach`, `submodule.<name>.update`, `bisect run`, `rebase --exec` and `merge-index`.
+- Signing: `gpg`, `gpgsm` and `ssh-keygen`, or the programs that `gpg.program` and `gpg.<format>.program` name, and `gpg.ssh.defaultKeyCommand`.
+- Connections and mail: `GIT_SSH_COMMAND`, `core.sshCommand` or `GIT_SSH`, and for `send-email` the `sendemail.*` commands or the `sendmail` it finds.
+- On systems without `/proc`, such as macOS, `gc` runs `ps` and `uname` to see whether another `gc` is running. Git needs no program for that.
+
+It never starts these, which Git does:
+
+- Ignored without a message: `core.fsmonitor`, `core.gitProxy`, `GIT_PROXY_COMMAND`, `core.alternateRefsCommand`, and `uploadpack.packObjectsHook` in a fetch or clone from a local path.
+- Refused by name: credential helpers other than `store`, askpass programs, remote helpers (`remote.<name>.vcs`, `NAME::address`, `ext::`), another program for the other side in `remote.<name>.uploadpack` or `receivepack`, and `tar.<format>.command`.
+- `ssh`, unless you name it as above: the client has its own SSH.
 
 The client starts in the folder that the system reports for the process, whatever `PWD` says. If that folder was removed, lies outside the directory grant or below a folder that cannot be entered, or its path is not UTF-8, every command is refused before it changes anything. The refusal has its own text, and exit status 128 as in Git. Where Git shows the spelling of `PWD` for a folder reached through a link, this client shows the real path. Outside a repository, "not a git repository" always uses Git's wording for a search that reached `/`, never "or any parent up to mount point", because the client cannot tell file systems apart.
 
@@ -163,7 +177,7 @@ Use `clone [OPTIONS] URL [DESTINATION]` to copy a repository, including one that
 
 A transfer over HTTPS or SSH has no size or object limit, as in Git. The client checks the pack while writing it to a temporary name in the destination, so it needs no disk space beyond the pack and its index. Memory use grows by about 60 bytes for each object received, not with the size of the pack or any size the server claims. A delta and its base are held in memory while the delta is resolved. A refused, cut-off or damaged transfer removes what it wrote and leaves the refs unchanged.
 
-`push` works over HTTPS, SSH, `git://` and local paths. It sends the pack as it is written, so memory use does not grow with the push. Tracking refs move only for refs the receiving side confirmed. If the connection is lost after the pack was sent, `push` says that the refs may have been updated or not, exits with status 128 and leaves the tracking refs alone. It never sends the update again by itself. It runs the `pre-push` hook, unless you pass `--no-verify`, and the hooks of a local receiving repository, except `proc-receive`, which is refused by name together with `receive.procReceiveRefs`.
+`push` works over HTTPS, SSH, `git://` and local paths. It sends the pack as it is written, so memory use does not grow with the push. Tracking refs move only for refs the receiving side confirmed. If the connection is lost after the pack was sent, `push` says that the refs may have been updated or not, exits with status 128 and leaves the tracking refs alone. It never sends the update again by itself. It runs the `pre-push` hook, unless you pass `--no-verify`, and the hooks of a local receiving repository, `proc-receive` included.
 
 `clone`, `fetch` and `submodule` show progress on a terminal or with `--progress`, and follow `-q` and `GIT_PROGRESS_DELAY`. A bad `GIT_PROGRESS_DELAY` stops a clone before it copies anything. Local copies print no `remote:` lines, and `Checking objects`, `Checking connectivity` and `Updating index flags` never appear.
 
@@ -415,7 +429,7 @@ A client built without `Exec=host` cannot run hooks. It names the hook and stops
 
 A `commit` that is refused can leave objects that nothing refers to. A program in `core.fsmonitor` is never started.
 
-Only the configuration and operations described here are supported. The client cannot run external transports or reach paths outside its directory grant. Use disposable repositories for interoperability tests.
+Only the configuration and operations described here are supported. The client cannot run remote helpers or reach paths outside its directory grant. Use disposable repositories for interoperability tests.
 
 A tree-changing checkout saves original files below a fresh `.git/checkout-*` directory before creating their replacements. An interruption can leave both that directory and Git lock files. Keep the saved files until you have compared them with HEAD, the index and your working files. The client never removes another checkout’s locks. Library callers with a plain directory grant cannot inspect or create executables or links. Checkout refuses mode changes that require missing rights before replacing any file.
 
