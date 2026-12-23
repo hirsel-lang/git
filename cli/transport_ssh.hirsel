@@ -9,8 +9,12 @@ pkg opaque type Connection {
     four: Option[bool],
     cmd: Option[ssh.client.Command],
     pending: Bytes,
-    // Whether the server has answered the open command.
+    // Whether the server has said anything, or was told more than the command.
     heard: bool,
+    // Whether the server has said that no more output follows. It may still write errors.
+    ended: bool,
+    // Whether it has also ended well.
+    over: bool,
     // Limits connecting and logging in. A transfer may take as long as it needs.
     deadline: Until,
 }
@@ -30,15 +34,13 @@ pkg fn secure_shell(
     net: Net,
     err: Stderr,
     vars: Env,
-    take target: git.repository.SshAddress,
+    take address: git.repository.SshAddress,
     take version: Option[String],
     // What serves a fetch at the other end, if not `git-upload-pack`.
     take program: Option[String],
     // Only addresses of version 4, or only those of version 6.
     four: Option[bool],
 ) -> Result[Link, String] waits {
-    let mut address = take target
-    string.make_ascii_lower(mut address.host)
     let text = signing.text_file(a, a.root, "~/.ssh/config", true)?
     let login = result.unwrap_or(support_identity.environment(vars, 0, "USER"), "")
     let config = ssh_config.configure(address, text, login)?
@@ -53,6 +55,8 @@ pkg fn secure_shell(
         cmd: None,
         pending: [],
         heard: false,
+        ended: false,
+        over: false,
         deadline: At(a.clock, host.mono_ns(a.clock) + LOGIN_NS),
     )))
 }
@@ -173,6 +177,13 @@ fn handshake(l: Connection, known: String) -> Result[ssh.client.Handshake, Strin
     }
 }
 
+fn file_signer(a: signing.Keys, path: String) -> Result[ssh.client.Signer, String] waits {
+    Ok(
+        ssh.client.ed25519_signer(signing.private_key(a, a.root, path)?)
+            ?=> |_| "cannot load SSH identity",
+    )
+}
+
 fn session(l: Connection) -> Result[ssh.client.Session, String] waits {
     let a = view l.access
     let cfg = view l.config
@@ -180,16 +191,20 @@ fn session(l: Connection) -> Result[ssh.client.Session, String] waits {
     let mut first = Some(handshake(l, known)?)
     let identities = candidates(l)?
     for id in identities {
+        let signer = match id {
+            AgentKey(blob) => ssh.client.ViaAgent(signing.agent(a, l.deadline)?, clone(blob)),
+            FileKey(path) => match file_signer(a, path) {
+                Ok(take signer) => take signer,
+                // Another key may still do, as for OpenSSH.
+                Error(why) => {
+                    let _ = stderr.write_line(l.err, "Load key \"\(path)\": \(why)")
+                    continue
+                },
+            },
+        }
         let verified = match replace(mut first, None) {
             Some(take verified) => take verified,
             None => handshake(l, known)?,
-        }
-        let signer = match id {
-            AgentKey(blob) => ssh.client.ViaAgent(signing.agent(a, l.deadline)?, clone(blob)),
-            FileKey(
-                path,
-            ) => ssh.client.ed25519_signer(signing.private_key(a, a.root, path)?)
-                ?=> |_| "cannot load SSH identity",
         }
         match ssh.client.login(take verified, cfg.user, take signer, l.deadline) {
             Ok(take s) => return Ok(take s),
@@ -206,6 +221,8 @@ fn ssh_open(mut l: Connection, service: Service) -> Result[(), String] waits {
     l.cmd = None
     list.clear(mut l.pending)
     l.heard = false
+    l.ended = false
+    l.over = false
     let clock = l.access.clock
     l.deadline = At(clock, host.mono_ns(clock) + LOGIN_NS)
     let name = option.unwrap_or(clone(l.program), service_name(service))
@@ -263,6 +280,9 @@ fn ssh_read(mut l: Connection, mut into: Bytes) -> Result[u64, String] waits {
         list.clear(mut l.pending)
         return Ok(n)
     }
+    if l.ended {
+        return Ok(0)
+    }
     if let Some(mut cmd) = l.cmd {
         loop {
             let Ok(event) = ssh.client.receive(mut cmd, l.deadline) else {
@@ -276,11 +296,21 @@ fn ssh_read(mut l: Connection, mut into: Bytes) -> Result[u64, String] waits {
             match view event {
                 Stdout(chunk) => {
                     if !list.is_empty(chunk) {
+                        l.heard = true
                         list.append(mut into, chunk)
                         return Ok(list.len(chunk))
                     }
                 },
-                Finished(Status(0)) => return Ok(0),
+                // A server may keep the connection after this, so its exit is no reason to wait.
+                Eof => {
+                    l.ended = true
+                    return Ok(0)
+                },
+                Finished(Status(0)) => {
+                    l.ended = true
+                    l.over = true
+                    return Ok(0)
+                },
                 Stderr(text) => {
                     let _ = stderr.write_bytes(l.err, text)
                 },
@@ -295,5 +325,52 @@ fn ssh_read(mut l: Connection, mut into: Bytes) -> Result[u64, String] waits {
         }
     } else {
         Error("missing SSH command")
+    }
+}
+
+// Waits for the server's exit after its last response, which must be a good one.
+fn ssh_finish(mut l: Connection) -> Result[(), String] waits {
+    if l.over {
+        return Ok(())
+    }
+    if let Some(mut cmd) = l.cmd {
+        // A version 2 server would wait for another request.
+        let _ = ssh.client.finish_input(mut cmd, l.deadline)
+        loop {
+            match ssh.client.receive(mut cmd, l.deadline) {
+                Ok(Finished(Status(0))) => return Ok(()),
+                Ok(Stderr(text)) => {
+                    let _ = stderr.write_bytes(l.err, text)
+                },
+                Ok(Finished(_)) => return Error("the remote end hung up unexpectedly"),
+                Ok(_) => (),
+                Error(_) => return Error("the remote end hung up unexpectedly"),
+            }
+        }
+    }
+    Ok(())
+}
+
+// How much output to pass over while waiting for the last error lines.
+const LEFTOVER: u64 = 1048576
+
+// Ends a conversation that failed. The server learns that no more requests follow, and what it still
+// writes to standard error is shown, since that often says why.
+fn ssh_abandon(mut l: Connection) waits {
+    if let Some(mut cmd) = l.cmd {
+        let _ = ssh.client.finish_input(mut cmd, l.deadline)
+        let mut passed = 0u64
+        while passed <= LEFTOVER {
+            match ssh.client.receive(mut cmd, l.deadline) {
+                Ok(Stderr(text)) => {
+                    let _ = stderr.write_bytes(l.err, text)
+                },
+                Ok(Stdout(chunk)) => {
+                    passed += list.len(chunk)
+                },
+                Ok(Finished(_)) | Error(_) => return,
+                Ok(_) => (),
+            }
+        }
     }
 }

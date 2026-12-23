@@ -1,14 +1,45 @@
-// An HTTPS server for tests: TLS on a free loopback port in front of `git http-backend`, which
-// finds repositories by their absolute path. It writes the port to standard output and ends when
-// its standard input does, so it cannot outlive the test that holds the other end.
+// HTTPS servers for tests: TLS on free loopback ports in front of `git http-backend`, which finds
+// repositories by their absolute path. There is one server for each certificate. The program writes
+// the ports to standard output and ends when its standard input does, so it cannot outlive the test
+// that holds the other end. Standard error gets a line for each request, with any login in it.
+//
+// An address can ask for trouble with words before the path, each of them a folder:
+//   ~status=N   answers every request with status N
+//   ~post=N     answers only those with a body so
+//   ~login      wants the login `user` with the password `secret`; ~login=post only for a body
+//   ~first=AT   sends the first request on to https://AT, with the rest of the address
+//   ~later=AT   sends requests with a body on
+//   ~type       gives every answer another content type; ~type=post only those to a body
+//   ~cut=N      closes the connection after N bytes of the answer to a request with a body
+//   ~early=N    does so with the first answer
+//   ~short=N    ends the answer to a body after N bytes as if it were whole
+//   ~open       sends that answer whole, but closes the connection instead of ending it
+//   ~gone=HOW   closes the connection without an answer, to a body if HOW is `post`, or to the first request
 
 const PIECE: u64 = 65536
+
+// `user` and `secret`
+const LOGIN: String = "Basic dXNlcjpzZWNyZXQ="
 
 type Site: send {
     host: HostExec,
     err: Stderr,
     chain: List[Bytes],
     key: Secret[Bytes],
+}
+
+// What the words in an address ask for.
+type Trouble {
+    path: String,
+    status: Option[String],
+    onward: Option[String],
+    other: bool,
+    cut: Option[u64],
+    // Whether the answer ends properly after `cut` bytes.
+    whole: bool,
+    // Whether the end of the answer is missing.
+    open: bool,
+    gone: bool,
 }
 
 type Request {
@@ -18,6 +49,9 @@ type Request {
     variables: List[(String, Bytes)],
     frame: std.http.Framing,
     expects: bool,
+    host: Bytes,
+    login: Bytes,
+    cookie: Bytes,
 }
 
 fn say(err: Stderr, text: String) waits {
@@ -42,6 +76,9 @@ fn understand(wire: Bytes, h: std.http1.Head) -> Result[Request, String] {
         list.push(mut variables, ("CONTENT_LENGTH", string.into_bytes("\(n)")))
     }
     let mut expects = false
+    let mut host: Bytes = []
+    let mut login: Bytes = []
+    let mut cookie: Bytes = []
     for i in 0u64 .. h.count {
         let name = list.slice(wire, h.fields[i].name.start, h.fields[i].name.end)
         let value = list.slice(wire, h.fields[i].value.start, h.fields[i].value.end)
@@ -60,6 +97,15 @@ fn understand(wire: Bytes, h: std.http1.Head) -> Result[Request, String] {
         if std.http1.equal_ascii(name, b"expect") {
             expects = true
         }
+        if std.http1.equal_ascii(name, b"host") {
+            host = clone(value)
+        }
+        if std.http1.equal_ascii(name, b"authorization") {
+            login = clone(value)
+        }
+        if std.http1.equal_ascii(name, b"cookie") {
+            cookie = clone(value)
+        }
     }
     Ok(Request(
         method: text(list.slice(wire, h.method.start, h.method.end))?,
@@ -68,7 +114,84 @@ fn understand(wire: Bytes, h: std.http1.Head) -> Result[Request, String] {
         variables: take variables,
         frame,
         expects,
+        host: take host,
+        login: take login,
+        cookie: take cookie,
     ))
+}
+
+fn trouble(request: Request) -> Result[Trouble, String] {
+    let post = request.method == "POST"
+    let mut t = Trouble(
+        path: clone(request.path),
+        status: None,
+        onward: None,
+        other: false,
+        cut: None,
+        whole: false,
+        open: false,
+        gone: false,
+    )
+    loop {
+        let whole = clone(t.path)
+        let Some(rest) = string.strip_prefix(whole, "/~") else {
+            return Ok(take t)
+        }
+        let Some((asked, left)) = string.split_once(rest, "/") else {
+            return Error("an address that ends after its first words")
+        }
+        let (word, value) = match string.split_once(asked, "=") {
+            Some((name, given)) => (clone(name), clone(given)),
+            None => (clone(asked), ""),
+        }
+        let path = "/\(left)"
+        t.path = clone(path)
+        match word {
+            "status" => {
+                t.status = Some(take value)
+            },
+            "post" => {
+                if post {
+                    t.status = Some(take value)
+                }
+            },
+            "login" => {
+                if (post || value != "post") && request.login != string.as_bytes(LOGIN) {
+                    t.status = Some("401")
+                }
+            },
+            "first" | "later" => {
+                if post == (word == "later") {
+                    let query = if string.is_empty(request.query) {
+                        ""
+                    } else {
+                        "?\(request.query)"
+                    }
+                    t.onward = Some("https://\(value)\(path)\(query)")
+                }
+            },
+            "type" => {
+                t.other = post || value != "post"
+            },
+            "cut" | "early" | "short" => {
+                if post == (word != "early") {
+                    t.cut = Some(int.parse::[u64](value) ?=> |_| "an unclear number")
+                    t.whole = word == "short"
+                }
+            },
+            "open" => {
+                t.open = post
+            },
+            "gone" => {
+                t.gone = post == (value == "post")
+            },
+            _ => return Error("an address with an unknown word"),
+        }
+        // Only what holds for this server counts, not what the next one is asked for.
+        if t.status != None || t.onward != None || t.gone {
+            return Ok(take t)
+        }
+    }
 }
 
 fn send(mut out: WriteHalf, data: Bytes) -> Result[(), String] waits {
@@ -116,7 +239,7 @@ fn forward(
 }
 
 // Sends what the program answers, in chunks, since its length is not known.
-fn answer(mut program: ReadHalf, mut out: WriteHalf) -> Result[(), String] waits {
+fn answer(mut program: ReadHalf, mut out: WriteHalf, asked: Trouble) -> Result[(), String] waits {
     let mut data: Bytes = []
     let mut start = 0u64
     let mut status = "200 OK"
@@ -135,6 +258,8 @@ fn answer(mut program: ReadHalf, mut out: WriteHalf) -> Result[(), String] waits
         }
         if let Some(given) = string.strip_prefix(line, "Status: ") {
             status = clone(given)
+        } else if asked.other && string.starts_with(line, "Content-Type: ") {
+            string.push(mut head, "Content-Type: text/plain\r\n")
         } else {
             string.push(mut head, "\(line)\r\n")
         }
@@ -145,15 +270,29 @@ fn answer(mut program: ReadHalf, mut out: WriteHalf) -> Result[(), String] waits
         string.as_bytes("HTTP/1.1 \(status)\r\n\(head)Transfer-Encoding: chunked\r\n\r\n"),
     )?
     let mut prefix: Bytes = []
+    let mut left = option.unwrap_or(asked.cut, 0xffffffffffffffff)
     loop {
         if !list.is_empty(data) {
+            if list.len(data) >= left {
+                list.truncate(mut data, left)
+            }
+            left -= list.len(data)
             std.http_writer.chunk_prefix(mut prefix, list.len(data))
             send(mut out, prefix)?
             list.append(mut data, b"\r\n")
             send(mut out, data)?
             list.clear(mut data)
+            if left == 0 {
+                if asked.whole {
+                    send(mut out, b"0\r\n\r\n")?
+                }
+                return Error("cut")
+            }
         }
         if more(mut program, mut data)? == 0 {
+            if asked.open {
+                return Error("cut")
+            }
             return send(mut out, b"0\r\n\r\n")
         }
     }
@@ -163,9 +302,34 @@ fn define(mut set: List[(String, Bytes)], name: String, value: String) {
     list.push(mut set, (clone(name), clone(string.as_bytes(value))))
 }
 
+// Reads the body of a request that no program gets.
+fn pass_over(
+    mut input: ReadHalf,
+    mut wire: Bytes,
+    mut body: std.http.Decoder,
+) -> Result[(), String] waits {
+    loop {
+        match std.http.decode(mut body, wire) {
+            Data(_) => std.list.drop_prefix(mut wire, body.used),
+            More => {
+                list.clear(mut wire)
+                if more(mut input, mut wire)? == 0 {
+                    return Error("a request that ends too early")
+                }
+            },
+            Done => {
+                std.list.drop_prefix(mut wire, body.used)
+                return Ok(())
+            },
+            Failed(_) => return Error("a malformed request body"),
+        }
+    }
+}
+
 fn run(
     site: Site,
     request: Request,
+    asked: Trouble,
     h: std.http1.Head,
     mut input: ReadHalf,
     mut out: WriteHalf,
@@ -173,7 +337,7 @@ fn run(
 ) -> Result[(), String] waits {
     let mut set = clone(request.variables)
     define(mut set, "REQUEST_METHOD", request.method)
-    define(mut set, "PATH_INFO", request.path)
+    define(mut set, "PATH_INFO", asked.path)
     define(mut set, "QUERY_STRING", request.query)
     define(mut set, "GIT_PROJECT_ROOT", "/")
     define(mut set, "GIT_HTTP_EXPORT_ALL", "1")
@@ -205,7 +369,7 @@ fn run(
         forward(mut input, mut wire, mut body, mut program)?
     }
     let mut replies = option.unwrap(take from)
-    answer(mut replies, mut out)?
+    answer(mut replies, mut out, asked)?
     let _ = exec.wait(mut running, Never)
     Ok(())
 }
@@ -241,7 +405,38 @@ fn converse(site: Site, take socket: Socket) -> Result[(), String] waits {
         }
         let request = understand(wire, h)?
         std.list.drop_prefix(mut wire, h.end)
-        run(site, request, h, mut input, mut out, mut wire)?
+        say(
+            site
+                .err, "\(string.lossy_utf8(request.host)) \(request.method) \(request.path) login=\(string.lossy_utf8(request.login)) cookie=\(string.lossy_utf8(request.cookie))",
+        )
+        let asked = trouble(request)?
+        if asked.gone {
+            return Error("gone")
+        }
+        let status = match (view asked.status, view asked.onward) {
+            (Some(code), _) => "\(code) Refused\r\n",
+            (None, Some(to)) => "307 Elsewhere\r\nLocation: \(to)\r\n",
+            (None, None) => {
+                run(site, request, asked, h, mut input, mut out, mut wire)?
+                continue
+            },
+        }
+        if request.expects {
+            send(mut out, b"HTTP/1.1 100 Continue\r\n\r\n")?
+        }
+        let mut body = std.http.decoder(request.frame, h, 0xffffffffffffffff, std.http1.HEAD_MAX)
+        pass_over(mut input, mut wire, mut body)?
+        let offer = if string.starts_with(status, "401") {
+            "WWW-Authenticate: Basic realm=\"test\"\r\n"
+        } else {
+            ""
+        }
+        send(
+            mut out,
+            string.as_bytes(
+                "HTTP/1.1 \(status)\(offer)Content-Type: text/plain\r\nContent-Length: 0\r\n\r\n",
+            ),
+        )?
     }
 }
 
@@ -270,6 +465,12 @@ fn accept(take job: (Site, Listener, Tasks)) waits {
     }
 }
 
+fn read(d: Dir, argv: Args, i: u64) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, option.unwrap(args.get(argv, i))) ?=> |_| "cannot read"
+    Ok(take raw)
+}
+
 pub fn main(
     argv: Args,
     d: Dir,
@@ -280,36 +481,47 @@ pub fn main(
     tasks: Tasks,
     commands: HostExec,
 ) -> Result[(), Exit] waits {
-    if args.len(argv) != 2 {
-        say(err, "expected CERTIFICATE.der and KEY.der")
+    let count = args.len(argv)
+    if count == 0 || count % 2 != 0 {
+        say(err, "expected CERTIFICATE.der and KEY.der, once or more")
         return Error(Exit(status: 2))
     }
-    let mut files: List[Bytes] = []
-    for i in 0u64 .. 2 {
-        let name = option.unwrap(args.get(argv, i))
-        let mut raw: Bytes = []
-        if result.is_err(std.file.read(d, mut raw, name)) {
-            say(err, "cannot read \(name)")
+    let mut serving: List[Task[()]] = []
+    let mut ports = ""
+    for i in 0u64 .. count / 2 {
+        let (take chain, take raw) = match (read(d, argv, 2 * i), read(d, argv, 2 * i + 1)) {
+            (Ok(take chain), Ok(take raw)) => (take chain, take raw),
+            _ => {
+                say(err, "cannot read a certificate or its key")
+                return Error(Exit(status: 2))
+            },
+        }
+        let Ok(take key) = secret.seal(take raw, "tls_serve") else {
+            say(err, "cannot use the key")
             return Error(Exit(status: 2))
         }
-        list.push(mut files, take raw)
+        let Ok(
+            (take listener, at),
+        ) = host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0), 64) else {
+            say(err, "cannot listen")
+            return Error(Exit(status: 2))
+        }
+        string.push(mut ports, "\(at.port) ")
+        let site = Site(host: commands, err, chain: [take chain], key: take key)
+        list.push(
+            mut serving,
+            task.spawn(tasks, bytes 536870912, (take site, take listener, tasks), accept),
+        )
     }
-    let Ok(take key) = secret.seal(option.unwrap(list.pop(mut files)), "tls_serve") else {
-        say(err, "cannot use the key")
-        return Error(Exit(status: 2))
-    }
-    let Ok((take listener, at)) = host.listen(net, Addr(ip: V4(127, 0, 0, 1), port: 0), 64) else {
-        say(err, "cannot listen")
-        return Error(Exit(status: 2))
-    }
-    let site = Site(host: commands, err, chain: take files, key: take key)
-    let mut serving = task.spawn(tasks, bytes 2147483648, (take site, take listener, tasks), accept)
-    let _ = stdout.write_line(out, "\(at.port)")
+    let _ = stdout.write_line(out, string.trim(ports))
     let mut rest: Bytes = []
     list.reserve(mut rest, 64)
     while result.unwrap_or(stdin.read(input, mut rest, Never), 0) != 0 {
         list.clear(mut rest)
     }
-    task.cancel(mut serving)
+    while let Some(take one) = list.pop(mut serving) {
+        let mut ending = take one
+        task.cancel(mut ending)
+    }
     Ok(())
 }

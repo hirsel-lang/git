@@ -2,6 +2,8 @@ const POST_BUFFER: u64 = 1048576
 
 const REDIRECTS: u64 = 20
 
+const HUNG_UP: String = "the remote end hung up unexpectedly"
+
 pkg type Credential: send =
     Anonymous
     | WorkspaceBearer(String, Secret[Bytes])
@@ -18,6 +20,8 @@ pkg opaque type Https {
     pending: Bytes,
     upload: Option[std.http_client.Upload],
     reply: Option[std.http_client.Response],
+    // Where the last greeting was asked for. A redirect may have led on from there.
+    named: String,
     // The address a redirect led to, until it is reported.
     moved: Option[String],
     keys: support_credentials.Keys,
@@ -31,6 +35,8 @@ pkg opaque type Https {
     refused: u64,
     // Whether the reply being read is the greeting.
     greeting: bool,
+    // Whether a response broke off. Nothing more can be asked after that.
+    spent: bool,
     // What to tell the user about a request that was turned down, until it is shown.
     notice: Option[String],
     // Headers from the user's settings, and the server they were first meant for. One without
@@ -100,6 +106,7 @@ pkg fn https(
         pools: take pools,
         extra: support_credentials.extra_headers(keys, plain)?,
         asked: clone(plain),
+        named: clone(plain),
         url: take plain,
         auth: take auth,
         clock,
@@ -113,6 +120,7 @@ pkg fn https(
         stage,
         refused: 0,
         greeting: true,
+        spent: false,
         notice: None,
         first: take first,
         version: take version,
@@ -186,10 +194,15 @@ fn extra_for(
 }
 
 // The user's own headers and login. Extra headers stay with the server the user named, and a
-// login header replaces the login there.
-fn personal(l: Https, mut headers: List[std.http_client.Header]) -> Result[(), String] {
+// login header replaces the login there. A request that came back from another server goes
+// without the login.
+fn personal(
+    l: Https,
+    strayed: bool,
+    mut headers: List[std.http_client.Header],
+) -> Result[(), String] {
     let replaced = extra_for(l.first, l.url, l.extra, mut headers)?
-    if !replaced {
+    if !replaced && !strayed {
         if let Some(take secret) = authorization(l)? {
             list.push(mut headers, take secret)
         }
@@ -304,20 +317,35 @@ fn follow(mut l: Https, url: String) -> Result[(), String] {
     Ok(())
 }
 
-fn failure(l: Https, why: std.http_client.FetchError) -> String {
-    "unable to access '\(l.url)/': \(reason(l, why))"
+// Git names the address it was given, also when a redirect led on from there.
+fn failure(l: Https, named: String, why: std.http_client.FetchError) -> String {
+    "unable to access '\(named)/': \(reason(l, l.url, why))"
 }
 
-// Says what broke off a request that sends data. The reply to a push is told apart by its notice.
-fn broken(mut l: Https, service: Service, why: std.http_client.FetchError) -> String {
-    if service == ReceivePack {
-        l.notice = Some("error: RPC failed; \(reason(l, why))")
+// Says what broke off a request that sends data. `status` is that of the redirect that led to it,
+// or 0. A push may have reached the server all the same.
+fn broken(mut l: Https, service: Service, status: u16, why: std.http_client.FetchError) -> String {
+    let number = match why {
+        Http(PrematureEof) => "curl 18 ",
+        Http(Connect(Tls(Certificate(_)))) => "curl 60 ",
+        Uncertain(MalformedHead) | Uncertain(Receive(_)) => "curl 52 ",
+        _ => "",
     }
-    failure(l, why)
+    let on = if status == 0 {
+        ""
+    } else {
+        "HTTP \(status) "
+    }
+    let line = "RPC failed; \(on)\(number)\(reason(l, l.target, why))"
+    if service == UploadPack {
+        l.refused = 1
+    }
+    l.notice = Some("error: \(line)")
+    take line
 }
 
-fn reason(l: Https, why: std.http_client.FetchError) -> String {
-    let Ok(site) = client.endpoint(l.url) else {
+fn reason(l: Https, url: String, why: std.http_client.FetchError) -> String {
+    let Ok(site) = client.endpoint(url) else {
         return "invalid Git URL"
     }
     if let Some(take message) = proxy.failure(l.pools, site.name, why) {
@@ -335,6 +363,8 @@ fn reason(l: Https, why: std.http_client.FetchError) -> String {
         },
         Http(Connect(_)) => "Could not connect to server",
         Http(Deadline) => "Operation timed out",
+        Http(PrematureEof) => "transfer closed with outstanding read data remaining",
+        Uncertain(MalformedHead) | Uncertain(Receive(_)) => "Empty reply from server",
         Proxy(AuthRequired) => "CONNECT tunnel failed, response 407",
         Proxy(Refused(status)) => "CONNECT tunnel failed, response \(status)",
         Proxy(TunnelClosed) => "Proxy CONNECT aborted",
@@ -368,26 +398,39 @@ fn header(h: std.http_client.ResponseHead, name: Bytes) -> Result[Option[String]
     Ok(take found)
 }
 
-fn accept(l: Https, reply: std.http_client.Response, content: String) -> Result[(), String] {
+fn accept_greeting(
+    mut l: Https,
+    named: String,
+    reply: std.http_client.Response,
+    content: String,
+) -> Result[(), String] {
     let h = std.http_client.fetch_head(reply)
     let status = std.http_client.status(h)
     if status == 401 {
         return Error("Authentication failed for '\(l.asked)/'")
     }
     if status == 404 {
-        return Error("repository '\(l.url)/' not found")
+        return Error("repository '\(named)/' not found")
     }
     if status != 200 {
-        return Error("unable to access '\(l.url)/': The requested URL returned error: \(status)")
+        return Error("unable to access '\(named)/': The requested URL returned error: \(status)")
     }
-    if header(h, b"content-encoding")? != None {
-        return Error("unsupported Git content encoding")
+    if l.url != named {
+        l.moved = Some(clone(l.url))
     }
+    uncoded(h)?
     let Some(kind) = header(h, b"content-type")? else {
         return Error("missing Git content type")
     }
     if !std.http1.equal_ascii(string.as_bytes(kind), string.as_bytes(content)) {
-        return Error("'\(l.url)/' is not a smart Git HTTPS repository")
+        return Error("\(l.url)/info/refs not valid: is this a git repository?")
+    }
+    Ok(())
+}
+
+fn uncoded(h: std.http_client.ResponseHead) -> Result[(), String] {
+    if header(h, b"content-encoding")? != None {
+        return Error("unsupported Git content encoding")
     }
     Ok(())
 }
@@ -429,14 +472,19 @@ fn greet(mut l: Https, service: Service) -> Result[(), String] waits {
     l.upload = None
     l.reply = None
     l.greeting = true
+    l.spent = false
+    let named = clone(l.url)
+    l.named = clone(named)
     let mut hops = 0u64
+    // Whether a redirect has led to another server.
+    let mut strayed = false
     loop {
         task.check_cancel()
         let mut headers: List[std.http_client.Header] = [field("Accept-Encoding", b"identity")]
         if let Some(version) = l.version {
             list.push(mut headers, field("Git-Protocol", string.as_bytes(version)))
         }
-        personal(l, mut headers)?
+        personal(l, strayed, mut headers)?
         let url = "\(l.url)\(suffix)"
         let req = std.http_client.Fetch(
             method: "GET",
@@ -450,14 +498,19 @@ fn greet(mut l: Https, service: Service) -> Result[(), String] waits {
             0xffffffffffffffff,
         ) {
             Ok(take reply) => take reply,
-            Error(take why) => return Error(failure(l, why)),
+            Error(take why) => return Error(failure(l, named, why)),
         }
         let status = std.http_client.status(std.http_client.fetch_head(reply))
-        if status == 401 && ask(mut l, reply)? {
-            continue
+        if status == 401 {
+            if strayed && support_credentials.complete(l.login) {
+                give_up(mut l)?
+            } else if ask(mut l, reply)? {
+                strayed = false
+                continue
+            }
         }
         if l.follow == Never || !redirects(status) {
-            accept(l, reply, "application/x-\(name)-advertisement")?
+            accept_greeting(mut l, named, reply, "application/x-\(name)-advertisement")?
             welcome(mut l)?
             l.reply = Some(take reply)
             return Ok(())
@@ -467,14 +520,14 @@ fn greet(mut l: Https, service: Service) -> Result[(), String] waits {
         }
         let next = moved(url, location, suffix)?
         if !l.onward {
-            return Error("unable to access '\(l.url)/': Protocol \"https\" disabled (in redirect)")
+            return Error("unable to access '\(named)/': Protocol \"https\" disabled (in redirect)")
         }
         if hops == REDIRECTS {
-            return Error("unable to access '\(l.url)/': Maximum (\(REDIRECTS)) redirects followed")
+            return Error("unable to access '\(named)/': Maximum (\(REDIRECTS)) redirects followed")
         }
         hops += 1
+        strayed = strayed || origin(next)? != origin(l.url)?
         follow(mut l, next)?
-        l.moved = Some(clone(l.url))
     }
 }
 
@@ -495,12 +548,15 @@ fn post_headers(l: Https, service: Service) -> Result[List[std.http_client.Heade
         list.push(mut headers, field("Git-Protocol", string.as_bytes(version)))
     }
     if l.near {
-        personal(l, mut headers)?
+        personal(l, false, mut headers)?
     }
     Ok(take headers)
 }
 
 fn post(mut l: Https, service: Service, data: Bytes) -> Result[(), String] waits {
+    if l.spent {
+        return Error(HUNG_UP)
+    }
     l.reply = None
     if option.is_none(l.upload) && list.len(l.pending) + list.len(data) <= POST_BUFFER {
         list.append(mut l.pending, data)
@@ -524,7 +580,7 @@ fn post(mut l: Https, service: Service, data: Bytes) -> Result[(), String] waits
             Ok(take upload) => {
                 l.upload = Some(take upload)
             },
-            Error(take why) => return Error(failure(l, why)),
+            Error(take why) => return Error(broken(mut l, service, 0, why)),
         }
         let first = replace(mut l.pending, [])
         push_body(mut l, service, first)?
@@ -547,6 +603,7 @@ fn post_whole(
 ) -> Result[std.http_client.Response, String] waits {
     let start = "\(l.url)/\(service_name(service))"
     let mut hops = 0u64
+    let mut last = 0u16
     l.target = clone(start)
     l.near = true
     loop {
@@ -573,6 +630,7 @@ fn post_whole(
                         return Error(UNUSABLE)
                     }
                     hops += 1
+                    last = status
                     l.target = resolved(l.target, location)?
                     // Once a redirect leaves the server, no later one brings the login back.
                     l.near = l.near && origin(l.target)? == origin(l.url)?
@@ -588,12 +646,13 @@ fn post_whole(
                     if again == Ok(true) {
                         l.target = clone(start)
                         hops = 0
+                        last = 0
                         continue
                     }
                 }
                 return Ok(take reply)
             },
-            Error(why) => return Error(broken(mut l, service, why)),
+            Error(why) => return Error(broken(mut l, service, last, why)),
         }
     }
 }
@@ -606,20 +665,26 @@ fn failed(mut l: Https, status: u16, why: String) -> String {
     take line
 }
 
-// Whether the server took a request. A push it failed to finish may still have been applied.
+// Whether the server took a request. A push it failed to finish may still have been applied. Git
+// doesn't look at the type of the answer.
 fn judge(
     mut l: Https,
     reply: std.http_client.Response,
     service: Service,
 ) -> Result[(), String] waits {
-    let status = std.http_client.status(std.http_client.fetch_head(reply))
+    let h = std.http_client.fetch_head(reply)
+    let status = std.http_client.status(h)
     if status == 401 && l.near {
         give_up(mut l)?
     }
-    if status >= 300 && (status < 500 || service == UploadPack) {
-        return Error(failed(mut l, status, "22 The requested URL returned error: \(status)"))
+    if status != 200 {
+        let why = failed(mut l, status, "22 The requested URL returned error: \(status)")
+        if status >= 500 && service == ReceivePack {
+            l.refused = 0
+        }
+        return Error(take why)
     }
-    accept(l, reply, "application/x-\(service_name(service))-result")
+    uncoded(h)
 }
 
 fn push_body(mut l: Https, service: Service, data: Bytes) -> Result[(), String] waits {
@@ -628,7 +693,7 @@ fn push_body(mut l: Https, service: Service, data: Bytes) -> Result[(), String] 
         outcome = std.http_client.upload_write(mut upload, data)
     }
     if let Error(why) = outcome {
-        return Error(broken(mut l, service, why))
+        return Error(broken(mut l, service, 0, why))
     }
     Ok(())
 }
@@ -656,7 +721,7 @@ fn conclude(mut l: Https, service: Service) -> Result[(), String] waits {
     let reply = if let Some(take upload) = replace(mut l.upload, None) {
         match std.http_client.upload_finish(take upload) {
             Ok(take reply) => take reply,
-            Error(why) => return Error(broken(mut l, service, why)),
+            Error(why) => return Error(broken(mut l, service, 0, why)),
         }
     } else {
         let body = replace(mut l.pending, [])
@@ -683,17 +748,15 @@ fn collect(mut l: Https, service: Service, mut into: Bytes) -> Result[u64, Strin
     }
     match outcome {
         Ok(n) => Ok(n),
-        Error(why) if l.greeting => Error(failure(l, why)),
+        Error(why) if l.greeting => Error(failure(l, l.named, why)),
         Error(why) => {
-            if service == UploadPack {
-                support_credentials.tell(
-                    l.keys,
-                    "error: RPC failed; the connection ended before the whole response arrived",
-                )
-            } else if l.refused == 0 {
-                l.notice = Some("error: RPC failed; \(reason(l, why))")
+            if !l.spent {
+                let refused = l.refused
+                let _ = broken(mut l, service, 0, why)
+                l.refused = refused
             }
-            Error("the remote end hung up unexpectedly")
+            l.spent = true
+            Error(HUNG_UP)
         },
     }
 }

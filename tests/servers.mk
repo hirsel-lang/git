@@ -1,6 +1,9 @@
 # Real servers on loopback: OpenSSH's `sshd`, run by the current user, and stock `git http-backend` behind TLS.
 # Keys, certificates and settings are made for the run under target/, and nothing of the user's own is read:
 # stock Git gets an `ssh` with its own settings file, since OpenSSH looks in the home directory whatever HOME says.
+# A newer sshd turns an address away for a while after refused logins, which PerSourcePenalties prevents.
+# HTTPS has five servers: two good ones, and one each whose certificate has an unknown authority, another name
+# and an end in the past.
 # The servers end when the shell that started them does, however that ends.
 # On macOS a program can't be given an authority of its own, so only SSH runs there.
 GIT_HTTPS ?=
@@ -24,10 +27,8 @@ transport-interop: stock-git $(if $(WORDING),,wording) $(if $(GIT_HTTPS)$(filter
 	printf '%s\n' '#!/bin/sh' "export HOME='$$root/home' PATH='$$PATH' LC_ALL=C GIT_CONFIG_NOSYSTEM=1" \
 		"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'" \
 		'exec sh -c "$$SSH_ORIGINAL_COMMAND"' >"$$root/run"; \
-	printf '%s\n' '#!/bin/sh' "exec '$$(command -v ssh)' -F '$$root/ssh_config' \"\$$@\"" >"$$root/bin/ssh"; \
+	printf '%s\n' '#!/bin/sh' "exec sh '$$PWD/tests/stock_ssh.sh' '$$(command -v ssh)' \"\$$@\"" >"$$root/bin/ssh"; \
 	chmod +x "$$root/run" "$$root/bin/ssh"; \
-	printf '%s\n' "IdentityFile \"$$root/ssh/id_ed25519\"" 'IdentitiesOnly yes' 'IdentityAgent none' 'BatchMode yes' \
-		"UserKnownHostsFile \"$$root/ssh/known_hosts\"" 'GlobalKnownHostsFile /dev/null' 'StrictHostKeyChecking yes' >"$$root/ssh_config"; \
 	sshd=$$(PATH="$$PATH:/usr/sbin" command -v sshd) || { echo "No sshd here: install OpenSSH's server" >&2; exit 1; }; \
 	try=0; ready=; \
 	while test -z "$$ready"; do \
@@ -36,6 +37,7 @@ transport-interop: stock-git $(if $(WORDING),,wording) $(if $(GIT_HTTPS)$(filter
 		printf '%s\n' "Port $$port" 'ListenAddress 127.0.0.1' "HostKey \"$$root/host\"" "AuthorizedKeysFile \"$$root/ssh/id_ed25519.pub\"" \
 			'PidFile none' 'StrictModes no' 'UsePAM no' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' \
 			'PermitUserRC no' 'AcceptEnv GIT_PROTOCOL' "ForceCommand '$$root/run'" 'MaxStartups 100' >"$$root/sshd_config"; \
+		if "$$sshd" -t -f "$$root/sshd_config" -o PerSourcePenalties=no 2>/dev/null; then echo 'PerSourcePenalties no' >>"$$root/sshd_config"; fi; \
 		"$$sshd" -D -e -f "$$root/sshd_config" 2>"$$root/log" 8>&- & \
 		pid=$$!; polls=0; \
 		while kill -0 "$$pid" 2>/dev/null && test "$$polls" -lt 100; do \
@@ -46,23 +48,33 @@ transport-interop: stock-git $(if $(WORDING),,wording) $(if $(GIT_HTTPS)$(filter
 	done; \
 	echo "[127.0.0.1]:$$port $$(cut -d' ' -f1,2 "$$root/host.pub")" >"$$root/ssh/known_hosts"; \
 	export SERVERS="$$root" PATH="$$root/bin:$$PATH"; \
-	tables() { $(MAKE) --no-print-directory TABLES=remotes PART=1/1 AT="$$1" worktree-interop 8>&-; }; \
+	tables() { $(MAKE) --no-print-directory TABLES="$$2" PART=1/1 AT="$$1" worktree-interop 8>&-; }; \
 	code=0; \
-	tables "ssh://$$(id -un)@127.0.0.1:$$port" || code=1; \
+	tables "ssh://$$(id -un)@127.0.0.1:$$port" "remotes ssh_failures" || code=1; \
 	test "$$(uname -s)" != Darwin || exit $$code; \
 	here=$$PWD; cd "$$root"; \
 	ec='-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes'; \
+	authority() { openssl req -x509 $$ec -keyout "$$1.key" -out "$$1.pem" -days 2 -subj "/CN=Test authority $$1"; }; \
+	site() { \
+		openssl req $$ec -keyout "$$1.pem" -out "$$1.csr" -subj /CN=localhost && \
+		printf '%s\n' "subjectAltName=$$2" 'extendedKeyUsage=serverAuth' >"$$1.ext" && \
+		openssl ca -batch -config ca.cnf -cert "$$3.pem" -keyfile "$$3.key" -in "$$1.csr" -startdate 20200101000000Z -enddate "$$4" \
+			-extfile "$$1.ext" -notext -out "$$1.crt" && \
+		openssl x509 -in "$$1.crt" -outform DER -out "$$1.der" && \
+		openssl pkcs8 -topk8 -nocrypt -in "$$1.pem" -outform DER -out "$$1.key"; \
+	}; \
 	{ \
-		openssl req -x509 $$ec -keyout ca.key -out ca.pem -days 2 -subj '/CN=Test authority' && \
-		openssl req $$ec -keyout site.pem -out site.csr -subj /CN=localhost && \
-		printf '%s\n' 'subjectAltName=DNS:localhost' 'extendedKeyUsage=serverAuth' >site.ext && \
-		openssl x509 -req -in site.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile site.ext -outform DER -out site.der && \
-		openssl pkcs8 -topk8 -nocrypt -in site.pem -outform DER -out site.key; \
+		printf '%s\n' '[ca]' 'default_ca = made' '[made]' 'database = index' 'serial = serial' 'new_certs_dir = .' 'default_md = sha256' \
+			'policy = names' 'unique_subject = no' '[names]' 'commonName = supplied' >ca.cnf && : >index && echo 01 >serial && \
+		authority ca && authority other && \
+		site site DNS:localhost,IP:127.0.0.1 ca 20491231000000Z && site stranger DNS:localhost other 20491231000000Z && \
+		site misnamed DNS:elsewhere.example ca 20491231000000Z && site expired DNS:localhost ca 20210101000000Z; \
 	} >openssl.log 2>&1 || { cat openssl.log >&2; exit 1; }; \
 	mkfifo port; \
 	HOME="$$root/home" LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' \
-		"$$serve" site.der site.key <held >port 8>&- & \
-	read -r port <port; cd "$$here"; \
-	export GIT_SSL_CAINFO="$$root/ca.pem" SSL_CERT_FILE="$$root/ca.pem"; \
-	tables "https://localhost:$$port" || code=1; \
+		"$$serve" site.der site.key site.der site.key stranger.der stranger.key misnamed.der misnamed.key expired.der expired.key \
+		<held >port 2>requests 8>&- & \
+	read -r ports <port; cd "$$here"; \
+	export PORTS="$$ports" GIT_SSL_CAINFO="$$root/ca.pem" SSL_CERT_FILE="$$root/ca.pem"; \
+	tables "https://localhost:$${ports%% *}" "remotes https_failures" || code=1; \
 	exit $$code
