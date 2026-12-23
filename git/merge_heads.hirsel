@@ -61,13 +61,52 @@ fn root_leaf(
     Ok(file_leaf(lookup(mut repo, root, path)?))
 }
 
-// Every path that either side changed since any of the common ancestors.
+type ChangedPaths {
+    rows: List[(object.Path, Versions)],
+    // Every changed path, and every folder above one.
+    files: Map[Bytes, ()],
+    folders: Map[Bytes, ()],
+    // Whether a file that only our side added stands where another tree has a folder, or the
+    // reverse.
+    ours_trades: bool,
+}
+
+fn note_paths(mut files: Map[Bytes, ()], mut folders: Map[Bytes, ()], rows: List[Change]) {
+    for row in rows {
+        let name = object.path_bytes(row.path)
+        map.insert(mut files, clone(name), ())
+        let mut dir = clone(parent_of(name))
+        while !list.is_empty(dir) && !map.contains(folders, dir) {
+            map.insert(mut folders, clone(dir), ())
+            dir = clone(parent_of(dir))
+        }
+    }
+}
+
+// Whether one of the trees has a folder where another has the file, or the reverse.
+fn trades_place(files: Map[Bytes, ()], folders: Map[Bytes, ()], path: object.Path) -> bool {
+    let name = object.path_bytes(path)
+    if map.contains(folders, name) {
+        return true
+    }
+    let mut dir = clone(parent_of(name))
+    while !list.is_empty(dir) {
+        if map.contains(files, dir) {
+            return true
+        }
+        dir = clone(parent_of(dir))
+    }
+    false
+}
+
+// Every path that either side changed since any of the common ancestors, or that theirs changed
+// when there is only one.
 fn path_versions(
     mut repo: Repository,
     bases: List[object.Id],
     ours: object.Id,
     theirs: object.Id,
-) -> Result[List[(object.Path, Versions)], String] waits {
+) -> Result[ChangedPaths, String] waits {
     let mut lists: List[(List[Change], List[Change])] = []
     let mut paths: Map[object.Path, ()] = map.new()
     for base in bases {
@@ -83,8 +122,21 @@ fn path_versions(
         }
         list.push(mut lists, (take left, take right))
     }
+    let mut files: Map[Bytes, ()] = map.new()
+    let mut folders: Map[Bytes, ()] = map.new()
+    for (left, right) in lists {
+        note_paths(mut files, mut folders, left)
+        note_paths(mut files, mut folders, right)
+    }
+    let mut ours_trades = false
     let mut found: Map[object.Path, Versions] = map.new()
     for (left, right) in lists {
+        for row in left {
+            ours_trades = ours_trades
+                || row.before == None
+                    && !map.contains(paths, row.path)
+                    && trades_place(files, folders, row.path)
+        }
         let ours_at = changes_by_path(left)
         let theirs_at = changes_by_path(right)
         for (path, _) in paths {
@@ -127,7 +179,7 @@ fn path_versions(
             path_order(a.0, b.0)
         },
     )
-    Ok(take out)
+    Ok(ChangedPaths(rows: take out, files: take files, folders: take folders, ours_trades))
 }
 
 fn leaf_hex(leaf: Option[Leaf]) -> String {
@@ -153,31 +205,27 @@ fn mode_text(mode: tree.Mode) -> String {
     }
 }
 
-// Whether a file added at `path` takes the place of a directory of ours, or the reverse.
-// Paths in `ours` that stay in the way are recorded in `blocked` so the merge can stop with
-// conflicts instead of refusing.
-fn check_added_shape(
+// Records in `blocked` what of ours stays in the way of a file added at `path`, so the merge can
+// stop with conflicts instead of refusing.
+fn find_blocked(
     mut repo: Repository,
     ours: object.Id,
     path: object.Path,
     edits: Map[object.Path, Option[Leaf]],
     mut blocked: List[(object.Path, Leaf)],
-) -> Result[bool, String] waits {
+) -> Result[(), String] waits {
     let name = object.path_bytes(path)
     let mut start = 0u64
-    let mut swaps = false
     while let Some(end) = next_slash(name, start) {
         start = end + 1
         let parent = joined([], list.slice(name, 0, end))?
         if let Some(leaf) = root_leaf(mut repo, ours, parent)? {
-            swaps = true
             if !map.contains(edits, parent) {
                 list.push(mut blocked, (take parent, take leaf))
             }
         }
     }
     if let Some(found) = lookup(mut repo, ours, path)? && found.mode == Directory {
-        swaps = true
         let folder = Some(clone(found.id))
         for row in root_changes(mut repo, take folder, None, whole_tree())? {
             let mut below = clone(object.path_bytes(path))
@@ -190,7 +238,20 @@ fn check_added_shape(
             }
         }
     }
-    Ok(swaps)
+    Ok(())
+}
+
+// The first ancestor that has the file. When each side is as another ancestor, none counts.
+fn common_base(row: Versions) -> Option[Leaf] {
+    if list.contains(row.bases, row.ours) && list.contains(row.bases, row.theirs) {
+        return None
+    }
+    for base in row.bases {
+        if base != None {
+            return clone(base)
+        }
+    }
+    None
 }
 
 fn merge_file(
@@ -204,7 +265,7 @@ fn merge_file(
     rules: TextRules,
 ) -> Result[Option[Leaf], String] waits {
     let name = shown_path(path)
-    let base = view row.bases[0]
+    let base = common_base(row)
     let mut stage = 1u16
     let mut stages: List[index.Entry] = []
     for leaf in [clone(base), clone(row.ours), clone(row.theirs)] {
@@ -275,7 +336,12 @@ fn merge_file(
         }
     } else {
         let ids = "\(leaf_hex(base)) -> \(leaf_hex(row.ours)) -> \(leaf_hex(row.theirs))"
-        why = "\(name): Not handling case \(ids)"
+        why = if [leaf_hex(row.ours), leaf_hex(row.theirs)] == ["", leaf_hex(base)]
+            || [leaf_hex(row.ours), leaf_hex(row.theirs)] == [leaf_hex(base), ""] {
+            "File \(name) deleted on one branch but had its\nERROR: permissions changed on the other."
+        } else {
+            "\(name): Not handling case \(ids)"
+        }
     }
     if !string.is_empty(why) {
         list.push(mut alarms, "ERROR: \(why)")
@@ -295,7 +361,13 @@ fn merge_paths(
     rules: TextRules,
 ) -> Result[PathMerge, String] waits {
     let mut out = PathMerge(root: clone(ours), conflicts: [], messages: [], alarms: [], met: false)
-    let rows = path_versions(mut repo, bases, ours, theirs)?
+    let ChangedPaths(
+        rows,
+        files,
+        folders,
+        ours_trades,
+    ) = path_versions(mut repo, bases, ours, theirs)?
+    let mut met = ours_trades
     let mut edits: Map[object.Path, Option[Leaf]] = map.new()
     let mut added: List[u64] = []
     let mut rest: List[u64] = []
@@ -307,6 +379,7 @@ fn merge_paths(
         let left = list.contains(row.bases, row.ours)
         let right = list.contains(row.bases, row.theirs)
         if right && !left {
+            met = met || row.theirs == None && trades_place(files, folders, path)
             continue
         }
         if left && !right {
@@ -316,20 +389,29 @@ fn merge_paths(
             }
             continue
         }
+        // Each side still is as one of the ancestors, and one of them has no file.
+        if left && (row.ours == None || row.theirs == None) {
+            if row.ours != None {
+                map.insert(mut edits, clone(path), None)
+            }
+            continue
+        }
         list.push(mut rest, i)
     }
     let mut blocked: Map[object.Path, Leaf] = map.new()
     for i in added {
+        if !trades_place(files, folders, rows[i].0) {
+            continue
+        }
+        list.push(mut rest, i)
         let mut hit: List[(object.Path, Leaf)] = []
-        if check_added_shape(mut repo, ours, rows[i].0, edits, mut hit)? {
-            list.push(mut rest, i)
-            for (path, leaf) in hit {
-                map.insert(mut blocked, clone(path), clone(leaf))
-            }
+        find_blocked(mut repo, ours, rows[i].0, edits, mut hit)?
+        for (path, leaf) in hit {
+            map.insert(mut blocked, clone(path), clone(leaf))
         }
     }
     list.sort_ordered(mut rest)
-    out.met = !list.is_empty(rest)
+    out.met = met || !list.is_empty(rest)
     for i in rest {
         let (path, row) = view rows[i]
         if map.contains(edits, path) {
@@ -589,10 +671,29 @@ fn merge_heads(
         }
         collect_head_paths(mut result.merged, paths)
         if !list.is_empty(result.merged.conflicts) {
+            let mut folders: List[String] = []
             if i + 1 < list.len(heads) {
                 list.push(mut result.merged.messages, "Automated merge did not work.")
                 list.push(mut result.merged.messages, "Should not be doing an octopus.")
                 result.failed = true
+                // Git then takes back the conflicts, and cannot remove a file where ours has a
+                // folder.
+                for row in result.merged.conflicts {
+                    if let Some(
+                        found,
+                    ) = lookup(
+                        mut repo,
+                        ours.tree,
+                        row.path,
+                    )? && found.mode == Directory && row.stage == 3 {
+                        list.push(
+                            mut folders, "warning: unable to unlink '\(shown_path(row.path))': Is a directory",
+                        )
+                    }
+                }
+                for text in folders {
+                    list.push(mut result.merged.alarms, clone(text))
+                }
             }
             break
         }

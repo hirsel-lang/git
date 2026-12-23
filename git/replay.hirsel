@@ -127,6 +127,8 @@ type Trip {
     draft: String,
     author: String,
     joined: Option[object.Id],
+    // `MERGE_MSG` after a merge that Git leaves to `git merge`.
+    outside: Option[String],
     // Whether the conflict is in the last of several commits whose messages were combined.
     combined: bool,
     // The message of a merge that had nothing to join, until the next commit.
@@ -162,6 +164,7 @@ fn new_trip(state: Replaying, head: Revision, total: u64) -> Trip {
         draft: "",
         author: "",
         joined: None,
+        outside: None,
         combined: false,
         unused: None,
         known: map.new(),
@@ -169,11 +172,11 @@ fn new_trip(state: Replaying, head: Revision, total: u64) -> Trip {
     )
 }
 
-/// How many steps Git counts: all but the gaps between them.
+/// How many steps Git counts: all but comments and the gaps between them.
 pub fn step_count(steps: List[TodoStep]) -> u64 {
     let mut n = 0u64
     for step in steps {
-        if step.verb != BlankLine {
+        if !list.contains([BranchNote, BlankLine], step.verb) {
             n += 1
         }
     }
@@ -211,13 +214,18 @@ fn check_steps(
     Ok(())
 }
 
+// The hooks that `git merge` runs around a commit.
+fn outside_hooks() -> List[String] {
+    ["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"]
+}
+
 // `commits` says a commit is due before the first step. Rewording a commit runs the hooks that may
 // refuse its message.
 fn check_replay_hooks(
     repo: Repository,
     steps: List[TodoStep],
     commits: bool,
-    strategy: Option[String],
+    options: ReplayOptions,
 ) -> Result[(), String] waits {
     let mut makes = commits
     let mut verify = false
@@ -235,11 +243,8 @@ fn check_replay_hooks(
         check_or_start(repo, "rebase", commit_hooks(verify, true))?
     }
     // Git leaves such a merge to `git merge`.
-    if joins && is_foreign_strategy(strategy) {
-        let names: List[
-            String,
-        ] = ["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"]
-        check_hooks(repo, "rebase", names)?
+    if joins && merges_outside(options) {
+        check_or_start(repo, "rebase", outside_hooks())?
     }
     Ok(())
 }
@@ -298,7 +303,7 @@ fn travel(
         match step.verb {
             _ if state.options.patches
                 != None => replay_patch(mut repo, state, tools, mut trip, step, sign)?,
-            BlankLine | NoopStep | DropStep => (),
+            BranchNote | BlankLine | NoopStep | DropStep => (),
             BreakStep => {
                 trip.end = Paused(clone(trip.head))
             },
@@ -518,6 +523,11 @@ fn replay_pick(
         if state.options.empties == DropEmpties {
             list.push(mut trip.notes, Dropping(clone(id), take subject))
             trip.merged = None
+            // Git counts it as replaced by the commit it adds nothing to.
+            if !adds {
+                trip.pending = []
+            }
+            list.push(mut trip.pending, clone(id))
             if !more {
                 settle_pending(mut trip)
             }
@@ -961,8 +971,9 @@ fn replay_merge(
     }
     let strategy = view state.options.strategy
     let foreign = is_foreign_strategy(strategy)
+    let outside = merges_outside(state.options)
     if is_ancestor(mut repo, object.hex(side), object.hex(trip.head))? {
-        if foreign {
+        if outside {
             trip.original = Some(clone(trip.head))
             list.push(mut trip.notes, Joining("Already up to date."))
             return Ok(())
@@ -972,7 +983,9 @@ fn replay_merge(
     }
     let ours = pinned(mut repo, trip.head)?
     let theirs = pinned(mut repo, side)?
-    let label = if direct(repo, "refs/rewritten/\(names[0])") == Ok(None)
+    let label = if outside {
+        object.hex(side)
+    } else if direct(repo, "refs/rewritten/\(names[0])") == Ok(None)
         && !map.contains(trip.labels, names[0]) {
         clone(names[0])
     } else {
@@ -981,7 +994,6 @@ fn replay_merge(
     let mut said: List[String] = []
     let mut trivial = false
     let merged = if foreign {
-        trip.original = Some(clone(trip.head))
         merge_by(
             mut repo,
             ours,
@@ -994,6 +1006,9 @@ fn replay_merge(
         )?
     } else {
         merge_revisions(mut repo, ours, theirs, "HEAD", label, tools.rules, true, false)?
+    }
+    if outside {
+        trip.original = Some(clone(trip.head))
     }
     for text in merged.warnings {
         list.push(mut trip.notes, Warned(clone(text)))
@@ -1012,19 +1027,21 @@ fn replay_merge(
     for text in said {
         list.push(mut trip.notes, Joining(clone(text)))
     }
+    for note in merged.messages {
+        list.push(mut trip.notes, Joining(clone(note.text)))
+    }
     if !merged.clean {
-        for note in merged.messages {
-            let text = view note.text
-            list.push(mut trip.notes, Joining(clone(text)))
-        }
-        if foreign {
-            trip
-                .draft = conflict_message(
+        if outside {
+            if !foreign {
+                list.push(mut trip.notes, Joining(MERGE_FAILED))
+            }
+            let text = conflict_message(
                 "\(message)\n",
                 merged.conflicts,
                 tools.scissors,
                 comment_prefix(repo),
             )?
+            trip.outside = Some(take text)
         }
         trip.conflicts = clone(merged.conflicts)
         trip.joined = Some(clone(side))
@@ -1036,7 +1053,26 @@ fn replay_merge(
     let parents: List[object.Id] = [clone(trip.head), clone(side)]
     let tree = index_tree(mut repo, clone(merged.root), trip.known)?
     trip.root = clone(tree)
-    message = hook_message(mut repo, "rebase", message, MergeSource, step.flag != "-C")?
+    if outside {
+        let Some(take text) = outside_message(mut repo, side, message, clean)? else {
+            list.push(
+                mut trip.notes,
+                Warned("Not committing merge; use 'git commit' to complete the merge."),
+            )
+            trip.outside = Some("\(message)\n")
+            trip.joined = Some(clone(side))
+            settle_pending(mut trip)
+            trip.end = Clashed(clone(step))
+            return Ok(())
+        }
+        message = take text
+    } else {
+        let called = Some("\(log_action(repo, tools.action)) (merge)")
+        let before = replace(mut repo.log_action, called)
+        let hooked = hook_message(mut repo, "rebase", message, Given, false)
+        repo.log_action = take before
+        message = hooked?
+    }
     match write_signed_commit(mut repo, tree, parents, by, who, message, sign) {
         Error(take why) => {
             trip.joined = Some(clone(side))
@@ -1047,17 +1083,22 @@ fn replay_merge(
         Ok(take made) => {
             trip.unused = None
             replay_head_tx(mut repo, Some(clone(trip.head)), clone(made))?
-            let place = hook_place(repo)
-            let _ = run_hook(mut repo, "rebase", PostCommit, place)?
-            let note = if foreign {
+            let mut place = hook_place(repo)
+            let note = if outside {
                 let how = if trivial {
                     "In-index merge"
                 } else {
-                    "Merge made by the '\(option.unwrap_or(clone(strategy), ""))' strategy."
+                    let made = "Merge made by the '\(option.unwrap_or(clone(strategy), "ort"))' strategy."
+                    list.push(mut trip.notes, Joining(clone(made)))
+                    take made
                 }
                 let action = log_action(repo, "merge \(object.hex(side))")
+                place.action = Some(clone(action))
+                let _ = run_hook(mut repo, "rebase", PostMerge(false), place)?
                 "\(action): \(how)"
             } else {
+                place.action = Some("\(log_action(repo, tools.action)) (merge)")
+                let _ = run_hook(mut repo, "rebase", PostCommit, place)?
                 replay_line(repo, tools, "merge", message)
             }
             move_to(mut trip, made, note)
@@ -1066,11 +1107,62 @@ fn replay_merge(
     if step.flag != "-C" {
         reword(mut repo, state, tools, mut trip, step, clean, sign)?
     } else {
-        trip.written = Some(take message)
+        if !outside {
+            trip.written = Some(take message)
+        }
         trip.merged = None
     }
     settle_pending(mut trip)
     Ok(())
+}
+
+const MERGE_FAILED: String = "Automatic merge failed; fix conflicts and then commit the result."
+
+// Whether Git leaves the merges of a rebase to `git merge`.
+fn merges_outside(options: ReplayOptions) -> bool {
+    is_foreign_strategy(options.strategy) || !list.is_empty(options.merge_options)
+}
+
+// The message of a merge after the hooks that `git merge` runs before its commit, or None when one
+// refuses.
+fn outside_message(
+    mut repo: Repository,
+    side: object.Id,
+    message: String,
+    clean: scoped fn(String) -> String,
+) -> Result[Option[String], String] waits {
+    if !starts_hooks(repo, "rebase", outside_hooks())? {
+        return Ok(Some(clone(message)))
+    }
+    let site = option.unwrap(clone(repo.hook_site))
+    let mut place = hook_place(repo)
+    place.action = Some(log_action(repo, "merge \(object.hex(side))"))
+    if !run_hook(mut repo, "rebase", PreMergeCommit, place)? {
+        return Ok(None)
+    }
+    swap_file(repo.head, "MERGE_MSG", raw_bytes(message)) ?=> |_| "cannot write MERGE_MSG"
+    let path = "\(site.git_dir)/MERGE_MSG"
+    if !run_hook(mut repo, "rebase", PrepareMessage(clone(path), MergeSource), place)? {
+        return Ok(None)
+    }
+    if !run_hook(mut repo, "rebase", CheckMessage(clone(path)), place)? {
+        return Ok(None)
+    }
+    let mut raw: Bytes = []
+    read_whole(repo.head, mut raw, "MERGE_MSG") ?=> |_| "could not read MERGE_MSG"
+    remove_state(repo, ["MERGE_MSG"])?
+    let text = if config_value(repo, "commit.cleanup") == None {
+        cleaned_message(raw_text(raw))
+    } else {
+        clean(raw_text(raw))
+    }
+    Ok(
+        if string.is_empty(text) {
+            None
+        } else {
+            Some(take text)
+        },
+    )
 }
 
 // Merges one side as `git merge` does with the `resolve` or `ours` strategy.
@@ -1108,7 +1200,7 @@ fn merge_by(
     if made.trivial {
         list.push(mut said, "In-index merge")
     } else if !out.clean {
-        list.push(mut said, "Automatic merge failed; fix conflicts and then commit the result.")
+        list.push(mut said, MERGE_FAILED)
     }
     Ok(take out)
 }
@@ -1146,7 +1238,7 @@ pub fn begin_rebase(
             check_or_start(repo, "update Git references", ["reference-transaction"])?
             check_or_start(repo, "rebase", ["post-checkout"])?
             if request.state.options.patches == None {
-                check_replay_hooks(repo, request.steps, false, request.state.options.strategy)?
+                check_replay_hooks(repo, request.steps, false, request.state.options)?
             } else if !list.is_empty(request.steps) {
                 check_patch_hooks(repo, request.steps, false)?
             }
@@ -1155,8 +1247,8 @@ pub fn begin_rebase(
             }
             let input = index_data(mut repo)?
             let rows = rows_to_edit(repo, input)?
-            let steps = without_gaps(request.steps)
-            let planned = option.unwrap_or(clone(request.planned), clone(steps))
+            let steps = without_notes(request.steps)
+            let planned = option.unwrap_or(clone(request.planned), tidy_list(request.steps))
             let state = view request.state
             let start = pinned(
                 mut repo,
@@ -1858,11 +1950,11 @@ fn save_replay(
         remove_state(repo, ["CHERRY_PICK_HEAD"])?
         if let Some(root) = trip.merged {
             write_pseudoref(repo, "AUTO_MERGE", object.hex(root))?
-        } else {
+        } else if !idle(steps) {
             remove_state(repo, ["AUTO_MERGE"])?
         }
         // One that stopped at its last step keeps the name, but a reworded step never stopped.
-        if trip.count > done_count(done) || last_reworded(done) && !conflicted {
+        if trip.count > done_count(done) || last_is(done, "reword ") && !conflicted {
             remove_state(repo, ["REBASE_HEAD"])?
         }
     } else if clashed || squashing {
@@ -1952,14 +2044,19 @@ fn save_replay(
         }
         if !edited {
             warn_of_mended(repo, "author \(trip.author)\n\(trip.draft)")
-            put_state(repo, "MERGE_MSG", trip.draft)?
+            put_state(repo, "MERGE_MSG", option.unwrap_or(clone(trip.outside), trip.draft))?
         }
         if trip.combined {
             put_state(repo, "SQUASH_MSG", trip.draft)?
         }
         if let Some(side) = trip.joined {
             put_state(repo, "MERGE_MODE", "no-ff")?
-            put_state(repo, "MERGE_HEAD", object.hex(side))?
+            let end = if option.is_some(trip.outside) {
+                "\n"
+            } else {
+                ""
+            }
+            put_state(repo, "MERGE_HEAD", "\(object.hex(side))\(end)")?
         }
     }
     if !list.is_empty(trip.chain.members) {
@@ -2238,7 +2335,7 @@ pub fn resume_rebase(
             }
             check_steps(steps, state.options.strategy, tools)?
             check_or_start(repo, "rebase", ["post-rewrite"])?
-            check_replay_hooks(repo, steps, how == Continue, state.options.strategy)?
+            check_replay_hooks(repo, steps, how == Continue, state.options)?
             release_index(mut repo, mut index_file)?
             let head = pinned(mut repo, tip)?
             let mut trip = new_trip(state, head, step_count(steps))
@@ -2264,10 +2361,12 @@ pub fn resume_rebase(
                 list.push(mut trip.pending, state_id(repo, "rebase-merge/stopped-sha")?)
             }
             if how == Skip || nothing {
-                if how == Skip
-                    && starts_hooks(repo, "update Git references", ["reference-transaction"])? {
-                    remove_merge_ref(mut repo, ["AUTO_MERGE"])?
-                    remove_merge_ref(mut repo, ["AUTO_MERGE"])?
+                if how == Skip {
+                    if starts_hooks(repo, "update Git references", ["reference-transaction"])? {
+                        remove_merge_ref(mut repo, ["AUTO_MERGE"])?
+                        remove_merge_ref(mut repo, ["AUTO_MERGE"])?
+                    }
+                    remove_state(repo, ["AUTO_MERGE"])?
                 }
                 if !list.is_empty(trip.chain.members) {
                     let before = details_of(mut repo, tip)?.message
@@ -2384,6 +2483,9 @@ pub fn resume_rebase(
                     let verb = if edited_here {
                         if amending && melding {
                             "squash"
+                        } else if amending
+                            && last_is(option.unwrap_or(replay_file(repo, "done")?, ""), "merge ") {
+                            "merge"
                         } else if amending {
                             "reword"
                         } else {
@@ -2744,14 +2846,25 @@ fn concluded(
     }
 }
 
-fn last_reworded(done: String) -> bool {
+// Whether a list holds nothing to carry out.
+fn idle(steps: List[TodoStep]) -> bool {
+    for step in steps {
+        if !list.contains([BranchNote, BlankLine, NoopStep], step.verb) {
+            return false
+        }
+    }
+    true
+}
+
+// Whether the last step carried out starts with `word`.
+fn last_is(done: String, word: String) -> bool {
     let text = trim_end(done)
     let start = if let Some(cut) = string.rfind(text, "\n") {
         cut + 1
     } else {
         0u64
     }
-    string.starts_with(string.slice(text, start, string.byte_len(text)), "reword ")
+    string.starts_with(string.slice(text, start, string.byte_len(text)), word)
 }
 
 fn done_count(done: String) -> u64 {
