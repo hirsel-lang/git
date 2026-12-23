@@ -196,7 +196,7 @@ pub fn overlay_trees(
     let mut other = output_lock(mut repo, output, dry_run)?
     let lock = index_lock(repo)?
     let next = overlaid_index(mut repo, trees, dry_run)
-    finish_output(mut repo, take lock, mut other, output, take next)
+    finish_output(mut repo, take lock, mut other, output, take next, AddTrees(None))
 }
 
 fn overlaid_index(
@@ -268,9 +268,10 @@ fn finish_output(
     mut other: Option[lockfile.Lock],
     output: Option[(Dir, String)],
     take next: Result[Option[Bytes], String],
+    records: RecordedTrees,
 ) -> Result[(), String] waits {
     let Some((dir, name)) = output else {
-        return finish_index_telling(mut repo, take lock, take next, true, false)
+        return finish_index_telling(mut repo, take lock, take next, true, false, records)
     }
     let Some(take held) = replace(mut other, None) else {
         return finish_index(mut repo, take lock, take next)
@@ -280,7 +281,7 @@ fn finish_output(
         mut repo.index_file,
         Some(IndexFile(dir: Some(dir), name: clone(name), shown: clone(name))),
     )
-    let done = finish_index_telling(mut repo, take held, take next, true, false)
+    let done = finish_index_telling(mut repo, take held, take next, true, false, records)
     repo.index_file = take usual
     take done
 }
@@ -627,22 +628,26 @@ fn end_merge(
     let TreeMerge(lock: take lock, input: take input, rows: _, work: take files) = take merge
     let mut work = take files
     let mut stop: Option[TreeStop] = None
+    let mut records = AddTrees(clone(root))
     let next = match take done {
         Ok(take made) => {
             let MergePlan(plan: take plan, conflicts: take conflicts, stop: take found) = take made
             stop = take found
+            if !list.is_empty(conflicts) {
+                records = DropTrees
+            }
             if option.is_some(stop) || option.is_none(lock) {
                 Ok(None)
             } else {
                 let mut ready = take plan
                 let update = read.files == Updated
-                merged_index(mut work, mut repo, input, mut ready, conflicts, update, root)
+                merged_index(mut work, mut repo, input, mut ready, conflicts, update)
             }
         },
         Error(take why) => Error(take why),
     }
     if let Some(take held) = take lock {
-        finish_output(mut repo, take held, mut output, read.output, take next)?
+        finish_output(mut repo, take held, mut output, read.output, take next, records)?
     } else if let Error(take why) = take next {
         return Error(take why)
     }
@@ -656,7 +661,6 @@ fn merged_index(
     mut plan: WorkPlan,
     conflicts: List[index.Entry],
     update: bool,
-    root: Option[object.Id],
 ) -> Result[Option[Bytes], String] waits {
     if update {
         apply_work(mut work, mut repo, mut plan, None)?
@@ -666,10 +670,7 @@ fn merged_index(
     } else {
         index.write_rows(repo.format, input, index.contested(plan.rows, conflicts)?, false)?
     }
-    match root {
-        Some(id) => Ok(Some(name_trees(mut repo, take raw, id)?)),
-        None => Ok(Some(take raw)),
-    }
+    Ok(Some(take raw))
 }
 
 // A reset drops changes of files, but not those that the index says not to look for.
@@ -1228,41 +1229,87 @@ fn settle_index(mut repo: Repository, mut raw: Bytes) -> Result[(), String] wait
     Ok(())
 }
 
+// What the next index is to record of its folders' trees. As in Git, this depends on the command:
+// `KeepTrees` keeps those that still hold, `AddTrees` adds every other one that is stored already and
+// has the tree of all files if that is known, and `RefillTrees` does so if the index is sparse or
+// records any.
+type RecordedTrees: key = KeepTrees | AddTrees(Option[object.Id]) | RefillTrees | DropTrees
+
 fn stage_index(
     mut repo: Repository,
     mut lock: HostFile,
     take prepared: Bytes,
+    records: RecordedTrees,
 ) -> Result[(), String] waits {
     check_index_hook(repo)?
     let mut raw = take prepared
     settle_index(mut repo, mut raw)?
-    stage_settled(mut repo, mut lock, raw)
+    stage_settled(mut repo, mut lock, raw, records)
 }
 
-fn stage_settled(mut repo: Repository, mut lock: HostFile, raw: Bytes) -> Result[(), String] waits {
-    stage_settled_with_tree(mut repo, mut lock, raw, None)
+// The index with these records, or nothing if it has them.
+fn recorded_index(
+    mut repo: Repository,
+    raw: Bytes,
+    records: RecordedTrees,
+) -> Result[Option[Bytes], String] waits {
+    let tail = index.extensions_start(repo.format, raw)
+    match records {
+        KeepTrees => return Ok(None),
+        AddTrees(Some(root)) => {
+            if replaces_objects(mut repo) {
+                return Ok(Some(name_trees(mut repo, clone(raw), root)?))
+            }
+        },
+        DropTrees => {
+            return Ok(index.with_records(repo.format, raw, option.unwrap(tail), [], []))
+        },
+        RefillTrees => {
+            let known = index.folder_records(repo.format, raw, tail)
+            if !index.any_recorded(known) && !index.ends_folded(repo.format, raw) {
+                return Ok(None)
+            }
+        },
+        _ => (),
+    }
+    // The records only save work.
+    let Ok(
+        Filled(root: found, next: take next),
+    ) = fill_folders(mut repo, raw, UNDOUBTED, Present) else {
+        return Ok(None)
+    }
+    // A file that was announced to Git stays so when its row becomes that of the tree, and its folders
+    // have no tree of their own then. As in Git, they are recorded as those of the known tree.
+    if let AddTrees(Some(root)) = records && option.is_none(found) {
+        if let Ok(take named) = name_trees(mut repo, clone(raw), root) {
+            return Ok(Some(take named))
+        }
+    }
+    Ok(take next)
 }
 
-fn stage_settled_with_tree(
+fn stage_settled(
     mut repo: Repository,
     mut lock: HostFile,
     raw: Bytes,
-    prime_tree: Option[object.Id],
+    records: RecordedTrees,
 ) -> Result[(), String] waits {
     let mut next = match folded_index(mut repo, raw) {
         Some(take small) => Some(take small),
         None if index.ends_folded(repo.format, raw) => {
             let rows = index.recorded(repo.format, raw)?
-            let all = unfold(mut repo, take rows)?
-            Some(index.unfolded(repo.format, raw, all)?)
+            let mut trees: Map[Bytes, object.Id] = map.new()
+            let all = unfold(mut repo, take rows, mut trees)?
+            Some(index.unfolded_with(repo.format, raw, all, trees)?)
         },
         None => None,
     }
-    if let Some(top) = prime_tree {
-        next = match take next {
-            Some(take whole) => Some(name_trees(mut repo, take whole, top)?),
-            None => Some(name_trees(mut repo, clone(raw), top)?),
-        }
+    let filled = match view next {
+        Some(whole) => recorded_index(mut repo, whole, records)?,
+        None => recorded_index(mut repo, raw, records)?,
+    }
+    if option.is_some(filled) {
+        next = take filled
     }
     let small = match view next {
         Some(whole) => split_form(mut repo, whole)?,
@@ -1282,11 +1329,20 @@ fn stage_settled_with_tree(
     Ok(())
 }
 
+// As `finish_index`, after unpacking trees.
+fn finish_unpacked(
+    mut repo: Repository,
+    take lock: lockfile.Lock,
+    take prepared: Result[Option[Bytes], String],
+) -> Result[(), String] waits {
+    finish_index_telling(mut repo, take lock, take prepared, false, false, AddTrees(None))
+}
+
 fn finish_index_with_tree(
     mut repo: Repository,
     take lock: lockfile.Lock,
     take raw: Bytes,
-    prime_tree: Option[object.Id],
+    records: RecordedTrees,
     mixed: bool,
 ) -> Result[(), String] waits {
     let lockfile.Lock(held: take guard, file: take taken) = take lock
@@ -1295,7 +1351,7 @@ fn finish_index_with_tree(
     let mut data = take raw
     let staged = match check_index_hook(repo) {
         Ok(()) => match settle_index(mut repo, mut data) {
-            Ok(()) => stage_settled_with_tree(mut repo, mut file, data, prime_tree),
+            Ok(()) => stage_settled(mut repo, mut file, data, records),
             Error(take why) => Error(take why),
         },
         Error(take why) => Error(take why),
@@ -1315,7 +1371,7 @@ fn finish_index(
     take lock: lockfile.Lock,
     take prepared: Result[Option[Bytes], String],
 ) -> Result[(), String] waits {
-    finish_index_telling(mut repo, take lock, take prepared, false, false)
+    finish_index_telling(mut repo, take lock, take prepared, false, false, KeepTrees)
 }
 
 // `work` and `sparse` are what the `post-index-change` hook hears.
@@ -1325,10 +1381,11 @@ fn finish_index_telling(
     take prepared: Result[Option[Bytes], String],
     work: bool,
     sparse: bool,
+    records: RecordedTrees,
 ) -> Result[(), String] waits {
     let empty: Result[(), String] = match take prepared {
         Ok(Some(take raw)) => {
-            let mut held = written_index(mut repo, take lock, take raw)?
+            let mut held = written_index(mut repo, take lock, take raw, records)?
             publish_index(mut repo, mut held) ?=> |_| "cannot rename Git index"
             return index_changed(mut repo, work, sparse)
         },
@@ -1406,11 +1463,12 @@ fn written_index(
     mut repo: Repository,
     take lock: lockfile.Lock,
     take raw: Bytes,
+    records: RecordedTrees,
 ) -> Result[lockfile.Held, String] waits {
     let lockfile.Lock(held: take guard, file: take taken) = take lock
     let mut held = take guard
     let mut file = take taken
-    let staged = stage_index(mut repo, mut file, take raw)
+    let staged = stage_index(mut repo, mut file, take raw, records)
     let closed = host.close(take file)
     if result.is_ok(staged) && result.is_ok(closed) {
         return Ok(take held)

@@ -557,6 +557,47 @@ pkg fn recorded_rows(records: FolderRecords, at: u64, id: Bytes) -> Option[u64] 
     None
 }
 
+/// How many rows it has, if its tree is not out of date.
+pkg fn record_rows(records: FolderRecords, at: u64) -> u64 noalloc {
+    records.found[at].rows
+}
+
+/// Its tree, if that is not out of date.
+pkg fn record_id(format: object.Format, records: FolderRecords, at: u64) -> object.Id {
+    let start = records.found[at].id
+    let raw = list.slice(records.raw, start, start + object.width(format))
+    option.unwrap(object.from_bytes(format, raw))
+}
+
+/// Whether there are any.
+pkg fn any_recorded(records: FolderRecords) -> bool noalloc {
+    !list.is_empty(records.found)
+}
+
+/// Its record together with those of all folders below it.
+pkg fn record_span(records: FolderRecords, at: u64) -> View[Bytes] in records {
+    let after = records.found[at].after
+    let end = if after < list.len(records.found) {
+        records.found[after].name
+    } else {
+        list.len(records.raw)
+    }
+    list.slice(records.raw, records.found[at].name, end)
+}
+
+/// Whether a folder is recorded and no tree in its span is out of date.
+pkg fn holds_below(records: FolderRecords, at: u64) -> bool noalloc {
+    if at >= list.len(records.found) {
+        return false
+    }
+    for i in at .. records.found[at].after {
+        if !records.found[i].fresh {
+            return false
+        }
+    }
+    true
+}
+
 /// The trees and row counts that the index records for its folders, by path, given where the
 /// extensions start.
 pkg fn cached_tree_counts_at(
@@ -756,9 +797,51 @@ pkg fn with_trees(format: object.Format, data: Bytes, trees: Bytes) -> Bytes {
     take out
 }
 
+/// The index with this record of its folders' trees, or nothing if it has that one. `tail` is where
+/// the extensions start. The rows at `racy` are marked as unproven, because the new file is younger.
+pkg fn with_records(
+    format: object.Format,
+    data: Bytes,
+    tail: u64,
+    trees: Bytes,
+    racy: List[u64],
+) -> Option[Bytes] {
+    if section(format, data, tail, b"TREE") == trees {
+        return None
+    }
+    let end = list.len(data) - object.width(format)
+    let mut out: Bytes = list.with_capacity(list.len(data) + list.len(trees) + 8)
+    list.append(mut out, list.slice(data, 0, tail))
+    for at in racy {
+        let word: u32 = list.word_be(out, at + 4)
+        list.set_word_be(mut out, at + 4, word | UNPROVEN)
+    }
+    if !list.is_empty(trees) {
+        list.append(mut out, b"TREE")
+        list.put_word_be(mut out, int.narrow::[u64, u32](list.len(trees)))
+        list.append(mut out, trees)
+    }
+    let mut at = tail
+    while at < end && end - at >= 8 {
+        let next = at + 8 + int.widen(list.word_be::[u32](data, at + 4))
+        let name = list.slice(data, at, at + 4)
+        // The others say where something is in the old file, or may.
+        if name == b"REUC" || name == b"UNTR" || name == b"FSMN" || name == b"sdir" {
+            list.append(mut out, list.slice(data, at, next))
+        }
+        at = next
+    }
+    let marked = !list.is_empty(racy) || unsettled(format, data)
+    list.fill(mut out, object.width(format), 0)
+    if !marked {
+        check_off(format, mut out)
+    }
+    Some(take out)
+}
+
 /// The recorded trees of an index that also hold for `rows`, which may differ from its own.
 pkg fn trees_for(format: object.Format, data: Bytes, rows: List[Entry]) -> Map[Bytes, object.Id] {
-    if list.is_empty(data) || list.word_be::[u32](data, 4) == 4 {
+    if list.is_empty(data) {
         return map.new()
     }
     let mut known = cached_trees(format, data)
@@ -781,15 +864,12 @@ fn touched_folders(
     format: object.Format,
     data: Bytes,
     rows: List[Entry],
-) -> Result[Map[Bytes, bool], String] {
+) -> Result[Map[Bytes, ()], String] {
     let mut old = beside(format, data)?
-    let mut last: Bytes = []
     for row in rows {
-        pass(mut old, format, data, last, row)?
-        list.clear(mut last)
-        list.append(mut last, object.path_bytes(row.path))
+        pass(mut old, format, data, row)?
     }
-    pass_rest(mut old, format, data, last)?
+    pass_rest(mut old, format, data)?
     let Beside(touched: take touched, ..) = take old
     Ok(take touched)
 }
@@ -1032,33 +1112,203 @@ pub fn skipped(
 /// Encodes the ordinary index that a sparse one stands for, given all its rows. The record of
 /// resolved conflicts stays, along with cached trees for folders that were not folded.
 pub fn unfolded(format: object.Format, data: Bytes, rows: List[Entry]) -> Result[Bytes, String] {
+    unfolded_with(format, data, rows, map.new())
+}
+
+/// As `unfolded`, given the trees of the folders that were one row each and of those in them. A
+/// folder that is not among `trees` counts as taken out.
+pkg fn unfolded_with(
+    format: object.Format,
+    data: Bytes,
+    rows: List[Entry],
+    trees: Map[Bytes, object.Id],
+) -> Result[Bytes, String] {
     let (start, _) = rows_end(format, data)
     let mut extensions = undo_extension(undo_section(format, data, start))
-    let raw_tree = section(format, data, start, b"TREE")
-    if !list.is_empty(raw_tree) {
-        if let Ok(old_rows) = recorded(format, data) {
-            keep_sibling_trees(format, raw_tree, old_rows, mut extensions)
+    let mut known = known_trees(format, section(format, data, start, b"TREE"))
+    if !map.is_empty(known) {
+        for row in recorded(format, data)? {
+            if row.mode != Directory {
+                continue
+            }
+            let path = object.path_bytes(row.path)
+            if map.contains(trees, path) {
+                continue
+            }
+            map.insert(mut known, clone(path), None)
+            map.insert(mut known, [], None)
+            for i in 0u64 .. list.len(path) {
+                if path[i] == b'/' {
+                    map.insert(mut known, clone(list.slice(path, 0, i)), None)
+                }
+            }
         }
+        for (path, id) in trees {
+            map.insert(mut known, clone(path), Some(clone(id)))
+        }
+        carry_trees(format, known, rows, mut extensions)
     }
     encode(format, list.word_be(data, 4), rows, extensions)
 }
 
-// Preserves cached TREE entries for folders untouched by folding or unfolding `Directory` rows.
-fn keep_sibling_trees(format: object.Format, raw_tree: Bytes, rows: List[Entry], mut out: Bytes) {
-    let mut touched: Map[Bytes, bool] = map.new()
-    for row in rows {
-        if row.mode == Directory {
-            let path = object.path_bytes(row.path)
-            map.insert(mut touched, clone(path), false)
-            map.insert(mut touched, [], true)
-            for i in 0u64 .. list.len(path) {
-                if path[i] == b'/' {
-                    map.insert(mut touched, clone(list.slice(path, 0, i)), true)
-                }
+// The tree of each folder that the record names, or nothing for one whose tree is out of date.
+fn known_trees(format: object.Format, raw: Bytes) -> Map[Bytes, Option[object.Id]] {
+    let mut out: Map[Bytes, Option[object.Id]] = map.new()
+    let Some(take found) = read_folder_records(raw, object.width(format)) else {
+        return take out
+    }
+    let records = FolderRecords(raw: clone(raw), found: take found)
+    // The folders around the next record, each with its path and where it ends.
+    let mut open: List[(Bytes, u64)] = []
+    for at in 0u64 .. list.len(records.found) {
+        while let Some((_, after)) = list.last(open) {
+            if after > at {
+                break
             }
+            let _ = list.pop(mut open)
+        }
+        let mut path: Bytes = []
+        if let Some((above, _)) = list.last(open) && !list.is_empty(above) {
+            list.append(mut path, above)
+            list.push(mut path, b'/')
+        }
+        list.append(mut path, record_name(records, at))
+        let id = if records.found[at].fresh {
+            Some(record_id(format, records, at))
+        } else {
+            None
+        }
+        map.insert(mut out, clone(path), take id)
+        list.push(mut open, (take path, records.found[at].after))
+    }
+    take out
+}
+
+// A folder whose rows are still being counted.
+type CountedFolder {
+    // Where its name starts in its path, and where the names in it do.
+    name: u64,
+    start: u64,
+    rows: u64,
+    stale: bool,
+    records: List[(Bytes, Bytes)],
+}
+
+// Adds the record of folder trees for `rows`, in which each folder in `known` has the files that it
+// had there. Only how many rows that takes may differ, since a sparse index has one for a folder.
+fn carry_trees(
+    format: object.Format,
+    known: Map[Bytes, Option[object.Id]],
+    rows: List[Entry],
+    mut out: Bytes,
+) {
+    let mut inside: Bytes = []
+    let mut open: List[
+        CountedFolder,
+    ] = [CountedFolder(name: 0, start: 0, rows: 0, stale: false, records: [])]
+    for row in rows {
+        let path = object.path_bytes(row.path)
+        while !list.starts_with(path, inside) {
+            let _ = end_counted(known, mut open, mut inside)
+        }
+        let mut start = list.len(inside)
+        while let Some(end) = std.list.find_byte(path, start, list.len(path), b'/') {
+            list.append(mut inside, list.slice(path, start, end + 1))
+            list.push(
+                mut open,
+                CountedFolder(name: start, start: end + 1, rows: 0, stale: false, records: []),
+            )
+            start = end + 1
+        }
+        let last = list.len(open) - 1
+        open[last].rows += 1
+        if row.mode == Directory {
+            let name = list.slice(path, start, list.len(path))
+            let line = folder_line(name, 1, 0, Some(clone(row.id)))
+            list.push(mut open[last].records, (clone(name), take line))
         }
     }
-    keep_trees(format, raw_tree, take touched, mut out)
+    while list.len(open) > 1 {
+        let _ = end_counted(known, mut open, mut inside)
+    }
+    let body = end_counted(known, mut open, mut inside)
+    list.append(mut out, b"TREE")
+    list.put_word_be(mut out, int.narrow::[u64, u32](list.len(body)))
+    list.append(mut out, body)
+}
+
+fn end_counted(
+    known: Map[Bytes, Option[object.Id]],
+    mut open: List[CountedFolder],
+    mut inside: Bytes,
+) -> Bytes {
+    let CountedFolder(
+        name: from,
+        start,
+        rows,
+        stale,
+        records: take records,
+    ) = option.unwrap(list.pop(mut open))
+    let outermost = list.is_empty(open)
+    let path = if outermost {
+        list.slice(inside, 0, 0)
+    } else {
+        list.slice(inside, 0, start - 1)
+    }
+    let name = clone(list.slice(path, from, list.len(path)))
+    let mut id: Option[object.Id] = None
+    let mut listed = outermost || !list.is_empty(records)
+    if let Some(found) = map.get(known, path) {
+        listed = true
+        if !stale {
+            id = clone(found)
+        }
+    }
+    let fresh = id != None
+    let mut line = folder_line(name, rows, list.len(records), take id)
+    append_records(mut line, take records)
+    if !outermost {
+        let last = list.len(open) - 1
+        open[last].rows += rows
+        open[last].stale = open[last].stale || !fresh
+        if listed {
+            list.push(mut open[last].records, (take name, clone(line)))
+        }
+        list.truncate(mut inside, open[last].start)
+    }
+    take line
+}
+
+/// The record of a folder without those in it. `id` is missing if its tree is out of date.
+pkg fn folder_line(name: Bytes, rows: u64, folders: u64, take id: Option[object.Id]) -> Bytes {
+    let mut out = clone(name)
+    list.push(mut out, 0)
+    if let Some(tree) = id {
+        list.append(mut out, string.as_bytes("\(rows) \(folders)\n"))
+        object.append_raw(mut out, tree)
+    } else {
+        list.append(mut out, string.as_bytes("-1 \(folders)\n"))
+    }
+    take out
+}
+
+/// Adds the records of the folders in one, each with its name, in the order of an index: by the
+/// length of their names first.
+pkg fn append_records(mut out: Bytes, take records: List[(Bytes, Bytes)]) {
+    let mut sorted = take records
+    list.sort_stable(
+        mut sorted,
+        fn(a: (Bytes, Bytes), b: (Bytes, Bytes)) -> Order {
+            if list.len(a.0) == list.len(b.0) {
+                list.compare_bytes(a.0, b.0)
+            } else {
+                order.compare(list.len(a.0), list.len(b.0))
+            }
+        },
+    )
+    for (_, record) in sorted {
+        list.append(mut out, record)
+    }
 }
 
 /// The row of a sparse index for a whole folder, given its tree.
@@ -1089,9 +1339,9 @@ pub fn folder(path: object.Path, id: object.Id) -> Entry {
 pub fn folded(format: object.Format, data: Bytes, rows: List[Entry]) -> Result[Bytes, String] {
     let (start, _) = rows_end(format, data)
     let mut extensions = undo_extension(undo_section(format, data, start))
-    let raw_tree = section(format, data, start, b"TREE")
-    if !list.is_empty(raw_tree) {
-        keep_sibling_trees(format, raw_tree, rows, mut extensions)
+    let known = known_trees(format, section(format, data, start, b"TREE"))
+    if !map.is_empty(known) {
+        carry_trees(format, known, rows, mut extensions)
     }
     list.append(mut extensions, b"sdir\0\0\0\0")
     encode(format, row_version(list.word_be(data, 4), rows), rows, extensions)
@@ -1207,13 +1457,13 @@ type TreeRecord {
     raw: Bytes,
     at: u64,
     width: u64,
-    // The folders that changed, and whether each still has rows.
-    touched: Map[Bytes, bool],
+    // The folders that changed.
+    touched: Map[Bytes, ()],
 }
 
-// Copies the record of one folder and those below it. One that changed loses its tree, and one
-// without rows is left out. Returns whether it was kept, or nothing if the record is damaged.
-fn copy_trees(mut record: TreeRecord, above: Bytes, mut out: Bytes, depth: u64) -> Option[bool] {
+// Copies the record of one folder and those below it. One that changed loses its tree. As in Git, one
+// that has no rows left keeps a record without one. Returns nothing if the record is damaged.
+fn copy_trees(mut record: TreeRecord, above: Bytes, mut out: Bytes, depth: u64) -> Option[()] {
     if depth > 128 {
         return None
     }
@@ -1229,12 +1479,11 @@ fn copy_trees(mut record: TreeRecord, above: Bytes, mut out: Bytes, depth: u64) 
         list.push(mut path, b'/')
     }
     list.append(mut path, list.slice(record.raw, start, nul))
-    let touched = option.copied(map.get(record.touched, path))
-    if touched == None {
+    if !map.contains(record.touched, path) {
         // Nothing below it changed either.
         record.at = tree_record_end(record.raw, start, record.width)?
         list.append(mut out, list.slice(record.raw, start, record.at))
-        return Some(true)
+        return Some(())
     }
     record.at = next
     if size != None {
@@ -1244,25 +1493,19 @@ fn copy_trees(mut record: TreeRecord, above: Bytes, mut out: Bytes, depth: u64) 
         record.at += record.width
     }
     let mut inner: Bytes = []
-    let mut kept = 0u64
     for _ in 0u64 .. folders {
-        if copy_trees(mut record, path, mut inner, depth + 1)? {
-            kept += 1
-        }
-    }
-    if touched == Some(false) {
-        return Some(false)
+        copy_trees(mut record, path, mut inner, depth + 1)?
     }
     list.append(mut out, list.slice(record.raw, start, nul))
     list.push(mut out, 0)
-    list.append(mut out, string.as_bytes("-1 \(kept)\n"))
+    list.append(mut out, string.as_bytes("-1 \(folders)\n"))
     list.append(mut out, inner)
-    Some(true)
+    Some(())
 }
 
 // Adds the record of folder trees for an index that replaces the one with the record `raw`. As in
 // Git, a folder keeps its tree until something below it changes.
-fn keep_trees(format: object.Format, raw: Bytes, take touched: Map[Bytes, bool], mut out: Bytes) {
+fn keep_trees(format: object.Format, raw: Bytes, take touched: Map[Bytes, ()], mut out: Bytes) {
     if list.is_empty(raw) {
         return
     }
@@ -1273,7 +1516,7 @@ fn keep_trees(format: object.Format, raw: Bytes, take touched: Map[Bytes, bool],
         touched: take touched,
     )
     let mut body: Bytes = []
-    if copy_trees(mut record, [], mut body, 0) != Some(true) || record.at != list.len(raw) {
+    if copy_trees(mut record, [], mut body, 0) != Some(()) || record.at != list.len(raw) {
         return
     }
     list.append(mut out, b"TREE")
@@ -1282,11 +1525,7 @@ fn keep_trees(format: object.Format, raw: Bytes, take touched: Map[Bytes, bool],
 }
 
 /// Drops the recorded trees of `touched` folders from the index `data`.
-pkg fn invalidate_trees(
-    format: object.Format,
-    data: Bytes,
-    take touched: Map[Bytes, bool],
-) -> Bytes {
+pkg fn invalidate_trees(format: object.Format, data: Bytes, take touched: Map[Bytes, ()]) -> Bytes {
     let Some(start) = extensions_start(format, data) else {
         return clone(data)
     }
@@ -1301,7 +1540,7 @@ pkg fn invalidate_trees(
         touched: take touched,
     )
     let mut body: Bytes = []
-    if copy_trees(mut record, [], mut body, 0) != Some(true) || record.at != list.len(raw) {
+    if copy_trees(mut record, [], mut body, 0) != Some(()) || record.at != list.len(raw) {
         return clone(data)
     }
     with_trees(format, data, body)
