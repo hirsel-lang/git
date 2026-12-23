@@ -144,7 +144,7 @@ const STATE_LOW_MASK: u64 = 0xffffffff
 const STRAY: u64 = 1 << 63
 
 // Maximum 30-bit commit-graph generation number; also used for strays and uncomputed generations.
-const INF_LEVEL: u64 = 0x3fffffff
+const NO_RANK: u64 = 1 << 63
 
 type Eligible {
     branch: List[u64],
@@ -156,8 +156,13 @@ type TopoWalk {
     linear: Option[u64],
     eligible: Eligible,
     horizon: CommitQueue,
-    levels: List[u32],
+    // The `node_rank` of each commit that was met, or else zero.
+    ranks: List[u64],
     blockers: List[u64],
+    // A commit ranked no higher than its parent. Git writes such ranks for dates centuries apart.
+    contrary: bool,
+    // The single tip, if it was simplified before it was known to need the horizon.
+    judged: Option[u64],
 }
 
 type WalkNode: key {
@@ -197,7 +202,13 @@ pub opaque type CommitWalk {
     dropped: List[u64],
     // Whether a commit that was too old left out those it reaches.
     cut: bool,
+    // Whether commits are compared with their parents.
+    judges: bool,
+    // Whether every layer of the graph has corrected dates.
+    corrected: bool,
     row: List[u64],
+    // Empty between uses, and kept for its room.
+    todo: List[u64],
     // One more than the node of each graph row, or zero, in pages of `ROW_PAGE` rows. A page is
     // added when the walk meets one of its rows, as most walks meet few of them.
     held: List[u32],
@@ -241,6 +252,8 @@ pub opaque type CommitWalk {
     families: List[(u64, u64)],
     // Keep only the header lines of commit bodies read later in this walk.
     headers_only: bool,
+    // Leave the names out of the rows read later in this walk.
+    nameless: bool,
     // The parents that aren't stored here, each after its child, or None if that ends the walk.
     lost: Option[List[(u64, u64)]],
     // Whether the walk is still gathering commits that it needs before it lists the first.
@@ -282,13 +295,18 @@ fn put_first(mut heap: List[PendingCommit], item: PendingCommit) noalloc {
         if child >= n {
             break
         }
-        if child + 1 < n && sooner(heap[child + 1], heap[child]) {
-            child += 1
+        let mut next = heap[child]
+        if child + 1 < n {
+            let other = heap[child + 1]
+            if sooner(other, next) {
+                next = other
+                child += 1
+            }
         }
-        if !sooner(heap[child], item) {
+        if !sooner(next, item) {
             break
         }
-        heap[at] = heap[child]
+        heap[at] = next
         at = child
     }
     heap[at] = item
@@ -602,44 +620,74 @@ fn header_span(body: Bytes, start: u64) -> (u64, bool) noalloc {
     (len, encoded)
 }
 
-fn topo_level_of(word: u64) -> u32 noalloc {
-    let raw = word >> 34
-    if raw == 0 || raw >= INF_LEVEL {
-        return int.narrow(INF_LEVEL)
-    }
-    int.narrow(raw)
-}
-
-fn visit_node_level(
+// Reads the links and date of a commit unless the walk has them, from its graph row if there is one.
+fn meet_node(
     mut repo: Repository,
     mut walk: CommitWalk,
     at: u64,
-) -> Result[u32, String] waits {
-    let place = walk.nodes[at].place
-    if walk.nodes[at].state & SEEN != 0 {
-        if place < STRAY {
-            let level = graph_level(mut walk.graph, place)?
-            if level == 0 || level >= INF_LEVEL {
-                return Ok(int.narrow(INF_LEVEL))
-            }
-            return Ok(int.narrow(level))
-        }
-        return Ok(int.narrow(INF_LEVEL))
+    via: u64,
+) -> Result[(), String] waits {
+    let node = walk.nodes[at]
+    if node.state & SEEN != 0 {
+        return Ok(())
     }
-    if place < STRAY {
-        walk.nodes[at].state |= SEEN
-        let first = list.len(walk.links)
-        let word = graph_row(mut walk.graph, place, mut walk.row)?
-        for i in 0u64 .. list.len(walk.row) {
+    if node.place >= STRAY || option.is_some(walk.lost) {
+        return visit_node_via(mut repo, mut walk, at, Some(via))
+    }
+    link_row(mut walk, at)
+}
+
+// Links a commit to the parents in its graph row.
+fn link_row(mut walk: CommitWalk, at: u64) -> Result[(), String] waits {
+    let place = walk.nodes[at].place
+    let i = layer_at(walk.graph, place)
+    let (
+        pair,
+        word,
+    ) = layer_words(mut walk.graph.layers[i], walk.graph.width, place) ?=> |fault| load_error(fault)
+    let end = walk.graph.layers[i].base + walk.graph.layers[i].count
+    let first = list.len(walk.links)
+    let near = pair >> 32
+    let far = pair & 0xffffffff
+    let mut count = 1u64
+    if near < end && (far < end || far == NO_PARENT) {
+        let parent = row_node(mut walk, near)
+        list.push(mut walk.links, parent)
+        if far != NO_PARENT {
+            let other = row_node(mut walk, far)
+            list.push(mut walk.links, other)
+            count = 2
+        }
+    } else {
+        let _ = graph_row(mut walk.graph, place, mut walk.row)?
+        count = list.len(walk.row)
+        for i in 0u64 .. count {
             let parent = row_node(mut walk, walk.row[i])
             list.push(mut walk.links, parent)
         }
-        walk.nodes[at].date = word & 0x3ffffffff
-        close_links(mut walk, at, first)
-        return Ok(topo_level_of(word))
     }
-    visit_node(mut repo, mut walk, at)?
-    Ok(int.narrow(INF_LEVEL))
+    let state = walk.nodes[at].state | SEEN
+    walk.nodes[
+        at
+    ] = WalkNode(place, date: word & 0x3ffffffff, edges: pack_edges(first, count, count), state)
+    Ok(())
+}
+
+// A number above that of every ancestor, or `NO_RANK`. The graph's corrected dates follow the dates
+// more closely than its levels, so an order needs to look less far ahead.
+fn node_rank(mut walk: CommitWalk, at: u64) -> Result[u64, String] waits {
+    let node = walk.nodes[at]
+    if node.place >= STRAY {
+        return Ok(NO_RANK)
+    }
+    if walk.corrected {
+        return Ok(order.min(graph_raised(mut walk.graph, node.place, node.date)?, NO_RANK - 1) + 1)
+    }
+    let level = graph_level(mut walk.graph, node.place)?
+    if level == 0 || level >= 0x3fffffff {
+        return Ok(NO_RANK)
+    }
+    Ok(level)
 }
 
 fn visit_node(mut repo: Repository, mut walk: CommitWalk, at: u64) -> Result[(), String] waits {
@@ -680,17 +728,27 @@ fn read_walk_node(
     if walk.nodes[at].state & SEEN != 0 {
         return Ok(())
     }
+    if walk.nodes[at].place >= STRAY {
+        return read_stray(mut repo, mut walk, at, via)
+    }
+    let first = list.len(walk.links)
+    link_row(mut walk, at)?
+    if option.is_some(walk.lost) {
+        leave_lost(mut repo, mut walk, at, first)?
+    }
+    Ok(())
+}
+
+fn read_stray(
+    mut repo: Repository,
+    mut walk: CommitWalk,
+    at: u64,
+    via: Option[u64],
+) -> Result[(), String] waits {
     walk.nodes[at].state |= SEEN
     let place = walk.nodes[at].place
     let first = list.len(walk.links)
-    if place < STRAY {
-        let word = graph_row(mut walk.graph, place, mut walk.row)?
-        for i in 0u64 .. list.len(walk.row) {
-            let parent = row_node(mut walk, walk.row[i])
-            list.push(mut walk.links, parent)
-        }
-        walk.nodes[at].date = word & 0x3ffffffff
-    } else if !recall_step(mut walk, at)? {
+    if !recall_step(mut walk, at)? {
         let id = node_id(mut walk, at)?
         if !walk.options.bodies && map.is_empty(walk.boundary) {
             if let Some((take tree, take before, date)) = kept_links(repo, id) {
@@ -884,11 +942,8 @@ fn exclude_node(
     if walk.nodes[start].state & EXCLUDED != 0 {
         return Ok(())
     }
-    let mut todo: List[u64] = [start]
-    while let Some(at) = list.pop(mut todo) {
-        if walk.nodes[at].state & EXCLUDED != 0 {
-            continue
-        }
+    let mut at = start
+    loop {
         walk.nodes[at].state |= EXCLUDED
         if walk.nodes[at].state & WAITING != 0 && !(at < list.len(done) && done[at]) {
             walk.live -= 1
@@ -896,20 +951,27 @@ fn exclude_node(
         if was_stepped(walk, at) {
             visit_node(mut repo, mut walk, at)?
         }
-        for i in 0 .. excluded_count(walk, at) {
-            list.push(mut todo, parent_node(walk, at, i))
+        let edges = walk.nodes[at].edges
+        let first = edges & 0xffffffff
+        let mut count = (edges >> 32) & 0xffff
+        if walk.options.simplify.exclude_first_parent {
+            count = order.min(count, 1)
         }
-    }
-    Ok(())
-}
-
-// How many parents of an excluded commit are excluded with it.
-fn excluded_count(walk: CommitWalk, at: u64) -> u64 noalloc {
-    let count = node_count(walk, at)
-    if walk.options.simplify.exclude_first_parent {
-        order.min(count, 1)
-    } else {
-        count
+        for i in first .. first + count {
+            let parent = walk.links[i]
+            if walk.nodes[parent].state & EXCLUDED == 0 {
+                list.push(mut walk.todo, parent)
+            }
+        }
+        loop {
+            let Some(next) = list.pop(mut walk.todo) else {
+                return Ok(())
+            }
+            at = next
+            if walk.nodes[at].state & EXCLUDED == 0 {
+                break
+            }
+        }
     }
 }
 
@@ -1684,7 +1746,12 @@ fn start_walk(
         Graph(layers: [], width: repo.width, count: 0)
     }
     let rows = graph.count
-    let keeps_trees = options.simplify.trees || limits_history(options)
+    let mut corrected = true
+    for layer in graph.layers {
+        corrected = corrected && layer.dates != 0
+    }
+    let judges = limits_history(options)
+    let keeps_trees = options.simplify.trees || judges
     let dated = option.is_some(options.oldest) || option.is_some(options.simplify.dates)
     let mut limited = gathers_first(options)
         || options.rewrite && limits_history(options)
@@ -1705,7 +1772,10 @@ fn start_walk(
         nearest: [],
         dropped: [],
         cut: false,
+        judges,
+        corrected,
         row: [],
+        todo: [],
         held: list.with_capacity(rows + ROW_PAGE),
         pages: list.filled(rows / ROW_PAGE + 1, NO_PAGE),
         format: repo.format,
@@ -1735,6 +1805,7 @@ fn start_walk(
         joining: None,
         families: [],
         headers_only: false,
+        nameless: false,
         lost,
         starting: whole,
         scratch: [],
@@ -1871,22 +1942,35 @@ fn exclude_parents(
     at: u64,
     mut done: List[bool],
 ) -> Result[(), String] waits {
-    for i in 0 .. node_count(walk, at) {
-        let parent = parent_node(walk, at, i)
+    let edges = walk.nodes[at].edges
+    let first = edges & 0xffffffff
+    let first_only = walk.options.simplify.exclude_first_parent
+    for i in first .. first + ((edges >> 32) & 0xffff) {
+        let parent = walk.links[i]
         let fresh = walk.nodes[parent].state & WAITING == 0
-        visit_node_via(mut repo, mut walk, parent, Some(at))?
-        exclude_node(mut repo, mut walk, parent, mut done)?
+        meet_node(mut repo, mut walk, parent, at)?
+        if walk.nodes[parent].state & EXCLUDED == 0 {
+            exclude_node(mut repo, mut walk, parent, mut done)?
+        }
         // The parent may have been marked before its own parents were known.
-        for j in 0 .. excluded_count(walk, parent) {
-            let beyond = parent_node(walk, parent, j)
-            exclude_node(mut repo, mut walk, beyond, mut done)?
+        let above = walk.nodes[parent].edges
+        let mut count = (above >> 32) & 0xffff
+        if first_only {
+            count = order.min(count, 1)
+        }
+        let first = above & 0xffffffff
+        for j in first .. first + count {
+            let beyond = walk.links[j]
+            if walk.nodes[beyond].state & EXCLUDED == 0 {
+                exclude_node(mut repo, mut walk, beyond, mut done)?
+            }
         }
         enqueue_node(mut walk, parent)
         walk.nodes[parent].state |= DESCENDED
         // Git goes on to the next parent if the walk already had this one. By the levels of the
         // graph it takes all of them, except where the caller named the commit.
         if fresh
-            && walk.options.simplify.exclude_first_parent
+            && first_only
             && !(lists_gradually(walk) && walk.nodes[at].state & DESCENDED != 0) {
             break
         }
@@ -1903,6 +1987,15 @@ fn node_level(mut walk: CommitWalk, at: u64) -> Result[u64, String] waits {
     graph_level(mut walk.graph, place)
 }
 
+// As `node_level`, by the corrected dates if the graph has them.
+fn node_height(mut walk: CommitWalk, at: u64) -> Result[u64, String] waits {
+    let node = walk.nodes[at]
+    if walk.corrected && node.place < STRAY {
+        return graph_raised(mut walk.graph, node.place, node.date)
+    }
+    node_level(mut walk, at)
+}
+
 // Follows the excluded commits that are still waiting as far down as they can reach a chosen one.
 fn exclude_below(
     mut repo: Repository,
@@ -1913,15 +2006,15 @@ fn exclude_below(
     let mut lowest = 0xffffffffffffffffu64
     for at in chosen {
         if walk.nodes[at].state & EXCLUDED == 0 {
-            lowest = order.min(lowest, node_level(mut walk, at)?)
+            lowest = order.min(lowest, node_height(mut walk, at)?)
         }
     }
     let mut heap = commit_queue()
     loop {
-        // The levels take the place of the dates.
+        // The heights take the place of the dates.
         while let Some(next) = pop_pending(mut walk.queue) {
-            let level = node_level(mut walk, next.node)?
-            push_pending(mut heap, PendingCommit(date: level, turn: next.turn, node: next.node))
+            let date = node_height(mut walk, next.node)?
+            push_pending(mut heap, PendingCommit(date, turn: next.turn, node: next.node))
         }
         let Some(next) = pop_pending(mut heap) else {
             return Ok(())
@@ -2041,7 +2134,7 @@ fn gather_walk(mut repo: Repository, mut walk: CommitWalk) -> Result[List[u64], 
             }
             continue
         }
-        if walk.nodes[at].state & JUDGED == 0 && !map.contains(met, at) {
+        if walk.judges && walk.nodes[at].state & JUDGED == 0 && !map.contains(met, at) {
             simplify_node(mut repo, mut walk, at)?
         }
         list.push(mut chosen, at)
@@ -2055,10 +2148,12 @@ fn gather_walk(mut repo: Repository, mut walk: CommitWalk) -> Result[List[u64], 
         }
         let count = followed(walk, at)
         minimum = order.min(minimum, item.date)
-        for i in 0 .. count {
-            let parent = parent_node(walk, at, i)
-            visit_node_via(mut repo, mut walk, parent, Some(at))?
-            walk.nodes[parent].state |= walk.nodes[at].state & LEFT | DESCENDED
+        let first = node_first(walk, at)
+        let side = walk.nodes[at].state & LEFT
+        for i in first .. first + count {
+            let parent = walk.links[i]
+            meet_node(mut repo, mut walk, parent, at)?
+            walk.nodes[parent].state |= side | DESCENDED
             if walk.nodes[parent].state & WAITING == 0 && !list.is_empty(walk.sources) {
                 set_node_source(mut walk, parent, node_source(walk, at))
             }
@@ -3038,48 +3133,61 @@ pub fn has_omissions(walk: CommitWalk) -> bool {
         || option.is_some(walk.options.simplify.dates)
 }
 
+// The blockers of a commit that was offered, so that a child found too late can't offer it again.
+const OFFERED: u64 = 1 << 63
+
 fn empty_topo() -> TopoWalk {
     TopoWalk(
         linear: None,
         eligible: eligible_nodes(),
         horizon: commit_queue(),
-        levels: [],
+        ranks: [],
         blockers: [],
+        contrary: false,
+        judged: None,
     )
 }
 
-fn queue_topo(mut topo: TopoWalk, at: u64, level: u32) {
-    while list.len(topo.levels) <= at {
-        list.push(mut topo.levels, 0u32)
+fn queue_topo(mut topo: TopoWalk, at: u64, rank: u64) {
+    while list.len(topo.ranks) <= at {
+        list.push(mut topo.ranks, 0u64)
         list.push(mut topo.blockers, 0u64)
     }
-    topo.levels[at] = level
-    push_pending(mut topo.horizon, PendingCommit(date: int.widen(level), turn: at, node: at))
+    topo.ranks[at] = rank
+    push_pending(mut topo.horizon, PendingCommit(date: rank, turn: at, node: at))
 }
 
 fn discover_topo(mut repo: Repository, mut walk: CommitWalk, at: u64) -> Result[(), String] waits {
-    if at >= list.len(walk.topo.levels) || walk.topo.levels[at] == 0u32 {
-        let level = visit_node_level(mut repo, mut walk, at)?
-        queue_topo(mut walk.topo, at, level)
+    if at >= list.len(walk.topo.ranks) || walk.topo.ranks[at] == 0 {
+        visit_node(mut repo, mut walk, at)?
+        let rank = node_rank(mut walk, at)?
+        queue_topo(mut walk.topo, at, rank)
     }
     Ok(())
 }
 
-// Only rows above this level can still contribute children. Unknown levels
+// Only commits above this rank can still contribute children. Unknown ranks
 // must be exhausted together before any of them can be released.
 fn expand_topo_above(
     mut repo: Repository,
     mut walk: CommitWalk,
-    level: u64,
+    rank: u64,
 ) -> Result[(), String] waits {
     while let Some(high) = peek_pending(mut walk.topo.horizon) {
-        if high.date <= level && high.date != INF_LEVEL {
+        if high.date <= rank && high.date != NO_RANK && !walk.topo.contrary {
             break
         }
         let _ = pop_pending(mut walk.topo.horizon)
+        if walk.judges && walk.topo.judged != Some(high.node) {
+            simplify_node(mut repo, mut walk, high.node)?
+        }
         for i in 0 .. followed(walk, high.node) {
             let parent = parent_node(walk, high.node, i)
             discover_topo(mut repo, mut walk, parent)?
+            walk
+                .topo
+                .contrary = walk.topo.contrary
+                || walk.topo.ranks[parent] >= high.date && high.date != NO_RANK
             walk.topo.blockers[parent] += 1
         }
     }
@@ -3093,20 +3201,26 @@ fn offer_topo(mut repo: Repository, mut walk: CommitWalk, at: u64) -> Result[(),
         walk.nodes[at].date
     }
     offer_node(mut walk.topo.eligible, walk.options.order, at, date)
+    walk.topo.blockers[at] = OFFERED
     Ok(())
 }
 
 fn single_tip(mut repo: Repository, mut walk: CommitWalk, at: u64) -> Result[(), String] waits {
-    let level = visit_node_level(mut repo, mut walk, at)?
-    if int.widen(level) != INF_LEVEL && followed(walk, at) <= 1 {
+    visit_node(mut repo, mut walk, at)?
+    if walk.judges {
+        simplify_node(mut repo, mut walk, at)?
+        walk.topo.judged = Some(at)
+    }
+    let rank = node_rank(mut walk, at)?
+    if rank != NO_RANK && followed(walk, at) <= 1 {
         if walk.options.order == TopologicalByAuthor {
             let _ = author_date(mut repo, mut walk, at)?
         }
         walk.topo.linear = Some(at)
         return Ok(())
     }
-    queue_topo(mut walk.topo, at, level)
-    expand_topo_above(mut repo, mut walk, int.widen(level))?
+    queue_topo(mut walk.topo, at, rank)
+    expand_topo_above(mut repo, mut walk, rank)?
     if walk.topo.blockers[at] == 0 {
         offer_topo(mut repo, mut walk, at)?
     }
@@ -3115,7 +3229,7 @@ fn single_tip(mut repo: Repository, mut walk: CommitWalk, at: u64) -> Result[(),
 
 fn init_topo(mut repo: Repository, mut walk: CommitWalk) -> Result[(), String] waits {
     let mut tips: List[u64] = []
-    let mut lowest = INF_LEVEL
+    let mut lowest = NO_RANK
     while let Some(item) = pop_pending(mut walk.queue) {
         let at = item.node
         if list.is_empty(tips) && option.is_none(peek_pending(mut walk.queue)) {
@@ -3123,7 +3237,7 @@ fn init_topo(mut repo: Repository, mut walk: CommitWalk) -> Result[(), String] w
         }
         list.push(mut tips, at)
         discover_topo(mut repo, mut walk, at)?
-        lowest = order.min(lowest, int.widen(walk.topo.levels[at]))
+        lowest = order.min(lowest, walk.topo.ranks[at])
     }
     expand_topo_above(mut repo, mut walk, lowest)?
     for at in tips {
@@ -3150,12 +3264,12 @@ fn next_topo(mut repo: Repository, mut walk: CommitWalk) -> Result[Option[u64], 
     let Some(at) = take_eligible(mut walk.topo.eligible) else {
         return Ok(None)
     }
-    let level: u64 = int.widen(walk.topo.levels[at])
-    expand_topo_above(mut repo, mut walk, level - 1)?
+    let rank = walk.topo.ranks[at]
+    expand_topo_above(mut repo, mut walk, rank - 1)?
     for i in 0 .. followed(walk, at) {
         let parent = parent_node(walk, at, i)
         if walk.topo.blockers[parent] == 1 {
-            expand_topo_above(mut repo, mut walk, int.widen(walk.topo.levels[parent]))?
+            expand_topo_above(mut repo, mut walk, walk.topo.ranks[parent])?
         }
         walk.topo.blockers[parent] -= 1
         if walk.topo.blockers[parent] == 0 {
@@ -3169,7 +3283,20 @@ fn next_topo(mut repo: Repository, mut walk: CommitWalk) -> Result[Option[u64], 
 }
 
 fn can_stream_topo(walk: CommitWalk) -> bool {
-    if !lists_gradually(walk) || !list.is_empty(walk.bottoms) || limits_history(walk.options) {
+    if !lists_gradually(walk) || !list.is_empty(walk.bottoms) {
+        return false
+    }
+    // Only a history that can be judged commit by commit is known before all of it is read.
+    let simplify = view walk.options.simplify
+    if walk.judges
+        && (
+            walk.options.rewrite
+                || walk.options.first
+                || simplify.full
+                || simplify.pulls
+                || simplify.until_gone
+                || !list.is_empty(simplify.met_with)
+        ) {
         return false
     }
     if walk.options.first && (walk.options.rewrite || walk.options.parents) {
@@ -3186,7 +3313,16 @@ fn can_stream_topo(walk: CommitWalk) -> bool {
 
 fn next_node(mut repo: Repository, mut walk: CommitWalk) -> Result[Option[u64], String] waits {
     if walk.streaming_topo {
-        return next_topo(mut repo, mut walk)
+        loop {
+            let next = next_topo(mut repo, mut walk)?
+            let Some(at) = next else {
+                return Ok(None)
+            }
+            if walk.nodes[at].state & UNCHANGED == 0 {
+                return Ok(next)
+            }
+            forget_body(mut walk, at)
+        }
     }
     loop {
         let ordered = option.is_some(walk.ready)
@@ -3204,10 +3340,21 @@ fn next_node(mut repo: Repository, mut walk: CommitWalk) -> Result[Option[u64], 
                 continue
             }
             walk.last = Some(at)
-            simplify_node(mut repo, mut walk, at)?
-            let side = walk.nodes[at].state & LEFT
-            for i in 0 .. followed(walk, at) {
-                let parent = parent_node(walk, at, i)
+            if walk.judges {
+                simplify_node(mut repo, mut walk, at)?
+            }
+            let (edges, state) = (walk.nodes[at].edges, walk.nodes[at].state)
+            let side = state & LEFT
+            let first = edges & 0xffffffff
+            let mut count = (edges >> 32) & 0xffff
+            if state & ASIDE != 0 {
+                count = 0
+            } else if walk.options.first {
+                count = order.min(count, 1)
+            }
+            for i in first .. first + count {
+                let parent = walk.links[i]
+                meet_node(mut repo, mut walk, parent, at)?
                 walk.nodes[parent].state |= side
                 if walk.nodes[parent].state & WAITING == 0 && !list.is_empty(walk.sources) {
                     set_node_source(mut walk, parent, node_source(walk, at))
@@ -3247,6 +3394,11 @@ pub fn child_names(mut walk: CommitWalk) -> Result[Map[object.Id, List[object.Id
 /// Keeps only the header lines of commit bodies read later in this walk.
 pub fn keep_headers_only(mut walk: CommitWalk) {
     walk.headers_only = true
+}
+
+/// Leaves the names of commits out of the rows read later in this walk.
+pub fn skip_names(mut walk: CommitWalk) {
+    walk.nameless = true
 }
 
 fn append_node_name(mut walk: CommitWalk, at: u64, mut out: Bytes) -> Result[(), String] waits {
@@ -3415,8 +3567,11 @@ pub fn next_unread_into(
             list.push(mut row.parents, node_id(mut walk, parent)?)
         }
     }
-    row.id = node_id(mut walk, at)?
-    let body_id = walk.nodes[at].state >> BODY_SHIFT
+    if !walk.nameless {
+        row.id = node_id(mut walk, at)?
+    }
+    let (edges, state, date) = (walk.nodes[at].edges, walk.nodes[at].state, walk.nodes[at].date)
+    let body_id = state >> BODY_SHIFT
     let mut held = false
     if walk.options.bodies && body_id != 0 {
         walk.nodes[at].state &= STATE_LOW_MASK
@@ -3425,11 +3580,11 @@ pub fn next_unread_into(
     if !held {
         list.clear(mut row.body)
     }
-    row.born = node_born(walk, at)
-    row.left = walk.nodes[at].state & LEFT != 0
+    row.born = edges >> 48
+    row.left = state & LEFT != 0
     row.boundary = false
     row.source = node_source(walk, at)
-    row.date = walk.nodes[at].date
+    row.date = date
     row.tree = if walk.options.simplify.trees {
         node_tree(mut walk, at)?
     } else {
