@@ -1,0 +1,222 @@
+name: Release
+
+# Pushing a version tag starts a release. A run started by hand is a trial: it stops before the last job.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  conditions:
+    name: Check the conditions
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        env:
+          TRIAL: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          version=$(sed -nE 's/^pkg const VERSION: String = "[0-9.]+ \(hirsel-git ([0-9]+\.[0-9]+\.[0-9]+)\)"$/\1/p' cli/version.hirsel)
+          test -n "$version" || { echo "::error::cli/version.hirsel names no version."; exit 1; }
+          commit=$(git rev-parse HEAD)
+          printf 'version=%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
+          status=0
+          stop() {
+            if [[ $TRIAL == true ]]; then
+              echo "::notice::A release would stop here. $1"
+            else
+              echo "::error::$1"
+              status=1
+            fi
+          }
+          if [[ $TRIAL != true && $GITHUB_REF != "refs/tags/v$version" ]]; then
+            stop "The program calls itself $version, so its tag is v$version, not $GITHUB_REF_NAME."
+          fi
+          git merge-base --is-ancestor "$commit" origin/main || stop "Commit $commit is not on main."
+          tag=$(jq -er .tag .github/compiler.json)
+          if jq -e '.approved_for_releases == []' .github/compiler.json >/dev/null; then
+            stop "No compiler is approved for releases yet."
+          elif ! jq -e '.tag as $tag | .approved_for_releases | any(. == $tag)' .github/compiler.json >/dev/null; then
+            stop "The compiler $tag is not on the list of compilers approved for releases."
+          fi
+          exit "$status"
+
+  compare:
+    name: Compare with Git
+    needs: conditions
+    uses: ./.github/workflows/laws.yml
+
+  build:
+    name: Build a second time (${{ matrix.platform }})
+    needs: conditions
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux-x86_64, target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04}
+          - {platform: linux-arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04}
+          - {platform: macos-arm64, target: aarch64-apple-darwin, runner: macos-26}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-client
+        with:
+          target: ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: second-${{ matrix.platform }}
+          path: hirsel-git
+          if-no-files-found: error
+          retention-days: 1
+
+  pack:
+    name: Compare both builds and pack
+    needs: [conditions, compare, build]
+    # A failed comparison with Git still stops the release, but not this report on the two builds.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{linux-x86_64,linux-aarch64,macos,second-*}'
+          path: target/built
+      - name: Compare both builds
+        run: |
+          cd target/built
+          tar -xf macos/macos.tar -C macos hirsel-git
+          status=0
+          for pair in linux-x86_64:linux-x86_64 linux-arm64:linux-aarch64 macos-arm64:macos; do
+            platform=${pair%%:*}
+            tested=${pair#*:}/hirsel-git
+            second=second-$platform/hirsel-git
+            if cmp -s "$tested" "$second"; then
+              echo "$platform: both builds have the same bytes, $(sha256sum < "$tested" | cut -d' ' -f1)"
+              continue
+            fi
+            status=1
+            echo "::error::$platform: two builds of the same commit differ. The log shows where."
+            wc -c "$tested" "$second"
+            echo "Bytes that differ: $(cmp -l "$tested" "$second" 2>/dev/null | wc -l)"
+            diff <(xxd "$tested") <(xxd "$second") | head -n 60 || true
+          done
+          exit "$status"
+      - name: Pack the tested programs
+        env:
+          VERSION: ${{ needs.conditions.outputs.version }}
+        run: |
+          mkdir -p target/pack target/release
+          time=$(git log -1 --format=%ct)
+          for pair in linux-x86_64:linux-x86_64 linux-arm64:linux-aarch64 macos-arm64:macos; do
+            name=hirsel-git-$VERSION-${pair%%:*}
+            mkdir "target/pack/$name"
+            install -m 755 "target/built/${pair#*:}/hirsel-git" "target/pack/$name/hirsel-git"
+            install -m 644 LICENSE NOTICE "target/pack/$name/"
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mode=go-w --mtime="@$time" -C target/pack -cf - "$name" |
+              gzip -n9 > "target/release/$name.tar.gz"
+          done
+          cd target/release
+          sha256sum ./*.tar.gz | sed 's|\./||' | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: target/release
+          if-no-files-found: error
+          retention-days: 1
+
+  start:
+    name: Start on a clean system (${{ matrix.platform }})
+    needs: [conditions, pack]
+    if: ${{ !cancelled() && needs.pack.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # CentOS 7 has glibc 2.17, the oldest one the program can load.
+          - {platform: linux-x86_64, runner: ubuntu-24.04, image: 'centos:7@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4'}
+          - {platform: linux-arm64, runner: ubuntu-24.04-arm, image: 'centos:7@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4'}
+          # The program declares macOS 26 as its oldest version.
+          - {platform: macos-arm64, runner: macos-26, image: ''}
+    env:
+      VERSION: ${{ needs.conditions.outputs.version }}
+      NAME: hirsel-git-${{ needs.conditions.outputs.version }}-${{ matrix.platform }}
+      IMAGE: ${{ matrix.image }}
+      # Prints the version, then makes and clones a repository.
+      USE: |
+        set -eu
+        case $("$1" --version) in *" (hirsel-git $2)") ;; *) echo "This is not version $2" >&2; exit 1;; esac
+        export GIT_AUTHOR_NAME=A GIT_AUTHOR_EMAIL=a@example.com GIT_COMMITTER_NAME=A GIT_COMMITTER_EMAIL=a@example.com
+        export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
+        HOME=$(mktemp -d)
+        export HOME
+        cd "$HOME"
+        "$1" init -q first
+        echo text > first/file
+        "$1" -C first add file
+        "$1" -C first commit -q -m first
+        "$1" clone -q first second
+        test "$(cat second/file)" = text
+        test "$("$1" -c alias.hello='!echo hello' hello)" = hello
+        "$1" --version
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: Check the checksum and unpack
+        run: |
+          if command -v sha256sum >/dev/null; then check=(sha256sum -c -); else check=(shasum -a 256 -c -); fi
+          grep "  $NAME.tar.gz\$" SHA256SUMS | "${check[@]}"
+          tar -xzf "$NAME.tar.gz"
+          test "$(find "$NAME" -type f | wc -l | tr -d ' ')" = 3
+      - name: Use the program
+        run: |
+          if [[ -n $IMAGE ]]; then
+            test "$(uname -m)" = "$(docker run --rm "$IMAGE" uname -m)"
+            docker run --rm --network none --user 1000 -v "$PWD/$NAME:/program:ro" "$IMAGE" \
+              sh -c "$USE" sh /program/hirsel-git "$VERSION"
+          fi
+          sh -c "$USE" sh "$PWD/$NAME/hirsel-git" "$VERSION"
+
+  publish:
+    name: Publish
+    needs: [conditions, compare, build, pack, start]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.conditions.outputs.version }}
+          COMMIT: ${{ needs.conditions.outputs.commit }}
+        run: |
+          sha256sum -c SHA256SUMS
+          if [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha) != "$COMMIT" ]]; then
+            echo "::error::The tag v$VERSION no longer names commit $COMMIT."
+            exit 1
+          fi
+          gh release create "v$VERSION" -R "$GITHUB_REPOSITORY" --verify-tag --title "hirsel-git $VERSION" \
+            --notes "Built from commit $COMMIT. Check your download against SHA256SUMS." ./*.tar.gz SHA256SUMS
