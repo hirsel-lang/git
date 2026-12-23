@@ -17,7 +17,22 @@ type Index {
     // Where its other files are, by ending, if they are links.
     links: Map[String, (Dir, String)],
     fitness: Fitness,
+    // For each stretch of offsets in an index read in parts, how many were looked at on their own,
+    // or else `PLAIN` or `MIXED`.
+    stretches: List[u8],
+    // Reused for each stretch.
+    stretch: Bytes,
 }
+
+// Every offset in the stretch is an ordinary one: neither 0 nor in the table of large offsets.
+const PLAIN: u8 = 255
+
+const MIXED: u8 = 254
+
+const STRETCH_ROWS: u64 = 16384
+
+// Checking a whole stretch costs about as much as this many offsets read on their own.
+const STRETCH_PATIENCE: u8 = 6
 
 // Whether the pack is the one its index describes, or what Git says is wrong with it.
 type Fitness: key = Unchecked | Fit | Unfit(String)
@@ -97,6 +112,8 @@ fn unread_index(
         stem: take stem,
         links: take links,
         fitness: Unchecked,
+        stretches: [],
+        stretch: [],
     )
 }
 
@@ -459,6 +476,22 @@ fn find_position_whole(
     width: u64,
     name: Bytes,
 ) -> Result[Option[u64], LoadFault] noalloc {
+    let Some(row) = find_row_whole(idx, width, name) else {
+        return Ok(None)
+    }
+    placed_at(pack_position_whole(idx, idx.table.pages[0], width, row)?)
+}
+
+// Git takes offset 0 for an object that isn't here.
+fn placed_at(pos: u64) -> Result[Option[u64], LoadFault] noalloc {
+    if pos == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(pos))
+    }
+}
+
+fn find_row_whole(idx: Index, width: u64, name: Bytes) -> Option[u64] noalloc {
     let raw = view idx.table.pages[0]
     let fanout = fanout_start(idx)
     let b0 = int.widen::[u8, u64](name[0])
@@ -469,7 +502,7 @@ fn find_position_whole(
     }
     let mut hi = be32(raw, fanout + 4 * b0)
     if hi <= lo {
-        return Ok(None)
+        return None
     }
     let first = index_offset(idx, width, 0)
     let stride = index_stride(idx, width)
@@ -487,7 +520,7 @@ fn find_position_whole(
                 list.slice(name, 8, width),
             )
             if cmp == Equal {
-                return Ok(Some(pack_position_whole(idx, raw, width, mid)?))
+                return Some(mid)
             }
             if cmp == Less {
                 lo = mid + 1
@@ -518,7 +551,7 @@ fn find_position_whole(
             order.max(hi - order.min(hi, far + 1), lo)
         }
     }
-    Ok(None)
+    None
 }
 
 fn locate(mut repo: Repository, id: object.Id) -> Result[(u64, u64), LoadFault] waits {
@@ -551,6 +584,154 @@ fn locate(mut repo: Repository, id: object.Id) -> Result[(u64, u64), LoadFault] 
         Some(found) => Ok(found),
         None => Error(MissingObject(object.hex(id))),
     }
+}
+
+// Whether a pack here has the object, for a caller that won't read it. Its offset is only checked
+// where Git does so too, and any other damage shows once the object is read.
+fn is_listed(mut repo: Repository, id: object.Id) -> Result[bool, LoadFault] waits {
+    let stored = object.raw_bytes(id)
+    let raw = list.slice(inline.as_list(stored), 0, object.size(id))
+    if repo.trust == Verified {
+        return Ok(option.is_some(locate_name(mut repo, raw)?))
+    }
+    if option.is_some(expected_spot(repo, raw)) {
+        return Ok(true)
+    }
+    for pack in 0u64 .. pack_count(repo) {
+        let mut here: Option[bool] = Some(false)
+        if let Some(mut available) = repo.indexes {
+            here = lists(mut available[pack], pack < OPEN_INDEXES, repo.width, repo.trust, raw)?
+        }
+        match here {
+            Some(false) => (),
+            Some(true) => if is_fit(mut repo, pack)? {
+                return Ok(true)
+            },
+            None => return Error(Invalid(outside_index(repo, pack))),
+        }
+    }
+    Ok(false)
+}
+
+// `None` for a large offset that would stand outside the index.
+fn lists(
+    mut idx: Index,
+    keep: bool,
+    width: u64,
+    trust: Trust,
+    raw: Bytes,
+) -> Result[Option[bool], LoadFault] waits {
+    if idx.ready && idx.table.whole && !list.is_empty(idx.table.pages[0]) {
+        let mut file: Option[HostFile] = None
+        return match find_row_whole(idx, width, raw) {
+            Some(row) => has_place(mut idx, mut file, width, row),
+            None => Ok(Some(false)),
+        }
+    }
+    let mut file = replace(mut idx.file, None)
+    open_index(mut idx, mut file, width, trust)?
+    let mut none = idx.count
+    let here = match row_near(mut idx, mut file, width, mut none, raw)? {
+        Some(row) => has_place(mut idx, mut file, width, row)?,
+        None => Some(false),
+    }
+    if keep {
+        idx.file = take file
+    }
+    Ok(here)
+}
+
+fn outside_index(repo: Repository, pack: u64) -> String {
+    if let Some(available) = view repo.indexes {
+        let shown = pack_shown(store_shown(repo, available[pack].store), available[pack])
+        return "offset beyond end of pack index for \(shown).pack (truncated index?)"
+    }
+    ""
+}
+
+// Whether the row's offset is one that Git takes for a place in the pack.
+fn has_place(
+    mut idx: Index,
+    mut file: Option[HostFile],
+    width: u64,
+    row: u64,
+) -> Result[Option[bool], LoadFault] waits {
+    if idx.v1 {
+        let at = index_offset(idx, width, row) - 4
+        return Ok(Some(table_word(mut idx.table, mut file, at)? != 0))
+    }
+    let offsets = 1032 + idx.count * (width + 4)
+    if !idx.table.whole && !idx.table.paged {
+        let i = row / STRETCH_ROWS
+        if list.is_empty(idx.stretches) {
+            list.fill(mut idx.stretches, (idx.count - 1) / STRETCH_ROWS + 1, 0)
+        }
+        if idx.stretches[i] == STRETCH_PATIENCE {
+            let first = i * STRETCH_ROWS
+            let rows = order.min(STRETCH_ROWS, idx.count - first)
+            let mut raw = replace(mut idx.stretch, [])
+            read_part(
+                idx.table.db,
+                idx.table.path,
+                mut file,
+                offsets + first * 4,
+                rows * 4,
+                mut raw,
+            )?
+            idx.stretches[i] = if all_plain(raw) {
+                PLAIN
+            } else {
+                MIXED
+            }
+            idx.stretch = take raw
+        }
+        if idx.stretches[i] == PLAIN {
+            return Ok(Some(true))
+        }
+        if idx.stretches[i] != MIXED {
+            idx.stretches[i] += 1
+        }
+    }
+    let offset = table_word(mut idx.table, mut file, offsets + row * 4)?
+    if offset < 2147483648 {
+        return Ok(Some(offset != 0))
+    }
+    let at = offsets + idx.count * 4 + (offset - 2147483648) * 8
+    if at + 8 >= idx.table.size {
+        return Ok(None)
+    }
+    Ok(Some(table_long(mut idx.table, mut file, at)? != 0))
+}
+
+// Whether every big-endian word is above 0 and below 2^31.
+fn all_plain(words: Bytes) -> bool noalloc {
+    let zero: Simd[u32, 8] = simd.splat(0)
+    let mut seen = zero
+    let mut none = simd.eq(zero, simd.splat(1))
+    let mut at = 0u64
+    while at + 128 <= list.len(words) {
+        let block = list.slice(words, at, at + 128)
+        let a: Simd[u8, 32] = list.lanes(block, 0)
+        let b: Simd[u8, 32] = list.lanes(block, 32)
+        let c: Simd[u8, 32] = list.lanes(block, 64)
+        let d: Simd[u8, 32] = list.lanes(block, 96)
+        let a: Simd[u32, 8] = simd.cast(a)
+        let b: Simd[u32, 8] = simd.cast(b)
+        let c: Simd[u32, 8] = simd.cast(c)
+        let d: Simd[u32, 8] = simd.cast(d)
+        seen = seen | (a | b) | (c | d)
+        none = none | (simd.eq(a, zero) | simd.eq(b, zero)) | (simd.eq(c, zero) | simd.eq(d, zero))
+        at += 128
+    }
+    // The first byte of a word is the lowest of its lane.
+    let mut plain = simd.bitmask(none) == 0
+        && simd.bitmask(simd.eq(seen & simd.splat(0x80), zero)) == 0xff
+    while at < list.len(words) {
+        let word = be32(words, at)
+        plain = plain && word != 0 && word < 2147483648
+        at += 4
+    }
+    plain
 }
 
 fn locate_name(mut repo: Repository, raw: Bytes) -> Result[Option[(u64, u64)], LoadFault] waits {
@@ -746,7 +927,7 @@ fn find_near(
     let Some(i) = row_near(mut idx, mut file, width, mut near, name)? else {
         return Ok(None)
     }
-    Ok(Some(pack_position(mut idx, mut file, width, i)?))
+    placed_at(pack_position(mut idx, mut file, width, i)?)
 }
 
 // Looks at one index row before searching for the name, and then moves past the name's row.
