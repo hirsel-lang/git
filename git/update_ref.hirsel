@@ -79,6 +79,8 @@ type StagedEdit {
     raw: Option[String],
     loose: bool,
     line: Option[String],
+    // Whether the lock file holds `line`, which a reference that gets packed has no use for.
+    written: bool,
 }
 
 /// Reference changes that hold every lock and only wait for `commit_edits` or `end_edits`.
@@ -91,12 +93,15 @@ pub opaque type HeldEdits {
     kinds: Map[object.Id, object.Kind],
 }
 
-type StoredRef = Loose(String) | Packed(String) | NoValue | Garbage
+// `NoValue` tells whether nothing at all is at the path.
+type StoredRef = Loose(String) | Packed(String) | NoValue(bool) | Garbage
 
 type HeldRef {
     place: RefPlace,
     name: String,
     held: lockfile.Held,
+    // The folder it is in, where the lock is known by its name there.
+    home: Option[Dir],
     links: Folders,
     // Whether it hands the change on and only logs it.
     link: bool,
@@ -119,6 +124,19 @@ fn cached_target_kind(
     Ok(kind)
 }
 
+// The kind of a value that goes, which Git doesn't read either: its header is enough.
+fn replaced_kind(
+    mut repo: Repository,
+    kinds: Map[object.Id, object.Kind],
+    id: object.Id,
+) -> Result[object.Kind, String] waits {
+    if let Some(kind) = map.get(kinds, id) {
+        return Ok(kind)
+    }
+    let (kind, _) = unverified_header(mut repo, id)?
+    Ok(kind)
+}
+
 fn ref_target_kind(mut repo: Repository, id: object.Id) -> Result[object.Kind, String] waits {
     if object.format(id) != repo.format {
         return Error("wrong Git object format")
@@ -130,16 +148,15 @@ fn ref_target_kind(mut repo: Repository, id: object.Id) -> Result[object.Kind, S
         }
     }
     let check = walk_check(repo)
-    let kind = if let Whole(take compressed) = loose_file(repo, object.hex(id))? {
-        let checked = decode_loose(mut repo.decoder, id, compressed, NO_LIMIT, check)
-            ?=> |fault| load_error(fault)
-        checked.kind
-    } else {
-        let first = load_once(mut repo, id, 0, NO_LIMIT, check)
-        let target = retry_load(mut repo, id, take first, NO_LIMIT, check)
-            ?=> |error| load_error(error)
-        target.kind
+    let mut first = load_once(mut repo, id, 0, NO_LIMIT, check)
+    if let Error(Invalid(_)) = view first {
+        // A pack may have a good copy of a damaged loose object.
+        if let Ok(take obj) = load_packed(mut repo, id, 0, NO_LIMIT, check) {
+            first = Ok(take obj)
+        }
     }
+    let target = retry_load(mut repo, id, take first, NO_LIMIT, check) ?=> |error| load_error(error)
+    let kind = target.kind
     if list.len(repo.ref_targets) == 8 {
         list.clear(mut repo.ref_targets)
     }
@@ -210,9 +227,15 @@ fn is_shared(place: RefPlace) -> bool {
     place.home == Shared && string.starts_with(place.path, "refs/") && !private_ref(place.path)
 }
 
-fn stored_at(mut repo: Repository, place: RefPlace) -> Result[StoredRef, String] waits {
-    let (dir, at) = place_spot(repo, place, place.path)
+// Reads a reference, whose file is `at` in `dir`.
+fn stored_at(
+    mut repo: Repository,
+    place: RefPlace,
+    dir: Dir,
+    at: String,
+) -> Result[StoredRef, String] waits {
     let own = folders()
+    let mut free = false
     match host.stat(dir, at) {
         Ok(Stat(kind: File, ..)) => {
             if let Ok(Some(take raw)) = text(dir, at) {
@@ -222,21 +245,29 @@ fn stored_at(mut repo: Repository, place: RefPlace) -> Result[StoredRef, String]
             }
             return Ok(Garbage)
         },
-        Ok(Stat(kind: Directory, ..)) | Error(NotFound) => (),
-        Ok(Stat(kind: Symlink, ..)) if leads_to_folder(dir, own, at) => (),
+        Error(NotFound) => {
+            free = true
+        },
+        Ok(Stat(kind: Directory, ..)) => (),
+        Ok(Stat(kind: Symlink, ..)) => {
+            let (root, path) = place_spot(repo, place, place.path)
+            if !leads_to_folder(root, own, path) {
+                return Ok(Garbage)
+            }
+        },
         Ok(_) => return Ok(Garbage),
         Error(Denied) if below_file(dir, own, at) => (),
         Error(_) => return Error("cannot inspect Git reference \(place.path)"),
     }
     if is_shared(place) {
         let mut packed = cached_refs(mut repo)
-        let found = packed_value(repo, place.path, mut packed)
+        let found = known_value(repo, place.path, mut packed)
         repo.packed = take packed
         if let Some(take id) = found? {
             return Ok(Packed(take id))
         }
     }
-    Ok(NoValue)
+    Ok(NoValue(free))
 }
 
 // The object that a reference leads to, if it gets to one.
@@ -246,7 +277,8 @@ fn object_through(mut repo: Repository, name: String) -> Result[Option[object.Id
         let Some(place) = ref_place(repo, at)? else {
             return Ok(None)
         }
-        let raw = match stored_at(mut repo, place)? {
+        let (dir, path) = place_spot(repo, place, place.path)
+        let raw = match stored_at(mut repo, place, dir, path)? {
             Loose(take raw) | Packed(take raw) => take raw,
             _ => return Ok(None),
         }
@@ -259,14 +291,21 @@ fn object_through(mut repo: Repository, name: String) -> Result[Option[object.Id
 }
 
 // The reference or directory that keeps a new one from its place. Empty directories make way,
-// except those that Git needs to know its own directory by.
+// except those that Git needs to know its own directory by. `free` says that `stored_at` just found
+// nothing at the path.
 fn place_taken(
     mut repo: Repository,
     mut real: Folders,
     known_dirs: Map[String, ()],
     place: RefPlace,
+    free: bool,
 ) -> Result[Option[String], String] waits {
     if is_shared(place) && !list.contains(["refs/heads", "refs/remotes", "refs/tags"], place.path) {
+        if free {
+            if let Rows(rows) = view repo.packed {
+                return Ok(row_in_way(repo, mut real, rows, known_dirs, place.path))
+            }
+        }
         let mut packed = cached_refs(mut repo)
         let other = ref_in_way_searched(repo, mut real, mut packed, known_dirs, place.path)
         repo.packed = take packed
@@ -282,6 +321,10 @@ fn place_taken(
 }
 
 fn note_parent_dirs(mut known_dirs: Map[String, ()], path: String) {
+    let start = leaf_start(path)
+    if start > 0 && map.contains(known_dirs, string.slice(path, 0, start - 1)) {
+        return
+    }
     let mut at = 0u64
     while let Some(end) = string.find(path, at, "/") {
         let dir = string.slice(path, 0, end)
@@ -292,9 +335,72 @@ fn note_parent_dirs(mut known_dirs: Map[String, ()], path: String) {
     }
 }
 
+// Locks a shared reference by its name in its folder, which is held open for the next ones in it.
+// None where the whole path is needed. The lock keeps the folder in place, so whoever holds it can
+// reach the reference that way too.
+fn near_lock(mut repo: Repository, place: RefPlace) -> Option[(Dir, lockfile.Lock)] waits {
+    if place.home != Shared
+        || !list.is_empty(repo.away)
+        || holds_strays(string.as_bytes(place.path)) {
+        return None
+    }
+    let start = leaf_start(place.path)
+    if start == 0 {
+        return None
+    }
+    let folder = string.slice(place.path, 0, start - 1)
+    let lock = "\(leaf_name(place.path)).lock"
+    let mut gone = false
+    if let Some(home) = map.get(repo.ref_homes, folder) {
+        match lockfile.open(home, lock) {
+            Ok(take made) => return Some((home, take made)),
+            Error(NotFound) => {
+                gone = true
+            },
+            Error(_) => return None,
+        }
+    }
+    if gone {
+        // There may be another folder in its place by now.
+        let _ = map.remove(mut repo.ref_homes, folder)
+    }
+    if repo.homes_opened == OPEN_FOLDERS {
+        return None
+    }
+    let home = result.ok(host.open_dir(repo.common, folder))?
+    repo.homes_opened += 1
+    map.insert(mut repo.ref_homes, clone(folder), home)
+    match lockfile.open(home, lock) {
+        Ok(take made) => Some((home, take made)),
+        Error(_) => None,
+    }
+}
+
+// Where the last part of a path starts.
+fn leaf_start(path: String) -> u64 noalloc {
+    let raw = string.as_bytes(path)
+    let mut at = list.len(raw)
+    while at > 0 && raw[at - 1] != b'/' {
+        at -= 1
+    }
+    at
+}
+
+fn leaf_name(path: String) -> View[String] in path {
+    string.slice(path, leaf_start(path), string.byte_len(path))
+}
+
+// Where the file of a locked reference is.
+fn held_spot(repo: Repository, one: HeldRef) -> (Dir, String) {
+    match one.home {
+        Some(dir) => (dir, clone(leaf_name(one.place.path))),
+        None => place_spot(repo, one.place, one.place.path),
+    }
+}
+
 // Locks the file of a reference. Returns None if another process holds it.
 fn hold_place(
-    repo: Repository,
+    mut repo: Repository,
     mut known_dirs: Map[String, ()],
     place: RefPlace,
     name: String,
@@ -302,7 +408,14 @@ fn hold_place(
     mut held: List[HeldRef],
 ) -> Result[Option[HostFile], String] waits {
     let mut real = place_folders(repo, place)
-    let mut opened = ref_lock(place.dir, mut real, place.path)
+    let mut home: Option[Dir] = None
+    let mut opened = match near_lock(mut repo, place) {
+        Some((dir, take made)) => {
+            home = Some(dir)
+            Ok(take made)
+        },
+        None => ref_lock(place.dir, mut real, place.path),
+    }
     let mut prune = false
     if let Error(NotFound) = opened {
         prune = true
@@ -322,6 +435,7 @@ fn hold_place(
                     links: folders_like(real),
                     name: clone(name),
                     held: take guard,
+                    home,
                     link: false,
                     aside,
                     prune,
@@ -514,6 +628,13 @@ fn stops_all(fault: EditFault) -> bool {
 fn names_above(names: List[String]) -> Map[String, String] {
     let mut above: Map[String, String] = map.new()
     for name in names {
+        let start = leaf_start(name)
+        if start > 0 {
+            // The folders above this one got that name or an earlier one too.
+            if let Some(other) = map.get(above, string.slice(name, 0, start - 1)) && other < name {
+                continue
+            }
+        }
         let mut at = 0u64
         while let Some(end) = string.find(name, at, "/") {
             let dir = string.slice(name, 0, end)
@@ -530,6 +651,14 @@ fn names_above(names: List[String]) -> Map[String, String] {
     take above
 }
 
+fn edit_names(group: HeldEdits) -> List[String] {
+    let mut names: List[String] = list.with_capacity(list.len(group.edits))
+    for edit in group.edits {
+        list.push(mut names, clone(edit.name))
+    }
+    take names
+}
+
 fn stage_edits(
     mut repo: Repository,
     mut group: HeldEdits,
@@ -537,12 +666,12 @@ fn stage_edits(
 ) -> Result[Option[RefRejection], String] waits {
     let count = list.len(group.edits)
     let mut names: Map[String, ()] = map.new()
-    let mut above: Map[String, String] = map.new()
-    if count > 1 {
-        let mut sorted: List[String] = list.with_capacity(count)
-        for edit in group.edits {
-            list.push(mut sorted, clone(edit.name))
-        }
+    let mut above: Option[Map[String, String]] = None
+    for edit in group.edits {
+        map.insert(mut names, clone(edit.name), ())
+    }
+    if map.len(names) < count {
+        let mut sorted = edit_names(group)
         list.sort_ordered(mut sorted)
         for i in 1 .. count {
             if sorted[i] == sorted[i - 1] {
@@ -553,10 +682,6 @@ fn stage_edits(
                 )))
             }
         }
-        above = names_above(sorted)
-    }
-    for edit in group.edits {
-        map.insert(mut names, clone(edit.name), ())
     }
     // Reading every row costs less than a few searches for each of many names.
     if count > PACKED_FOLDERS {
@@ -579,7 +704,7 @@ fn stage_edits(
             mut known_dirs,
             i,
             on,
-            above,
+            mut above,
             mut names,
             mut at,
         )?
@@ -629,8 +754,13 @@ fn final_clash(
     mut rejected: Option[List[RefRejection]],
 ) -> Result[Option[RefRejection], String] waits {
     let mut finals: List[String] = list.with_capacity(list.len(group.staged))
+    let mut fresh = false
     for one in group.staged {
+        fresh = fresh || one.raw == None
         list.push(mut finals, clone(group.held[one.last].name))
+    }
+    if !fresh {
+        return Ok(None)
     }
     let above = names_above(finals)
     let mut kept: List[StagedEdit] = list.with_capacity(list.len(group.staged))
@@ -677,7 +807,7 @@ fn stage_edit(
     mut known_dirs: Map[String, ()],
     index: u64,
     on: Option[String],
-    above: Map[String, String],
+    mut above: Option[Map[String, String]],
     mut names: Map[String, ()],
     mut at: String,
 ) -> Result[Option[EditFault], String] waits {
@@ -696,30 +826,38 @@ fn stage_edit(
             return Ok(Some(BadName(clone(name))))
         }
         last = list.len(group.held)
-        lock = match hold_place(repo, mut known_dirs, place, name, false, mut group.held) {
+        lock = match hold_place(mut repo, mut known_dirs, place, name, false, mut group.held) {
             Ok(Some(take file)) => Some(take file),
             Ok(None) => return Ok(Some(FileHeld(clone(place.home), clone(place.path)))),
             Error(take why) => {
                 // A shorter name may be a reference, which has no room for a lock below it.
-                if let Some(take other) = place_taken(mut repo, mut real, known_dirs, place)? {
+                let taken = place_taken(mut repo, mut real, known_dirs, place, false)?
+                if let Some(take other) = taken {
                     return Ok(Some(InTheWay(clone(name), take other)))
                 }
                 return Error(take why)
             },
         }
         loose = false
-        current = match stored_at(mut repo, place)? {
+        let (dir, path) = held_spot(repo, group.held[last])
+        current = match stored_at(mut repo, place, dir, path)? {
             Loose(take raw) => {
                 loose = true
                 Some(take raw)
             },
             Packed(take raw) => Some(take raw),
-            NoValue => {
-                if let Some(take other) = place_taken(mut repo, mut real, known_dirs, place)? {
+            NoValue(free) => {
+                let taken = place_taken(mut repo, mut real, known_dirs, place, free)?
+                if let Some(take other) = taken {
                     // Locks of this transaction alone keep a directory from being empty.
                     if string.ends_with(other, "/") {
-                        if let Some(longer) = map.get(above, name) {
-                            return Ok(Some(Clash(clone(name), clone(longer), true)))
+                        if option.is_none(above) {
+                            above = Some(names_above(edit_names(group)))
+                        }
+                        if let Some(names) = view above {
+                            if let Some(longer) = map.get(names, name) {
+                                return Ok(Some(Clash(clone(name), clone(longer), true)))
+                            }
                         }
                     }
                     return Ok(Some(InTheWay(clone(name), take other)))
@@ -742,7 +880,7 @@ fn stage_edit(
             let Some(
                 take file,
             ) = hold_place(
-                repo,
+                mut repo,
                 mut known_dirs,
                 head,
                 "HEAD",
@@ -775,9 +913,10 @@ fn stage_edit(
     let checked = check_edit(mut repo, mut group.kinds, edit, current, group.held[last].place, at)
     let mut line: Option[String] = None
     let mut written: Result[(), String] = Ok(())
+    let later = list.len(group.edits) > 1 && is_shared(group.held[last].place)
     if let Ok(Ok(found)) = view checked {
         line = clone(found.line)
-        if let Some(text) = view line {
+        if let Some(text) = view line && !later {
             written = write_ref_line(repo, mut file, text)
         }
     }
@@ -797,6 +936,7 @@ fn stage_edit(
                     raw: take current,
                     loose,
                     line: take line,
+                    written: !later,
                 ),
             )
             Ok(None)
@@ -1008,11 +1148,19 @@ fn commit_held(
             }
         } else if one.line != None && !together[row] {
             let mut own = place_folders(repo, place)
-            if result
-                .is_err(ref_publish(mut group.held[last].held, place.dir, mut own, place.path)) {
+            let first = if option.is_some(group.held[last].home) {
+                lockfile.publish(mut group.held[last].held, leaf_name(place.path))
+            } else {
+                ref_publish(mut group.held[last].held, place.dir, mut own, place.path)
+            }
+            if result.is_err(first) {
                 // An empty directory may stand where a packed reference gets its loose value.
                 let _ = vacate(place.dir, mut own, place.path)
-                ref_publish(mut group.held[last].held, place.dir, mut own, place.path)
+                if option.is_some(group.held[last].home) {
+                    lockfile.publish(mut group.held[last].held, leaf_name(place.path))
+                } else {
+                    ref_publish(mut group.held[last].held, place.dir, mut own, place.path)
+                }
                     ?=> |_| "cannot rename Git reference"
             }
         }
@@ -1027,12 +1175,12 @@ fn commit_held(
 // The packed row of a reference, with what its tag leads to.
 fn packed_row(
     mut repo: Repository,
-    mut kinds: Map[object.Id, object.Kind],
+    kind: object.Kind,
     name: String,
     id: object.Id,
 ) -> Result[String, String] waits {
     let hex = object.hex(id)
-    if cached_target_kind(mut repo, mut kinds, id)? != Tag {
+    if kind != Tag {
         return Ok("\(hex) \(name)\n")
     }
     let obj = read(mut repo, id)?
@@ -1053,6 +1201,7 @@ fn switch_packed(mut repo: Repository, mut group: HeldEdits) -> Result[List[bool
     let mut after: List[(String, Option[String])] = []
     let mut loose: List[u64] = []
     if option.is_none(group.packed) {
+        fill_locks(repo, group, together)?
         return Ok(take together)
     }
     let mut rows = packed_refs(repo)?
@@ -1069,10 +1218,11 @@ fn switch_packed(mut repo: Repository, mut group: HeldEdits) -> Result[List[bool
                 if one.line == None {
                     continue
                 }
-                row = Some(packed_row(mut repo, mut group.kinds, place.path, id)?)
+                let kind = cached_target_kind(mut repo, mut group.kinds, id)?
+                row = Some(packed_row(mut repo, kind, place.path, id)?)
             },
         }
-        if !is_shared(place) || !valid_ref(place.path) {
+        if !is_shared(place) {
             continue
         }
         if one.loose {
@@ -1080,16 +1230,17 @@ fn switch_packed(mut repo: Repository, mut group: HeldEdits) -> Result[List[bool
                 let Some(old) = object.parse(repo.format, raw) else {
                     continue
                 }
-                let (dir, own) = place_spot(repo, place, place.path)
+                let (dir, own) = held_spot(repo, group.held[one.last])
                 if let Ok(Stat(kind: File, ..)) = host.stat(dir, own) {
                     let at = packed_start(rows, place.path)
                     if at == list.len(rows.entries)
                         || packed_name(rows, at) != place.path
                         || packed_hex(rows, repo.width, at) != object.hex(old) {
                         // The packed file cannot tell what a lost object is.
-                        let Ok(
-                            take now,
-                        ) = packed_row(mut repo, mut group.kinds, place.path, old) else {
+                        let Ok(kind) = replaced_kind(mut repo, group.kinds, old) else {
+                            continue
+                        }
+                        let Ok(take now) = packed_row(mut repo, kind, place.path, old) else {
                             continue
                         }
                         list.push(mut settled, (clone(place.path), Some(take now)))
@@ -1104,19 +1255,43 @@ fn switch_packed(mut repo: Repository, mut group: HeldEdits) -> Result[List[bool
     if list.len(after) < 2 {
         list.clear(mut together)
         list.fill(mut together, list.len(group.staged), false)
+        fill_locks(repo, group, together)?
         return Ok(take together)
     }
+    fill_locks(repo, group, together)?
     if !list.is_empty(settled) {
         rewrite_packed(repo, rows, take settled)?
         rows = packed_refs(repo)?
     }
     for i in loose {
-        let path = view group.held[group.staged[i].last].place.path
-        let (dir, at) = ref_spot(repo, path)
-        host.remove(dir, at) ?=> |_| "cannot delete Git reference \(path)"
+        let one = view group.held[group.staged[i].last]
+        let (dir, at) = held_spot(repo, one)
+        host.remove(dir, at) ?=> |_| "cannot delete Git reference \(one.place.path)"
     }
     rewrite_packed(repo, rows, take after)?
     Ok(take together)
+}
+
+// Writes the new values that lock files still lack into those that will be put in place.
+fn fill_locks(
+    repo: Repository,
+    group: HeldEdits,
+    together: List[bool],
+) -> Result[(), String] waits {
+    for i in 0 .. list.len(group.staged) {
+        let one = view group.staged[i]
+        if one.written || together[i] {
+            continue
+        }
+        if let Some(text) = view one.line {
+            let mut file = lockfile.reopen(group.held[one.last].held)
+                ?=> |_| "cannot write Git reference lock"
+            let written = write_ref_line(repo, mut file, text)
+            host.close(take file) ?=> |_| "cannot close Git reference lock"
+            written?
+        }
+    }
+    Ok(())
 }
 
 fn hex_or_zero(repo: Repository, id: Option[object.Id]) -> String {
