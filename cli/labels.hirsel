@@ -1,0 +1,310 @@
+/// A name that `log` shows beside a commit.
+pkg type Label {
+    name: String,
+    tag: bool,
+}
+
+/// The names of all commits. They stay in the list of references until a commit is shown.
+pkg type Labels {
+    refs: git.repository.RefRows,
+    rows: List[Row],
+    // One more than the last of `rows` that names each commit.
+    last: Map[git.object.Id, u64],
+    head: Option[git.object.Id],
+}
+
+// What is known about the reference at the same place.
+type Row: plain {
+    // One more than the one before it that names the same commit, or zero.
+    before: u64,
+    state: State,
+}
+
+// `Replaces` is a reference that puts another object in place of the one in its name.
+type State: key = Hidden | Named | Annotated | Replaces | Unread
+
+// From this many references on, looking for their objects together takes less work.
+const FEW_ROWS: u64 = 8
+
+// A pattern names a ref, a directory of refs, or a glob, with or without its leading part.
+fn labelled(name: String, keep: List[String], drop: List[String]) -> bool {
+    !any_label(name, drop) && (list.is_empty(keep) || any_label(name, keep))
+}
+
+fn any_label(name: String, patterns: List[String]) -> bool {
+    for pattern in patterns {
+        for start in ["", "refs/", "refs/heads/", "refs/tags/", "refs/remotes/"] {
+            if support_select.ref_glob("\(start)\(pattern)", name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn usual(name: String) -> bool {
+    string.starts_with(name, "refs/heads/")
+        || string.starts_with(name, "refs/tags/")
+        || string.starts_with(name, "refs/remotes/")
+        || name == "refs/stash"
+}
+
+/// Finds the commit that each reference leads to. Without patterns only branches, tags and the stash
+/// count, unless `everything` does.
+pkg fn load(
+    mut repo: git.repository.Repository,
+    keep: List[String],
+    drop: List[String],
+    everything: bool,
+) -> Result[Labels, String] waits {
+    let git.repository.RefList(
+        entries: take refs,
+        ..,
+    ) = git.repository.readable_refs(mut repo, AllRefs, None, "", false, [])?
+    let mut head: Option[git.object.Id] = None
+    if let Some(at) = git.repository.readable_head(mut repo)? {
+        if labelled("HEAD", keep, drop) {
+            head = Some(clone(at.id))
+        }
+    }
+    let mut replaced: Map[git.object.Id, ()] = map.new()
+    for take id in git.repository.replaced_objects(mut repo)? {
+        map.insert(mut replaced, take id, ())
+    }
+    let every = list.is_empty(keep) && list.is_empty(drop)
+    let count = git.repository.ref_count(refs)
+    let format = git.repository.format(repo)
+    let mut rows: List[Row] = list.with_capacity(count)
+    let mut unread: List[u64] = []
+    for at in 0u64 .. count {
+        let name = git.repository.ref_name(refs, at)
+        let common = usual(name)
+        let replaces = !common
+            && !map.is_empty(replaced)
+            && match last_id(format, name) {
+                Some(id) => map.contains(replaced, id),
+                None => false,
+            }
+        let shown = if every {
+            everything || common || replaces
+        } else {
+            labelled(name, keep, drop)
+        }
+        let state = if !shown || !replaces && string.starts_with(name, "refs/replace/") {
+            Hidden
+        } else if replaces {
+            Replaces
+        } else {
+            match git.repository.ref_peels(refs, at) {
+                Itself => Named,
+                To(_) => Annotated,
+                // A branch holds no tag, except through a symbolic reference.
+                Unknown if string.starts_with(name, "refs/heads/")
+                    && option.is_none(git.repository.ref_target(refs, at)) => Named,
+                Unknown => Unread,
+            }
+        }
+        if state == Unread {
+            list.push(mut unread, at)
+        }
+        list.push(mut rows, Row(before: 0, state))
+    }
+    settle(mut repo, refs, unread, mut rows)?
+    let ends = tag_ends(mut repo, refs, mut rows)?
+    let mut last: Map[git.object.Id, u64] = map.new()
+    let mut tags = 0u64
+    for at in 0u64 .. count {
+        let id = match rows[at].state {
+            Hidden | Unread => continue,
+            Named => git.repository.ref_id(refs, at),
+            Replaces => option.unwrap(last_id(format, git.repository.ref_name(refs, at))),
+            Annotated => {
+                tags += 1
+                clone(ends[tags - 1])
+            },
+        }
+        let before = map.update(
+            mut last,
+            id,
+            scoped fn(mut own: u64) -> u64 {
+                replace(mut own, at + 1)
+            },
+        )
+        match before {
+            Some(other) => {
+                rows[at].before = other
+            },
+            None => map.insert(mut last, take id, at + 1),
+        }
+    }
+    Ok(Labels(refs: take refs, rows: take rows, last: take last, head: take head))
+}
+
+// The ID that the last part of a name is.
+fn last_id(format: git.object.Format, name: String) -> Option[git.object.Id] {
+    let (_, last) = string.rsplit_once(name, "/")?
+    git.object.parse(format, last)
+}
+
+fn is_missing(
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+) -> Result[bool, String] waits {
+    Ok(git.repository.object_kind(mut repo, id)? == None)
+}
+
+// Finds out which of the references at `unread` hold tags.
+fn settle(
+    mut repo: git.repository.Repository,
+    refs: git.repository.RefRows,
+    unread: List[u64],
+    mut rows: List[Row],
+) -> Result[(), String] waits {
+    let mut heads = git.repository.no_headers()
+    let grouped = list.len(unread) >= FEW_ROWS
+    if grouped {
+        let ids = raw_ids(repo, refs, unread)
+        git.repository.unverified_headers(mut repo, ids, mut heads)
+    }
+    for i in 0u64 .. list.len(unread) {
+        let at = unread[i]
+        let mut kind: Option[git.object.Kind] = None
+        if grouped {
+            if let Some((found, _)) = git.repository.found_header(heads, i) {
+                kind = Some(found)
+            }
+        }
+        if kind == None {
+            let id = git.repository.ref_id(refs, at)
+            match git.repository.unverified_header(mut repo, id) {
+                Ok((found, _)) => {
+                    kind = Some(found)
+                },
+                Error(take why) => if !is_missing(mut repo, id)? {
+                    return Error(take why)
+                },
+            }
+        }
+        rows[at].state = match kind {
+            Some(Tag) => Annotated,
+            Some(_) => Named,
+            None => Hidden,
+        }
+    }
+    Ok(())
+}
+
+fn raw_ids(
+    repo: git.repository.Repository,
+    refs: git.repository.RefRows,
+    places: List[u64],
+) -> Bytes {
+    let width = git.object.width(git.repository.format(repo))
+    let mut out: Bytes = list.with_capacity(list.len(places) * width)
+    for at in places {
+        git.repository.append_raw_ref_id(mut out, refs, at)
+    }
+    take out
+}
+
+// The commit behind each tag that leads to one, in order. The other tags become hidden.
+fn tag_ends(
+    mut repo: git.repository.Repository,
+    refs: git.repository.RefRows,
+    mut rows: List[Row],
+) -> Result[List[git.object.Id], String] waits {
+    let mut places: List[u64] = []
+    for at in 0u64 .. list.len(rows) {
+        if rows[at].state == Annotated {
+            list.push(mut places, at)
+        }
+    }
+    if list.len(places) >= FEW_ROWS {
+        let ids = raw_ids(repo, refs, places)
+        git.repository.expect_objects(mut repo, ids)
+    }
+    let mut ends: List[git.object.Id] = list.with_capacity(list.len(places))
+    let mut body: Bytes = []
+    for i in 0u64 .. list.len(places) {
+        git.repository.expect_next(mut repo, i)
+        let found = tag_end(mut repo, git.repository.ref_id(refs, places[i]), mut body)?
+        match found {
+            Some(take id) => list.push(mut ends, take id),
+            None => {
+                rows[places[i]].state = Hidden
+            },
+        }
+    }
+    Ok(take ends)
+}
+
+// The commit that a tag names, through other tags. As in Git, a tag that is missing leads nowhere.
+fn tag_end(
+    mut repo: git.repository.Repository,
+    take id: git.object.Id,
+    mut body: Bytes,
+) -> Result[Option[git.object.Id], String] waits {
+    let mut at = take id
+    loop {
+        match git.repository.read_walked_into(mut repo, at, mut body) {
+            Ok(Tag) => (),
+            Ok(_) => return Ok(None),
+            Error(take why) => {
+                if is_missing(mut repo, at)? {
+                    return Ok(None)
+                }
+                return Error(take why)
+            },
+        }
+        let target = support_select.target_in(git.repository.format(repo), at, body)?
+        let kind = git.object.line_end(body, 0) + 1
+        let rest = list.slice(body, std.order.min(kind, list.len(body)), list.len(body))
+        if list.starts_with(rest, b"type commit\n") {
+            return Ok(Some(take target))
+        }
+        if !list.starts_with(rest, b"type tag\n") {
+            return Ok(None)
+        }
+        at = take target
+    }
+}
+
+/// The commits that a reference names.
+pkg fn commits(labels: Labels) -> Map[git.object.Id, ()] {
+    let mut out: Map[git.object.Id, ()] = map.new()
+    for (id, _) in labels.last {
+        map.insert(mut out, clone(id), ())
+    }
+    take out
+}
+
+pkg fn has(labels: Labels, id: git.object.Id) -> bool {
+    map.contains(labels.last, id) || labels.head == Some(clone(id))
+}
+
+/// The labels of one commit: `HEAD`, and then the names in reverse order.
+pkg fn of(labels: Labels, id: git.object.Id) -> List[Label] {
+    let mut out: List[Label] = []
+    if let Some(head) = view labels.head {
+        if head == id {
+            list.push(mut out, Label(name: "HEAD", tag: false))
+        }
+    }
+    let mut at = 0u64
+    if let Some(last) = map.get(labels.last, id) {
+        at = last
+    }
+    while at > 0 {
+        let row = labels.rows[at - 1]
+        let name = git.repository.ref_name(labels.refs, at - 1)
+        let tag = row.state == Annotated || string.starts_with(name, "refs/tags/")
+        let shown = if row.state == Replaces {
+            "replaced"
+        } else {
+            clone(name)
+        }
+        list.push(mut out, Label(name: take shown, tag))
+        at = row.before
+    }
+    take out
+}

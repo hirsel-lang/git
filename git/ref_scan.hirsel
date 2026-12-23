@@ -7,13 +7,11 @@ pub type RefScan {
 type LooseRefs {
     // The text of `RefRows`. A broken or dangling file has the ID zero here, as it hides the packed
     // reference of the same name.
-    text: String,
+    text: Bytes,
     found: List[RefRow],
     odd: bool,
     // The name each is about, then its text.
     warnings: List[(String, String)],
-    // Holds one file at a time.
-    file: Bytes,
     // Those that hold neither an ID nor a name, the ID of nothing, or a name of their own that no
     // reference may have.
     broken: List[String],
@@ -22,14 +20,7 @@ type LooseRefs {
 const LOOSE_SIZE: u64 = 256
 
 fn no_loose() -> LooseRefs {
-    LooseRefs(
-        text: "",
-        found: [],
-        odd: false,
-        warnings: [],
-        file: list.with_capacity(LOOSE_SIZE),
-        broken: [],
-    )
+    LooseRefs(text: [], found: [], odd: false, warnings: [], broken: [])
 }
 
 fn at_or_below(root: String, name: String) -> bool {
@@ -53,8 +44,8 @@ fn disjoint(roots: List[String]) -> List[String] {
     take out
 }
 
-fn is_zero(raw: String) -> bool {
-    for b in string.as_bytes(raw) {
+fn is_zero(raw: Bytes) -> bool noalloc {
+    for b in raw {
         if b != b'0' {
             return false
         }
@@ -62,31 +53,81 @@ fn is_zero(raw: String) -> bool {
     true
 }
 
-// Adds a reference whose file holds an ID and the end of its line, as nearly all do. False leaves
-// the file to `listed_file`.
-fn read_plain(repo: Repository, dir: Dir, name: String, mut into: LooseRefs) -> bool waits {
-    list.clear(mut into.file)
-    let Ok(mut file) = host.open(dir, name, Read) else {
+// The folder that the last listed file was in.
+type NearFolder {
+    // With the slash at its end. Empty before the first file whose name may be a reference's.
+    path: String,
+    // How many files in it came one after the other.
+    files: u64,
+    home: Option[Dir],
+}
+
+// Files in one folder from which it is worth one of the few folders that may stay open.
+const HOLD_FROM: u64 = 8
+
+// Adds a listed file that holds an ID and the end of its line, as nearly all do. False leaves the
+// file to `read_loose`.
+fn read_plain(
+    mut repo: Repository,
+    dir: Dir,
+    shared: bool,
+    name: String,
+    mut near: NearFolder,
+    mut into: LooseRefs,
+) -> bool waits {
+    let raw = string.as_bytes(name)
+    let leaf = leaf_start(name)
+    if leaf == 0 || holds_strays(raw) {
         return false
     }
-    let Ok(_) = host.read_at(mut file, 0, mut into.file) else {
+    if string.slice(name, 0, leaf) == near.path {
+        if !valid_from(raw, leaf) {
+            return false
+        }
+        near.files += 1
+        if shared && near.files == HOLD_FROM {
+            near.home = shared_home(mut repo, string.slice(name, 0, leaf - 1))
+        }
+    } else {
+        if !valid_ref_bytes(raw) {
+            return false
+        }
+        near = NearFolder(path: clone(string.slice(name, 0, leaf)), files: 1, home: None)
+    }
+    let opened = match near.home {
+        Some(home) => host.open(home, string.slice(name, leaf, list.len(raw)), Read),
+        None => host.open(dir, name, Read),
+    }
+    let Ok(mut file) = take opened else {
         return false
     }
-    let digits = 2 * repo.width
-    if list.len(into.file) != digits + 1 || into.file[digits] != b'\n' {
+    let start = list.len(into.text)
+    list.reserve(mut into.text, LOOSE_SIZE)
+    if let Error(_) = host.read_at(mut file, 0, mut into.text) {
         return false
     }
-    let raw = list.slice(into.file, 0, digits)
-    if !object.are_lower_digits(raw) {
+    let end = start + 2 * repo.width
+    if list.len(into.text) != end + 1
+        || into.text[end] != b'\n'
+        || !object.are_lower_digits(list.slice(into.text, start, end))
+        || is_zero(list.slice(into.text, start, end)) {
+        list.truncate(mut into.text, start)
         return false
     }
-    let hex = option.unwrap(string.view_utf8(raw))
-    if is_zero(hex) {
-        return false
-    }
-    let row = add_row_text(mut into.text, hex, name, None)
+    into.text[end] = b' '
+    list.append(mut into.text, raw)
+    let row = RefRow(start: end + 1, end: list.len(into.text), text: 0)
+    list.push(mut into.text, b'\n')
     list.push(mut into.found, row)
     true
+}
+
+fn add_loose_row(mut text: Bytes, hex: String, name: String, target: Option[String]) -> RefRow {
+    let before = list.len(text)
+    let mut own = string.new()
+    let row = add_row_text(mut own, hex, name, target)
+    list.append(mut text, string.as_bytes(own))
+    RefRow(start: before + row.start, end: before + row.end, text: 0)
 }
 
 // Reads the file of `name`. `plain` says that it was just listed as a file.
@@ -105,9 +146,6 @@ fn read_loose(
         return Ok(())
     }
     let odd = holds_strays(string.as_bytes(name))
-    if plain && !odd && list.is_empty(real.away) && read_plain(repo, dir, name, mut into) {
-        return Ok(())
-    }
     let stored = if plain {
         listed_file(repo, dir, mut real, name)?
     } else {
@@ -124,16 +162,18 @@ fn read_loose(
             if let Some(hex) = end.value {
                 let mut digits = clone(hex)
                 string.make_ascii_lower(mut digits)
-                add_row_text(mut into.text, digits, name, Some(clone(end.name)))
+                add_loose_row(mut into.text, digits, name, Some(clone(end.name)))
             } else {
-                add_row_text(mut into.text, zero_id(repo), name, None)
+                add_loose_row(mut into.text, zero_id(repo), name, None)
             }
         },
-        RefText(raw) if !is_zero(raw) => add_row_text(mut into.text, raw, name, None),
+        RefText(
+            raw,
+        ) if !is_zero(string.as_bytes(raw)) => add_loose_row(mut into.text, raw, name, None),
         _ => {
             list.push(mut into.warnings, (clone(name), "ignoring broken ref \(name)"))
             list.push(mut into.broken, clone(name))
-            add_row_text(mut into.text, zero_id(repo), name, None)
+            add_loose_row(mut into.text, zero_id(repo), name, None)
         },
     }
     into.odd = into.odd || odd
@@ -142,7 +182,7 @@ fn read_loose(
 }
 
 fn scan_loose(
-    repo: Repository,
+    mut repo: Repository,
     dir: Dir,
     root: String,
     wanted: scoped fn(name: String) -> bool,
@@ -161,10 +201,17 @@ fn scan_loose(
         },
         Error(_) => return Ok(()),
     }
-    for ListedFile(name, plain) in listed_files(dir, root, root, mut real)? {
-        if wanted(name) {
-            read_loose(repo, dir, name, plain, mut real, mut packed, mut into)?
+    let found = listed_files(dir, root, root, mut real)?
+    let direct = list.is_empty(real.away)
+    let shared = direct && !private_ref("\(root)/")
+    let mut near = NearFolder(path: "", files: 0, home: None)
+    for file in found.files {
+        let name = string.slice(found.names, file.start, file.end)
+        if !wanted(name)
+            || direct && file.plain && read_plain(mut repo, dir, shared, name, mut near, mut into) {
+            continue
         }
+        read_loose(repo, dir, name, file.plain, mut real, mut packed, mut into)?
     }
     Ok(())
 }
@@ -174,7 +221,7 @@ const PRIVATE_ROOTS: Inline[String, 3] = ["refs/bisect", "refs/rewritten", "refs
 // Adds the references at or below `root` that are wanted: packed ones that start with `start` to
 // `refs`, and all loose ones to `loose`. With `most`, it may stop once it has the first ones.
 fn gather_refs(
-    repo: Repository,
+    mut repo: Repository,
     root: String,
     start: String,
     wanted: scoped fn(name: String) -> bool,
@@ -188,10 +235,11 @@ fn gather_refs(
     } else {
         repo.common
     }
-    scan_loose(repo, dir, root, wanted, mut packed, mut loose)?
+    scan_loose(mut repo, dir, root, wanted, mut packed, mut loose)?
     if root == "refs" {
+        let own = repo.head
         for private in PRIVATE_ROOTS {
-            scan_loose(repo, repo.head, private, wanted, mut packed, mut loose)?
+            scan_loose(mut repo, own, private, wanted, mut packed, mut loose)?
         }
     }
     // Every loose reference may hide a packed one.
@@ -204,8 +252,8 @@ fn gather_refs(
 }
 
 // Puts the loose references among the packed ones.
-fn join_loose(mut refs: RefRows, take text: String, take found: List[RefRow], odd: bool) {
-    refs.own = take text
+fn join_loose(mut refs: RefRows, take text: Bytes, take found: List[RefRow], odd: bool) {
+    refs.own = result.unwrap(string.from_utf8(take text))
     refs.odd = refs.odd || odd
     merge_own(mut refs, take found, false)
 }
@@ -244,8 +292,9 @@ pub fn scan_noting(
         }
         true
     }
+    let common = repo.common
     for root in disjoint(watched) {
-        scan_loose(repo, repo.common, root, rest, mut packed, mut unread)?
+        scan_loose(mut repo, common, root, rest, mut packed, mut unread)?
     }
     let mut loose = no_loose()
     let mut entries = no_refs(repo.format)
@@ -255,7 +304,7 @@ pub fn scan_noting(
         None
     }
     for root in disjoint(roots) {
-        gather_refs(repo, root, root, wanted, first, mut packed, mut loose, mut entries)?
+        gather_refs(mut repo, root, root, wanted, first, mut packed, mut loose, mut entries)?
     }
     repo.packed = take packed
     for (name, why) in unread.warnings {
@@ -263,7 +312,7 @@ pub fn scan_noting(
     }
     list.sort_ordered(mut loose.warnings)
     let found = replace(mut loose.found, [])
-    join_loose(mut entries, replace(mut loose.text, ""), take found, loose.odd)
+    join_loose(mut entries, replace(mut loose.text, []), take found, loose.odd)
     let mut warnings: List[String] = []
     for (name, why) in loose.warnings {
         // Git stops at the last reference it was asked for.
