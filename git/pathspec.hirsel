@@ -51,6 +51,24 @@ type NamedWord: key {
     word: u64,
 }
 
+// A word that each path is compared with. Most paths differ from it in the first or last bytes that
+// stand for themselves in it, which `first` and `last` hold where their masks are not 0.
+type OtherWord: key {
+    at: u64,
+    first: u64,
+    first_mask: u64,
+    last: u64,
+    last_mask: u64,
+    // Where its first wildcard is and which one, or 0 where there is none.
+    wild_at: u64,
+    wild: u8,
+    // Bytes that stand for themselves between two wildcards.
+    piece: u64,
+    piece_mask: u64,
+    // Whether the masks cover all that stands for itself at both ends of a wildcard.
+    short: bool,
+}
+
 pub opaque type Pathspec: key {
     items: Arc[List[PathspecItem]],
     positive: bool,
@@ -63,9 +81,11 @@ pub opaque type Pathspec: key {
     // a folder above it, plus 1. 0 where there is none.
     over: List[u64],
     // Where the others are, which each path is compared with.
-    rest: List[u64],
+    rest: List[OtherWord],
     // Whether a word asks for attributes.
     attributed: bool,
+    // Whether a word excludes.
+    excluding: bool,
 }
 
 // From this many words on, sorting them costs less than comparing each path with all of them.
@@ -81,13 +101,15 @@ fn spec_items(spec: Pathspec) -> View[List[PathspecItem]] in spec noalloc {
 
 fn of_shared(take items: Arc[List[PathspecItem]], positive: bool) -> Pathspec {
     let mut named: List[NamedWord] = []
-    let mut rest: List[u64] = []
+    let mut rest: List[OtherWord] = []
+    let mut excluding = false
     let mut lead = 0u64
     let mut attributed = false
     let many = list.len(items) >= SORTED_WORDS
     for i in 0u64 .. list.len(items) {
         let item = view items[i]
         attributed = attributed || !list.is_empty(item.attributes)
+        excluding = excluding || item.exclude
         if many
             && is_plain(item)
             && !list.is_empty(item.path)
@@ -99,7 +121,7 @@ fn of_shared(take items: Arc[List[PathspecItem]], positive: bool) -> Pathspec {
             }
             list.push(mut named, NamedWord(key: 0, word: i))
         } else {
-            list.push(mut rest, i)
+            list.push(mut rest, other_word(item, i))
         }
     }
     let mut sorted = true
@@ -131,7 +153,167 @@ fn of_shared(take items: Arc[List[PathspecItem]], positive: bool) -> Pathspec {
         over: take over,
         rest: take rest,
         attributed,
+        excluding,
     )
+}
+
+fn other_word(item: PathspecItem, at: u64) -> OtherWord noalloc {
+    let n = list.len(item.path)
+    let wild = item.literal < n
+    let start = if item.fold {
+        order.min(item.literal, item.exact)
+    } else {
+        item.literal
+    }
+    let tail = if wild && !item.fold {
+        item.tail
+    } else {
+        0
+    }
+    let (piece, piece_mask) = if item.fold {
+        (0u64, 0u64)
+    } else {
+        middle_piece(item)
+    }
+    OtherWord(
+        at,
+        piece,
+        piece_mask,
+        first: first_bytes(item.path),
+        first_mask: if start >= 8 {
+            ~0u64
+        } else {
+            (1u64 << (start * 8)) - 1
+        },
+        last: last_bytes(item.path),
+        last_mask: if tail >= 8 {
+            ~0u64
+        } else if tail == 0 {
+            0
+        } else {
+            ~(~0u64 >> (tail * 8))
+        },
+        wild_at: item.literal,
+        wild: if wild {
+            item.path[item.literal]
+        } else {
+            0
+        },
+        short: wild && !item.fold && !item.directory && item.literal <= 8 && item.tail <= 8,
+    )
+}
+
+// The first eight bytes, the first of them lowest, and 0 for those a short path doesn't have.
+fn first_bytes(path: Bytes) -> u64 noalloc {
+    if list.len(path) >= 8 {
+        return list.word_le(path, 0)
+    }
+    let mut out = 0u64
+    for i in 0u64 .. list.len(path) {
+        out = out | int.widen(path[i]) << (i * 8)
+    }
+    out
+}
+
+// The last eight bytes, the last of them highest.
+fn last_bytes(path: Bytes) -> u64 noalloc {
+    let n = list.len(path)
+    if n >= 8 {
+        return list.word_le(path, n - 8)
+    }
+    let mut out = 0u64
+    for i in 0u64 .. n {
+        out = out >> 8 | int.widen(path[i]) << 56
+    }
+    out
+}
+
+// Whether a path may match the word, from its first and last bytes. A folder may have the wildcards
+// in its name, and then a path in it ends in any way.
+fn looks_like(word: OtherWord, path: Bytes, first: u64, last: u64) -> bool noalloc {
+    (first ^ word.first) & word.first_mask == 0
+        && ((last ^ word.last) & word.last_mask == 0 || is_spelled(word, path))
+}
+
+fn is_spelled(word: OtherWord, path: Bytes) -> bool noalloc {
+    word.wild_at < list.len(path) && path[word.wild_at] == word.wild
+}
+
+// As `item_matches` for the word's item, for a path that looks like it.
+fn word_matches(spec: Pathspec, word: OtherWord, path: Bytes, last: u64, directory: bool) -> bool {
+    if word.piece_mask != 0 && !holds_piece(word, path, last) {
+        return false
+    }
+    let item = view spec.items[word.at]
+    if word.short && !is_spelled(word, path) {
+        return list.len(path) >= word.wild_at
+            && glob.matches_from(item.path, path, word.wild_at, item.pathname, false)
+    }
+    item_matches(item, path, directory)
+}
+
+// Whether the bytes between two wildcards are in the path.
+fn holds_piece(word: OtherWord, path: Bytes, last: u64) -> bool noalloc {
+    let long = list.len(path)
+    let mut at = word.wild_at
+    while at + 8 <= long {
+        let here: u64 = list.word_le(path, at)
+        if (here ^ word.piece) & word.piece_mask == 0 {
+            return true
+        }
+        at += 1
+    }
+    if at >= long {
+        return false
+    }
+    let mut left = last >> ((8 - (long - at)) * 8)
+    while left != 0 {
+        if (left ^ word.piece) & word.piece_mask == 0 {
+            return true
+        }
+        left = left >> 8
+    }
+    false
+}
+
+// The longest run of plain bytes between two wildcards of a word, up to eight of them, and its mask.
+// Both are 0 where there is none of two bytes or more before the first bracket or backslash.
+fn middle_piece(item: PathspecItem) -> (u64, u64) noalloc {
+    let raw = view item.path
+    let mut best = (0u64, 0u64)
+    let mut size = 1u64
+    let mut start = item.literal
+    for at in item.literal .. list.len(raw) {
+        let byte = raw[at]
+        if byte == b'[' || byte == b'\\' {
+            break
+        }
+        if byte != b'*' && byte != b'?' {
+            continue
+        }
+        // The slash of `**/` need not be there.
+        if start > 1 && start < at && raw[start] == b'/' && raw[start - 2] == b'*' {
+            start += 1
+        }
+        let n = order.min(at - order.min(start, at), 8)
+        if n > size {
+            size = n
+            let mut piece = 0u64
+            for i in 0u64 .. n {
+                piece = piece | int.widen(raw[start + i]) << (i * 8)
+            }
+            best = (
+                piece,
+                if n == 8 {
+                    ~0u64
+                } else {
+                    (1u64 << (n * 8)) - 1
+                },
+            )
+        }
+        start = at + 1
+    }
+    best
 }
 
 fn compare_named(items: List[PathspecItem], a: NamedWord, b: NamedWord) -> Order noalloc {
@@ -205,8 +387,9 @@ fn holds_path(word: Bytes, path: Bytes) -> bool noalloc {
 // Adds a word, which each path is then compared with. `items` is never pushed to directly: a word
 // that is in neither `named` nor `rest` selects nothing.
 fn add_item(mut spec: Pathspec, take item: PathspecItem) {
-    list.push(mut spec.rest, list.len(spec.items))
+    list.push(mut spec.rest, other_word(item, list.len(spec.items)))
     spec.attributed = spec.attributed || !list.is_empty(item.attributes)
+    spec.excluding = spec.excluding || item.exclude
     std.arc.update(
         mut spec.items,
         scoped fn(mut items: List[PathspecItem]) {
@@ -500,7 +683,8 @@ pub fn plain_path(
     if list.is_empty(item.path) {
         return Ok((clone(b"."), true))
     }
-    Ok((clone(item.path), item.inside))
+    let PathspecItem(path: take path, inside, ..) = take item
+    Ok((take path, inside))
 }
 
 fn join_magic(names: List[String]) -> String {
@@ -940,6 +1124,10 @@ fn plain_tail(raw: Bytes) -> u64 noalloc {
     while at > 0 {
         let byte = raw[at - 1]
         if byte == b'*' || byte == b'?' {
+            // The slash of `**/` need not be there.
+            if at < long && raw[at] == b'/' && at > 1 && raw[at - 2] == b'*' {
+                return long - at - 1
+            }
             return long - at
         }
         if byte == b'[' || byte == b']' || byte == b'\\' {
@@ -997,8 +1185,8 @@ pub fn untracked_folder_selected(spec: Pathspec, path: Bytes) -> bool {
     let mut slashed = clone(path)
     list.push(mut slashed, b'/')
     let mut found = !spec.positive || named_selects(spec, path, true)
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if item_matches(item, path, true)
             || item.directory && wildcard_matches(item, path)
             || wildcard_matches(item, slashed) {
@@ -1023,8 +1211,8 @@ pub fn untracked_folder_selected_in(
     let mut slashed = clone(path)
     list.push(mut slashed, b'/')
     let mut found = !spec.positive || named_selects(spec, path, true)
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if (
             item_matches(item, path, true)
                 || item.directory && wildcard_matches(item, path)
@@ -1044,8 +1232,8 @@ pub fn untracked_folder_selected_in(
 pub fn untracked_folder_excluded(spec: Pathspec, path: Bytes) -> bool {
     let mut slashed = clone(path)
     list.push(mut slashed, b'/')
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if item.exclude
             && list.is_empty(item.attributes)
             && (item.directory && wildcard_matches(item, path) || wildcard_matches(item, slashed)) {
@@ -1058,9 +1246,14 @@ pub fn untracked_folder_excluded(spec: Pathspec, path: Bytes) -> bool {
 /// Whether `path` is selected. `directory` says the path itself names a directory.
 pub fn path_selected(spec: Pathspec, path: Bytes, directory: bool) -> bool {
     let mut found = !spec.positive || named_selects(spec, path, directory)
-    for at in spec.rest {
-        let item = view spec.items[at]
-        if without_any(item) && item_matches(item, path, directory) {
+    let first = first_bytes(path)
+    let last = last_bytes(path)
+    for other in spec.rest {
+        if !looks_like(other, path, first, last) {
+            continue
+        }
+        let item = view spec.items[other.at]
+        if word_matches(spec, other, path, last, directory) && without_any(item) {
             if item.exclude {
                 return false
             }
@@ -1081,9 +1274,15 @@ pub fn path_matches(
         return Ok(path_selected(spec, path, directory))
     }
     let mut found = !spec.positive || named_selects(spec, path, directory)
-    for at in spec.rest {
-        let item = view spec.items[at]
-        if item_matches(item, path, directory) && has_attributes(mut repo, path, item.attributes)? {
+    let first = first_bytes(path)
+    let last = last_bytes(path)
+    for other in spec.rest {
+        if !looks_like(other, path, first, last) {
+            continue
+        }
+        let item = view spec.items[other.at]
+        if word_matches(spec, other, path, last, directory)
+            && has_attributes(mut repo, path, item.attributes)? {
             if item.exclude {
                 return Ok(false)
             }
@@ -1105,8 +1304,8 @@ fn without_any(item: PathspecItem) -> bool {
 
 // Whether a word excludes a folder above the path.
 fn excluded_above(spec: Pathspec, path: Bytes) -> bool {
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if item.exclude
             && list.is_empty(item.attributes)
             && item.literal == list.len(item.path)
@@ -1128,8 +1327,8 @@ pub fn folder_selected(spec: Pathspec, path: Bytes) -> bool {
         return true
     }
     let long = list.len(path)
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if !item.exclude
             && (
                 item_matches(item, path, true)
@@ -1153,8 +1352,8 @@ pub fn folder_shown(spec: Pathspec, path: Bytes, parent: u64) -> bool {
     if excluded_above(spec, path) {
         return false
     }
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if !item.exclude
             && item.literal < list.len(item.path)
             && same_start(item, path, order.min(item.literal, parent)) {
@@ -1172,8 +1371,8 @@ pub fn may_select_below(spec: Pathspec, path: Bytes) -> bool {
     if !spec.positive || named_reaches(spec, path) {
         return true
     }
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if !item.exclude && word_reaches(item, path) {
             return true
         }
@@ -1199,8 +1398,8 @@ pub fn walk_enters(
     path: Bytes,
 ) -> Result[bool, String] waits {
     let mut found = !spec.positive
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if list.is_empty(item.attributes) {
             continue
         }
@@ -1220,8 +1419,8 @@ pub fn walk_enters(
         return Ok(false)
     }
     found = found || named_reaches(spec, path)
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         found = found || !item.exclude && list.is_empty(item.attributes) && word_reaches(item, path)
     }
     Ok(found)
@@ -1232,8 +1431,8 @@ pub fn walk_enters(
 /// something inside leaves out all of it.
 pub fn tree_enters_module(spec: Pathspec, path: Bytes) -> bool {
     let mut found = !spec.positive || named_selects(spec, path, true)
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if item_matches(item, path, true)
             || item.literal < list.len(item.path)
                 && item.literal <= list.len(path)
@@ -1257,8 +1456,8 @@ pub fn tree_enters_module_in(
         return Ok(tree_enters_module(spec, path))
     }
     let mut found = !spec.positive || named_selects(spec, path, true)
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         let matched = item_matches(item, path, true)
             || item.literal < list.len(item.path)
                 && item.literal <= list.len(path)
@@ -1291,8 +1490,8 @@ pub fn index_enters_module_in(
         return Ok(false)
     }
     let mut found = !spec.positive || named_reaches(spec, path)
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         let matched = if item.exclude {
             item_matches(item, path, true)
         } else {
@@ -1322,11 +1521,19 @@ pub fn choose_path(
     }
     let mut found = mark_sorted(spec, path, directory, mut used) || !spec.positive
     let mut excluded = false
-    for i in spec.rest {
+    let first = first_bytes(path)
+    let last = last_bytes(path)
+    for other in spec.rest {
+        let near = looks_like(other, path, first, last)
+        if !near && !spec.attributed {
+            continue
+        }
+        let fits = near && word_matches(spec, other, path, last, directory)
+        let i = other.at
         let item = view spec.items[i]
         // Git looks up the attributes first, and complains about them whatever the name is.
         if !list.is_empty(item.attributes) && !has_attributes(mut repo, path, item.attributes)?
-            || !item_matches(item, path, directory) {
+            || !fits {
             continue
         }
         if item.exclude {
@@ -1336,9 +1543,9 @@ pub fn choose_path(
             used[i] = true
         }
     }
-    if found {
-        for i in spec.rest {
-            used[i] = used[i] || spec.items[i].exclude
+    if found && spec.excluding {
+        for other in spec.rest {
+            used[other.at] = used[other.at] || spec.items[other.at].exclude
         }
     }
     Ok(found && !excluded)
@@ -1379,8 +1586,8 @@ pub fn unmatched(spec: Pathspec, used: List[bool]) -> List[String] {
 
 // Whether an exclusion may cover the path. Its attributes are not looked at.
 fn excludes(spec: Pathspec, path: Bytes) -> bool {
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if item.exclude && item_matches(item, path, true) {
             return true
         }
@@ -1402,8 +1609,8 @@ fn selects_only_below(spec: Pathspec, dir: Bytes) -> bool {
         }
         at = spec.over[at - 1]
     }
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if item.exclude {
             continue
         }
@@ -1428,8 +1635,8 @@ fn names_below(spec: Pathspec, dir: Bytes) -> bool {
         return true
     }
     let n = list.len(dir)
-    for at in spec.rest {
-        let item = view spec.items[at]
+    for other in spec.rest {
+        let item = view spec.items[other.at]
         if !item.exclude
             && item.literal > n + 1
             && item.path[n] == b'/'
@@ -1446,9 +1653,14 @@ fn mark_selected(spec: Pathspec, path: Bytes, directory: bool, mut used: List[bo
         list.push(mut used, spec.items[list.len(used)].exclude)
     }
     let _ = mark_sorted(spec, path, directory, mut used)
-    for i in spec.rest {
-        if !used[i] && item_matches(spec.items[i], path, directory) {
-            used[i] = true
+    let first = first_bytes(path)
+    let last = last_bytes(path)
+    for other in spec.rest {
+        if !looks_like(other, path, first, last) {
+            continue
+        }
+        if !used[other.at] && word_matches(spec, other, path, last, directory) {
+            used[other.at] = true
         }
     }
 }
@@ -1469,11 +1681,16 @@ fn mark_matched(
         list.push(mut used, spec.items[list.len(used)].exclude)
     }
     let _ = mark_sorted(spec, path, directory, mut used)
-    for i in spec.rest {
-        if !used[i]
-            && item_matches(spec.items[i], path, directory)
-            && has_attributes(mut repo, path, spec.items[i].attributes)? {
-            used[i] = true
+    let first = first_bytes(path)
+    let last = last_bytes(path)
+    for other in spec.rest {
+        if !looks_like(other, path, first, last) {
+            continue
+        }
+        if !used[other.at]
+            && word_matches(spec, other, path, last, directory)
+            && has_attributes(mut repo, path, spec.items[other.at].attributes)? {
+            used[other.at] = true
         }
     }
     Ok(())
