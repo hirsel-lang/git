@@ -149,11 +149,17 @@ pkg type Options {
     between: u64,
     renames: bool,
     copies: bool,
+    /// Empty files can count as moved or copied.
+    empty_moves: bool,
     /// Unchanged files count as sources of copies.
     harder: bool,
     /// The files before the change, once `harder` needs them.
     held: List[(git.object.Path, git.tree.Mode, git.object.Id)],
     threshold: u64,
+    /// Shows where the only path came from if the change adds it.
+    follow: bool,
+    /// The path it came from, whose row then stands before its own, and how alike the two are.
+    origin: Option[(git.object.Path, git.repository.Similarity)],
     // How many files `-l` allows. The settings decide when it is absent.
     move_limit: Option[i64],
     digits: Option[u64],
@@ -345,6 +351,9 @@ pkg fn defaults() -> Options {
         between: 0,
         renames: true,
         copies: false,
+        empty_moves: true,
+        follow: false,
+        origin: None,
         harder: false,
         held: [],
         threshold: 50,
@@ -1745,14 +1754,80 @@ const INVALID: String = "invalid option: "
 // Whether Git takes this word here and this client does not.
 fn lacking(name: String) -> bool {
     match name {
-        "follow"
-            | "ita-invisible-in-index"
-            | "ita-visible-in-index"
-            | "no-ignore-matching-lines"
-            | "rename-empty"
-            | "no-rename-empty" => true,
+        "ita-invisible-in-index" | "ita-visible-in-index" | "no-ignore-matching-lines" => true,
         _ => false,
     }
+}
+
+/// Refuses paths that don't go with the options.
+pkg fn check_paths(o: Options) -> Result[(), String] {
+    if !o.follow {
+        return Ok(())
+    }
+    if git.repository.path_count(o.roots) != 1 || git.repository.only_excludes(o.roots) {
+        return Error("--follow requires exactly one pathspec")
+    }
+    let magic = git.repository.magic_names(o.roots)
+    if !string.is_empty(magic) {
+        return Error("pathspec magic not supported by --follow: \(magic)")
+    }
+    Ok(())
+}
+
+/// Where a file that the change from `base` to `tree` adds came from.
+pkg fn origin_in(
+    mut repo: git.repository.Repository,
+    o: Options,
+    base: git.object.Id,
+    tree: git.object.Id,
+    path: git.object.Path,
+) -> Result[Option[(git.repository.Change, git.repository.Similarity)], String] waits {
+    let every = git.repository.tree_changes(mut repo, base, tree, git.repository.whole_tree())?
+    let changes = changes_left(mut repo, o, take every)?
+    for i in 0u64 .. list.len(changes) {
+        if changes[i].path != path {
+            continue
+        }
+        // Only the setting counts here, not `-l`.
+        let limit = git.repository.move_limit(repo, ["diff.renamelimit"])?
+        let Some(
+            (take source, take found),
+        ) = git.repository.origin_of(mut repo, base, changes, i, o.threshold, limit)? else {
+            return Ok(None)
+        }
+        // A submodule that is left out is no origin either.
+        if list.is_empty(changes_left(mut repo, o, [clone(source)])?) {
+            return Ok(None)
+        }
+        let origin = git.repository.Similarity(
+            source: 0,
+            score: found.score,
+            is_copy: found.is_copy,
+        )
+        return Ok(Some((take source, take origin)))
+    }
+    Ok(None)
+}
+
+/// Puts the origin of the followed path before `rows`, if they do nothing but add it.
+pkg fn follow_back(
+    mut repo: git.repository.Repository,
+    mut o: Options,
+    base: git.object.Id,
+    tree: git.object.Id,
+    mut rows: List[git.repository.Change],
+) -> Result[(), String] waits {
+    if !o.follow || o.reverse || list.len(rows) != 1 || rows[0].status != Added {
+        return Ok(())
+    }
+    if git.repository.spelled_path(o.roots) != Some(clone(rows[0].path)) {
+        return Ok(())
+    }
+    if let Some((take source, take origin)) = origin_in(mut repo, o, base, tree, rows[0].path)? {
+        o.origin = Some((clone(source.path), take origin))
+        list.insert(mut rows, 0, take source)
+    }
+    Ok(())
 }
 
 const DOCUMENTED_LETTERS: String = "0123abBcCDEGIlmMOprRsStuUwWXz"
@@ -1827,7 +1902,16 @@ fn overfull(w: String) -> Option[String] {
     }
     let name = named(w)
     if list.contains(
-        ["exit-code", "no-exit-code", "quiet", "no-quiet", "summary", "no-patch", "no-follow"],
+        [
+            "exit-code",
+            "no-exit-code",
+            "quiet",
+            "no-quiet",
+            "summary",
+            "no-patch",
+            "follow",
+            "no-follow",
+        ],
         name,
     )
         || lacking(name) {
@@ -2179,8 +2263,8 @@ pkg fn option(mut o: Options, words: List[Bytes], mut i: u64) -> Result[bool, St
         o.given = (Some("a/"), Some("b/"))
     } else if w == "-W" || w == "--function-context" || w == "--no-function-context" {
         o.functions = w != "--no-function-context"
-    } else if w == "--rename-empty" {
-        // This is what happens anyway.
+    } else if w == "--rename-empty" || w == "--no-rename-empty" {
+        o.empty_moves = w == "--rename-empty"
     } else if w == "--color-moved" {
         o.moved_color = Zebra
     } else if w == "--no-color-moved" {
@@ -2192,7 +2276,7 @@ pkg fn option(mut o: Options, words: List[Bytes], mut i: u64) -> Result[bool, St
             return Error("\(support_moved.MODES)\nerror: bad --color-moved argument: \(text)")
         }
         o.moved_color = mode
-    } else if let Some(name) = moved_flag(w) {
+    } else if let Some(name) = bare_flag(w) {
         return Error("option `\(name)' takes no value")
     } else if let Some(text) = valued(words, mut i, "--color-moved-ws")? {
         o
@@ -2249,8 +2333,8 @@ pkg fn option(mut o: Options, words: List[Bytes], mut i: u64) -> Result[bool, St
     Ok(true)
 }
 
-fn moved_flag(w: String) -> Option[String] {
-    for name in ["no-color-moved", "no-color-moved-ws"] {
+fn bare_flag(w: String) -> Option[String] {
+    for name in ["no-color-moved", "no-color-moved-ws", "rename-empty", "no-rename-empty"] {
         if string.starts_with(w, "--\(name)=") {
             return Some(clone(name))
         }
@@ -2572,8 +2656,9 @@ pkg fn parse(take o: Options, words: List[Bytes], outside: bool) -> Result[Optio
             o.files_only = true
         } else if w == "-t" && !outside && cmd != "diff-tree" && cmd != "diff-pairs" {
             o.folders = cmd == "diff"
-        } else if (w == "--graph" || w == "--no-graph") && cmd != "diff-pairs"
-            || w == "--no-follow" && !outside {
+        } else if w == "--follow" || w == "--no-follow" {
+            o.follow = w == "--follow"
+        } else if (w == "--graph" || w == "--no-graph") && cmd != "diff-pairs" {
             // These change nothing here.
         } else if w == "-r" && cmd != "diff-pairs" {
             // Everything but `diff-tree` always goes into folders.
@@ -2617,6 +2702,8 @@ pkg fn parse(take o: Options, words: List[Bytes], outside: bool) -> Result[Optio
         }
         i += 1
     }
+    // Files outside a repository pair up whatever the words say.
+    o.empty_moves = o.empty_moves || outside
     if o.combined_all_paths && o.combined == "" {
         return Error("--combined-all-paths makes no sense without -c or --cc")
     }
@@ -3092,7 +3179,7 @@ fn compare_stream(
     if !o.copies && !o.harder {
         unmerged.most = longest_read(repo, o)
     }
-    let changes = if list.len(o.sides) == 2 && o.folders {
+    let mut changes = if list.len(o.sides) == 2 && o.folders {
         let base = Some(clone(o.sides[0]))
         git.repository.changes_with_folders(mut repo, base, o.sides[1], o.roots)?
     } else if list.len(o.sides) == 2 {
@@ -3143,6 +3230,10 @@ fn compare_stream(
             }
         }
         take changes
+    }
+    if list.len(o.sides) == 2 {
+        let (from, to) = (clone(o.sides[0]), clone(o.sides[1]))
+        follow_back(mut repo, mut o, from, to, mut changes)?
     }
     for why in unmerged.barred {
         string.push(mut diagnostics.stderr, "\(why)\n")
@@ -3357,6 +3448,7 @@ pkg fn diff_range(
         Ok(take asked) => take asked,
         Error(why) => return refused(why, mut diagnostics),
     }
+    check_paths(o)?
     if let Some(w) = view o.strange {
         if list.is_empty(o.ends) && !o.cached {
             return refused("\(INVALID)\(w)", mut diagnostics)
@@ -3404,6 +3496,9 @@ pkg fn diff_range(
     if list.len(o.sides) > 2 {
         if !list.is_empty(o.objects) {
             return Error("unsupported --find-object with more than two trees")
+        }
+        if o.follow {
+            return Error("unsupported --follow with more than two trees")
         }
         o.usual_ignore = clone(modules.usual)
         let parents = clone(list.slice(o.sides, 1, list.len(o.sides)))
