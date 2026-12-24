@@ -15,14 +15,13 @@ fn merge_into(
     mut held: Option[lockfile.Lock],
     request: SwitchRequest,
     input: Option[(Bytes, i64)],
-    rows: List[index.Entry],
     tip: Option[object.Id],
     after: Option[object.Id],
     base_label: String,
     mut alarms: List[String],
     head: scoped fn(folder: String) -> Result[Option[object.Id], String] waits,
 ) -> Result[Option[SwitchOutcome], String] waits {
-    let staged = staged_blocks(mut repo, rows, tip)?
+    let staged = staged_blocks(mut repo, input, tip)?
     if !list.is_empty(staged) {
         return Ok(Some(Blocked(take staged)))
     }
@@ -54,22 +53,26 @@ fn merge_into(
         let all = unfold(mut repo, take folded, mut trees)?
         raw = index.unfolded_with(repo.format, raw, all, trees)?
     }
-    let local = if list.is_empty(raw) {
-        []
-    } else {
-        rows_to_edit(repo, Some((clone(raw), stamp)))?
-    }
     let ours = root_or_empty(mut repo, after)?
     let theirs = if list.is_empty(raw) {
         root_or_empty(mut repo, None)?
     } else {
         write_index_tree(mut repo, raw, false)?
     }
-    let mut work = work_files(repo, worktree, request.here, local)
+    let local_input = if list.is_empty(raw) {
+        None
+    } else {
+        Some((take raw, stamp))
+    }
+    let (
+        direct_rows,
+        _,
+    ) = switch_pairs(mut repo, worktree, request.here, local_input, Some(clone(ours)), false, [])?
+    let mut work = work_files(repo, worktree, request.here, direct_rows)
     let direct = carry_plan(
         mut work,
         mut repo,
-        local,
+        direct_rows,
         Some(clone(theirs)),
         Some(clone(ours)),
         request.keep_ignored,
@@ -91,6 +94,18 @@ fn merge_into(
     let made = merge_roots(mut repo, base, ours, theirs, names, rules, 0)
     attributes_from_tree(mut repo, fixed)
     let merged = made?
+    let (
+        local,
+        _,
+    ) = switch_pairs(
+        mut repo,
+        worktree,
+        request.here,
+        local_input,
+        Some(clone(merged.root)),
+        false,
+        merged.conflicts,
+    )?
     let mut plan = carry_plan(
         mut work,
         mut repo,
@@ -104,8 +119,18 @@ fn merge_into(
         return Ok(Some(MergeBlocked(clone(plan.blocked))))
     }
     check_stops(request.stops)?
-    let folders = folder_trees(repo, input)
-    let files = files_beside(mut repo, Some(clone(ours)), rows, take folders)?
+    let (
+        rows,
+        files,
+    ) = switch_pairs(
+        mut repo,
+        worktree,
+        request.here,
+        input,
+        Some(clone(ours)),
+        false,
+        merged.conflicts,
+    )?
     let mut target = replace_with(mut work, mut repo, rows, files, IndexOnly)?
     let mut next = replace(mut target.rows, [])
     for i in 0u64 .. list.len(next) {
@@ -115,13 +140,8 @@ fn merge_into(
         }
     }
     // Rows that no index can hold together are found before any file changes.
-    let _ = index.write_contested(
-        repo.format,
-        new_version(repo, input)?,
-        input,
-        next,
-        merged.conflicts,
-    )?
+    let mut places: List[u64] = []
+    let prepared = switch_index(repo, input, rows, next, merged.conflicts, mut places)?
     left_alarms(plan, [], mut alarms)
     check_index_hook(repo)?
     check_new_hooks(repo, plan, CHECKOUT_HOOKS)?
@@ -133,16 +153,110 @@ fn merge_into(
         return Error(take why)
     }
     take_stats(mut next, plan.rows)
-    let written = index.write_contested(
-        repo.format,
-        new_version(repo, input)?,
-        input,
-        next,
-        merged.conflicts,
-    )?
+    let mut stamps: List[(u64, index.Stat)] = []
+    for i in 0u64 .. list.len(next) {
+        if places[i] != 0 {
+            list.push(mut stamps, (places[i], clone(next[i].stat)))
+        }
+    }
+    let written = index.restated(repo.format, take prepared, stamps)
     let file = option.unwrap(replace(mut held, None))
     finish_index_with_tree(mut repo, take file, take written, AddTrees(None), false)?
     Ok(None)
+}
+
+fn switch_index(
+    repo: Repository,
+    input: Option[(Bytes, i64)],
+    old: List[index.Entry],
+    rows: List[index.Entry],
+    conflicts: List[index.Entry],
+    mut places: List[u64],
+) -> Result[Bytes, String] {
+    let Some((data, stamp)) = view input else {
+        return index.write_placed(
+            repo.format,
+            new_version(repo, input)?,
+            input,
+            rows,
+            conflicts,
+            mut places,
+        )
+    }
+    let mut draft = draft_index(repo, input)?
+    let mut scan = index.scan(repo.format, data, stamp)?
+    let v4 = index.scan_version(scan) == 4
+    let mut prior = 0u64
+    let mut next = 0u64
+    let mut stage = 0u64
+    let mut stops: List[Bytes] = []
+    for row in old {
+        list.push(mut stops, clone(object.path_bytes(row.path)))
+    }
+    for row in rows {
+        list.push(mut stops, clone(object.path_bytes(row.path)))
+    }
+    for row in conflicts {
+        list.push(mut stops, clone(object.path_bytes(row.path)))
+    }
+    list.sort_ordered(mut stops)
+    let mut stop = 0u64
+    loop {
+        let more = index.scan_step(mut scan, data)?
+        let path = if !more {
+            list.slice(data, 0, 0)
+        } else if v4 {
+            index.scan_path(scan)
+        } else {
+            index.scan_name(scan, data)
+        }
+        while next < list.len(rows) || stage < list.len(conflicts) {
+            let disputed = stage < list.len(conflicts)
+                && (
+                    next == list.len(rows)
+                        || list.compare_bytes(
+                            object.path_bytes(conflicts[stage].path),
+                            object.path_bytes(rows[next].path),
+                        )
+                            != Greater
+                )
+            let row = if disputed {
+                view conflicts[stage]
+            } else {
+                view rows[next]
+            }
+            let name = object.path_bytes(row.path)
+            if more && list.compare_bytes(name, path) == Greater {
+                break
+            }
+            if disputed {
+                if row.stage == 0 {
+                    return Error("expected a Git conflict stage")
+                }
+                if next < list.len(rows) && object.path_bytes(rows[next].path) == name {
+                    list.push(mut places, 0)
+                    next += 1
+                }
+                stage += 1
+            } else {
+                next += 1
+            }
+            let place = index.add_row(mut draft, input, row)?
+            if !disputed {
+                list.push(mut places, place)
+            }
+        }
+        if !more {
+            break
+        }
+        if prior < list.len(old) && object.path_bytes(old[prior].path) == path {
+            prior += 1
+        } else {
+            let _ = index.copy_row(mut draft, input, scan, data)?
+            index.copy_plain(mut draft, mut scan, data, stops, mut stop)?
+        }
+    }
+    index.sealed(take draft, input, false)
 }
 
 fn root_or_empty(mut repo: Repository, root: Option[object.Id]) -> Result[object.Id, String] waits {
@@ -155,26 +269,23 @@ fn root_or_empty(mut repo: Repository, root: Option[object.Id]) -> Result[object
 // The paths whose rows differ from the tree. A file that was only announced counts as empty here.
 fn staged_blocks(
     mut repo: Repository,
-    rows: List[index.Entry],
+    input: Option[(Bytes, i64)],
     tip: Option[object.Id],
 ) -> Result[List[Block], String] waits {
-    let mut names: Map[Bytes, ()] = map.new()
-    let mut known = clone(rows)
-    for i in 0u64 .. list.len(known) {
-        known[i].intent_to_add = false
+    let changes = if let Some((raw, _)) = view input {
+        let counted = replaces_objects(mut repo)
+        let tail = index.extensions_start(repo.format, raw)
+        let (
+            take found,
+            _,
+        ) = compared_in_step(mut repo, tip, clone(raw), tail, whole_tree(), true, false, counted)?
+        found?
+    } else {
+        staged_changes(mut repo, tip, [], whole_tree())?
     }
-    let versions = versions_since(mut repo, tip, whole_tree(), map.new())?
-    for change in changes_since(mut repo, take versions, known, whole_tree(), true, map.new())? {
-        map.insert(mut names, clone(object.path_bytes(change.path)), ())
-    }
-    let mut paths: List[Bytes] = []
-    for (name, _) in names {
-        list.push(mut paths, clone(name))
-    }
-    list.sort_ordered(mut paths)
     let mut out: List[Block] = []
-    for take path in paths {
-        list.push(mut out, Block(take path, loss: StagedChange))
+    for change in changes {
+        list.push(mut out, Block(path: clone(object.path_bytes(change.path)), loss: StagedChange))
     }
     Ok(take out)
 }
