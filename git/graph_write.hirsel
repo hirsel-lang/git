@@ -233,12 +233,115 @@ fn links_from(ends: List[u64], row: u64) -> u64 noalloc {
     }
 }
 
+fn append_graph_filter(
+    mut data: Bytes,
+    changes: List[Change],
+    signed: bool,
+    mut hashes: List[(u32, u32)],
+) {
+    list.clear(mut hashes)
+    let mut seen: Map[Bytes, ()] = map.new()
+    for change in changes {
+        let path = object.path_bytes(change.path)
+        let mut end = list.len(path)
+        loop {
+            let name = list.slice(path, 0, end)
+            if list.len(changes) > 1 {
+                if map.contains(seen, name) {
+                    break
+                }
+                map.insert(mut seen, clone(name), ())
+            }
+            if list.len(hashes) == 512 {
+                list.push(mut data, 255)
+                return
+            }
+            list.push(
+                mut hashes,
+                (murmur3(name, FIRST_SEED, signed), murmur3(name, SECOND_SEED, signed)),
+            )
+            end = list.len(parent_of(name))
+            if end == 0 {
+                break
+            }
+        }
+    }
+    let from = list.len(data)
+    let size = order.max(1, (list.len(hashes) * 10 + 7) / 8)
+    list.fill(mut data, size, 0)
+    for (first, step) in hashes {
+        let mut sum = first
+        for _ in 0u64 .. 7 {
+            let bit = int.widen::[u32, u64](sum) % (8 * size)
+            data[from + bit / 8] |= 1u8 << int.narrow(bit % 8)
+            sum = int.wrapping_add(sum, step)
+        }
+    }
+}
+
+fn graph_filters(
+    mut repo: Repository,
+    mut rows: GraphRows,
+    links: List[u64],
+    ends: List[u64],
+) -> Result[(Bytes, Bytes), String] waits {
+    let (v1, v2) = filter_versions(repo)?
+    if !v1 && !v2 {
+        return Error("unsupported commitGraph.changedPathsVersion")
+    }
+    let mut signed = v1
+    if v1 && v2 && !list.is_empty(rows.past.history.graph.layers) {
+        let old = filter_layer(mut rows.past.history.graph.layers[0], (v1, v2))
+            ?=> |fault| load_error(fault)
+        signed = old.version != 2
+    }
+    let roots = whole_tree()
+    let count = list.len(rows.order)
+    let mut spans = list.filled(count, (0u64, 0u64))
+    let mut bits: Bytes = []
+    let mut hashes: List[(u32, u32)] = []
+    for row in by_level(rows) {
+        let from = links_from(ends, row)
+        let before = if from == ends[row] {
+            None
+        } else {
+            Some(tree_at(mut rows.past, rows.order[links[from]])?)
+        }
+        let after = tree_at(mut rows.past, rows.order[row])?
+        let changes = root_changes(mut repo, take before, Some(take after), roots)?
+        let start = list.len(bits)
+        append_graph_filter(mut bits, changes, signed, mut hashes)
+        spans[row] = (start, list.len(bits))
+    }
+    if list.len(bits) > 0xffffffff {
+        return Error("changed-path filters are too large")
+    }
+    let mut index: Bytes = list.with_capacity(count * 4)
+    let mut data: Bytes = list.with_capacity(FILTER_HEAD + list.len(bits))
+    graph_word(
+        mut data,
+        if signed {
+            1
+        } else {
+            2
+        },
+    )
+    graph_word(mut data, 7)
+    graph_word(mut data, 10)
+    for (start, end) in spans {
+        list.append(mut data, list.slice(bits, start, end))
+        graph_word(mut index, list.len(data) - FILTER_HEAD)
+    }
+    Ok((take index, take data))
+}
+
 // `below` names the layers under this one, whose commits come first in the count of all.
 fn encode_graph(
     mut repo: Repository,
     mut rows: GraphRows,
     below: List[object.Id],
     base: u64,
+    paths: bool,
 ) -> Result[Bytes, String] waits {
     let format = repo.format
     let count = list.len(rows.order)
@@ -297,7 +400,16 @@ fn encode_graph(
             }
         }
     }
-    let mut chunks = 3u8
+    let (take filter_ends, take filters) = if paths {
+        graph_filters(mut repo, mut rows, links, ends)?
+    } else {
+        ([], [])
+    }
+    let mut chunks = if paths {
+        5u8
+    } else {
+        3u8
+    }
     for there in [dated, far > 0, extra > 0, layers > 0] {
         if there {
             chunks += 1
@@ -314,7 +426,9 @@ fn encode_graph(
         dates
     }
     let edges = fars + far * 8
-    let bases = edges + extra * 4
+    let index = edges + extra * 4
+    let bloom = index + list.len(filter_ends)
+    let bases = bloom + list.len(filters)
     let end = bases + layers * width
     let full = "not enough memory for the Git commit-graph"
     let mut raw: Bytes = []
@@ -333,7 +447,9 @@ fn encode_graph(
         (b"CDAT", data, dates),
         (b"GDA2", dates, fars),
         (b"GDO2", fars, edges),
-        (b"EDGE", edges, bases),
+        (b"EDGE", edges, index),
+        (b"BIDX", index, bloom),
+        (b"BDAT", bloom, bases),
         (b"BASE", bases, end),
     ] {
         if at < next {
@@ -396,6 +512,8 @@ fn encode_graph(
     list.append(mut raw, deltas)
     list.append(mut raw, large)
     list.append(mut raw, overflow)
+    list.append(mut raw, filter_ends)
+    list.append(mut raw, filters)
     for name in below {
         object.append_raw(mut raw, name)
     }
@@ -429,23 +547,41 @@ fn graph_allowed(repo: Repository) -> Result[bool, String] waits {
 
 /// Writes one file for the history of these commits, in place of any graph before it.
 pub fn write_commit_graph(mut repo: Repository, tips: List[object.Id]) -> Result[(), String] waits {
+    write_graph_from(mut repo, tips, false)
+}
+
+/// Writes a reachable commit graph with first-parent changed-path filters.
+pub fn write_reachable_graph_with_paths(mut repo: Repository) -> Result[(), String] waits {
+    let tips = graph_tips(mut repo)?
+    write_graph_from(mut repo, tips, true)
+}
+
+fn write_graph_from(
+    mut repo: Repository,
+    tips: List[object.Id],
+    paths: bool,
+) -> Result[(), String] waits {
     if !graph_allowed(repo)? || list.is_empty(tips) {
         return Ok(())
     }
     on_originals(
         mut repo,
         scoped fn(mut repo: Repository) -> Result[(), String] waits {
-            write_whole_graph(mut repo, tips)
+            write_whole_graph(mut repo, tips, paths)
         },
     )
 }
 
-fn write_whole_graph(mut repo: Repository, tips: List[object.Id]) -> Result[(), String] waits {
+fn write_whole_graph(
+    mut repo: Repository,
+    tips: List[object.Id],
+    paths: bool,
+) -> Result[(), String] waits {
     let mut rows = collect_graph(mut repo, tips, false)?
     if list.is_empty(rows.order) {
         return Ok(())
     }
-    let raw = encode_graph(mut repo, mut rows, [], 0)?
+    let raw = encode_graph(mut repo, mut rows, [], 0, paths)?
     let dir = make_parent(repo.store, graph_path(repo))?
     publish_graph(dir, "commit-graph", raw, repo.hardens.commit_graph)?
     repo.graph = None
@@ -570,7 +706,7 @@ fn write_new_layer(mut repo: Repository) -> Result[(), String] waits {
             ?=> |fault| load_error(fault)
         list.push(mut below, take name)
     }
-    let raw = encode_graph(mut repo, mut rows, below, base)?
+    let raw = encode_graph(mut repo, mut rows, below, base, false)?
     repo.graph = None
     install_layer(repo, origin, raw, take below)
 }
