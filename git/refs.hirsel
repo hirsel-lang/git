@@ -209,6 +209,7 @@ type PackedText {
 // last search in them ended.
 type PackedNames =
     Searched(u64)
+    | Probes((u64, u64, i64), u64, List[(String, Option[String])])
     | Text(PackedText)
     | Rows(Arc[PackedRefs], u64)
     | Tables(KeptTables)
@@ -769,21 +770,11 @@ fn first_packed_row(
     let Ok(_) = host.read_at(mut file, lo, mut page) else {
         return None
     }
-    let mut at = 0u64
-    loop {
-        if lo + at >= hi {
-            return Some(hi)
-        }
-        at = skip_peeled(page, at)?
-        if lo + at >= hi {
-            return Some(hi)
-        }
-        let (order, start, end) = row_order(page, at, digits, name)?
-        if order != Less {
-            return Some(lo + start)
-        }
-        at = end + 1
+    if list.len(page) < hi - lo {
+        return None
     }
+    let (at, _) = packed_bound(page, 0, hi - lo, digits, name)?
+    Some(lo + at)
 }
 
 // The rows at or below one name, without reading the others. None leaves small files, and those
@@ -951,12 +942,19 @@ fn check_last_row(repo: Repository, name: String) -> Result[(), String] waits {
 
 // Looks one name up like Git: a file whose header says that it is sorted is searched, and only
 // the rows on the way are checked. None leaves any other file or row to `packed_refs`.
-fn search_packed(repo: Repository, path: String) -> Option[Option[String]] waits {
+fn search_packed(
+    repo: Repository,
+    path: String,
+    stamp: (u64, u64, i64),
+) -> Option[Option[String]] waits {
     let (dir, own) = ref_spot(repo, "packed-refs")
     let Ok(mut file) = host.open(dir, own, Read) else {
         return None
     }
-    let Ok(Stat(kind: File, size, ..)) = host.stat_file(mut file) else {
+    let Ok(Stat(kind: File, size, inode, modified_ns)) = host.stat_file(mut file) else {
+        return None
+    }
+    if stamp != (inode, size, modified_ns) {
         return None
     }
     let digits = repo.width * 2
@@ -967,16 +965,47 @@ fn search_packed(repo: Repository, path: String) -> Option[Option[String]] waits
     let mut lo = sorted_rows(page)?
     let mut hi = size
     // A file cut short is refused, wherever the name may be.
-    let mut last: Bytes = list.with_capacity(1)
-    if size > list.len(page) {
-        let Ok(_) = host.read_at(mut file, size - 1, mut last) else {
+    if size <= list.len(page) {
+        if size == 0 || page[size - 1] != b'\n' {
             return None
         }
-    } else {
-        list.push(mut last, page[size - 1])
+        return packed_rows_value(page, lo, size, digits, path)
     }
-    if last != b"\n" {
+    if size < PACKED_PROBE {
         return None
+    }
+    let mut last: Bytes = list.with_capacity(PACKED_PROBE)
+    let Ok(_) = host.read_at(mut file, size - PACKED_PROBE, mut last) else {
+        return None
+    }
+    if list.len(last) != PACKED_PROBE || last[PACKED_PROBE - 1] != b'\n' {
+        return None
+    }
+    let name = string.as_bytes(path)
+    for _ in 0u64 .. 2 {
+        let Some((order, start, end)) = row_order(page, lo, digits, name) else {
+            break
+        }
+        match order {
+            Greater => return Some(None),
+            Equal => return Some(Some(listed_id(page, start, digits)?)),
+            Less => {
+                lo = end + 1
+            },
+        }
+    }
+    let mut end = PACKED_PROBE - 1
+    let mut at = line_start(last, end)
+    if at > 0 && last[at] == b'^' {
+        end = at - 1
+        at = line_start(last, end)
+    }
+    if at > 0 && end > at + digits + 1 && last[at + digits] == b' ' {
+        match list.compare_bytes(list.slice(last, at + digits + 1, end), name) {
+            Less => return Some(None),
+            Equal => return Some(Some(listed_id(last, at, digits)?)),
+            Greater => {},
+        }
     }
     while hi > lo + PACKED_WINDOW {
         let middle = lo + (hi - lo) / 2
@@ -1072,11 +1101,7 @@ fn packed_bound(
 }
 
 fn listed_row(raw: Bytes, least: u64, from: u64) -> u64 noalloc {
-    let mut at = from
-    while at > least && raw[at - 1] != b'\n' {
-        at -= 1
-    }
-    at
+    least + line_start(list.slice(raw, least, from), from - least)
 }
 
 // Where the part of a name that tells its folder below `refs/` ends.
@@ -1462,6 +1487,17 @@ fn packed_value(
             searches = n
             false
         },
+        Probes(version, n, hits) => {
+            if version == stamp {
+                for (key, value) in hits {
+                    if key == path {
+                        return Ok(clone(value))
+                    }
+                }
+                searches = n
+            }
+            false
+        },
         Text(text) => text.version == stamp,
         Rows(rows, _) => rows.version == version,
         Tables(_) => false,
@@ -1473,8 +1509,15 @@ fn packed_value(
         plain = false
     }
     if plain && searches * PACKED_SEARCH < stamp.1 {
-        if let Some(take found) = search_packed(repo, path) {
-            packed = Searched(searches + 1)
+        if let Some(take found) = search_packed(repo, path, stamp) {
+            let mut hits = match replace(mut packed, Searched(0)) {
+                Probes(version, _, take hits) if version == stamp => take hits,
+                _ => [],
+            }
+            if list.len(hits) < 16 {
+                list.push(mut hits, (clone(path), clone(found)))
+            }
+            packed = Probes(stamp, searches + 1, take hits)
             return Ok(take found)
         }
     } else if plain {
@@ -1495,7 +1538,7 @@ fn packed_value(
 // What the kept packed references say, however old they are. None where the file must be read.
 fn kept_value(repo: Repository, path: String, mut packed: PackedNames) -> Option[Option[String]] {
     match packed {
-        Searched(_) | Tables(_) => None,
+        Searched(_) | Probes(_, _, _) | Tables(_) => None,
         Text(text) => {
             if holds_strays(string.as_bytes(path)) {
                 return None
