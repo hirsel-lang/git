@@ -165,9 +165,20 @@ fn same_position(at: Position, expected: Position) -> Result[(), String] {
 fn dirty_paths(mut repo: Repository, at: Position) -> Result[List[String], String] waits {
     let base = tip_tree(mut repo, at)?
     let entries = staged(mut repo)?
-    let mut names: List[String] = []
+    let mut paths: List[object.Path] = []
     for row in staged_changes(mut repo, base, entries, whole_tree())? {
-        list.push(mut names, string.lossy_utf8(object.path_bytes(row.path)))
+        list.push(mut paths, clone(row.path))
+    }
+    // A file that `git add -N` only announced counts too.
+    for row in entries {
+        if row.intent_to_add && !list.contains(paths, row.path) {
+            list.push(mut paths, clone(row.path))
+        }
+    }
+    list.sort_stable(mut paths, path_order)
+    let mut names: List[String] = []
+    for path in paths {
+        list.push(mut names, string.lossy_utf8(object.path_bytes(path)))
     }
     Ok(take names)
 }
@@ -205,6 +216,8 @@ fn mail_step(
     request: CommitRequest,
     expected: Position,
     resume: bool,
+    // The index as the last patch left it, for a series whose hooks can change that.
+    own: Option[Bytes],
     sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
     mut trip: MailTrip,
 ) -> Result[MailStep, String] waits {
@@ -223,6 +236,14 @@ fn mail_step(
             }
             let at = head_position(mut repo)?
             same_position(at, expected)?
+            let mut hooked: Option[Bytes] = None
+            if let Some(raw) = own && !resume {
+                hooked = index_unlike(mut repo, raw)?
+                put_back_index(mut repo, mut lock, raw)?
+                if option.is_none(lock) {
+                    lock = Some(index_lock(repo)?)
+                }
+            }
             let mut snapshot: Option[Bytes] = None
             let mut made: Option[object.Id] = None
             if !resume && !list.is_empty(item.patch) {
@@ -240,6 +261,7 @@ fn mail_step(
                             list.push(mut problems, NO_ANCESTOR)
                         }
                         trip.tried = trip.merging
+                        leave_hooked(mut repo, mut lock, hooked)?
                         return Ok(StepRejected(take problems, []))
                     },
                 }
@@ -323,6 +345,10 @@ fn mail_step(
                     }
                 }
                 if !fits {
+                    // The index has the conflicts if there are any.
+                    if !trip.reject && (!trip.conflicted || !list.is_empty(blocked)) {
+                        leave_hooked(mut repo, mut lock, hooked)?
+                    }
                     if option.is_some(lock) {
                         // What the patch got wrong matters more than a file that stays
                         // hidden.
@@ -337,14 +363,24 @@ fn mail_step(
                 }
             }
             if request.verify && starts_hooks(repo, "apply mail", ["pre-applypatch"])? {
+                // What the hook stages is no part of the patch, so the tree is made before it runs.
+                if resume {
+                    let mut input = index_data(mut repo)?
+                    made = Some(write_held_tree(mut repo, mut lock, mut input)?)
+                } else if made == None {
+                    made = Some(staged_tree(mut repo)?)
+                }
+                release_index(mut repo, mut lock)?
+                let left = index_data(mut repo)?
                 let place = hook_place(repo)
                 if !run_hook(mut repo, "apply mail", PreMail, place)? {
                     return Ok(StepRefused)
                 }
                 snapshot = None
-                made = None
-            }
-            if resume {
+                if let Some((raw, _)) = left {
+                    put_back_index(mut repo, mut lock, raw)?
+                }
+            } else if resume {
                 let mut input = index_data(mut repo)?
                 made = Some(write_held_tree(mut repo, mut lock, mut input)?)
             }
@@ -366,6 +402,62 @@ fn mail_step(
             Ok(Stepped(take id))
         },
     )
+}
+
+// Has the index as a patch left it, whatever a hook staged since. As in Git, the files stay as the
+// hook left them.
+fn put_back_index(
+    mut repo: Repository,
+    mut lock: Option[lockfile.Lock],
+    own: Bytes,
+) -> Result[(), String] waits {
+    if let Some((now, _)) = index_data(mut repo)? && now == own {
+        return Ok(())
+    }
+    let held = match replace(mut lock, None) {
+        Some(take held) => take held,
+        None => index_lock(repo)?,
+    }
+    finish_index(mut repo, take held, Ok(Some(clone(own))))
+}
+
+// The index, unless it is `own`.
+fn index_unlike(mut repo: Repository, own: Bytes) -> Result[Option[Bytes], String] waits {
+    let Some((take now, _)) = index_data(mut repo)? else {
+        return Ok(None)
+    }
+    if now == own {
+        return Ok(None)
+    }
+    Ok(Some(take now))
+}
+
+// Has the index as the hook before a patch left it, for a patch that stops the series.
+fn leave_hooked(
+    mut repo: Repository,
+    mut lock: Option[lockfile.Lock],
+    hooked: Option[Bytes],
+) -> Result[(), String] waits {
+    let Some(raw) = hooked else {
+        return Ok(())
+    }
+    let held = option.is_some(lock)
+    put_back_index(mut repo, mut lock, raw)?
+    if held && option.is_none(lock) {
+        lock = Some(index_lock(repo)?)
+    }
+    Ok(())
+}
+
+// The index, if a hook of a series can change it before the next patch.
+fn index_before_hooks(mut repo: Repository) -> Result[Option[Bytes], String] waits {
+    if !starts_hooks(repo, "apply mail", ["applypatch-msg", "post-applypatch"])? {
+        return Ok(None)
+    }
+    let Some((take raw, _)) = index_data(mut repo)? else {
+        return Ok(None)
+    }
+    Ok(Some(take raw))
 }
 
 // The changes of a mail that the series asks for.
@@ -1225,6 +1317,11 @@ fn run_mail(
         mail_save(state, "next", "\(next)\n")?
         save_position(state, expected)?
     }
+    let mut own = if resume {
+        None
+    } else {
+        index_before_hooks(mut repo)?
+    }
     while next <= last {
         let quiet = if next == resumed {
             option.unwrap_or(request.quiet, still)
@@ -1449,7 +1546,7 @@ fn run_mail(
             trip.base_fit = chosen_fit(repo, choice, Ignore)?
         }
         let born = option.is_some(expected.tip)
-        let step = mail_step(repo, d, item, wanted, expected, resume, sign, mut trip)?
+        let step = mail_step(repo, d, item, wanted, expected, resume, own, sign, mut trip)?
         if trip.tried {
             list.push(mut told, Said(clone(progress)))
             progress = ""
@@ -1464,8 +1561,18 @@ fn run_mail(
         }
         match take step {
             Stepped(take id) => {
+                own = index_before_hooks(mut repo)?
+                expected.tip = Some(clone(id))
+                if resume {
+                    dirty = dirty_paths(mut repo, expected)?
+                }
                 let place = hook_place(repo)
                 let _ = run_hook(mut repo, "apply mail", PostMail, place)?
+                if let Some(raw) = own && resume {
+                    // As in Git, a series that goes on starts from the index as the user had it.
+                    let mut lock: Option[lockfile.Lock] = None
+                    put_back_index(mut repo, mut lock, raw)?
+                }
                 if !born && !quiet {
                     list.push(mut told, Alarm("applying to an empty history"))
                 }
@@ -1475,7 +1582,6 @@ fn run_mail(
                     }
                     clean_rebase_step_files(repo, state)?
                 }
-                expected.tip = Some(take id)
             },
             StepRejected(take problems, take blocked) => {
                 return Ok(MailFailed(
@@ -1504,6 +1610,11 @@ fn run_mail(
         next += 1
         save_position(state, expected)?
         mail_save(state, "next", "\(next)\n")?
+        if !list.is_empty(dirty) {
+            clean_rebase_step_files(repo, state)?
+            mail_save(state, "dirtyindex", "t\n")?
+            return stained(mut repo, take dirty)
+        }
     }
     Ok(MailDone)
 }

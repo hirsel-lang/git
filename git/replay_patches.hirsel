@@ -261,9 +261,10 @@ fn patch_hook_place(repo: Repository) -> HookPlace {
     take place
 }
 
-fn replay_message(mut repo: Repository, message: String) -> Result[String, String] waits {
+// The message as the hook left it, and whether the hook takes the patch.
+fn replay_message(mut repo: Repository, message: String) -> Result[(String, bool), String] waits {
     if !starts_hooks(repo, "rebase", ["applypatch-msg"])? {
-        return Ok(clone(message))
+        return Ok((clone(message), true))
     }
     let fresh = match host.mkdir(repo.head, "rebase-apply") {
         Ok(()) => true,
@@ -278,23 +279,36 @@ fn replay_message(mut repo: Repository, message: String) -> Result[String, Strin
     take result_of
 }
 
-fn run_patch_message(mut repo: Repository, message: String) -> Result[String, String] waits {
+fn run_patch_message(
+    mut repo: Repository,
+    message: String,
+) -> Result[(String, bool), String] waits {
     let site = option.unwrap(clone(repo.hook_site))
     let state = host.open_dir(repo.head, "rebase-apply") ?=> |_| "cannot open Git rebase state"
     mail_save(state, "final-commit", message)?
     let place = patch_hook_place(repo)
-    if !run_hook(
+    let taken = run_hook(
         mut repo,
         "rebase",
         MailMessage("\(site.git_dir)/rebase-apply/final-commit"),
         place,
-    )? {
-        return Error("applypatch-msg hook declined")
-    }
+    )?
     let Some(take changed) = mail_raw_text(state, "final-commit")? else {
         return Error("cannot read Git rebase-apply/final-commit")
     }
-    Ok(take changed)
+    Ok((take changed, taken))
+}
+
+// Stops at a patch that a hook refused, with the index as the hook left it.
+fn declines(
+    mut repo: Repository,
+    mut trip: Trip,
+    step: TodoStep,
+    follow: scoped fn(mut Repository, Option[object.Id]) -> Result[StepIndex, String] waits,
+) -> Result[(), String] waits {
+    trip.root = clone(follow(mut repo, None)?.root)
+    trip.end = Declined(Some(clone(step)))
+    Ok(())
 }
 
 fn replay_patch(
@@ -303,9 +317,11 @@ fn replay_patch(
     tools: ReplayTools,
     mut trip: Trip,
     step: TodoStep,
+    follow: scoped fn(mut Repository, Option[object.Id]) -> Result[StepIndex, String] waits,
     sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
 ) -> Result[(), String] waits {
     let id = option.unwrap(clone(step.commit))
+    let before = clone(trip.notes)
     repo.mended = []
     let from = details_of(mut repo, id)?
     let title = first_line(from.message)
@@ -314,9 +330,13 @@ fn replay_patch(
     if state.options.signoff {
         message = signed_off(message, tools.committer)
     }
-    message = replay_message(mut repo, message)?
+    let (take worded, taken) = replay_message(mut repo, message)?
+    message = take worded
     trip.draft = clone(message)
     trip.author = clone(from.author)
+    if !taken {
+        return declines(mut repo, mut trip, step, follow)
+    }
     if list.is_empty(mail.patch) {
         list.push(mut trip.notes, Joining("Patch is empty."))
         trip.end = Hollow(clone(step))
@@ -397,8 +417,22 @@ fn replay_patch(
     let (author, who) = replay_people(state, tools, from.author)?
     let parents = replay_parents(trip)
     let place = patch_hook_place(repo)
+    if trip.defers {
+        let there = follow(mut repo, Some(clone(made)))?
+        trip.root = clone(there.root)
+        if !list.is_empty(there.blocked) {
+            trip.notes = take before
+            blocked_patch(mut repo, state, tools, mut trip, step)?
+            holds_back(mut trip, step, there.blocked)
+            return Ok(())
+        }
+    }
     if !run_hook(mut repo, "rebase", PreMail, place)? {
-        return Error("pre-applypatch hook declined")
+        return declines(mut repo, mut trip, step, follow)
+    }
+    if trip.defers {
+        // What the hook staged is no part of the patch. Its files stay.
+        let _ = follow(mut repo, Some(clone(made)))?
     }
     let written = write_signed_commit(mut repo, made, parents, author, who, message, sign)
     trip.root = take made
@@ -408,7 +442,11 @@ fn replay_patch(
             trip.repeat = false
         },
         Ok(take commit) => {
-            let _ = run_hook(mut repo, "rebase", PostMail, place)?
+            if trip.defers {
+                list.push(mut trip.due, DueHook(PostMail, take place))
+            } else {
+                let _ = run_hook(mut repo, "rebase", PostMail, place)?
+            }
             list.push(mut trip.rewritten, (take id, clone(commit)))
             move_to(mut trip, commit, replay_line(repo, tools, "pick", message))
         },
@@ -445,7 +483,7 @@ fn blocked_patch(
     Ok(())
 }
 
-// Commits what the user made of the patch a rebase stopped at. False when nothing is staged.
+// Commits what the user made of the patch a rebase stopped at, or says why it stays there.
 fn conclude_patch(
     mut repo: Repository,
     state: Replaying,
@@ -453,8 +491,9 @@ fn conclude_patch(
     mut trip: Trip,
     tip: object.Id,
     root: object.Id,
+    input: Option[(Bytes, i64)],
     sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
-) -> Result[bool, String] waits {
+) -> Result[ReplayEnd, String] waits {
     let (
         Some(script),
         Some(message),
@@ -463,16 +502,24 @@ fn conclude_patch(
     }
     list.push(mut trip.notes, Joining("Applying: \(first_line(message))"))
     if root == trip.root {
-        return Ok(false)
+        return Ok(Untouched)
     }
     let (author, who) = replay_people(state, tools, read_author(script)?)?
     let parents: List[object.Id] = [clone(tip)]
     let place = patch_hook_place(repo)
     if !run_hook(mut repo, "rebase", PreMail, place)? {
-        return Error("pre-applypatch hook declined")
+        return Ok(Declined(None))
+    }
+    if let Some((raw, _)) = input && trip.defers {
+        let mut lock: Option[lockfile.Lock] = None
+        put_back_index(mut repo, mut lock, raw)?
     }
     let made = write_signed_commit(mut repo, root, parents, author, who, message, sign)?
-    let _ = run_hook(mut repo, "rebase", PostMail, place)?
+    if trip.defers {
+        list.push(mut trip.due, DueHook(PostMail, take place))
+    } else {
+        let _ = run_hook(mut repo, "rebase", PostMail, place)?
+    }
     if replay_flag(repo, "original-commit") {
         list.push(
             mut trip.rewritten,
@@ -481,7 +528,7 @@ fn conclude_patch(
     }
     trip.root = clone(root)
     move_to(mut trip, made, replay_line(repo, tools, "pick", message))
-    Ok(true)
+    Ok(Arrived)
 }
 
 fn worded_author(author: String) -> Result[String, String] {
@@ -528,6 +575,7 @@ fn save_patches(
             | Hollow(step)
             | Unfit(step, _)
             | Refused(step, _)
+            | Declined(Some(step))
             | InTheWay(_, Some(step)) => Some(clone(step)),
         _ => None,
     }

@@ -73,6 +73,8 @@ pub type ReplayEnd =
     // The step merged, and its commit was refused. It is over when nobody is named to commit
     // it as, and has to be done again when signing failed.
     | Refused(TodoStep, String)
+    // A hook refused the patch, and has said why. Without a step, the rebase had stopped there before.
+    | Declined(Option[TodoStep])
     | Broken(TodoStep, String)
     | InTheWay(List[Block], Option[TodoStep])
     // What is staged, which keeps the step from being taken.
@@ -152,6 +154,11 @@ type Trip {
     // Whether hooks that run after a commit wait until HEAD is there, and those that do.
     defers: bool,
     due: List[Due],
+    // The index before those hooks, which goes back in its place before the next patch.
+    own: Option[Bytes],
+    // The index as the last hook left it, if the next patch does not start from that. It comes
+    // back if that patch stops the rebase.
+    hooked: Option[Bytes],
     // Folder trees the index recorded before the replay started, when objects are replaced.
     known: Map[Bytes, object.Id],
     end: ReplayEnd,
@@ -190,6 +197,8 @@ fn new_trip(state: Replaying, head: Revision, total: u64) -> Trip {
         wary: false,
         defers: false,
         due: [],
+        own: None,
+        hooked: None,
         known: map.new(),
         end: Arrived,
     )
@@ -330,7 +339,7 @@ fn travel(
         }
         match step.verb {
             _ if state.options.patches
-                != None => replay_patch(mut repo, state, tools, mut trip, step, sign)?,
+                != None => replay_patch(mut repo, state, tools, mut trip, step, follow, sign)?,
             BranchNote | BlankLine | NoopStep | DropStep => (),
             BreakStep => {
                 trip.end = Paused(clone(trip.head))
@@ -1518,7 +1527,10 @@ type Travelled {
 // Whether each step is brought to HEAD, the index and the worktree before the next, because hooks
 // run that look at them and can stage files.
 fn steps_alone(repo: Repository, state: Replaying) -> Result[bool, String] waits {
-    Ok(state.options.patches == None && starts_hooks(repo, "rebase", commit_hooks(false, true))?)
+    if state.options.patches != None {
+        return starts_hooks(repo, "rebase", ["applypatch-msg", "pre-applypatch", "post-applypatch"])
+    }
+    starts_hooks(repo, "rebase", commit_hooks(false, true))
 }
 
 // Takes a rebase as far as it goes, from where it starts step by step if hooks run.
@@ -1569,6 +1581,7 @@ fn run_replay(
     let mut trip = take trip
     let mut left = clone(steps)
     let mut past = clone(done)
+    let mut resumed = true
     while single && outcome.tip == None && has_arrived(outcome.end) {
         string.push(mut past, todo_lines(clone(list.slice(left, 0, trip.next))))
         left = clone(list.slice(left, trip.next, list.len(left)))
@@ -1581,6 +1594,15 @@ fn run_replay(
         trip.written = None
         trip.original = None
         trip.due = []
+        trip.hooked = None
+        if let Some(raw) = view trip.own && (resumed || !list.is_empty(left)) {
+            // As in Git, not after the patch that the user resolved.
+            if !resumed {
+                trip.hooked = index_unlike(mut repo, raw)?
+            }
+            put_back_index(mut repo, mut index_file, raw)?
+        }
+        resumed = false
         let now = index_data(mut repo)?
         let held = rows_to_edit(repo, now)?
         trip.root = staged_tree(mut repo)?
@@ -1725,6 +1747,7 @@ fn finish_replay(
                 }
             }
             let mut standing: Option[HeldIndex] = None
+            let mut hooked = clone(first.hooked)
             let mut trip = travel(
                 mut repo,
                 state,
@@ -1744,7 +1767,20 @@ fn finish_replay(
                             root: clone(place),
                         ),
                     }
+                    if let (
+                        Some(_),
+                        Some((raw, _)),
+                    ) = (view to, view now.input) && state.options.patches != None {
+                        if let Some(take changed) = index_unlike(mut repo, raw)? {
+                            hooked = Some(take changed)
+                        }
+                        put_back_index(mut repo, mut index_file, raw)?
+                    }
+                    let stays = now.root == to
                     let moved = follow_step(mut repo, worktree, mut index_file, mut now, to)
+                    if let Ok(there) = view moved && !stays && list.is_empty(there.blocked) {
+                        hooked = None
+                    }
                     standing = Some(take now)
                     moved
                 },
@@ -1762,6 +1798,12 @@ fn finish_replay(
             if let Some(now) = view standing {
                 place = clone(now.root)
                 work = work_files(repo, worktree, "", now.rows)
+            }
+            if let Some((raw, _)) = input && state.options.patches != None && trip.defers {
+                if let Some(take changed) = index_unlike(mut repo, raw)? {
+                    hooked = Some(take changed)
+                }
+                put_back_index(mut repo, mut index_file, raw)?
             }
             if let Some(stop) = stuck && trip.next == stop {
                 trip.next += 1
@@ -1993,6 +2035,13 @@ fn finish_replay(
             } else {
                 Detach(clone(trip.head))
             }
+            let stops = match trip.end {
+                InTheWay(_, Some(_)) | Unfit(..) | Hollow(_) | Refused(..) => true,
+                _ => false,
+            }
+            if let Some(raw) = hooked && stops && state.options.patches != None {
+                put_back_index(mut repo, mut index_file, raw)?
+            }
             release_index(mut repo, mut index_file)?
             Ok((Travelled(trip: take trip, over), take move))
         },
@@ -2048,6 +2097,12 @@ fn finish_replay(
     if let Some(id) = view trip.original {
         let _ = note_original(repo, object.hex(id))?
     }
+    let mut own: Option[Bytes] = None
+    if state.options.patches != None && !list.is_empty(trip.due) {
+        if let Some((take raw, _)) = index_data(mut repo)? {
+            own = Some(take raw)
+        }
+    }
     for due in trip.due {
         match due {
             DueHook(event, place) => {
@@ -2072,7 +2127,9 @@ fn finish_replay(
         },
         rewritten: take rewritten,
     )
-    Ok((take outcome, clone(trip)))
+    let mut further = clone(trip)
+    further.own = take own
+    Ok((take outcome, take further))
 }
 
 // The trees from where a rebase starts to where it got.
@@ -2693,13 +2750,22 @@ pub fn resume_rebase(
                 let mut trip = new_trip(state, head, total)
                 trip.count = count
                 trip.merging = !stopped
+                trip.defers = steps_alone(repo, state)?
                 let mut from = clone(head.tree)
                 if how == Continue {
                     from = write_held_tree(mut repo, mut index_file, mut input)?
-                    retake_index(mut repo, mut index_file, input, rows)?
-                    if (stopped || from != head.tree)
-                        && !conclude_patch(mut repo, state, tools, mut trip, tip, from, sign)? {
-                        let mut outcome = stay(Untouched)
+                    if trip.defers {
+                        release_index(mut repo, mut index_file)?
+                    } else {
+                        retake_index(mut repo, mut index_file, input, rows)?
+                    }
+                    let concluded = if !stopped && from == head.tree {
+                        Arrived
+                    } else {
+                        conclude_patch(mut repo, state, tools, mut trip, tip, from, input, sign)?
+                    }
+                    if !has_arrived(concluded) {
+                        let mut outcome = stay(concluded)
                         outcome.notes = clone(trip.notes)
                         return Ok(take outcome)
                     }
