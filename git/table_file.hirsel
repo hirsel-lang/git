@@ -1,0 +1,593 @@
+// One file of a repository that keeps its references in the reftable format. Records come in the
+// order of their keys: the name of a reference, or for a log that name, a zero byte and eight bytes
+// that sort the latest entry first.
+
+type TableFile {
+    name: String,
+    file: HostFile,
+    width: u64,
+    // Where the first block starts, after the header.
+    head: u64,
+    // What blocks other than those of logs are aligned to, or zero.
+    aligned: u64,
+    least: u64,
+    most: u64,
+    refs: TablePart,
+    objects: TablePart,
+    logs: TablePart,
+}
+
+// Where the blocks of one kind are, and the first block of their index. Zero stands for no index.
+type TablePart: plain {
+    kind: u8,
+    from: u64,
+    to: u64,
+    index: u64,
+    index_end: u64,
+}
+
+type TableBlock {
+    kind: u8,
+    raw: Bytes,
+    at: u64,
+    // Where the records start and end, and how many of them the table after them lists.
+    start: u64,
+    stop: u64,
+    restarts: u64,
+    next: u64,
+}
+
+// A place in a table, at one record.
+type TableCursor {
+    part: TablePart,
+    block: TableBlock,
+    // Where the next record starts.
+    at: u64,
+    key: Bytes,
+    // Whether `key` is that of the record before the next one.
+    follows: bool,
+    // The lowest three bits before the key, and what comes after it.
+    low: u64,
+    value: u64,
+    end: u64,
+}
+
+const TABLE_BLOCK_LIMIT: u64 = 16777215
+
+const TABLE_PAGE: u64 = 4096
+
+// Levels of an index, far more than files of any size need.
+const TABLE_LEVELS: u64 = 16
+
+fn table_damaged(name: String, what: String) -> String {
+    "reference table '\(name)' is damaged: \(what)"
+}
+
+fn big_endian(raw: Bytes, at: u64, n: u64) -> u64 noalloc {
+    let mut value = 0u64
+    for i in at .. at + n {
+        value = value << 8 | int.widen::[u8, u64](raw[i])
+    }
+    value
+}
+
+// Fills `into` with exactly `n` bytes of the file.
+fn read_exactly(mut file: HostFile, at: u64, n: u64, mut into: Bytes) -> bool waits {
+    list.clear(mut into)
+    let Ok(()) = list.try_reserve(mut into, n) else {
+        return false
+    }
+    while list.len(into) < n {
+        let before = list.len(into)
+        let Ok(_) = host.read_at(mut file, at + before, mut into) else {
+            return false
+        }
+        if list.len(into) == before {
+            return false
+        }
+    }
+    list.truncate(mut into, n)
+    true
+}
+
+// Opens a table, or None if there is no such file.
+fn open_ref_table(
+    dir: Dir,
+    path: String,
+    name: String,
+    width: u64,
+) -> Result[Option[TableFile], String] waits {
+    let mut file = match host.open(dir, path, Read) {
+        Ok(take file) => take file,
+        Error(NotFound) => return Ok(None),
+        Error(why) => return Error("cannot read reference table '\(name)': \(io_reason(why))"),
+    }
+    let Ok(Stat(kind: File, size, ..)) = host.stat_file(mut file) else {
+        return Error("cannot read reference table '\(name)'")
+    }
+    let mut top: Bytes = []
+    if size < 24 || !read_exactly(mut file, 0, 24, mut top) {
+        return Error(table_damaged(name, "it is cut off"))
+    }
+    if !list.starts_with(top, b"REFT") {
+        return Error(table_damaged(name, "it is no table"))
+    }
+    let head = match top[4] {
+        1 => 24u64,
+        2 => 28u64,
+        _ => return Error("reference table '\(name)' has an unknown version"),
+    }
+    let foot = head + 44
+    let mut tail: Bytes = []
+    if size < head + foot || !read_exactly(mut file, size - foot, foot, mut tail) {
+        return Error(table_damaged(name, "it is cut off"))
+    }
+    let sum = int.widen::[u32, u64](std.crc32.update(0, tail, 0, foot - 4))
+    if list.slice(tail, 0, 24) != top || sum != big_endian(tail, foot - 4, 4) {
+        return Error(table_damaged(name, "its last bytes are wrong"))
+    }
+    let own = if head == 24 || list.slice(tail, 24, 28) == b"sha1" {
+        20u64
+    } else if list.slice(tail, 24, 28) == b"s256" {
+        32u64
+    } else {
+        return Error("reference table '\(name)' has an unknown object format")
+    }
+    if own != width {
+        return Error("reference table '\(name)' has another object format than its repository")
+    }
+    let end = size - foot
+    let packed = big_endian(tail, head + 8, 8)
+    let mut starts = [
+        big_endian(tail, head, 8),
+        packed >> 5,
+        big_endian(tail, head + 16, 8),
+        big_endian(tail, head + 24, 8),
+        big_endian(tail, head + 32, 8),
+    ]
+    let mut first = 0u8
+    if end > head {
+        let mut one: Bytes = []
+        if !read_exactly(mut file, head, 1, mut one) {
+            return Error(table_damaged(name, "it is cut off"))
+        }
+        first = one[0]
+        // The first block belongs to the start of the file.
+        if first == b'g' && starts[3] == head {
+            starts[3] = 0
+        }
+    }
+    let mut last = head
+    for i in 0u64 .. 5 {
+        let at = starts[i]
+        if at == 0 {
+            continue
+        }
+        if at <= last || at >= end {
+            return Error(table_damaged(name, "its parts are out of order"))
+        }
+        last = at
+    }
+    // Each part ends where the next one starts.
+    let mut ends = [end; 5]
+    let mut until = end
+    for back in 0u64 .. 5 {
+        ends[4 - back] = until
+        if starts[4 - back] != 0 {
+            until = starts[4 - back]
+        }
+    }
+    let holds_refs = first == b'r'
+    let holds_logs = first == b'g' || starts[3] != 0
+    if starts[1] == 0 && starts[2] != 0 || !holds_logs && starts[4] != 0 {
+        return Error(table_damaged(name, "it has an index of nothing"))
+    }
+    if end > head && !holds_refs && first != b'g' || !holds_refs && starts[0] != 0 {
+        return Error(table_damaged(name, "it starts with an unknown block"))
+    }
+    Ok(Some(TableFile(
+        name: clone(name),
+        file: take file,
+        width,
+        head,
+        aligned: big_endian(top, 5, 3),
+        least: big_endian(top, 8, 8),
+        most: big_endian(top, 16, 8),
+        refs: TablePart(
+            kind: b'r',
+            from: 0,
+            to: if holds_refs {
+                until
+            } else {
+                0
+            },
+            index: starts[0],
+            index_end: ends[0],
+        ),
+        objects: TablePart(
+            kind: b'o',
+            from: starts[1],
+            to: if starts[1] == 0 {
+                0
+            } else {
+                ends[1]
+            },
+            index: starts[2],
+            index_end: ends[2],
+        ),
+        logs: TablePart(
+            kind: b'g',
+            from: starts[3],
+            to: if holds_logs {
+                ends[3]
+            } else {
+                0
+            },
+            index: starts[4],
+            index_end: ends[4],
+        ),
+    )))
+}
+
+// Reads the block at `at`, which has to end by `to`.
+fn read_table_block(mut t: TableFile, at: u64, to: u64) -> Result[TableBlock, String] waits {
+    // The first block counts from the start of the file.
+    let base = if at == 0 {
+        t.head
+    } else {
+        0
+    }
+    let room = to - order.min(at, to)
+    if room < base + 4 {
+        return Error(table_damaged(t.name, "a block is cut off"))
+    }
+    let mut raw: Bytes = []
+    let page = order.min(room, order.max(t.aligned, TABLE_PAGE))
+    if !read_exactly(mut t.file, at, page, mut raw) {
+        return Error(table_damaged(t.name, "a block is cut off"))
+    }
+    let kind = raw[base]
+    let size = big_endian(raw, base + 1, 3)
+    if size < base + 4 + 5 {
+        return Error(table_damaged(t.name, "a block is too short"))
+    }
+    let mut next = at + size
+    if kind == b'g' {
+        next = inflate_table_block(mut t, mut raw, at, base + 4, room, size)?
+    } else {
+        if size > room {
+            return Error(table_damaged(t.name, "a block is cut off"))
+        }
+        if size > list.len(raw) && !read_exactly(mut t.file, at, size, mut raw) {
+            return Error(table_damaged(t.name, "a block is cut off"))
+        }
+        if t.aligned != 0 && next < to && next % t.aligned != 0 {
+            let filler = if size < list.len(raw) {
+                raw[size]
+            } else {
+                let mut one: Bytes = []
+                if !read_exactly(mut t.file, next, 1, mut one) {
+                    return Error(table_damaged(t.name, "a block is cut off"))
+                }
+                one[0]
+            }
+            if filler == 0 {
+                next = order.min(to, next + (t.aligned - next % t.aligned))
+            }
+        }
+        list.truncate(mut raw, size)
+    }
+    let restarts = big_endian(raw, size - 2, 2)
+    if restarts == 0 || restarts * 3 + 2 > size - base - 4 {
+        return Error(table_damaged(t.name, "a block has no room for its records"))
+    }
+    Ok(TableBlock(
+        kind,
+        raw: take raw,
+        at,
+        start: base + 4,
+        stop: size - 2 - restarts * 3,
+        restarts,
+        next,
+    ))
+}
+
+// Replaces the start of a block of logs, of which `plain` bytes are not packed, by the whole block,
+// and says where the next one starts.
+fn inflate_table_block(
+    mut t: TableFile,
+    mut raw: Bytes,
+    at: u64,
+    plain: u64,
+    room: u64,
+    size: u64,
+) -> Result[u64, String] waits {
+    // What does not get smaller is stored with a few bytes for each part.
+    let most = order.min(room, size + size / 1024 + 64)
+    if most > list.len(raw) && !read_exactly(mut t.file, at, most, mut raw) {
+        return Error(table_damaged(t.name, "a block is cut off"))
+    }
+    let mut out: Bytes = []
+    let Ok(()) = list.try_reserve(mut out, size + 1) else {
+        return Error("out of memory reading reference table '\(t.name)'")
+    }
+    list.append(mut out, list.slice(raw, 0, plain))
+    let mut decoder = std.flate.decoder(Zlib)
+    let Ok(step) = std.flate.decode_step(mut decoder, mut out, raw, plain, list.len(raw)) else {
+        return Error(table_damaged(t.name, "a block of logs cannot be unpacked"))
+    }
+    if step.stop != Done || list.len(out) != size {
+        return Error(table_damaged(t.name, "a block of logs has the wrong size"))
+    }
+    raw = take out
+    Ok(at + plain + step.consumed)
+}
+
+// A number of the format, and where it ends.
+fn table_number(raw: Bytes, start: u64, stop: u64) -> Option[(u64, u64)] noalloc {
+    let mut at = start
+    let mut value = 0u64
+    loop {
+        if at >= stop || value >= 1 << 56 {
+            return None
+        }
+        let byte = int.widen::[u8, u64](raw[at])
+        value = value << 7 | byte & 127
+        at += 1
+        if byte < 128 {
+            return Some((value, at))
+        }
+        value += 1
+    }
+}
+
+fn skip_table_text(raw: Bytes, start: u64, stop: u64) -> Option[u64] noalloc {
+    let (size, at) = table_number(raw, start, stop)?
+    if size > stop - at {
+        return None
+    }
+    Some(at + size)
+}
+
+// Where what a record says ends.
+fn table_value_end(
+    kind: u8,
+    raw: Bytes,
+    low: u64,
+    start: u64,
+    stop: u64,
+    width: u64,
+) -> Option[u64] noalloc {
+    let mut at = start
+    if kind == b'i' {
+        return if low == 0 {
+            Some(table_number(raw, at, stop)?.1)
+        } else {
+            None
+        }
+    }
+    if kind == b'o' {
+        let mut count = low
+        if low == 0 {
+            let (many, next) = table_number(raw, at, stop)?
+            count = many
+            at = next
+        }
+        if count > stop - at {
+            return None
+        }
+        for _ in 0u64 .. count {
+            at = table_number(raw, at, stop)?.1
+        }
+        return Some(at)
+    }
+    if kind == b'g' {
+        if low == 0 {
+            return Some(at)
+        }
+        if low != 1 || stop - at < 2 * width {
+            return None
+        }
+        at = skip_table_text(raw, at + 2 * width, stop)?
+        at = skip_table_text(raw, at, stop)?
+        at = table_number(raw, at, stop)?.1
+        if stop - at < 2 {
+            return None
+        }
+        return skip_table_text(raw, at + 2, stop)
+    }
+    at = table_number(raw, at, stop)?.1
+    match low {
+        0 => Some(at),
+        1 if stop - at >= width => Some(at + width),
+        2 if stop - at >= 2 * width => Some(at + 2 * width),
+        3 => skip_table_text(raw, at, stop),
+        _ => None,
+    }
+}
+
+// Goes to the next record of the block. False means that there is none.
+fn next_in_block(mut c: TableCursor, t: TableFile) -> Result[bool, String] {
+    let stop = c.block.stop
+    if c.at >= stop {
+        return Ok(false)
+    }
+    let first = c.at == c.block.start
+    let raw = view c.block.raw
+    let mut bad = true
+    if let Some((shared, after)) = table_number(raw, c.at, stop) {
+        if let Some((packed, start)) = table_number(raw, after, stop) {
+            let size = packed >> 3
+            let known = c.follows && !first || shared == 0
+            if known && shared <= list.len(c.key) && size <= stop - start {
+                let suffix = list.slice(raw, start, start + size)
+                let grows = !c.follows
+                    || list.compare_bytes(list.slice(c.key, shared, list.len(c.key)), suffix)
+                        == Less
+                if let Some(
+                    end,
+                ) = table_value_end(c.block.kind, raw, packed & 7, start + size, stop, t.width) {
+                    if grows && shared + size > 0 {
+                        list.truncate(mut c.key, shared)
+                        list.append(mut c.key, suffix)
+                        c.follows = true
+                        c.low = packed & 7
+                        c.value = start + size
+                        c.end = end
+                        c.at = end
+                        bad = false
+                    }
+                }
+            }
+        }
+    }
+    if bad {
+        return Error(table_damaged(t.name, "a record cannot be read"))
+    }
+    Ok(true)
+}
+
+// Goes to the next record of the part. False means that it was the last one.
+fn next_in_table(mut c: TableCursor, mut t: TableFile) -> Result[bool, String] waits {
+    while !next_in_block(mut c, t)? {
+        if c.block.next >= c.part.to {
+            return Ok(false)
+        }
+        let next = c.block.next
+        c.block = part_block(mut t, c.part, next)?
+        c.at = c.block.start
+    }
+    Ok(true)
+}
+
+fn part_block(mut t: TableFile, part: TablePart, at: u64) -> Result[TableBlock, String] waits {
+    let block = read_table_block(mut t, at, part.to)?
+    if block.kind != part.kind {
+        return Error(table_damaged(t.name, "a block is of the wrong kind"))
+    }
+    Ok(take block)
+}
+
+fn cursor_at(part: TablePart, take block: TableBlock) -> TableCursor {
+    TableCursor(
+        part,
+        at: block.start,
+        block: take block,
+        key: [],
+        follows: false,
+        low: 0,
+        value: 0,
+        end: 0,
+    )
+}
+
+fn restart_place(block: TableBlock, i: u64) -> u64 noalloc {
+    big_endian(block.raw, block.stop + 3 * i, 3)
+}
+
+// Goes to the first record of the block whose key is `key` or comes after it.
+fn seek_in_block(mut c: TableCursor, t: TableFile, key: Bytes) -> Result[bool, String] {
+    // The records at places before `lo` come before the key.
+    let mut lo = 0u64
+    let mut hi = c.block.restarts
+    while lo < hi {
+        let middle = lo + (hi - lo) / 2
+        let at = restart_place(c.block, middle)
+        if at < c.block.start || at >= c.block.stop {
+            return Error(table_damaged(t.name, "a block lists no record"))
+        }
+        c.at = at
+        c.follows = false
+        list.clear(mut c.key)
+        let _ = next_in_block(mut c, t)?
+        if list.compare_bytes(c.key, key) == Less {
+            lo = middle + 1
+        } else {
+            hi = middle
+        }
+    }
+    c.at = if lo == 0 {
+        c.block.start
+    } else {
+        restart_place(c.block, lo - 1)
+    }
+    c.follows = false
+    list.clear(mut c.key)
+    while next_in_block(mut c, t)? {
+        if list.compare_bytes(c.key, key) != Less {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// The first record whose key is `key` or comes after it.
+fn seek_table(
+    mut t: TableFile,
+    part: TablePart,
+    key: Bytes,
+) -> Result[Option[TableCursor], String] waits {
+    if part.from >= part.to {
+        return Ok(None)
+    }
+    let mut at = part.from
+    if part.index != 0 {
+        let Some(found) = search_index(mut t, part, key)? else {
+            return Ok(None)
+        }
+        at = found
+    }
+    while at < part.to {
+        let block = part_block(mut t, part, at)?
+        let next = block.next
+        let mut c = cursor_at(part, take block)
+        if seek_in_block(mut c, t, key)? {
+            return Ok(Some(take c))
+        }
+        if part.index != 0 {
+            return Error(table_damaged(t.name, "its index is wrong"))
+        }
+        at = next
+    }
+    Ok(None)
+}
+
+// The block that the index gives for a key, or None if every record comes before it.
+fn search_index(
+    mut t: TableFile,
+    part: TablePart,
+    key: Bytes,
+) -> Result[Option[u64], String] waits {
+    let mut at = part.index
+    let mut root = true
+    for _ in 0u64 .. TABLE_LEVELS {
+        let block = read_table_block(mut t, at, part.index_end)?
+        if block.kind != b'i' {
+            return Error(table_damaged(t.name, "its index is wrong"))
+        }
+        let next = block.next
+        let mut c = cursor_at(part, take block)
+        if !seek_in_block(mut c, t, key)? {
+            if !root || next >= part.index_end {
+                return if root {
+                    Ok(None)
+                } else {
+                    Error(table_damaged(t.name, "its index is wrong"))
+                }
+            }
+            at = next
+            continue
+        }
+        root = false
+        let (to, _) = option.unwrap(table_number(c.block.raw, c.value, c.end))
+        if to >= part.from && to < part.to {
+            return Ok(Some(to))
+        }
+        // The levels below come first in the file.
+        if to < part.to || to >= at {
+            return Error(table_damaged(t.name, "its index is wrong"))
+        }
+        at = to
+    }
+    Error(table_damaged(t.name, "its index is wrong"))
+}

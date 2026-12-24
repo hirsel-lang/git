@@ -1,0 +1,411 @@
+// The tables that together hold the references of a repository, or those of one checkout only.
+
+const TABLE_LIST: String = "reftable/tables.list"
+
+const TABLE_LIST_LIMIT: u64 = 1048576
+
+// How often to read the list again when another process replaces its tables meanwhile.
+const TABLE_TRIES: u64 = 100
+
+type TableStack {
+    // Of the list itself, which every change replaces.
+    version: (u64, u64, i64),
+    // The oldest first. What a later one says counts.
+    tables: List[TableFile],
+}
+
+// The stacks read so far, and what the shared one says of all references.
+type KeptTables {
+    stacks: List[TableStack],
+    rows: Option[TableRows],
+}
+
+type TableRows {
+    direct: Arc[PackedRefs],
+    // Symbolic references and what they name.
+    links: List[(String, String)],
+}
+
+const KEPT_STACKS: u64 = 8
+
+fn no_tables() -> KeptTables {
+    KeptTables(stacks: [], rows: None)
+}
+
+fn stack_version(dir: Dir, at: String) -> Result[(u64, u64, i64), String] waits {
+    match host.stat(dir, "\(at)\(TABLE_LIST)") {
+        Ok(Stat(kind: File, inode, size, modified_ns)) => Ok((inode, size, modified_ns)),
+        Ok(_) => Error("cannot read '\(TABLE_LIST)'"),
+        Error(why) => Error("cannot read '\(TABLE_LIST)': \(io_reason(why))"),
+    }
+}
+
+// The list, and the version of the very file it was read from.
+fn read_table_list(dir: Dir, at: String) -> Result[((u64, u64, i64), List[String]), String] waits {
+    let mut file = host.open(dir, "\(at)\(TABLE_LIST)", Read)
+        ?=> |why| "cannot read '\(TABLE_LIST)': \(io_reason(why))"
+    let Ok(Stat(kind: File, inode, size, modified_ns)) = host.stat_file(mut file) else {
+        return Error("cannot read '\(TABLE_LIST)'")
+    }
+    let mut raw: Bytes = []
+    if size > TABLE_LIST_LIMIT || !read_exactly(mut file, 0, size, mut raw) {
+        return Error("cannot read '\(TABLE_LIST)'")
+    }
+    let mut names: List[String] = []
+    let mut start = 0u64
+    while start < size {
+        let Some(end) = std.list.find_byte(raw, start, size, b'\n') else {
+            return Error("'\(TABLE_LIST)' is damaged: its last line is cut off")
+        }
+        let line = list.slice(raw, start, end)
+        start = end + 1
+        let Some(name) = string.view_utf8(line) else {
+            return Error("'\(TABLE_LIST)' is damaged: it names no table")
+        }
+        if string.is_empty(name) || string.starts_with(name, ".") || string.contains(name, "/") {
+            return Error("'\(TABLE_LIST)' is damaged: it names no table")
+        }
+        list.push(mut names, clone(name))
+    }
+    Ok(((inode, size, modified_ns), take names))
+}
+
+fn open_stack(dir: Dir, at: String, width: u64) -> Result[TableStack, String] waits {
+    let mut before: Option[(u64, u64, i64)] = None
+    for _ in 0u64 .. TABLE_TRIES {
+        let (version, names) = read_table_list(dir, at)?
+        let mut tables: List[TableFile] = []
+        for name in names {
+            let Some(take table) = open_ref_table(dir, "\(at)reftable/\(name)", name, width)? else {
+                if before == Some(version) {
+                    return Error("reference table '\(name)' is missing")
+                }
+                break
+            }
+            list.push(mut tables, take table)
+        }
+        if list.len(tables) == list.len(names) {
+            return Ok(TableStack(version, tables: take tables))
+        }
+        before = Some(version)
+    }
+    Error("reference tables changed while reading")
+}
+
+// The place in `kept.stacks` of the stack whose list lies below `at` in `dir`.
+fn kept_stack(
+    repo: Repository,
+    dir: Dir,
+    at: String,
+    mut kept: KeptTables,
+) -> Result[u64, String] waits {
+    let version = stack_version(dir, at)?
+    for i in 0u64 .. list.len(kept.stacks) {
+        if kept.stacks[i].version == version {
+            return Ok(i)
+        }
+    }
+    let stack = open_stack(dir, at, repo.width)?
+    if list.len(kept.stacks) >= KEPT_STACKS {
+        list.clear(mut kept.stacks)
+    }
+    list.push(mut kept.stacks, take stack)
+    Ok(list.len(kept.stacks) - 1)
+}
+
+// What the record says, in the form of `RefText`. None is a deletion.
+fn table_text(c: TableCursor, width: u64) -> Option[String] {
+    if c.low == 0 {
+        return None
+    }
+    let raw = view c.block.raw
+    let (_, at) = option.unwrap(table_number(raw, c.value, c.end))
+    if c.low == 3 {
+        let (_, start) = option.unwrap(table_number(raw, at, c.end))
+        return Some("ref: \(raw_text(list.slice(raw, start, c.end)))")
+    }
+    let mut digits: Bytes = list.with_capacity(2 * width)
+    object.append_digits(mut digits, list.slice(raw, at, at + width))
+    Some(result.unwrap(string.from_utf8(take digits)))
+}
+
+fn stack_value(
+    mut stack: TableStack,
+    name: String,
+    width: u64,
+) -> Result[Option[String], String] waits {
+    let key = raw_bytes(name)
+    let mut i = list.len(stack.tables)
+    while i > 0 {
+        i -= 1
+        let part = stack.tables[i].refs
+        if let Some(c) = seek_table(mut stack.tables[i], part, key)? {
+            if c.key == key {
+                return Ok(table_text(c, width))
+            }
+        }
+    }
+    Ok(None)
+}
+
+// The value of a reference of the checkout whose own files lie below `at` in `head`.
+fn table_value(
+    repo: Repository,
+    head: Dir,
+    at: String,
+    name: String,
+    mut packed: PackedNames,
+) -> Result[Option[String], String] waits {
+    let mut kept = take_tables(mut packed)
+    let found = if private_ref(name) || !string.starts_with(name, "refs/") {
+        kept_stack(repo, head, at, mut kept)
+    } else {
+        let (dir, _) = ref_spot(repo, TABLE_LIST)
+        kept_stack(repo, dir, "", mut kept)
+    }
+    let value = match found {
+        Ok(i) => stack_value(mut kept.stacks[i], name, repo.width),
+        Error(take why) => Error(take why),
+    }
+    packed = Tables(take kept)
+    take value
+}
+
+fn take_tables(mut packed: PackedNames) -> KeptTables {
+    match replace(mut packed, Searched(0)) {
+        Tables(take kept) => take kept,
+        _ => no_tables(),
+    }
+}
+
+// Goes through the records of all tables at once, each key once and as the latest table has it.
+type MergedTables {
+    // The place of its table in the stack, and where it is there.
+    cursors: List[(u64, TableCursor)],
+    // Which of them has the record. The others with the same key are out of date.
+    best: u64,
+    started: bool,
+}
+
+fn merge_tables(
+    mut stack: TableStack,
+    logs: bool,
+    key: Bytes,
+) -> Result[MergedTables, String] waits {
+    let mut cursors: List[(u64, TableCursor)] = []
+    for i in 0u64 .. list.len(stack.tables) {
+        let part = if logs {
+            stack.tables[i].logs
+        } else {
+            stack.tables[i].refs
+        }
+        if let Some(take c) = seek_table(mut stack.tables[i], part, key)? {
+            list.push(mut cursors, (i, take c))
+        }
+    }
+    Ok(MergedTables(cursors: take cursors, best: 0, started: false))
+}
+
+fn next_merged(mut merged: MergedTables, mut stack: TableStack) -> Result[bool, String] waits {
+    if merged.started {
+        let mut i = list.len(merged.cursors)
+        while i > 0 {
+            i -= 1
+            if i == merged.best || merged.cursors[i].1.key != merged.cursors[merged.best].1.key {
+                continue
+            }
+            let place = merged.cursors[i].0
+            if !next_in_table(mut merged.cursors[i].1, mut stack.tables[place])? {
+                let _ = list.remove(mut merged.cursors, i)
+                if i < merged.best {
+                    merged.best -= 1
+                }
+            }
+        }
+        let best = merged.best
+        let place = merged.cursors[best].0
+        if !next_in_table(mut merged.cursors[best].1, mut stack.tables[place])? {
+            let _ = list.remove(mut merged.cursors, best)
+        }
+    }
+    merged.started = true
+    if list.is_empty(merged.cursors) {
+        return Ok(false)
+    }
+    let mut best = 0u64
+    for i in 1u64 .. list.len(merged.cursors) {
+        // Cursors are in the order of their tables.
+        let found = list.compare_bytes(merged.cursors[i].1.key, merged.cursors[best].1.key)
+        if found != Greater {
+            best = i
+        }
+    }
+    merged.best = best
+    Ok(true)
+}
+
+const TABLE_ROWS_HEADER: String = "# pack-refs with: peeled fully-peeled sorted \n"
+
+// The references whose names start with `start`, those that are not symbolic as packed-refs lists
+// them.
+fn read_table_rows(
+    repo: Repository,
+    mut stack: TableStack,
+    start: String,
+) -> Result[TableRows, String] waits {
+    let first = raw_bytes(start)
+    let width = repo.width
+    let mut links: List[(String, String)] = []
+    let mut out: Bytes = []
+    list.append(mut out, string.as_bytes(TABLE_ROWS_HEADER))
+    let mut merged = merge_tables(mut stack, false, first)?
+    while next_merged(mut merged, mut stack)? {
+        let (place, c) = view merged.cursors[merged.best]
+        if !list.starts_with(c.key, first) {
+            break
+        }
+        for byte in c.key {
+            if byte <= b' ' || byte == 127 {
+                return Error(table_damaged(stack.tables[place].name, "it has a wrong name"))
+            }
+        }
+        if c.low == 0 {
+            continue
+        }
+        let raw = view c.block.raw
+        let (_, at) = option.unwrap(table_number(raw, c.value, c.end))
+        if c.low == 3 {
+            let (_, from) = option.unwrap(table_number(raw, at, c.end))
+            list.push(mut links, (raw_text(c.key), raw_text(list.slice(raw, from, c.end))))
+            continue
+        }
+        object.append_digits(mut out, list.slice(raw, at, at + width))
+        list.push(mut out, b' ')
+        list.append(mut out, c.key)
+        list.push(mut out, b'\n')
+        if c.low == 2 {
+            list.push(mut out, b'^')
+            object.append_digits(mut out, list.slice(raw, at + width, at + 2 * width))
+            list.push(mut out, b'\n')
+        }
+    }
+    let text = match string.from_utf8(take out) {
+        Ok(take text) => take text,
+        Error(raw) => raw_text(raw),
+    }
+    let direct = parse_packed(repo, Some(stack.version), take text, true)?
+    Ok(TableRows(direct: arc.new(take direct), links: take links))
+}
+
+// Reads what the shared tables say of the references at or below `root`, and keeps it when that is
+// all of them.
+fn shared_table_rows(
+    repo: Repository,
+    root: String,
+    mut packed: PackedNames,
+) -> Result[TableRows, String] waits {
+    let mut kept = take_tables(mut packed)
+    let found = shared_rows_from(repo, root, mut kept)
+    packed = Tables(take kept)
+    take found
+}
+
+fn shared_rows_from(
+    repo: Repository,
+    root: String,
+    mut kept: KeptTables,
+) -> Result[TableRows, String] waits {
+    let (dir, _) = ref_spot(repo, TABLE_LIST)
+    let i = kept_stack(repo, dir, "", mut kept)?
+    if let Some(rows) = view kept.rows && rows.direct.version == Some(kept.stacks[i].version) {
+        return Ok(TableRows(direct: arc.share(rows.direct), links: clone(rows.links)))
+    }
+    let rows = read_table_rows(repo, mut kept.stacks[i], root)?
+    if root == "refs" {
+        kept.rows = Some(TableRows(direct: arc.share(rows.direct), links: clone(rows.links)))
+    }
+    Ok(take rows)
+}
+
+// As `scan_loose`, for what the shared rows leave out: symbolic references, and every reference
+// that one checkout has for itself.
+fn scan_tables(
+    repo: Repository,
+    dir: Dir,
+    root: String,
+    wanted: scoped fn(name: String) -> bool,
+    mut packed: PackedNames,
+    mut into: LooseRefs,
+) -> Result[(), String] waits {
+    let own = private_ref("\(root)/")
+    let rows = if own {
+        let mut kept = take_tables(mut packed)
+        let found = match kept_stack(repo, dir, "", mut kept) {
+            Ok(i) => read_table_rows(repo, mut kept.stacks[i], root),
+            Error(take why) => Error(take why),
+        }
+        packed = Tables(take kept)
+        found?
+    } else {
+        shared_table_rows(repo, root, mut packed)?
+    }
+    if own {
+        for i in 0u64 .. list.len(rows.direct.entries) {
+            let name = packed_name(rows.direct, i)
+            if at_or_below(root, name) && wanted(name) {
+                let row = add_loose_row(
+                    mut into.text,
+                    packed_hex(rows.direct, repo.width, i),
+                    name,
+                    None,
+                )
+                into.odd = into.odd || holds_strays(string.as_bytes(name))
+                list.push(mut into.found, row)
+            }
+        }
+    }
+    for (name, target) in rows.links {
+        if !at_or_below(root, name) || !own && private_ref(name) || !wanted(name) {
+            continue
+        }
+        if !valid_ref(name) {
+            list.push(mut into.warnings, (clone(name), "ignoring ref with broken name \(name)"))
+            list.push(mut into.broken, clone(name))
+            continue
+        }
+        let mut real = ref_places(repo)
+        let end = finish_ref_read(repo, name, RefText("ref: \(target)"), mut real, mut packed)?
+        let row = if let Some(hex) = end.value {
+            add_loose_row(mut into.text, hex, name, Some(clone(end.name)))
+        } else {
+            add_loose_row(mut into.text, zero_id(repo), name, None)
+        }
+        into.odd = into.odd || holds_strays(string.as_bytes(name))
+        list.push(mut into.found, row)
+    }
+    Ok(())
+}
+
+// The references of one stack whose names start with `start`, and what each says.
+fn table_entries(
+    repo: Repository,
+    dir: Dir,
+    at: String,
+    start: String,
+) -> Result[List[(String, String)], String] waits {
+    let mut out: List[(String, String)] = []
+    let first = raw_bytes(start)
+    let mut kept = no_tables()
+    let i = kept_stack(repo, dir, at, mut kept)?
+    let mut merged = merge_tables(mut kept.stacks[i], false, first)?
+    while next_merged(mut merged, mut kept.stacks[i])? {
+        let (_, c) = view merged.cursors[merged.best]
+        if !list.starts_with(c.key, first) {
+            break
+        }
+        if let Some(take text) = table_text(c, repo.width) {
+            list.push(mut out, (raw_text(c.key), take text))
+        }
+    }
+    Ok(take out)
+}
