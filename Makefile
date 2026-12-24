@@ -24,7 +24,7 @@ install:
 		src=$$work/src; \
 	fi; \
 	if test "$$src" = "$$PWD"; then \
-		(cd "$$src" && "$$HIRSEL" build cli --frozen --release --grant 'Exec=host' --approve sha256:4496f4d1e61b7af853fd46f7bc5e4c8d4fe5c212d91aae40414ac30f74d9e525 -o "$$work/hirsel-git"); \
+		(cd "$$src" && "$$HIRSEL" build cli --frozen --release --grant 'Exec=host' --approve sha256:b51f7989bdca22c9800b6eccbf7ccf0312fe0f0a28cf7a86f4ef0b65178f14f5 -o "$$work/hirsel-git"); \
 	else \
 		(cd "$$src" && "$$HIRSEL" build cli --frozen --release --grant 'Exec=host' -o "$$work/hirsel-git"); \
 	fi; \
