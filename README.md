@@ -437,7 +437,7 @@ Commands that change the worktree reserve room for the next index in `.git/index
 
 A command that breaks down unexpectedly prints its cause and source position on standard error and exits with status 101.
 
-New files and folders get the permissions the umask allows, as in Git. Credential store files are always `0600`. The config file of a clone stays at `0600` when it holds a login, where Git gives it the umask's permissions. Two more things differ: Git makes objects, packs and commit graphs read-only, and keeps the mode of a config file it changes. This client leaves objects, packs and commit graphs writable by their owner and makes a changed config file `0600`, except `.gitmodules`.
+New files and folders get the permissions the umask allows, as in Git. Credential store files are always `0600`. The config file of a clone, or of a repository made from a template, stays at `0600` when it holds a login, where Git gives it the umask's permissions. Two more things differ: Git makes objects, packs and commit graphs read-only, and keeps the mode of a config file it changes. This client leaves objects, packs and commit graphs writable by their owner and makes a changed config file `0600`, except `.gitmodules`.
 
 ## Development
 
