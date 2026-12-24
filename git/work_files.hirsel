@@ -3,7 +3,11 @@ type Seen: key + send {
     mode: tree.Mode,
     size: u64,
     modified_ns: i64,
+    changed_ns: i64,
     inode: u64,
+    uid: u32,
+    has_posix: bool,
+    has_inode: bool,
 }
 
 type RowState = Gone | Same(Seen) | Differs(Status, Seen)
@@ -85,6 +89,8 @@ pub type Folders {
     main: bool,
     // Whether references are listed as `composed` spells them.
     composes: bool,
+    // Set when the root directory denies `posix_metadata`.
+    no_posix: bool,
 }
 
 fn folders() -> Folders {
@@ -101,6 +107,7 @@ fn folders() -> Folders {
         away: [],
         main: false,
         composes: false,
+        no_posix: false,
     )
 }
 
@@ -179,6 +186,7 @@ fn folders_like(real: Folders) -> Folders {
     out.away = clone(real.away)
     out.main = real.main
     out.composes = real.composes
+    out.no_posix = real.no_posix
     take out
 }
 
@@ -324,6 +332,42 @@ fn look_at(root: Dir, mut real: Folders, name: Bytes) -> Result[Option[Stat], Un
     }
 }
 
+fn look_posix_at(
+    root: Dir,
+    mut real: Folders,
+    name: Bytes,
+) -> Result[Option[PosixMetadata], Unseen] waits {
+    let Real = find_above(root, mut real, name)? else {
+        return Ok(None)
+    }
+    match posix_path(root, mut real, name) {
+        Ok(found) => Ok(Some(found)),
+        Error(NotFound) => Ok(None),
+        Error(why) => Error(Unseen(at: clone(name), why)),
+    }
+}
+
+fn look_both(
+    root: Dir,
+    mut real: Folders,
+    name: Bytes,
+    mode: tree.Mode,
+) -> Result[Option[Seen], String] waits {
+    let Some(stat) = look(root, mut real, name)? else {
+        return Ok(None)
+    }
+    if !real.no_posix {
+        match posix_path(root, mut real, name) {
+            Ok(meta) => return Ok(Some(seen_both(stat, meta, mode))),
+            Error(Denied) => {
+                real.no_posix = true
+            },
+            Error(_) => (),
+        }
+    }
+    Ok(Some(seen_as(stat, mode)))
+}
+
 // What Git would lose at a missing row: a link or file above it and a directory in its place
 // count as local changes. A row being removed gives way only to a directory without other files.
 fn displaced(
@@ -420,7 +464,114 @@ fn filename(name: Bytes) -> Result[host.Component, String] {
 }
 
 fn seen_as(stat: Stat, mode: tree.Mode) -> Seen {
-    Seen(mode, size: stat.size, modified_ns: stat.modified_ns, inode: stat.inode)
+    Seen(
+        mode,
+        size: stat.size,
+        modified_ns: stat.modified_ns,
+        changed_ns: 0,
+        inode: stat.inode,
+        uid: 0,
+        has_posix: false,
+        has_inode: true,
+    )
+}
+
+fn seen_posix(meta: PosixMetadata, mode: tree.Mode) -> Seen {
+    Seen(
+        mode,
+        size: meta.size,
+        modified_ns: meta.modified_ns,
+        changed_ns: meta.changed_ns,
+        inode: 0,
+        uid: meta.uid,
+        has_posix: true,
+        has_inode: false,
+    )
+}
+
+fn seen_both(stat: Stat, meta: PosixMetadata, mode: tree.Mode) -> Seen {
+    Seen(
+        mode,
+        size: meta.size,
+        modified_ns: meta.modified_ns,
+        changed_ns: meta.changed_ns,
+        inode: stat.inode,
+        uid: meta.uid,
+        has_posix: true,
+        has_inode: true,
+    )
+}
+
+fn posix_mode(
+    meta: PosixMetadata,
+    filemode: bool,
+    symlinks: bool,
+    recorded: tree.Mode,
+) -> Option[tree.Mode] noalloc {
+    match meta.kind {
+        Symlink => Some(Link),
+        File => if !symlinks && recorded == Link {
+            Some(Link)
+        } else if !filemode {
+            Some(
+                if recorded == Executable {
+                    Executable
+                } else {
+                    File
+                },
+            )
+        } else if meta.mode & 64u16 != 0u16 {
+            Some(Executable)
+        } else {
+            Some(File)
+        },
+        Directory | Other => None,
+    }
+}
+
+fn ensure_seen(mut work: WorkFiles, name: Bytes, seen: Seen) -> Seen waits {
+    let mut out = clone(seen)
+    if !out.has_inode {
+        if let Ok(Some(stat)) = look_at(work.root, mut work.dirs.real, name) {
+            out.inode = stat.inode
+            out.has_inode = true
+        }
+    }
+    if !out.has_posix && !work.dirs.real.no_posix {
+        match look_posix_at(work.root, mut work.dirs.real, name) {
+            Ok(Some(meta)) => {
+                out.changed_ns = meta.changed_ns
+                out.uid = meta.uid
+                out.has_posix = true
+            },
+            Error(Unseen(why: Denied, ..)) => {
+                if !matches_denied(stat_path(work.root, mut work.dirs.real, name)) {
+                    work.dirs.real.no_posix = true
+                }
+            },
+            _ => (),
+        }
+    }
+    take out
+}
+
+fn matches_denied[T](res: Result[T, IoError]) -> bool noalloc {
+    match res {
+        Error(Denied) => true,
+        _ => false,
+    }
+}
+
+fn same_as_stat(seen: Seen, stat: Stat) -> bool noalloc {
+    let kind = match stat.kind {
+        Symlink => seen.mode == Link,
+        File => seen.mode != Link,
+        _ => false,
+    }
+    kind
+        && stat.size == seen.size
+        && stat.modified_ns == seen.modified_ns
+        && (!seen.has_inode || stat.inode == seen.inode)
 }
 
 // The regular file or link at the path. Directories and special files report as absent rows do.
@@ -435,8 +586,9 @@ fn observe(
     }
 }
 
-// As `observe`, with the file if its mode took opening it. The host opens regular files only and
-// follows no link in the last place, so a file that opens needs no look at its path first.
+// As `observe`, with the file if its mode took opening it. Uses `posix_metadata` when available
+// so unchanged files take one stat syscall and are never opened; falls back to `stat` + open
+// when the directory denies `posix_metadata`.
 fn observe_open(
     mut work: WorkFiles,
     name: Bytes,
@@ -444,6 +596,30 @@ fn observe_open(
 ) -> Result[Option[(Seen, Option[HostFile])], String] waits {
     if !map.is_empty(work.dirs.real.special) && map.contains(work.dirs.real.special, name) {
         return Ok(None)
+    }
+    if !work.dirs.real.no_posix {
+        match look_posix_at(work.root, mut work.dirs.real, name) {
+            Ok(Some(meta)) => {
+                let Some(mode) = posix_mode(meta, work.filemode, work.symlinks, recorded) else {
+                    return Ok(None)
+                }
+                if work.times == Modified {
+                    let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+                        return Ok(None)
+                    }
+                    return Ok(Some((seen_both(stat, meta, mode), None)))
+                }
+                return Ok(Some((seen_posix(meta, mode), None)))
+            },
+            Ok(None) => return Ok(None),
+            Error(Unseen(why: Denied, at: take at)) => {
+                if matches_denied(stat_path(work.root, mut work.dirs.real, name)) {
+                    return Error(uninspected(Unseen(at: take at, why: Denied)))
+                }
+                work.dirs.real.no_posix = true
+            },
+            Error(why) => return Error(uninspected(why)),
+        }
     }
     let direct = work.filemode && recorded != Link
     if direct {
@@ -506,6 +682,26 @@ fn file_mode(mut file: HostFile, name: Bytes) -> Result[tree.Mode, String] waits
 }
 
 fn unchanged_since(mut work: WorkFiles, name: Bytes, seen: Seen) -> Result[bool, String] waits {
+    if seen.has_posix && !seen.has_inode && !work.dirs.real.no_posix {
+        match look_posix_at(work.root, mut work.dirs.real, name) {
+            Ok(Some(meta)) => {
+                let kind = match meta.kind {
+                    Symlink => seen.mode == Link,
+                    File => seen.mode != Link,
+                    _ => false,
+                }
+                return Ok(
+                    kind
+                        && meta.changed_ns == seen.changed_ns
+                        && meta.modified_ns == seen.modified_ns
+                        && meta.size == seen.size
+                        && meta.uid == seen.uid,
+                )
+            },
+            Ok(None) => return Ok(false),
+            Error(_) => (),
+        }
+    }
     let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
         return Ok(false)
     }
@@ -516,7 +712,7 @@ fn unchanged_since(mut work: WorkFiles, name: Bytes, seen: Seen) -> Result[bool,
     }
     Ok(
         kind
-            && stat.inode == seen.inode
+            && (!seen.has_inode || stat.inode == seen.inode)
             && stat.modified_ns == seen.modified_ns
             && stat.size == seen.size,
     )
@@ -597,33 +793,68 @@ fn read_work(
         return take named
     }
     let after = host.stat_file(mut file) ?=> |_| "cannot inspect '\(string.lossy_utf8(name))'"
+    let after_posix = if !work.dirs.real.no_posix {
+        result.ok(host.posix_metadata_file(file))
+    } else {
+        None
+    }
     host.close(take file) ?=> |_| "cannot read '\(string.lossy_utf8(name))'"
     let mut found = named?
-    if after.inode != seen.inode
-        || after.modified_ns != seen.modified_ns
-        || after.size != seen.size {
+    let mut moved = after.modified_ns != seen.modified_ns
+        || after.size != seen.size
+        || seen.has_inode && after.inode != seen.inode
+    if seen.has_posix {
+        if let Some(pm) = after_posix {
+            moved = moved || pm.changed_ns != seen.changed_ns
+        }
+    }
+    if moved {
         return Error("file '\(string.lossy_utf8(name))' changed while it was read")
     }
     found.mode = seen.mode
-    found.seen = Some(clone(seen))
+    found.seen = Some(
+        match after_posix {
+            Some(pm) => seen_both(after, pm, seen.mode),
+            None => if seen.has_posix {
+                let mut merged = clone(seen)
+                merged.inode = after.inode
+                merged.has_inode = true
+                take merged
+            } else {
+                seen_as(after, seen.mode)
+            },
+        },
+    )
     Ok(take found)
 }
 
-// Whether the row's recorded times prove the file is what was recorded. `host.Stat` has no
-// change time, without which an edit that puts the modification time back looks untouched.
+// Whether the row's recorded times prove the file is what was recorded.
 fn proves(times: FileTimes, stat: index.Stat, seen: Seen) -> bool noalloc {
-    times != Changed && !index.unproven(stat) && seen.size != 0 && recorded_as(times, stat, seen)
+    !index.unproven(stat) && seen.size != 0 && recorded_as(times, stat, seen)
 }
 
-// What is at a path whose recorded times hold, for a step that only records times. It writes nothing
-// for such a row whatever the file's mode is, so `mode` stands in for the one that only opening the
-// file would tell.
+// What is at a path whose recorded times hold, for a step that only records times.
 fn settled_seen(
     mut work: WorkFiles,
     name: Bytes,
     mode: tree.Mode,
     stat: index.Stat,
 ) -> Option[Seen] waits {
+    if !work.dirs.real.no_posix && work.times != Modified {
+        let Ok(Some(meta)) = look_posix_at(work.root, mut work.dirs.real, name) else {
+            return None
+        }
+        let actual = posix_mode(meta, work.filemode, work.symlinks, mode)?
+        if actual != mode {
+            return None
+        }
+        let seen = seen_posix(meta, actual)
+        return if proves(work.times, stat, seen) {
+            Some(seen)
+        } else {
+            None
+        }
+    }
     let Ok(Some(found)) = look_at(work.root, mut work.dirs.real, name) else {
         return None
     }
@@ -637,20 +868,39 @@ fn settled_seen(
 
 fn recorded_as(times: FileTimes, stat: index.Stat, seen: Seen) -> bool noalloc {
     let ns = seen.modified_ns
-    ns >= 0
-        && stat.size == int.narrow::[u64, u32](seen.size & 0xffffffff)
-        && stat.mtime == int.narrow::[i64, u32](ns / 1000000000 & 0xffffffff)
-        && (
-            times == Seconds
-                || stat.mtime_ns == int.narrow::[i64, u32](ns % 1000000000)
-                    && stat.inode == int.narrow::[u64, u32](seen.inode & 0xffffffff)
-        )
+    if ns < 0
+        || stat.size != int.narrow::[u64, u32](seen.size & 0xffffffff)
+        || stat.mtime != int.narrow::[i64, u32](ns / 1000000000 & 0xffffffff) {
+        return false
+    }
+    if times == Seconds {
+        return true
+    }
+    if stat.mtime_ns != int.narrow::[i64, u32](ns % 1000000000) {
+        return false
+    }
+    if seen.has_inode && stat.inode != int.narrow::[u64, u32](seen.inode & 0xffffffff) {
+        return false
+    }
+    if times == Modified {
+        return seen.has_inode
+    }
+    if !seen.has_posix {
+        return false
+    }
+    let cns = seen.changed_ns
+    cns >= 0
+        && stat.ctime == int.narrow::[i64, u32](cns / 1000000000 & 0xffffffff)
+        && index.trusted_ctime_ns(stat) == int.narrow::[i64, u32](cns % 1000000000)
+        && stat.uid == seen.uid
 }
 
 // What a file's times are compared by where the missing change time does not matter.
-fn recorded_times(times: FileTimes) -> FileTimes noalloc {
+fn recorded_times(times: FileTimes, seen: Seen) -> FileTimes noalloc {
     if times == Seconds {
         Seconds
+    } else if times == Changed && seen.has_posix {
+        Changed
     } else {
         Modified
     }
@@ -658,14 +908,28 @@ fn recorded_times(times: FileTimes) -> FileTimes noalloc {
 
 // Whether Git, which compares whole seconds, takes the file for one written since.
 fn retimed(times: FileTimes, stat: index.Stat, seen: Seen) -> bool noalloc {
-    !recorded_as(Seconds, stat, seen)
-        || times != Seconds && stat.inode != int.narrow::[u64, u32](seen.inode & 0xffffffff)
+    if !recorded_as(Seconds, stat, seen) {
+        return true
+    }
+    if times == Seconds {
+        return false
+    }
+    if seen.has_inode && stat.inode != int.narrow::[u64, u32](seen.inode & 0xffffffff) {
+        return true
+    }
+    if times == Changed && seen.has_posix {
+        let cns = seen.changed_ns
+        return cns < 0
+            || stat.ctime != int.narrow::[i64, u32](cns / 1000000000 & 0xffffffff)
+            || (
+                !seen.has_inode
+                    && index.trusted_ctime_ns(stat) != int.narrow::[i64, u32](cns % 1000000000)
+            )
+            || stat.uid != seen.uid
+    }
+    false
 }
 
-// What to record for a file that was looked at. The host tells neither its owner nor its change time,
-// which Git compares too, in seconds. A write sets both times at once, so the modification time and
-// the owner of new files stand in where a row has nothing yet. A wrong value only makes Git read the
-// file again, or refuse to replace it, as it does with none.
 // Whether Git has to read the file to see if it changed: its times are new and nothing else tells.
 fn weighed(times: FileTimes, mode: tree.Mode, stat: index.Stat, seen: Seen) -> bool noalloc {
     mode != Link
@@ -686,10 +950,20 @@ fn moved_stat(stat: index.Stat, seen: Seen) -> index.Stat {
     let mtime: u32 = int.narrow(ns / 1000000000 & 0xffffffff)
     let mtime_ns: u32 = int.narrow(ns % 1000000000)
     let mut ctime = stat.ctime
-    let mut ctime_ns = index.trusted(stat).ctime_ns
-    if ctime != 0 && (stat.mtime != mtime || stat.mtime_ns != mtime_ns) {
+    let mut ctime_ns = index.trusted_ctime_ns(stat)
+    let mut uid = stat.uid
+    if seen.has_posix && seen.changed_ns >= 0 {
+        ctime = int.narrow(seen.changed_ns / 1000000000 & 0xffffffff)
+        ctime_ns = int.narrow(seen.changed_ns % 1000000000)
+        uid = seen.uid
+    } else if ctime != 0 && (stat.mtime != mtime || stat.mtime_ns != mtime_ns) {
         ctime = mtime
         ctime_ns = mtime_ns
+    }
+    let inode = if seen.has_inode {
+        int.narrow::[u64, u32](seen.inode & 0xffffffff)
+    } else {
+        stat.inode
     }
     index.Stat(
         ctime,
@@ -697,8 +971,8 @@ fn moved_stat(stat: index.Stat, seen: Seen) -> index.Stat {
         mtime,
         mtime_ns,
         device: stat.device,
-        inode: int.narrow::[u64, u32](seen.inode & 0xffffffff),
-        uid: stat.uid,
+        inode,
+        uid,
         gid: stat.gid,
         size: int.narrow::[u64, u32](seen.size & 0xffffffff),
     )
@@ -708,14 +982,33 @@ fn record(work: WorkFiles, mut row: index.Entry, seen: Seen) {
     row.stat = record_stat(work, row.stat, seen)
 }
 
-// What to record for a file that this command has just written. Moving it into place later can leave
-// the change time a second behind.
+fn refresh_stat(
+    mut work: WorkFiles,
+    name: Bytes,
+    stat: index.Stat,
+    seen: Seen,
+) -> index.Stat waits {
+    if !recorded_as(work.times, stat, seen) || stat.inode == 0 {
+        let full = ensure_seen(mut work, name, seen)
+        return record_stat(work, stat, full)
+    }
+    record_stat(work, stat, seen)
+}
+
+fn refresh_record(mut work: WorkFiles, mut row: index.Entry, seen: Seen) waits {
+    let fresh = refresh_stat(mut work, object.path_bytes(row.path), row.stat, seen)
+    row.stat = fresh
+}
+
+// What to record for a file that this command has just written.
 fn written_stat(work: WorkFiles, stat: index.Stat, seen: Seen) -> index.Stat {
     let mut out = moved_stat(stat, seen)
     if let Some(owner) = view work.owner {
-        out.ctime = out.mtime
-        out.ctime_ns = out.mtime_ns
-        out.uid = owner.user
+        if !seen.has_posix {
+            out.ctime = out.mtime
+            out.ctime_ns = out.mtime_ns
+            out.uid = owner.user
+        }
         out.gid = owner.group
     }
     take out
@@ -871,7 +1164,11 @@ fn awaits_filter(
 ) -> Result[bool, String] waits {
     Ok(
         seen.mode != Link
-            && !(stage == 0 && !index.unproven(stat) && recorded_as(Modified, stat, seen))
+            && !(
+                stage == 0
+                    && !index.unproven(stat)
+                    && recorded_as(recorded_times(work.times, seen), stat, seen)
+            )
             && option.is_some(conversion_in(mut repo, mut work.dirs.real, name, false)?.filter),
     )
 }
@@ -888,7 +1185,7 @@ fn finish_entry_state(
 ) -> Result[RowState, String] waits {
     let settled = stage == 0
         && !index.unproven(stat)
-        && recorded_as(recorded_times(work.times), stat, seen)
+        && recorded_as(recorded_times(work.times, seen), stat, seen)
     if seen.size == 0
         && seen.mode != Link
         && option.is_none(conversion_in(mut repo, mut work.dirs.real, name, false)?.filter) {
@@ -1075,11 +1372,7 @@ fn outdated(
     row: index.Entry,
     seen: Seen,
 ) -> Result[bool, String] waits {
-    let times: FileTimes = if work.times == Seconds {
-        Seconds
-    } else {
-        Modified
-    }
+    let times = recorded_times(work.times, seen)
     if row.mode == Submodule
         || row.mode == Link
         || row.stat.inode == 0
@@ -1160,17 +1453,17 @@ fn put_file(
 ) -> Result[Seen, String] waits {
     let Some(body) = content else {
         place_partial(work.root, mut work.dirs.real, name)?
-        let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+        let Some(seen) = look_both(work.root, mut work.dirs.real, name, mode)? else {
             return Error("file '\(string.lossy_utf8(name))' disappeared")
         }
-        return Ok(seen_as(stat, mode))
+        return Ok(seen)
     }
     if (mode == Link && work.symlinks) || mode == Executable {
         create_special(work.root, mut work.dirs.real, name, mode, body)?
-        let Some(stat) = look(work.root, mut work.dirs.real, name)? else {
+        let Some(seen) = look_both(work.root, mut work.dirs.real, name, mode)? else {
             return Error("'\(string.lossy_utf8(name))' disappeared")
         }
-        return Ok(seen_as(stat, mode))
+        return Ok(seen)
     }
     match create_file(work.root, mut work.dirs.real, name, mode, body)? {
         Some(seen) => Ok(seen),
@@ -1193,13 +1486,24 @@ fn create_file(
     }
     let written = host.write(mut file, body)
     let stat = host.stat_file(mut file)
+    let pm = if !real.no_posix {
+        result.ok(host.posix_metadata_file(file))
+    } else {
+        None
+    }
     let closed = host.close(take file)
     if result.is_err(written) || result.is_err(closed) {
         remove_path(root, mut real, name)
             ?=> |_| "cannot write '\(string.lossy_utf8(name))', or remove what was written"
         return Error("cannot write '\(string.lossy_utf8(name))'")
     }
-    Ok(Some(seen_as(stat ?=> |_| "cannot inspect '\(string.lossy_utf8(name))'", mode)))
+    let st = stat ?=> |_| "cannot inspect '\(string.lossy_utf8(name))'"
+    Ok(Some(
+        match pm {
+            Some(meta) => seen_both(st, meta, mode),
+            None => seen_as(st, mode),
+        },
+    ))
 }
 
 fn has_no_entries(root: Dir, name: String) -> bool waits {
@@ -1385,9 +1689,12 @@ fn precheck_rows(
             let row = view rows[at]
             let name = object.path_bytes(row.path)
             list.put_word_le(mut packed, at)
+            list.put_word_le(mut packed, row.stat.ctime)
+            list.put_word_le(mut packed, index.trusted_ctime_ns(row.stat))
             list.put_word_le(mut packed, row.stat.mtime)
             list.put_word_le(mut packed, row.stat.mtime_ns)
             list.put_word_le(mut packed, row.stat.inode)
+            list.put_word_le(mut packed, row.stat.uid)
             list.put_word_le(mut packed, row.stat.size)
             list.put_word_le(mut packed, int.narrow::[u64, u32](list.len(name)))
             list.push(mut packed, mode_code(row.mode))
@@ -1483,9 +1790,12 @@ fn precheck_data(
                     let raw_id = index.scan_raw_id(from, data)
                     let racy = index.scan_racy(from, data)
                     list.put_word_le(mut buffers[part], row_idx)
+                    list.put_word_le(mut buffers[part], stat.ctime)
+                    list.put_word_le(mut buffers[part], index.trusted_ctime_ns(stat))
                     list.put_word_le(mut buffers[part], stat.mtime)
                     list.put_word_le(mut buffers[part], stat.mtime_ns)
                     list.put_word_le(mut buffers[part], stat.inode)
+                    list.put_word_le(mut buffers[part], stat.uid)
                     list.put_word_le(mut buffers[part], stat.size)
                     list.put_word_le(mut buffers[part], int.narrow::[u64, u32](list.len(name)))
                     list.push(mut buffers[part], mode_code(mode))
@@ -1561,19 +1871,26 @@ fn run_prechecks(
         precheck_slice,
         scoped fn(take group: Bytes) -> Result[(), ()] waits {
             let mut pos = 0u64
-            while pos + 34 <= list.len(group) {
+            while pos + 47 <= list.len(group) {
                 let at: u64 = list.word_le(group, pos)
                 let size: u64 = list.word_le(group, pos + 8)
                 let mod_u: u64 = list.word_le(group, pos + 16)
-                let inode: u64 = list.word_le(group, pos + 24)
-                let tag = group[pos + 32]
-                let mode = group[pos + 33]
-                pos += 34
+                let chg_u: u64 = list.word_le(group, pos + 24)
+                let inode: u64 = list.word_le(group, pos + 32)
+                let uid: u32 = list.word_le(group, pos + 40)
+                let tag = group[pos + 44]
+                let mode = group[pos + 45]
+                let flags = group[pos + 46]
+                pos += 47
                 let seen = Seen(
                     mode: code_mode(mode),
                     size,
                     modified_ns: int.narrow::[u64, i64](mod_u),
+                    changed_ns: int.narrow::[u64, i64](chg_u),
                     inode,
+                    uid,
+                    has_posix: flags & 1u8 != 0u8,
+                    has_inode: flags & 2u8 != 0u8,
                 )
                 out[at] = match tag {
                     1u8 => Clean(seen),
@@ -1600,15 +1917,25 @@ fn close_opened(take opened: Option[HostFile]) waits {
 }
 
 fn push_precheck(mut out: Bytes, at: u64, tag: u8, seen: Seen) {
-    if seen.modified_ns < 0 {
+    if seen.modified_ns < 0 || seen.has_posix && seen.changed_ns < 0 {
         return
+    }
+    let mut flags = 0u8
+    if seen.has_posix {
+        flags |= 1u8
+    }
+    if seen.has_inode {
+        flags |= 2u8
     }
     list.put_word_le(mut out, at)
     list.put_word_le(mut out, seen.size)
     list.put_word_le(mut out, int.narrow::[i64, u64](seen.modified_ns))
+    list.put_word_le(mut out, int.narrow::[i64, u64](seen.changed_ns))
     list.put_word_le(mut out, seen.inode)
+    list.put_word_le(mut out, seen.uid)
     list.push(mut out, tag)
     list.push(mut out, mode_code(seen.mode))
+    list.push(mut out, flags)
 }
 
 fn push_absent(mut out: Bytes, at: u64) {
@@ -1616,13 +1943,19 @@ fn push_absent(mut out: Bytes, at: u64) {
     list.put_word_le(mut out, 0u64)
     list.put_word_le(mut out, 0u64)
     list.put_word_le(mut out, 0u64)
+    list.put_word_le(mut out, 0u64)
+    list.put_word_le(mut out, 0u32)
     list.push(mut out, 2u8)
+    list.push(mut out, 0u8)
     list.push(mut out, 0u8)
 }
 
 fn precheck_slice(take slice: PrecheckSlice) -> Bytes waits {
     let mut real = folders()
     real.near_room = slice.room
+    real
+        .no_posix = result
+        .is_err(host.restrict(slice.worktree, [host.ReadPosixMetadata, host.ClassifyExecutable]))
     let mut body: Bytes = []
     let format: object.Format = if slice.sha256 {
         Sha256
@@ -1632,24 +1965,22 @@ fn precheck_slice(take slice: PrecheckSlice) -> Bytes waits {
     let id_w = object.width(format)
     let times = code_times(slice.times)
     let empty_blob = object.identify(format, Blob, [])
-    let settled_times: FileTimes = if times == Seconds {
-        Seconds
-    } else {
-        Modified
-    }
     let mut out: Bytes = list.with_capacity(list.len(slice.packed) / 2)
     let mut pos = 0u64
     let end = list.len(slice.packed)
-    while pos + 30 + id_w <= end {
+    while pos + 42 + id_w <= end {
         let at: u64 = list.word_le(slice.packed, pos)
-        let mtime: u32 = list.word_le(slice.packed, pos + 8)
-        let mtime_ns: u32 = list.word_le(slice.packed, pos + 12)
-        let inode: u32 = list.word_le(slice.packed, pos + 16)
-        let size: u32 = list.word_le(slice.packed, pos + 20)
-        let name_len: u64 = int.widen(list.word_le::[u32](slice.packed, pos + 24))
-        let row_mode = code_mode(slice.packed[pos + 28])
-        let unproven = slice.packed[pos + 29] != 0u8
-        let id_start = pos + 30
+        let ctime: u32 = list.word_le(slice.packed, pos + 8)
+        let ctime_ns: u32 = list.word_le(slice.packed, pos + 12)
+        let mtime: u32 = list.word_le(slice.packed, pos + 16)
+        let mtime_ns: u32 = list.word_le(slice.packed, pos + 20)
+        let inode: u32 = list.word_le(slice.packed, pos + 24)
+        let uid: u32 = list.word_le(slice.packed, pos + 28)
+        let size: u32 = list.word_le(slice.packed, pos + 32)
+        let name_len: u64 = int.widen(list.word_le::[u32](slice.packed, pos + 36))
+        let row_mode = code_mode(slice.packed[pos + 40])
+        let unproven = slice.packed[pos + 41] != 0u8
+        let id_start = pos + 42
         let name_start = id_start + id_w
         let next = name_start + name_len
         if next > end {
@@ -1658,6 +1989,30 @@ fn precheck_slice(take slice: PrecheckSlice) -> Bytes waits {
         pos = next
         let name = list.slice(slice.packed, name_start, next)
         if !slice.contents {
+            if !real.no_posix && times != Modified {
+                match look_posix_at(slice.worktree, mut real, name) {
+                    Ok(Some(meta)) => {
+                        if let Some(
+                            mode,
+                        ) = posix_mode(meta, slice.filemode, slice.symlinks, row_mode) {
+                            push_precheck(mut out, at, 1u8, seen_posix(meta, mode))
+                        }
+                        continue
+                    },
+                    Ok(None) => {
+                        push_absent(mut out, at)
+                        continue
+                    },
+                    Error(Unseen(why: Denied, ..)) => {
+                        if !matches_denied(stat_path(slice.worktree, mut real, name)) {
+                            real.no_posix = true
+                        } else {
+                            continue
+                        }
+                    },
+                    Error(_) => continue,
+                }
+            }
             match look_at(slice.worktree, mut real, name) {
                 Ok(Some(stat)) => push_precheck(mut out, at, 1u8, seen_as(stat, row_mode)),
                 Ok(None) => push_absent(mut out, at),
@@ -1667,36 +2022,35 @@ fn precheck_slice(take slice: PrecheckSlice) -> Bytes waits {
         }
         let mut seen_opt: Option[Seen] = None
         let mut opened: Option[HostFile] = None
-        let direct = slice.filemode && row_mode != Link
         let mut abort = false
-        if direct {
-            match find_above(slice.worktree, mut real, name) {
-                Ok(Real) => match read_path_file(slice.worktree, mut real, name) {
-                    Ok(take file) => {
-                        let mut held = take file
-                        match host.stat_file(mut held) {
-                            Ok(stat) => match file_mode(mut held, name) {
-                                Ok(mode) => {
-                                    seen_opt = Some(seen_as(stat, mode))
-                                    opened = Some(take held)
-                                },
-                                Error(_) => {
-                                    let _ = host.close(take held)
-                                    abort = true
-                                },
-                            },
-                            Error(_) => {
-                                let _ = host.close(take held)
-                                abort = true
-                            },
+        if !real.no_posix {
+            match look_posix_at(slice.worktree, mut real, name) {
+                Ok(Some(meta)) => {
+                    let Some(
+                        mode,
+                    ) = posix_mode(meta, slice.filemode, slice.symlinks, row_mode) else {
+                        continue
+                    }
+                    if times == Modified {
+                        let Ok(Some(stat)) = look_at(slice.worktree, mut real, name) else {
+                            continue
                         }
-                    },
-                    Error(NotFound) => {
-                        abort = true
-                    },
-                    Error(_) => (),
+                        seen_opt = Some(seen_both(stat, meta, mode))
+                    } else {
+                        seen_opt = Some(seen_posix(meta, mode))
+                    }
                 },
-                _ => {
+                Ok(None) => {
+                    abort = true
+                },
+                Error(Unseen(why: Denied, ..)) => {
+                    if matches_denied(stat_path(slice.worktree, mut real, name)) {
+                        abort = true
+                    } else {
+                        real.no_posix = true
+                    }
+                },
+                Error(_) => {
                     abort = true
                 },
             }
@@ -1705,45 +2059,83 @@ fn precheck_slice(take slice: PrecheckSlice) -> Bytes waits {
             continue
         }
         if option.is_none(seen_opt) {
-            let Ok(Some(stat)) = look_at(slice.worktree, mut real, name) else {
-                continue
-            }
-            match stat.kind {
-                Symlink => {
-                    seen_opt = Some(seen_as(stat, Link))
-                },
-                File => if !slice.symlinks && row_mode == Link {
-                    seen_opt = Some(seen_as(stat, Link))
-                } else if !slice.filemode {
-                    let mode: tree.Mode = if row_mode == Executable {
-                        Executable
-                    } else {
-                        File
-                    }
-                    seen_opt = Some(seen_as(stat, mode))
-                } else if direct {
-                    seen_opt = Some(seen_as(stat, File))
-                } else {
-                    match read_path_file(slice.worktree, mut real, name) {
+            let direct = slice.filemode && row_mode != Link
+            if direct {
+                match find_above(slice.worktree, mut real, name) {
+                    Ok(Real) => match read_path_file(slice.worktree, mut real, name) {
                         Ok(take file) => {
                             let mut held = take file
-                            match file_mode(mut held, name) {
-                                Ok(mode) => {
-                                    seen_opt = Some(seen_as(stat, mode))
-                                    opened = Some(take held)
+                            match host.stat_file(mut held) {
+                                Ok(stat) => match file_mode(mut held, name) {
+                                    Ok(mode) => {
+                                        seen_opt = Some(seen_as(stat, mode))
+                                        opened = Some(take held)
+                                    },
+                                    Error(_) => {
+                                        let _ = host.close(take held)
+                                        abort = true
+                                    },
                                 },
                                 Error(_) => {
                                     let _ = host.close(take held)
-                                    continue
+                                    abort = true
                                 },
                             }
                         },
-                        Error(_) => {
-                            seen_opt = Some(seen_as(stat, File))
+                        Error(NotFound) => {
+                            abort = true
                         },
-                    }
-                },
-                Directory | Other => continue,
+                        Error(_) => (),
+                    },
+                    _ => {
+                        abort = true
+                    },
+                }
+            }
+            if abort {
+                continue
+            }
+            if option.is_none(seen_opt) {
+                let Ok(Some(stat)) = look_at(slice.worktree, mut real, name) else {
+                    continue
+                }
+                match stat.kind {
+                    Symlink => {
+                        seen_opt = Some(seen_as(stat, Link))
+                    },
+                    File => if !slice.symlinks && row_mode == Link {
+                        seen_opt = Some(seen_as(stat, Link))
+                    } else if !slice.filemode {
+                        let mode: tree.Mode = if row_mode == Executable {
+                            Executable
+                        } else {
+                            File
+                        }
+                        seen_opt = Some(seen_as(stat, mode))
+                    } else if direct {
+                        seen_opt = Some(seen_as(stat, File))
+                    } else {
+                        match read_path_file(slice.worktree, mut real, name) {
+                            Ok(take file) => {
+                                let mut held = take file
+                                match file_mode(mut held, name) {
+                                    Ok(mode) => {
+                                        seen_opt = Some(seen_as(stat, mode))
+                                        opened = Some(take held)
+                                    },
+                                    Error(_) => {
+                                        let _ = host.close(take held)
+                                        continue
+                                    },
+                                }
+                            },
+                            Error(_) => {
+                                seen_opt = Some(seen_as(stat, File))
+                            },
+                        }
+                    },
+                    Directory | Other => continue,
+                }
             }
         }
         let Some(seen) = seen_opt else {
@@ -1760,27 +2152,26 @@ fn precheck_slice(take slice: PrecheckSlice) -> Bytes waits {
             push_precheck(mut out, at, 3u8, seen)
             continue
         }
-        let stat = index.Stat(
-            ctime: 0,
-            ctime_ns: if unproven {
-                1
-            } else {
-                0
-            },
+        let mut stat = index.Stat(
+            ctime,
+            ctime_ns,
             mtime,
             mtime_ns,
             device: 0,
             inode,
-            uid: 0,
+            uid,
             gid: 0,
             size,
         )
-        if times != Changed && !unproven && seen.size != 0 && recorded_as(times, stat, seen) {
+        if unproven {
+            index.doubt(mut stat)
+        }
+        if proves(times, stat, seen) {
             close_opened(take opened)
             push_precheck(mut out, at, 1u8, seen)
             continue
         }
-        let settled = !unproven && recorded_as(settled_times, stat, seen)
+        let settled = !unproven && recorded_as(recorded_times(times, seen), stat, seen)
         if seen.size == 0 && seen.mode != Link {
             close_opened(take opened)
             if settled && size == 0 {

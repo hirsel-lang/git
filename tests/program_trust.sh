@@ -1,6 +1,6 @@
 #!/bin/sh
-# Without a safe.directory exception the client cannot verify even an owned repository.
-# Make every attempted launch visible independently of the exit status.
+# Under GIT_TEST_ASSUME_DIFFERENT_OWNER=1, without a safe.directory exception the client must
+# refuse repo-configured programs without launching them.
 set -eu
 client=$1
 temp=$(cd "$(mktemp -d)" && pwd -P)
@@ -14,17 +14,19 @@ export MARK=$temp/started PATH=$temp:$PATH
 printf '%s\n' '#!/bin/sh' 'echo started >>"$MARK"' >git-external
 chmod +x git-external
 refused() {
-	if "$client" "$@" >"$temp/out" 2>"$temp/err" || test -e "$MARK"; then
+	if GIT_TEST_ASSUME_DIFFERENT_OWNER=1 "$client" "$@" >"$temp/out" 2>"$temp/err" || test -e "$MARK"; then
 		echo "expected a refusal without a launch for $*" >&2
 		exit 1
 	fi
 	test -s "$temp/err"
-	if ! grep -Eq "cannot check who owns|not a git command|unsupported shell alias" "$temp/err"; then head -n 2 "$temp/err"; exit 1; fi
+	if ! grep -Eq "detected dubious ownership|cannot check who owns|not a git command|unsupported shell alias" "$temp/err"; then head -n 2 "$temp/err"; exit 1; fi
 }
 for format in sha1 sha256; do
 	git init -q --object-format="$format" -b main "$temp/$format"
 	cd "$temp/$format"
 	for i in 1 2 3; do echo "$i" >f; git add f; git commit -qm "$i"; done
+	# An owned repository is trusted without safe.directory.
+	test "$("$client" rev-parse --git-dir)" = ".git"
 	for kind in openpgp x509 ssh; do
 		git config gpg.format "$kind"
 		git config gpg."$kind".program git-external
@@ -50,7 +52,7 @@ for format in sha1 sha256; do
 	echo edited >f
 	refused add f
 	refused hash-object -w f
-	test "$("$client" hash-object f)" = "$(git -C "$temp" hash-object --no-filters "$PWD/f")"
+	test "$(GIT_TEST_ASSUME_DIFFERENT_OWNER=1 "$client" hash-object f)" = "$(git -C "$temp" hash-object --no-filters "$PWD/f")"
 	test ! -e "$MARK"
 	refused restore f
 	refused cat-file --filters HEAD:f
@@ -90,13 +92,13 @@ for format in sha1 sha256; do
 	git config sendemail.toCmd git-external
 	git config sendemail.ccCmd git-external
 	git config sendemail.headerCmd git-external
-	"$client" send-email --dry-run --quiet --from='A <a@example.org>' --to='b@example.org' "$temp/p.patch" >/dev/null
+	GIT_TEST_ASSUME_DIFFERENT_OWNER=1 "$client" send-email --dry-run --quiet --from='A <a@example.org>' --to='b@example.org' "$temp/p.patch" >/dev/null
 	test ! -e "$MARK"
 	git config --remove-section sendemail
 	# Positive control for all three ways to reach the marker program.
-	for cmd in run-local external; do "$client" -c safe.directory='*' "$cmd"; done
-	"$client" -c safe.directory='*' submodule --quiet foreach git-external
-	"$client" -c safe.directory='*' submodule --quiet update --force
+	for cmd in run-local external; do GIT_TEST_ASSUME_DIFFERENT_OWNER=1 "$client" -c safe.directory='*' "$cmd"; done
+	GIT_TEST_ASSUME_DIFFERENT_OWNER=1 "$client" -c safe.directory='*' submodule --quiet foreach git-external
+	GIT_TEST_ASSUME_DIFFERENT_OWNER=1 "$client" -c safe.directory='*' submodule --quiet update --force
 	test "$(wc -l <"$MARK")" -eq 4
 	rm "$MARK"
 	echo "$format program ownership checks passed"
