@@ -2,6 +2,7 @@
 # Outside CI, an installed 2.53.0 is used as it is. The macOS build has PCRE2 and Git's own regular
 # expressions instead of the system's, as the Linux packages do.
 # The wrapper needs bash: dash drops environment variables with names such as a.b-c.
+# It keeps a GIT_EXEC_PATH that is set, as an installed Git does.
 STOCK_READY := yes
 STOCK_VERSION := 2.53.0
 STOCK := $(CURDIR)/target/stock-git-$(STOCK_VERSION)
@@ -52,7 +53,7 @@ stock-git:
 				USE_LIBPCRE=1 LIBPCREDIR="$$STOCK/usr" NO_REGEX=1 NO_GETTEXT=1 NO_TCLTK=1 PERL_PATH=/usr/bin/perl NO_PYTHON=1 NO_EXPAT=1 NO_OPENSSL=1 install >"$$STOCK/log" 2>&1 || \
 				{ tail -n 40 "$$STOCK/log" >&2; exit 1; }; \
 		fi; \
-		printf '#!/bin/bash\ncase "$$*" in *init.templateDir=*) ;; *) export GIT_TEMPLATE_DIR="$${GIT_TEMPLATE_DIR-%s}";; esac\nGIT_EXEC_PATH="%s" exec "%s" "$$@"\n' \
+		printf '#!/bin/bash\ncase "$$*" in *init.templateDir=*) ;; *) export GIT_TEMPLATE_DIR="$${GIT_TEMPLATE_DIR-%s}";; esac\nGIT_EXEC_PATH="$${GIT_EXEC_PATH:-%s}" exec "%s" "$$@"\n' \
 			"$$STOCK/usr/share/git-core/templates" "$$STOCK/usr/lib/git-core" "$$STOCK/usr/bin/git" >"$$STOCK/bin/git"; \
 		chmod +x "$$STOCK/bin/git"; \
 		echo "$$digest" >"$$STOCK/digest"; \
