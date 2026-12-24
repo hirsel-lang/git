@@ -1579,7 +1579,7 @@ fn is_directory(kind: Kind) -> bool noalloc {
     }
 }
 
-type Precheck: key + send = Unchecked | Clean(Seen) | Absent | Changed(Status, Seen)
+type Precheck: key + send = Unchecked | Verified | Clean(Seen) | Absent | Changed(Status, Seen)
 
 type PrecheckSlice: cross {
     worktree: Dir,
@@ -1739,6 +1739,154 @@ fn precheck_rows(
     run_prechecks(tasks, parts, take work, list.len(rows))
 }
 
+// A contiguous run of v2/v3 records, cut at row boundaries found by scan_meta.
+type IndexSlice: cross {
+    worktree: Dir,
+    filemode: bool,
+    width: u64,
+    written: i64,
+    room: u64,
+    data: Bytes,
+}
+
+fn verify_slice(take part: IndexSlice) -> Bytes waits {
+    let mut real = folders()
+    real.near_room = part.room
+    let mut out: Bytes = []
+    let mut at = 0u64
+    let data = view part.data
+    while at < list.len(data) {
+        let start = at
+        let name = start + 42 + part.width
+        let size: u64 = int.widen(list.word_be::[u16](data, name - 2))
+        if size >= 4095 {
+            return []
+        }
+        let end = name + size
+        at = start + (end - start) / 8 * 8 + 8
+        let mode = list.word_be::[u32](data, start + 24)
+        if mode != 0x81a4 && mode != 0x81ed {
+            return []
+        }
+        let mtime: i64 = int.widen(list.word_be::[u32](data, start + 8))
+        if mtime >= part.written {
+            list.push(mut out, 0u8)
+            continue
+        }
+        let path = list.slice(data, name, end)
+        if string.view_utf8(path) == None {
+            return []
+        }
+        let Ok(Some(meta)) = look_posix_at(part.worktree, mut real, path) else {
+            list.push(mut out, 0u8)
+            continue
+        }
+        let File = meta.kind else {
+            list.push(mut out, 0u8)
+            continue
+        }
+        let ctime: i64 = int.widen(list.word_be::[u32](data, start))
+        let cns = list.word_be::[u32](data, start + 4)
+        let mns = list.word_be::[u32](data, start + 12)
+        let verified = meta.size != 0
+            && meta.size == int.widen::[u32, u64](list.word_be(data, start + 36))
+            && (!part.filemode || (mode == 0x81ed) == (meta.mode & 64u16 != 0u16))
+            && mns < 1000000000
+            && cns < 1000000000
+            && meta.modified_ns == mtime * 1000000000 + int.widen(mns)
+            && meta.changed_ns == ctime * 1000000000 + int.widen(cns)
+            && meta.uid == list.word_be::[u32](data, start + 28)
+        list.push(
+            mut out,
+            if verified {
+                1u8
+            } else {
+                0u8
+            },
+        )
+    }
+    take out
+}
+
+fn verify_index(
+    repo: Repository,
+    worktree: Dir,
+    data: Bytes,
+    written_ns: i64,
+    offsets: List[u64],
+    tail: u64,
+) -> Bytes waits {
+    let count = list.len(offsets)
+    let Some((tasks, workers)) = precheck_workers(repo, count) else {
+        return []
+    }
+    if repo.file_times != Changed
+        || result
+            .is_err(host.restrict(worktree, [host.ReadPosixMetadata, host.ClassifyExecutable])) {
+        return []
+    }
+    let parts = order.min(workers, count / 1000)
+    // Keep parallel content checks for a newly written tree.
+    let mut recent = 0u64
+    for part in 0u64 .. parts {
+        let row = offsets[part * count / parts]
+        let stamp: i64 = int.widen(list.word_be::[u32](data, row + 8))
+        if stamp >= written_ns / 1000000000 {
+            recent += 1
+        }
+    }
+    if recent * 2 > parts {
+        return []
+    }
+    let room = folder_room(repo, count) / parts
+    let mut work: List[wire.Work[IndexSlice]] = list.with_capacity(parts)
+    for part in 0u64 .. parts {
+        let (start, end) = task.part_range(count, parts, part)
+        let stop = if end == count {
+            tail
+        } else {
+            offsets[end]
+        }
+        let block = list.slice(data, offsets[start], stop)
+        list.push(
+            mut work,
+            wire.Work(
+                budget: 8388608,
+                input: IndexSlice(
+                    worktree,
+                    filemode: repo.trust_filemode,
+                    width: object.width(repo.format),
+                    written: written_ns / 1000000000,
+                    room,
+                    data: clone(block),
+                ),
+            ),
+        )
+    }
+    list.reverse(mut work)
+    let mut out: Bytes = list.with_capacity(count)
+    let result = wire.each_ordered(
+        tasks,
+        parts,
+        scoped fn() -> Option[wire.Work[IndexSlice]] waits {
+            list.pop(mut work)
+        },
+        verify_slice,
+        scoped fn(take group: Bytes) -> Result[(), ()] waits {
+            if list.is_empty(group) {
+                return Error(())
+            }
+            list.append(mut out, group)
+            Ok(())
+        },
+    )
+    if let Ok(_) = result && list.len(out) == count {
+        take out
+    } else {
+        []
+    }
+}
+
 fn precheck_data(
     repo: Repository,
     worktree: Dir,
@@ -1746,12 +1894,31 @@ fn precheck_data(
     written_ns: i64,
     count: u64,
     live: u64,
+    offsets: List[u64],
+    tail: u64,
     roots: Pathspec,
     file_times: FileTimes,
     contents: bool,
 ) -> List[Precheck] waits {
     let Some((tasks, workers)) = precheck_workers(repo, live) else {
         return []
+    }
+    if live == count && selects_everything(roots) && file_times == Changed {
+        let flags = verify_index(repo, worktree, data, written_ns, offsets, tail)
+        if list.len(flags) == count {
+            let mut out: List[Precheck] = list.with_capacity(count)
+            for flag in flags {
+                list.push(
+                    mut out,
+                    if flag == 1u8 {
+                        Verified
+                    } else {
+                        Unchecked
+                    },
+                )
+            }
+            return take out
+        }
     }
     let parts = order.min(workers, live / 1000)
     if parts <= 1 {
