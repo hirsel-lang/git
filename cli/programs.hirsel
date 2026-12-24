@@ -1,9 +1,43 @@
-pkg type Host: send {
+type Executor: send {
+    host: HostExec,
+    tasks: Tasks,
+}
+
+type Commands: send {
     pack: PackStarter,
+    serve: fn(take (Executor, Request)) -> Result[(Completion, Bytes), String] waits,
+    run: fn(take (Executor, Call, Sender[support_stopping.Event])) -> Result[(), String] waits,
+    driver: DriverHost,
+    start: fn(take (DriverHost, Receiver[git.repository.DriverRequest], Receiver[()])) waits,
+}
+
+pkg type Host: send {
+    commands: Commands,
     err: Stderr,
-    ask: Sender[Request],
-    drivers: Sender[git.repository.DriverRequest],
-    direct_diff: Sender[()],
+    events: Sender[support_stopping.Event],
+    drivers: Option[Drivers],
+}
+
+pkg fn hosted(
+    host: HostExec,
+    tasks: Tasks,
+    root: Dir,
+    vars: Env,
+    err: Stderr,
+    events: Sender[support_stopping.Event],
+) -> Host {
+    Host(
+        err,
+        events: channel.sender(events),
+        commands: Commands(
+            pack: PackStarter(source: Executor(host, tasks), run: stream_pack),
+            serve,
+            run: interactive,
+            driver: DriverHost(host, tasks, root, vars, err),
+            start: drivers,
+        ),
+        drivers: None,
+    )
 }
 
 pkg type Call: send {
@@ -11,73 +45,63 @@ pkg type Call: send {
     cwd: String,
     file: Option[String],
     set: List[(String, Bytes)],
-    input: Option[Receiver[Bytes]],
-    answer: Sender[Result[(), String]],
+    input: Option[(Receiver[Bytes], Sender[Result[(), String]])],
 }
 
 pkg type Page {
     send: Sender[Bytes],
     answer: Receiver[Result[(), String]],
+    worker: Option[Task[Result[(), String]]],
 }
 
 pkg fn another(h: Option[Host]) -> Option[Host] {
     if let Some(one) = view h {
         return Some(Host(
-            pack: one.pack,
+            commands: one.commands,
             err: one.err,
-            ask: channel.sender(one.ask),
-            drivers: channel.sender(one.drivers),
-            direct_diff: channel.sender(one.direct_diff),
+            events: channel.sender(one.events),
+            drivers: another_driver(one.drivers),
         ))
     }
     None
 }
 
-pkg fn serve(
-    take work: (HostExec, Tasks, Receiver[Request], Sender[support_stopping.Event]),
-) waits {
-    let mut paging: Option[Task[()]] = None
-    while let Ok(take call) = channel.receive(work.2) {
-        match take call {
-            Interactive(take page) => {
-                if option.is_some(page.input) {
-                    paging = Some(task.spawn(
-                        work.1,
-                        bytes 262144,
-                        (work.0, take page, channel.sender(work.3)),
-                        pump,
-                    ))
-                } else {
-                    let _ = channel.send(page.answer, run(work.0, page, work.3))
-                }
-            },
-            Command(take job) => {
-                let _ = channel.send(job.answer, execute(work.0, work.1, job))
-            },
-            Pipe(take job) => {
-                let _ = channel.send(
-                    job.answer,
-                    pipe_run(work.0, work.1, job.cwd, job.name, [], job.input),
-                )
-            },
-        }
-    }
-    if let Some(take running) = take paging {
-        let _ = task.join(take running)
+type Request: send = Command(Job) | Pipe(String, String, Bytes)
+
+pkg const COMMAND_BYTES: u64 = 1048576
+
+fn serve(take work: (Executor, Request)) -> Result[(Completion, Bytes), String] waits {
+    match view work.1 {
+        Command(job) => execute(work.0.host, work.0.tasks, job),
+        Pipe(cwd, name, input) => pipe_run(work.0.host, work.0.tasks, cwd, name, [], input),
     }
 }
 
-fn pump(take work: (HostExec, Call, Sender[support_stopping.Event])) waits {
-    let _ = channel.send(work.1.answer, run(work.0, work.1, work.2))
+fn request(h: Host, name: String, take job: Request) -> Result[(Completion, Bytes), String] waits {
+    let source = h.commands.pack.source
+    let worker = task.spawn(source.tasks, bytes COMMAND_BYTES, (source, take job), h.commands.serve)
+    task.join(take worker) ?=> |_| "cannot start '\(name)'"
 }
 
-pkg type Request: send = Interactive(Call) | Command(Job) | Pipe(Piped)
+fn interactive(
+    take work: (Executor, Call, Sender[support_stopping.Event]),
+) -> Result[(), String] waits {
+    run(work.0.host, work.1, work.2)
+}
 
-type Piped: send {
-    name: String,
-    cwd: String,
-    input: Bytes,
-    answer: Sender[Result[(Completion, Bytes), String]],
+fn start_interactive(h: Host, take call: Call) -> Task[Result[(), String]] {
+    let source = h.commands.pack.source
+    let budget = if option.is_some(call.input) {
+        262144u64
+    } else {
+        COMMAND_BYTES
+    }
+    task.spawn(
+        source.tasks,
+        bytes budget,
+        (source, take call, channel.sender(h.events)),
+        h.commands.run,
+    )
 }
 
 type Output: send = Show | Collect | Suppress | Relay(Sender[Bytes])
@@ -91,7 +115,6 @@ type Job: send {
     search_only: bool,
     output: Output,
     input: Option[Bytes],
-    answer: Sender[Result[(Completion, Bytes), String]],
 }
 
 pkg type Completion: send = Missing | Status(u8) | Signal(u8)
@@ -323,16 +346,7 @@ pkg fn pipe(
     let Some(h) = view programs else {
         return Error("unsupported program '\(name)'")
     }
-    let (answer, done) = channel.new::[Result[(Completion, Bytes), String]](1)
-    let job = Piped(
-        name: clone(name),
-        cwd: support_location.top(cwd),
-        input: take input,
-        answer: take answer,
-    )
-    let _ = channel.send(h.ask, Pipe(take job))
-    let reply = channel.receive(done) ?=> |_| "cannot start '\(name)'"
-    take reply
+    request(h, name, Pipe(support_location.top(cwd), clone(name), take input))
 }
 
 fn pipe_run(
@@ -403,7 +417,6 @@ fn ask(
     let Some(h) = view programs else {
         return Error("unsupported program '\(name)'")
     }
-    let (answer, done) = channel.new::[Result[(Completion, Bytes), String]](1)
     let job = Job(
         name: clone(name),
         args: clone(args),
@@ -413,11 +426,8 @@ fn ask(
         search_only,
         output: take output,
         input: take input,
-        answer: take answer,
     )
-    let _ = channel.send(h.ask, Command(take job))
-    let reply = channel.receive(done) ?=> |_| "cannot start '\(name)'"
-    take reply
+    request(h, name, Command(take job))
 }
 
 fn run(
@@ -460,8 +470,8 @@ fn run(
             "\(why)\nerror: unable to start editor '\(call.name)'"
         }
     let mut one = take child
-    if let Some(input) = view call.input {
-        let _ = channel.send(call.answer, Ok(()))
+    if let Some((input, answer)) = view call.input {
+        let _ = channel.send(answer, Ok(()))
         let mut broken = false
         if let Some(take pipe) = writer {
             let mut out = take pipe
@@ -693,14 +703,12 @@ pkg fn edit_file(
     if let Some(file) = index {
         list.push(mut set, ("GIT_INDEX_FILE", git.repository.raw_bytes(file)))
     }
-    let (answer, done) = channel.new::[Result[(), String]](1)
     let call = Call(
         name: clone(name),
         cwd: clone(cwd),
         set: take set,
         file: Some(clone(path)),
         input: None,
-        answer: take answer,
     )
     let hint = stderr.is_terminal(h.err)
         && (git.settings.flag(found, "advice.waitingforeditor", true) ?=> |why| clone(why.why))
@@ -716,8 +724,7 @@ pkg fn edit_file(
             },
         )
     }
-    let _ = channel.send(h.ask, Interactive(take call))
-    let result = channel.receive(done) ?=> |_| "cannot start editor"
+    let result = task.join(start_interactive(h, take call)) ?=> |_| "cannot start editor"
     if hint && screen {
         let _ = stderr.write(h.err, "\r\u{1b}[K")
     }
@@ -740,17 +747,14 @@ pkg fn view_file(
             list.push(mut set, (clone(key), clone(string.as_bytes(value))))
         }
     }
-    let (answer, done) = channel.new::[Result[(), String]](1)
     let call = Call(
         name: clone(name),
         cwd: support_location.top(told.cwd),
         file: Some(clone(path)),
         set: take set,
         input: None,
-        answer: take answer,
     )
-    let _ = channel.send(h.ask, Interactive(take call))
-    let ended = channel.receive(done) ?=> |_| "cannot start pager"
+    let ended = task.join(start_interactive(h, take call)) ?=> |_| "cannot start pager"
     if let Error(why) = ended {
         if let Some(
             (line, _),
@@ -956,10 +960,9 @@ pkg fn choose(
         cwd: support_location.top(cwd),
         set: take set,
         file: None,
-        input: Some(take input),
-        answer: take answer,
+        input: Some((take input, take answer)),
     ))
-    diagnostics.page = Some(Page(send: take send, answer: take done))
+    diagnostics.page = Some(Page(send: take send, answer: take done, worker: None))
     diagnostics.out = None
     if !builtin
         || words[0] == "bisect"
@@ -980,7 +983,7 @@ pkg fn open_page(mut d: support_errors.Diagnostics) -> Result[(), String] waits 
     let Some(take call) = replace(mut d.pending_page, None) else {
         return Ok(())
     }
-    let result = start_page(d, take call)
+    let result = start_page(mut d, take call)
     if let Error(why) = result {
         d.page = None
         return support_errors.stop(mut d, 128, "error: \(why)\n")
@@ -988,23 +991,32 @@ pkg fn open_page(mut d: support_errors.Diagnostics) -> Result[(), String] waits 
     Ok(())
 }
 
-fn start_page(d: support_errors.Diagnostics, take call: Call) -> Result[(), String] waits {
-    let (Some(h), Some(page)) = (view d.programs, view d.page) else {
+fn start_page(mut d: support_errors.Diagnostics, take call: Call) -> Result[(), String] waits {
+    let Some(h) = view d.programs else {
         return Error("cannot start pager")
     }
-    let _ = channel.send(h.ask, Interactive(take call))
-    let reply = channel.receive(page.answer) ?=> |_| "cannot start pager"
-    take reply
+    if let Some(mut page) = d.page {
+        let worker = start_interactive(h, take call)
+        if let Ok(take reply) = channel.receive(page.answer) {
+            page.worker = Some(take worker)
+            return take reply
+        }
+        let ended = task.join(take worker) ?=> |_| "cannot start pager"
+        return take ended
+    }
+    Error("cannot start pager")
 }
 
-fn close_input(take page: Page) -> Receiver[Result[(), String]] {
-    let Page(send: _, answer: take answer) = page
-    take answer
+fn close_input(take page: Page) -> Option[Task[Result[(), String]]] {
+    let Page(worker: take worker, ..) = page
+    take worker
 }
 
 pkg fn finish_page(take page: Page) -> bool waits {
-    let done = close_input(take page)
-    result.is_ok(result.unwrap_or(channel.receive(done), Error("cannot wait for pager")))
+    let Some(take job) = close_input(take page) else {
+        return false
+    }
+    result.is_ok(result.unwrap_or(task.join(take job), Error("cannot wait for pager")))
 }
 
 pkg fn write(page: Page, data: Bytes) -> Result[(), String] waits {
@@ -1022,14 +1034,25 @@ pkg type Captured: send {
 const CAPTURED_BYTES: u64 = 134217728
 
 /// The memory for the task that runs such programs, which holds what they wrote.
-pkg const FILTER_BYTES: u64 = 536870912
+const FILTER_BYTES: u64 = 536870912
 
-pkg type Filter: send {
+pkg type Signer: send {
+    source: Executor,
+    run: fn(Executor, String, String, List[String], Bytes) -> Result[Captured, String] waits,
+}
+
+pkg fn signer(host: HostExec, tasks: Tasks) -> Signer {
+    Signer(source: Executor(host, tasks), run: sign)
+}
+
+pkg fn signed(
+    signer: Signer,
     cwd: String,
     name: String,
     args: List[String],
-    input: Bytes,
-    answer: Sender[Result[Captured, String]],
+    data: Bytes,
+) -> Result[Captured, String] waits {
+    signer.run(signer.source, cwd, name, args, data)
 }
 
 fn feed(take input: (WriteHalf, Bytes)) -> bool waits {
@@ -1052,14 +1075,26 @@ fn drain(take pipe: ReadHalf) -> Result[Bytes, String] waits {
     }
 }
 
-// The pager may still be consuming output when the next signature needs checking.
-pkg fn filters(take work: (HostExec, Tasks, Receiver[Filter])) waits {
-    while let Ok(take job) = channel.receive(work.2) {
-        let _ = channel.send(
-            job.answer,
-            capture(work.0, work.1, job.cwd, job.name, job.args, job.input),
-        )
-    }
+fn sign(
+    source: Executor,
+    cwd: String,
+    name: String,
+    args: List[String],
+    data: Bytes,
+) -> Result[Captured, String] waits {
+    let job = task.spawn(
+        source.tasks,
+        bytes FILTER_BYTES,
+        (source, clone(cwd), clone(name), clone(args), clone(data)),
+        signing_program,
+    )
+    task.join(take job) ?=> |_| "cannot run \(name)"
+}
+
+fn signing_program(
+    take work: (Executor, String, String, List[String], Bytes),
+) -> Result[Captured, String] waits {
+    capture(work.0.host, work.0.tasks, work.1, work.2, work.3, work.4)
 }
 
 // The line for a signing program that did not start. A name with a slash is not searched for.
@@ -1127,15 +1162,10 @@ fn capture(
 }
 
 // The typed launcher stays on the client side of the repository interface.
-type PackHost: send {
-    host: HostExec,
-    tasks: Tasks,
-}
-
 pkg type PackStarter: send {
-    source: PackHost,
+    source: Executor,
     run: fn(
-        PackHost,
+        Executor,
         String,
         u64,
         git.repository.PackHook,
@@ -1143,13 +1173,9 @@ pkg type PackStarter: send {
     ) -> Result[bool, String] waits,
 }
 
-pkg fn pack_starter(host: HostExec, tasks: Tasks) -> PackStarter {
-    PackStarter(source: PackHost(host, tasks), run: stream_pack)
-}
-
 pkg fn for_pack(programs: Option[Host]) -> Option[PackStarter] {
     if let Some(h) = view programs {
-        return Some(h.pack)
+        return Some(h.commands.pack)
     }
     None
 }
@@ -1189,13 +1215,13 @@ pkg fn run_pack(
 }
 
 fn stream_pack(
-    source: PackHost,
+    source: Executor,
     cwd: String,
     version: u64,
     request: git.repository.PackHook,
     send: scoped fn(git.repository.PackPiece) -> Result[(), String] waits,
 ) -> Result[bool, String] waits {
-    let PackHost(host, tasks) = source
+    let Executor(host, tasks) = source
     let mut args: List[Bytes] = []
     for arg in request.args {
         list.push(mut args, git.repository.raw_bytes(arg))
