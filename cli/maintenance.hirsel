@@ -12,21 +12,252 @@ const REGISTER_USAGE: String =
 const UNREGISTER_USAGE: String =
     "usage: git maintenance unregister [--config-file <path>] [--force]\n\n    --[no-]config-file <file>\n                          use given config file\n    -f, --[no-]force      return success even if repository was not registered\n\n"
 
-fn tasks_here() -> List[String] {
-    ["gc", "commit-graph", "pack-refs", "loose-objects", "incremental-repack"]
+fn all_tasks() -> List[String] {
+    [
+        "pack-refs",
+        "prefetch",
+        "reflog-expire",
+        "gc",
+        "loose-objects",
+        "incremental-repack",
+        "geometric-repack",
+        "commit-graph",
+        "worktree-prune",
+        "rerere-gc",
+    ]
 }
 
-// Git has these too.
-fn tasks_refused() -> List[String] {
-    ["prefetch", "reflog-expire", "worktree-prune", "rerere-gc", "geometric-repack"]
+fn schedule_rank(name: String) -> Option[u64] {
+    let mut lower = clone(name)
+    string.make_ascii_lower(mut lower)
+    match lower {
+        "none" => Some(0),
+        "hourly" => Some(1),
+        "daily" => Some(2),
+        "weekly" => Some(3),
+        _ => None,
+    }
+}
+
+fn config_int(repo: git.repository.Repository, key: String, default: i64) -> i64 {
+    let Some(raw) = git.repository.config_value(repo, key) else {
+        return default
+    }
+    match int.parse::[i64](raw) {
+        Ok(n) => n,
+        Error(_) => default,
+    }
+}
+
+fn strategy_defaults(
+    repo: git.repository.Repository,
+    strategy: String,
+    task: String,
+) -> (bool, u64) {
+    match strategy {
+        "incremental" => match task {
+            "gc" => (false, 0),
+            "prefetch" => (true, 1),
+            "commit-graph" => (true, 1),
+            "loose-objects" => (true, 2),
+            "incremental-repack" => (true, 2),
+            "pack-refs" => (true, 3),
+            _ => (false, 0),
+        },
+        "geometric" => match task {
+            "gc" => (false, 0),
+            "commit-graph" => (true, 1),
+            "pack-refs" => (true, 2),
+            "geometric-repack" => (true, 2),
+            "reflog-expire" => (true, 3),
+            "worktree-prune" => (true, 3),
+            "rerere-gc" => (true, 3),
+            _ => (false, 0),
+        },
+        "gc" => match task {
+            "gc" => (true, 2),
+            _ => (false, 0),
+        },
+        _ => match task {
+            "gc" => (true, 0),
+            _ => (false, 0),
+        },
+    }
+}
+
+fn select_tasks(
+    repo: git.repository.Repository,
+    explicit: List[String],
+    schedule: Option[u64],
+) -> Result[List[String], String] {
+    let strategy = match git.repository.config_value(repo, "maintenance.strategy") {
+        Some(raw) => {
+            let mut lower = clone(raw)
+            string.make_ascii_lower(mut lower)
+            if lower != "gc" && lower != "incremental" && lower != "geometric" {
+                return Error("unknown maintenance strategy: '\(raw)'")
+            }
+            take lower
+        },
+        None => "",
+    }
+    if !list.is_empty(explicit) {
+        return Ok(clone(explicit))
+    }
+    let mut selected: List[String] = []
+    for task in all_tasks() {
+        let (default_enabled, default_sched) = strategy_defaults(repo, strategy, task)
+        let enabled = option.unwrap_or(
+            git.repository.config_switch(repo, "maintenance.\(task).enabled")?,
+            default_enabled,
+        )
+        let configured_sched = match git.repository.config_value(
+            repo, "maintenance.\(task).schedule",
+        ) {
+            Some(raw) => option.unwrap_or(schedule_rank(raw), 0),
+            None => default_sched,
+        }
+        match schedule {
+            Some(requested) => {
+                if configured_sched > 0 && configured_sched <= requested {
+                    list.push(mut selected, clone(task))
+                }
+            },
+            None => {
+                if strategy == "geometric" {
+                    if enabled {
+                        list.push(mut selected, clone(task))
+                    }
+                } else {
+                    let has_explicit = git.repository.config_switch(
+                        repo, "maintenance.\(task).enabled",
+                    )?
+                        != None
+                    let keep = if has_explicit {
+                        enabled
+                    } else {
+                        task == "gc"
+                    }
+                    if keep {
+                        list.push(mut selected, clone(task))
+                    }
+                }
+            },
+        }
+    }
+    Ok(take selected)
+}
+
+fn task_auto_needed(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    task: String,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[bool, String] waits {
+    match task {
+        "gc" => git.repository.gc_auto_needed(repo),
+        "prefetch" => Ok(false),
+        "reflog-expire" => {
+            let limit = config_int(repo, "maintenance.reflog-expire.auto", 0)
+            Ok(limit < 0)
+        },
+        "rerere-gc" => {
+            let limit = config_int(repo, "maintenance.rerere-gc.auto", 0)
+            Ok(limit < 0)
+        },
+        "worktree-prune" => {
+            let limit = config_int(repo, "maintenance.worktree-prune.auto", 1)
+            if limit == 0 {
+                return Ok(false)
+            }
+            if limit < 0 {
+                return Ok(true)
+            }
+            let stale = cmd_worktree.stale_for_maintenance(repo, grant, d, cwd, get)?
+            Ok(list.len(stale) >= int.narrow::[i64, u64](limit))
+        },
+        "commit-graph" => {
+            let limit = config_int(repo, "maintenance.commit-graph.auto", 100)
+            if limit == 0 {
+                return Ok(false)
+            }
+            if limit < 0 {
+                return Ok(true)
+            }
+            let counts = git.repository.count_objects(mut repo, false)?
+            Ok(counts.count >= int.narrow::[i64, u64](limit))
+        },
+        "loose-objects" => {
+            let limit = config_int(repo, "maintenance.loose-objects.auto", 100)
+            if limit == 0 {
+                return Ok(false)
+            }
+            if limit < 0 {
+                return Ok(true)
+            }
+            let counts = git.repository.count_objects(mut repo, false)?
+            Ok(counts.count >= int.narrow::[i64, u64](limit))
+        },
+        "incremental-repack" => {
+            let limit = config_int(repo, "maintenance.incremental-repack.auto", 10)
+            if limit == 0 {
+                return Ok(false)
+            }
+            if limit < 0 {
+                return Ok(true)
+            }
+            let counts = git.repository.count_objects(mut repo, true)?
+            Ok(counts.packs >= int.narrow::[i64, u64](limit))
+        },
+        "geometric-repack" => {
+            let limit = config_int(repo, "maintenance.geometric-repack.auto", 100)
+            if limit == 0 {
+                return Ok(false)
+            }
+            if limit < 0 {
+                return Ok(true)
+            }
+            let counts = git.repository.count_objects(mut repo, true)?
+            Ok(counts.count >= int.narrow::[i64, u64](limit) || counts.packs >= 2)
+        },
+        "pack-refs" => {
+            let limit = config_int(repo, "maintenance.pack-refs.auto", 100)
+            if limit == 0 {
+                return Ok(false)
+            }
+            if limit < 0 {
+                return Ok(true)
+            }
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
 }
 
 pkg fn maintenance(
     mut repo: git.repository.Repository,
     grant: Dir,
+    d: Dir,
+    cwd: String,
     top: String,
+    overrides: List[(String, Option[String])],
     words: List[Bytes],
+    streams: Option[(Stdin, Stdout)],
     get: scoped fn(name: String) -> Result[String, String],
+    serve: scoped fn(
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+    inside: scoped fn(
+        String,
+        List[String],
+        mut support_errors.Diagnostics,
+    ) -> Result[u8, String] waits,
     mut diagnostics: support_errors.Diagnostics,
 ) -> Result[Bytes, String] waits {
     if list.len(words) < 2 {
@@ -34,7 +265,7 @@ pkg fn maintenance(
     }
     match words[1] {
         b"run" => (),
-        b"is-needed" => return run_is_needed(repo, words, mut diagnostics),
+        b"is-needed" => return run_is_needed(mut repo, grant, d, cwd, words, get, mut diagnostics),
         b"register" => return run_register(mut repo, grant, top, words, get, mut diagnostics),
         b"unregister" => return run_unregister(grant, top, words, get, mut diagnostics),
         b"start" | b"stop" => {
@@ -62,7 +293,7 @@ pkg fn maintenance(
             "no-auto",
             "detach",
             "no-detach",
-            "schedule!",
+            "schedule=",
             "no-schedule",
             "quiet",
             "no-quiet",
@@ -73,35 +304,47 @@ pkg fn maintenance(
     )?
     let automatic = support_flags.is_on(parsed, "auto", "no-auto")
     let quiet = support_flags.is_on(parsed, "quiet", "no-quiet")
-    let mut tasks: List[String] = []
+    let mut explicit_tasks: List[String] = []
+    let mut schedule: Option[u64] = None
     for (name, value) in support_flags.texts(parsed) {
-        if name != "task" {
-            continue
+        match name {
+            "task" => {
+                let mut task = clone(value)
+                string.make_ascii_lower(mut task)
+                if !list.contains(all_tasks(), task) {
+                    return support_flags.usage_error(
+                        mut diagnostics, "'\(value)' is not a valid task",
+                    )
+                }
+                if list.contains(explicit_tasks, task) {
+                    return support_flags.usage_error(
+                        mut diagnostics, "task '\(task)' cannot be selected multiple times",
+                    )
+                }
+                list.push(mut explicit_tasks, take task)
+            },
+            "schedule" => {
+                let Some(rank) = schedule_rank(value) else {
+                    return Error("unrecognized --schedule argument '\(value)'")
+                }
+                if rank == 0 {
+                    return Error("unrecognized --schedule argument '\(value)'")
+                }
+                schedule = Some(rank)
+            },
+            "no-schedule" => {
+                return Error("--no-schedule is not allowed")
+            },
+            _ => (),
         }
-        let mut task = clone(value)
-        string.make_ascii_lower(mut task)
-        if list.contains(tasks_refused(), task) {
-            return Error("unsupported maintenance task \(task)")
-        }
-        if !list.contains(tasks_here(), task) {
-            return support_flags.usage_error(mut diagnostics, "'\(value)' is not a valid task")
-        }
-        if list.contains(tasks, task) {
-            return support_flags.usage_error(
-                mut diagnostics, "task '\(task)' cannot be selected multiple times",
-            )
-        }
-        list.push(mut tasks, take task)
     }
     if !list.is_empty(parsed.args) {
         return support_errors.stop(mut diagnostics, 129, RUN_USAGE)
     }
-    if list.is_empty(tasks) {
-        list.push(mut tasks, "gc")
+    if schedule != None && !list.is_empty(explicit_tasks) {
+        return Error("options '--task=' and '--schedule=' cannot be used together")
     }
-    if automatic && tasks != ["gc"] {
-        return Error("unsupported maintenance --auto task selection")
-    }
+    let tasks = select_tasks(repo, explicit_tasks, schedule)?
     // Git reads these settings before it starts, whatever the tasks are.
     let _ = cmd_reflog.gc_trims(repo, get)?
     let _ = cmd_gc.usual_age(repo, get, mut diagnostics)?
@@ -112,9 +355,29 @@ pkg fn maintenance(
     let _held = take held
     let mut failed = false
     for name in tasks {
+        if automatic && name != "gc" {
+            if !task_auto_needed(mut repo, grant, d, cwd, name, get)? {
+                continue
+            }
+        }
         if let Error(
             why,
-        ) = run_task(mut repo, grant, top, name, automatic, quiet, get, mut diagnostics) {
+        ) = run_task(
+            mut repo,
+            grant,
+            d,
+            cwd,
+            top,
+            overrides,
+            name,
+            automatic,
+            quiet,
+            streams,
+            get,
+            serve,
+            inside,
+            mut diagnostics,
+        ) {
             if diagnostics.status == None {
                 string.push(mut diagnostics.stderr, "fatal: \(why)\n")
             }
@@ -129,14 +392,103 @@ pkg fn maintenance(
     Ok([])
 }
 
+fn run_prefetch(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    overrides: List[(String, Option[String])],
+    quiet: bool,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    serve: scoped fn(
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+    inside: scoped fn(
+        String,
+        List[String],
+        mut support_errors.Diagnostics,
+    ) -> Result[u8, String] waits,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut failed = false
+    for remote in cmd_fetch.in_config_order(repo) {
+        let key = "remote.\(remote)"
+        if git.repository.config_switch(repo, "\(key).skipfetchall")? == Some(true)
+            || git.repository.config_switch(repo, "\(key).skipdefaultupdate")? == Some(true) {
+            continue
+        }
+        let fetch_words: List[
+            String,
+        ] = [
+            "fetch",
+            clone(remote),
+            "--prefetch",
+            "--prune",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--quiet",
+        ]
+        let prev_status = diagnostics.status
+        match cmd_fetch.fetch(
+            grant,
+            d,
+            cwd,
+            overrides,
+            mut repo,
+            fetch_words,
+            streams,
+            get,
+            serve,
+            inside,
+            mut diagnostics,
+            None,
+        ) {
+            Ok(_) => (),
+            Error(why) => {
+                if diagnostics.status == prev_status {
+                    string.push(mut diagnostics.stderr, "fatal: \(why)\n")
+                }
+                diagnostics.status = prev_status
+                failed = true
+            },
+        }
+    }
+    if failed {
+        return Error("failed to prefetch remotes")
+    }
+    Ok(())
+}
+
 fn run_task(
     mut repo: git.repository.Repository,
     grant: Dir,
+    d: Dir,
+    cwd: String,
     top: String,
+    overrides: List[(String, Option[String])],
     name: String,
     automatic: bool,
     quiet: bool,
+    streams: Option[(Stdin, Stdout)],
     get: scoped fn(name: String) -> Result[String, String],
+    serve: scoped fn(
+        network.Call,
+        scoped fn(
+            scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+            bool,
+        ) -> Result[(), String] waits,
+    ) -> Result[(), String] waits,
+    inside: scoped fn(
+        String,
+        List[String],
+        mut support_errors.Diagnostics,
+    ) -> Result[u8, String] waits,
     mut diagnostics: support_errors.Diagnostics,
 ) -> Result[(), String] waits {
     let factor = match name {
@@ -166,6 +518,55 @@ fn run_task(
             false,
             mut diagnostics,
         ),
+        "prefetch" => return run_prefetch(
+            mut repo,
+            grant,
+            d,
+            cwd,
+            overrides,
+            quiet,
+            streams,
+            get,
+            serve,
+            inside,
+            mut diagnostics,
+        ),
+        "reflog-expire" => {
+            let _ = cmd_reflog.expire(mut repo, [b"expire", b"--all"], get, mut diagnostics)?
+            return Ok(())
+        },
+        "worktree-prune" => {
+            let stale = cmd_worktree.stale_for_maintenance(repo, grant, d, cwd, get)?
+            for (wt_name, _) in stale {
+                if let Error(problem) = git.repository.drop_record(repo, wt_name) {
+                    support_errors.show(mut diagnostics, "error: \(problem)\n")
+                }
+            }
+            return Ok(())
+        },
+        "rerere-gc" => return cmd_rerere.expire(repo, get, mut diagnostics),
+        "geometric-repack" => {
+            let raw_factor = config_int(repo, "maintenance.geometric-repack.factor", 2)
+            let g_factor = if raw_factor < 2 {
+                2u64
+            } else {
+                int.narrow::[i64, u64](raw_factor)
+            }
+            let mut repack_args: List[
+                Bytes,
+            ] = [
+                b"repack",
+                b"-d",
+                b"-l",
+                string.into_bytes("--geometric=\(g_factor)"),
+                b"--write-midx",
+            ]
+            if quiet {
+                list.push(mut repack_args, b"--quiet")
+            }
+            let _ = cmd_repack.repack(mut repo, grant, top, repack_args, get, mut diagnostics)?
+            return Ok(())
+        },
         "loose-objects" => 0u64,
         _ => 2u64,
     }
@@ -193,8 +594,12 @@ fn default_config_target(
 }
 
 fn run_is_needed(
-    repo: git.repository.Repository,
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    cwd: String,
     words: List[Bytes],
+    get: scoped fn(name: String) -> Result[String, String],
     mut diagnostics: support_errors.Diagnostics,
 ) -> Result[Bytes, String] waits {
     let parsed = support_flags.read_or_help(
@@ -207,32 +612,33 @@ fn run_is_needed(
         return support_errors.stop(mut diagnostics, 129, IS_NEEDED_USAGE)
     }
     let automatic = support_flags.is_on(parsed, "auto", "no-auto")
-    let mut tasks: List[String] = []
+    let mut explicit_tasks: List[String] = []
     for (name, value) in support_flags.texts(parsed) {
         if name != "task" {
             continue
         }
         let mut task = clone(value)
         string.make_ascii_lower(mut task)
-        if !list.contains(tasks_here(), task) && !list.contains(tasks_refused(), task) {
+        if !list.contains(all_tasks(), task) {
             return support_flags.usage_error(mut diagnostics, "'\(value)' is not a valid task")
         }
-        if list.contains(tasks, task) {
+        if list.contains(explicit_tasks, task) {
             return support_flags.usage_error(
                 mut diagnostics, "task '\(task)' cannot be selected multiple times",
             )
         }
-        list.push(mut tasks, take task)
+        list.push(mut explicit_tasks, take task)
     }
     if !automatic {
         return Ok([])
     }
-    let needed = git.repository.gc_auto_needed(repo)?
-    if needed {
-        Ok([])
-    } else {
-        support_errors.stop(mut diagnostics, 1, "")
+    let tasks = select_tasks(repo, explicit_tasks, None)?
+    for task in tasks {
+        if task_auto_needed(mut repo, grant, d, cwd, task, get)? {
+            return Ok([])
+        }
     }
+    support_errors.stop(mut diagnostics, 1, "")
 }
 
 fn run_register(
