@@ -37,6 +37,8 @@ pub type Leave {
     lent: bool,
     /// Packs with a `.keep` file.
     kept: bool,
+    /// Packs with a `.promisor` file.
+    promised: bool,
     /// File names of packs.
     packs: List[String],
 }
@@ -50,7 +52,7 @@ pub fn pack_ask(take wants: List[object.Id], reachable: bool) -> PackAsk {
         reachable,
         filter: None,
         tags: false,
-        leave: Leave(packed: false, lent: false, kept: false, packs: []),
+        leave: Leave(packed: false, lent: false, kept: false, promised: false, packs: []),
         thin: false,
         filled: false,
         reuse: All,
@@ -64,7 +66,7 @@ pub fn pack_ask(take wants: List[object.Id], reachable: bool) -> PackAsk {
 }
 
 fn leaves_out(leave: Leave) -> bool {
-    leave.packed || leave.lent || leave.kept || !list.is_empty(leave.packs)
+    leave.packed || leave.lent || leave.kept || leave.promised || !list.is_empty(leave.packs)
 }
 
 fn asked_rules(repo: Repository, ask: PackAsk) -> Result[PackRules, String] {
@@ -386,6 +388,13 @@ fn leave_stored(
 ) -> Result[(), String] waits {
     let mut plan = repacking(Combine)
     plan.staying = clone(leave.packs)
+    if leave.promised {
+        for stem in index_stems(repo)? {
+            if from_promisor(repo, stem) {
+                list.push(mut plan.staying, "\(std.path.name(stem)).pack")
+            }
+        }
+    }
     let mut kept = kept_packs(repo, plan, !leave.kept)?
     let mut lent = no_lent_packs()
     ensure_indexes(mut repo) ?=> |fault| load_error(fault)
@@ -406,6 +415,273 @@ fn leave_stored(
     chosen.ids = take ids
     chosen.hints = take hints
     Ok(())
+}
+
+/// Reads object IDs from a pack index file at `stem`.
+fn index_object_ids(repo: Repository, stem: String) -> Result[List[object.Id], String] waits {
+    let mut idx = own_index(repo, stem)
+    let mut file: Option[HostFile] = None
+    open_index(mut idx, mut file, repo.width, Structural) ?=> |fault| load_error(fault)
+    let mut out: List[object.Id] = []
+    if idx.count == 0 {
+        return Ok(take out)
+    }
+    let width = repo.width
+    let from = index_offset(idx, width, 0)
+    if idx.v1 {
+        let mut raw: Bytes = []
+        read_index_part(mut idx, mut file, from - 4, idx.count * (width + 4), mut raw)
+            ?=> |fault| load_error(fault)
+        for i in 0u64 .. idx.count {
+            let at = i * (width + 4) + 4
+            if let Some(
+                take id,
+            ) = object.from_bytes(repo.format, clone(list.slice(raw, at, at + width))) {
+                list.push(mut out, take id)
+            }
+        }
+    } else {
+        let mut raw: Bytes = []
+        read_index_part(mut idx, mut file, from, idx.count * width, mut raw)
+            ?=> |fault| load_error(fault)
+        for i in 0u64 .. idx.count {
+            let at = i * width
+            if let Some(
+                take id,
+            ) = object.from_bytes(repo.format, clone(list.slice(raw, at, at + width))) {
+                list.push(mut out, take id)
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn pack_stem_for(repo: Repository, name: String) -> Result[String, String] waits {
+    let base = match string.strip_suffix(name, ".pack") {
+        Some(s) => clone(s),
+        None => match string.strip_suffix(name, ".idx") {
+            Some(s) => clone(s),
+            None => clone(name),
+        },
+    }
+    let stem = "\(repo.base)pack/\(base)"
+    if !own_exists(repo, "\(stem).idx") {
+        return Error("could not find pack '\(name)'")
+    }
+    Ok(take stem)
+}
+
+/// Collects object IDs from `include` packs (excluding any in `exclude` packs). When `follow` is
+/// true, also includes objects reachable from those objects that are not in `exclude` packs.
+pub fn pack_objects_in_packs(
+    mut repo: Repository,
+    include: List[String],
+    exclude: List[String],
+    follow: bool,
+) -> Result[List[object.Id], String] waits {
+    let mut excluded: Map[object.Id, ()] = map.new()
+    for name in exclude {
+        let stem = pack_stem_for(repo, name)?
+        for id in index_object_ids(repo, stem)? {
+            map.insert(mut excluded, take id, ())
+        }
+    }
+    let mut seen: Map[object.Id, ()] = map.new()
+    let mut out: List[object.Id] = []
+    for name in include {
+        let stem = pack_stem_for(repo, name)?
+        for id in index_object_ids(repo, stem)? {
+            if !map.contains(excluded, id) && !map.contains(seen, id) {
+                map.insert(mut seen, clone(id), ())
+                list.push(mut out, take id)
+            }
+        }
+    }
+    if follow && !list.is_empty(out) {
+        let span = Span(
+            wants: clone(out),
+            holds: [],
+            old: map.new(),
+            new: map.new(),
+            partial: false,
+            listed: true,
+            thin: false,
+        )
+        let chosen = select_within(mut repo, span, None)?
+        for id in chosen.ids {
+            if !map.contains(excluded, id) && !map.contains(seen, id) {
+                map.insert(mut seen, clone(id), ())
+                list.push(mut out, take id)
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// Collects unreachable objects from local packs and/or loose storage that are not reachable from
+/// `wants` (excluding `holds`).
+pub fn unreachable_pack_objects(
+    mut repo: Repository,
+    keep_packed: bool,
+    keep_loose: bool,
+    wants: List[object.Id],
+    holds: List[object.Id],
+) -> Result[List[object.Id], String] waits {
+    let mut live: Map[object.Id, ()] = map.new()
+    if !list.is_empty(wants) {
+        let span = Span(
+            wants: clone(wants),
+            holds: clone(holds),
+            old: map.new(),
+            new: map.new(),
+            partial: false,
+            listed: true,
+            thin: false,
+        )
+        let chosen = select_within(mut repo, span, None)?
+        for id in chosen.ids {
+            map.insert(mut live, take id, ())
+        }
+    }
+    let mut out: List[object.Id] = []
+    let mut seen: Map[object.Id, ()] = map.new()
+    if keep_packed {
+        for stem in index_stems(repo)? {
+            for id in index_object_ids(repo, stem)? {
+                if !map.contains(live, id) && !map.contains(seen, id) {
+                    map.insert(mut seen, clone(id), ())
+                    list.push(mut out, take id)
+                }
+            }
+        }
+    }
+    if keep_loose {
+        for file in local_loose(repo)? {
+            if !map.contains(live, file.id) && !map.contains(seen, file.id) {
+                map.insert(mut seen, clone(file.id), ())
+                list.push(mut out, clone(file.id))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// Writes unreachable packed objects newer than `cutoff` (or all if `cutoff` is None) as loose
+/// objects in the repository.
+pub fn unpack_unreachable_objects(
+    mut repo: Repository,
+    wants: List[object.Id],
+    holds: List[object.Id],
+    cutoff: Option[i64],
+) -> Result[(), String] waits {
+    let mut live: Map[object.Id, ()] = map.new()
+    if !list.is_empty(wants) {
+        let span = Span(
+            wants: clone(wants),
+            holds: clone(holds),
+            old: map.new(),
+            new: map.new(),
+            partial: false,
+            listed: true,
+            thin: false,
+        )
+        let chosen = select_within(mut repo, span, None)?
+        for id in chosen.ids {
+            map.insert(mut live, take id, ())
+        }
+    }
+    let mut loose: Map[object.Id, ()] = map.new()
+    for file in local_loose(repo)? {
+        map.insert(mut loose, clone(file.id), ())
+    }
+    for stem in index_stems(repo)? {
+        let (dir, at) = own_place(repo, "\(stem).pack")
+        let stamp = match host.stat(dir, at) {
+            Ok(meta) => meta.modified_ns / 1000000000,
+            Error(_) => 0i64,
+        }
+        if let Some(limit) = cutoff {
+            if stamp < limit {
+                continue
+            }
+        }
+        for id in index_object_ids(repo, stem)? {
+            if map.contains(live, id) || map.contains(loose, id) {
+                continue
+            }
+            let obj = read(mut repo, id)?
+            let _ = write(repo, obj.kind, obj.body)?
+            map.insert(mut loose, take id, ())
+        }
+    }
+    Ok(())
+}
+
+/// Collects cruft objects (not in `kept_packs` and with timestamp >= `cutoff` if set) along with
+/// their timestamps in seconds.
+pub fn cruft_objects(
+    mut repo: Repository,
+    kept_packs: List[String],
+    cutoff: Option[i64],
+) -> Result[(List[object.Id], List[i64]), String] waits {
+    let mut kept_ids: Map[object.Id, ()] = map.new()
+    for name in kept_packs {
+        let stem = pack_stem_for(repo, name)?
+        for id in index_object_ids(repo, stem)? {
+            map.insert(mut kept_ids, take id, ())
+        }
+    }
+    let mut kept_stems: Map[String, ()] = map.new()
+    for name in kept_packs {
+        let stem = pack_stem_for(repo, name)?
+        map.insert(mut kept_stems, take stem, ())
+    }
+    let mut times: Map[object.Id, i64] = map.new()
+    for file in local_loose(repo)? {
+        if map.contains(kept_ids, file.id) {
+            continue
+        }
+        let t = file.modified / 1000000000
+        match map.get(times, file.id) {
+            Some(prev) if prev >= t => (),
+            _ => {
+                map.insert(mut times, clone(file.id), t)
+            },
+        }
+    }
+    for stem in index_stems(repo)? {
+        if map.contains(kept_stems, stem) {
+            continue
+        }
+        let (dir, at) = own_place(repo, "\(stem).pack")
+        let stamp = match host.stat(dir, at) {
+            Ok(meta) => meta.modified_ns / 1000000000,
+            Error(_) => 0i64,
+        }
+        for id in index_object_ids(repo, stem)? {
+            if map.contains(kept_ids, id) {
+                continue
+            }
+            match map.get(times, id) {
+                Some(prev) if prev >= stamp => (),
+                _ => {
+                    map.insert(mut times, take id, stamp)
+                },
+            }
+        }
+    }
+    let mut ids: List[object.Id] = []
+    let mut out_times: List[i64] = []
+    for (id, t) in times {
+        if let Some(limit) = cutoff {
+            if t < limit {
+                continue
+            }
+        }
+        list.push(mut ids, take id)
+        list.push(mut out_times, t)
+    }
+    Ok((take ids, take out_times))
 }
 
 /// What a pack can start from: what every ref and every checkout's HEAD name, what reflogs name,
