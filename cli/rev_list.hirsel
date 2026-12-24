@@ -57,6 +57,8 @@ type Piece {
     id: git.object.Id,
     start: u64,
     end: u64,
+    // Whether it was only met too deep, and has no row.
+    passed_by: bool,
 }
 
 // How objects are listed, and what is gathered about them.
@@ -88,6 +90,11 @@ type Rows {
     no_files: bool,
     no_trees: bool,
     shut: bool,
+    // The filter's limits on depth, and whether it has no other parts.
+    limits: List[u64],
+    sole: bool,
+    // How near the top each object was met, if there are such limits.
+    nearest: Map[git.object.Id, u64],
 }
 
 fn new_rows() -> Rows {
@@ -110,6 +117,9 @@ fn new_rows() -> Rows {
         no_files: false,
         no_trees: false,
         shut: false,
+        limits: [],
+        sole: true,
+        nearest: map.new(),
     )
 }
 
@@ -193,7 +203,7 @@ fn add_row(
         print_row(mut out, rows, raw, path)
     }
     if let Some(mut pieces) = rows.pieces {
-        list.push(mut pieces, Piece(id: take id, start, end: list.len(out)))
+        list.push(mut pieces, Piece(id: take id, start, end: list.len(out), passed_by: false))
         return Ok(())
     }
     rows.added += 1
@@ -281,6 +291,70 @@ fn is_lost(mut repo: git.repository.Repository, id: git.object.Id) -> Result[boo
     )
 }
 
+// Whether the limits on depth let an object be listed at this depth, met before at another or not.
+fn within(rows: Rows, id: git.object.Id, kind: git.object.Kind, depth: u64) -> bool {
+    let Some(before) = map.get(rows.nearest, id) else {
+        return list.all(
+            rows.limits,
+            scoped fn(limit: u64) -> bool {
+                depth < limit
+            },
+        )
+    }
+    rows.sole
+        && depth < before
+        && list.all(
+            rows.limits,
+            scoped fn(limit: u64) -> bool {
+                depth < limit && (kind == Tree || before >= limit)
+            },
+        )
+}
+
+// Whether to list an object that a tree holds at this depth, and whether to look into it, when the
+// filter limits that. Each limit takes a file once, where it first lies near enough, and a tree
+// again wherever it lies nearer than before. The other parts of a filter only take an object where
+// it is met first. All have to take it at one place.
+fn meet(
+    mut rows: Rows,
+    mut seen: git.repository.NameSet,
+    id: git.object.Id,
+    kind: git.object.Kind,
+    depth: u64,
+) -> (bool, bool) {
+    let before = if let Some(at) = map.get(rows.nearest, id) {
+        Some(at)
+    } else {
+        None
+    }
+    if before == None && support_select.has_id(seen, id) {
+        return (false, false)
+    }
+    let takes = within(rows, id, kind, depth)
+    let mut opens = before == None && (!rows.sole || rows.tells)
+    let nearer = before == None || depth < option.unwrap(before)
+    for limit in rows.limits {
+        opens = opens || nearer && (depth < limit || rows.tells)
+    }
+    if nearer {
+        map.insert(mut rows.nearest, clone(id), depth)
+    }
+    if takes {
+        let _ = support_select.add_id(mut seen, id)
+    }
+    (takes, opens)
+}
+
+// Notes an object that lies too deep, if those are told of.
+fn pass_by(mut rows: Rows, id: git.object.Id) {
+    if !rows.tells {
+        return
+    }
+    if let Some(mut pieces) = rows.pieces {
+        list.push(mut pieces, Piece(id: clone(id), start: 0, end: 0, passed_by: true))
+    }
+}
+
 // Marks everything below a tree as seen, listing each new object unless it is excluded. What the
 // last tree at the same path held was seen then.
 fn list_tree(
@@ -290,12 +364,23 @@ fn list_tree(
     mut trees: Listing,
     root: git.object.Id,
     name: String,
+    // How deep the entries of the tree lie.
+    level: u64,
     roots: git.repository.Pathspec,
     mut rows: Rows,
 ) -> Result[(), String] waits {
     let format = git.repository.format(repo)
     let width = git.object.width(format)
-    if !support_select.add_id(mut seen, root) {
+    let limited = !list.is_empty(rows.limits) && !rows.shut
+    let mut listed = true
+    // A tree that was named stays, whatever the filter says.
+    if limited && level > 0 {
+        let (takes, opens) = meet(mut rows, mut seen, root, Tree, 0)
+        if !takes && !opens {
+            return Ok(())
+        }
+        listed = takes
+    } else if !support_select.add_id(mut seen, root) {
         return Ok(())
     }
     if rows.shut {
@@ -317,14 +402,18 @@ fn list_tree(
             return Error(clone(why))
         },
     }
-    add_row(
-        mut repo,
-        mut out,
-        mut rows,
-        list.slice(inline.as_list(git.object.raw_bytes(root)), 0, git.object.size(root)),
-        Tree,
-        git.repository.raw_bytes(name),
-    )?
+    if listed {
+        add_row(
+            mut repo,
+            mut out,
+            mut rows,
+            list.slice(inline.as_list(git.object.raw_bytes(root)), 0, git.object.size(root)),
+            Tree,
+            git.repository.raw_bytes(name),
+        )?
+    } else {
+        pass_by(mut rows, root)
+    }
     let all = git.repository.selects_everything(roots)
     while trees.depth > 0 {
         let depth = trees.depth - 1
@@ -342,10 +431,11 @@ fn list_tree(
         list.append(mut path, list.slice(trees.open[depth].body, step.start, step.end))
         let from = step.end + 1
         if !all {
-            if git.repository.has_name(
-                seen,
-                list.slice(trees.open[depth].body, from, from + width),
-            ) {
+            if !limited
+                && git.repository.has_name(
+                    seen,
+                    list.slice(trees.open[depth].body, from, from + width),
+                ) {
                 continue
             }
             let chosen = if step.kind == 2 {
@@ -357,7 +447,25 @@ fn list_tree(
                 continue
             }
         }
-        if !git.repository.add_name(
+        let mut opens = true
+        listed = true
+        if limited {
+            let raw = list.slice(trees.open[depth].body, from, from + width)
+            let id = option.unwrap(git.object.from_bytes(format, raw))
+            let (takes, looks) = meet(
+                mut rows,
+                mut seen,
+                id,
+                if step.kind == 2 {
+                    Tree
+                } else {
+                    Blob
+                },
+                level + depth,
+            )
+            listed = takes
+            opens = looks
+        } else if !git.repository.add_name(
             mut seen,
             list.slice(trees.open[depth].body, from, from + width),
         )
@@ -365,8 +473,18 @@ fn list_tree(
             continue
         }
         if step.kind != 2 {
-            let raw = list.slice(trees.open[depth].body, from, from + width)
-            add_row(mut repo, mut out, mut rows, raw, Blob, path)?
+            if listed {
+                let raw = list.slice(trees.open[depth].body, from, from + width)
+                add_row(mut repo, mut out, mut rows, raw, Blob, path)?
+            } else if rows.tells {
+                let raw = list.slice(trees.open[depth].body, from, from + width)
+                let id = option.unwrap(git.object.from_bytes(format, raw))
+                if is_lost(mut repo, id)? {
+                    note_lost(mut rows, id, Blob, path, list.len(out))?
+                } else {
+                    pass_by(mut rows, id)
+                }
+            }
             continue
         }
         let id = option
@@ -375,6 +493,13 @@ fn list_tree(
             list.slice(trees.open[depth].body, from, from + width),
         ))
         let end = list.len(path)
+        if !listed && !opens {
+            // It has to be there even so.
+            if rows.missing == Refused && is_lost(mut repo, id)? {
+                note_lost(mut rows, id, Tree, path, list.len(out))?
+            }
+            continue
+        }
         if let Error(why) = open_tree(mut repo, mut trees, id, mut path, keep) {
             if !is_lost(mut repo, id)? {
                 return Error(clone(why))
@@ -382,8 +507,12 @@ fn list_tree(
             note_lost(mut rows, id, Tree, path, list.len(out))?
             continue
         }
-        let raw = list.slice(trees.open[depth].body, from, from + width)
-        add_row(mut repo, mut out, mut rows, raw, Tree, list.slice(path, 0, end))?
+        if listed {
+            let raw = list.slice(trees.open[depth].body, from, from + width)
+            add_row(mut repo, mut out, mut rows, raw, Tree, list.slice(path, 0, end))?
+        } else {
+            pass_by(mut rows, id)
+        }
     }
     trees.path = take path
     Ok(())
@@ -407,7 +536,7 @@ fn hide_named(
                 break
             }
             if kind == Tree {
-                list_tree(mut repo, mut unused, mut seen, mut trees, id, "", whole, mut hidden)?
+                list_tree(mut repo, mut unused, mut seen, mut trees, id, "", 1, whole, mut hidden)?
                 break
             }
             let _ = support_select.add_id(mut seen, id)
@@ -445,6 +574,8 @@ fn list_named(
     mut seen: git.repository.NameSet,
     mut trees: Listing,
     q: support_select.Query,
+    // How deep the entries of a named tree lie.
+    level: u64,
     mut rows: Rows,
     mut wants: List[git.object.Id],
 ) -> Result[(), String] waits {
@@ -452,8 +583,20 @@ fn list_named(
         if given.exclude {
             continue
         }
-        if !given.implied && !support_select.has_id(seen, given.id) {
+        // What a named tree held is listed again only if it passes here.
+        let met = map.contains(rows.nearest, given.id)
+        let wanted = if met {
+            within(rows, given.id, given.kind, 0)
+        } else {
+            !support_select.has_id(seen, given.id)
+        }
+        if !given.implied && wanted {
             list.push(mut wants, clone(given.id))
+        }
+        let top = if met {
+            1u64
+        } else {
+            level
         }
         let mut id = clone(given.id)
         let mut name = clone(given.path)
@@ -465,7 +608,14 @@ fn list_named(
                 break
             }
             if kind == Tree {
-                list_tree(mut repo, mut out, mut seen, mut trees, id, name, q.roots, mut rows)?
+                if !list.is_empty(rows.limits) {
+                    // What was met at the same path may have been met at another depth.
+                    trees.past = git.repository.no_path_trees()
+                }
+                list_tree(mut repo, mut out, mut seen, mut trees, id, name, top, q.roots, mut rows)?
+                if !list.is_empty(rows.limits) {
+                    trees.past = git.repository.no_path_trees()
+                }
                 break
             }
             let mut next: Option[git.object.Id] = None
@@ -481,7 +631,13 @@ fn list_named(
                 name = take own
                 next = Some(take target)
             }
-            if support_select.add_id(mut seen, id) {
+            let fresh = if kind == Blob && top > 0 && !list.is_empty(rows.limits) {
+                let (takes, _) = meet(mut rows, mut seen, id, Blob, 0)
+                takes
+            } else {
+                support_select.add_id(mut seen, id)
+            }
+            if fresh {
                 let path = git.repository.raw_bytes(name)
                 add_row(
                     mut repo,
@@ -692,16 +848,20 @@ fn settle(
                 clone(why)
             }
         if rows.tells {
-            let mut told = clone(by)
-            told.filter = told_filter(by.filter)
-            let stays = sift(mut repo, told, pieces, rows.lost)?
+            let mut whole = clone(by)
+            whole.filter = told_filter(by.filter)
+            let stays = sift(mut repo, whole, pieces, rows.lost)?
+            // One that was met twice is told of once.
+            let mut told = git.repository.new_names(git.object.width(git.repository.format(repo)))
             for piece in pieces {
-                if !support_select.has_id(stays, piece.id) {
+                if !support_select.has_id(stays, piece.id)
+                    && support_select.add_id(mut told, piece.id) {
                     list.push(mut rows.omitted, clone(piece.id))
                 }
             }
             for one in rows.lost {
-                if !support_select.has_id(stays, one.id) {
+                if !support_select.has_id(stays, one.id)
+                    && support_select.add_id(mut told, one.id) {
                     list.push(mut rows.omitted, clone(one.id))
                 }
             }
@@ -734,6 +894,9 @@ fn settle(
         for piece in pieces {
             if piece.start >= end && option.is_some(failed) {
                 break
+            }
+            if piece.passed_by {
+                continue
             }
             if support_select.has_id(kept, piece.id) {
                 rows.added += 1
@@ -995,14 +1158,20 @@ fn list_objects(
             }
             let tree = support_select.tree_of(mut repo, mut run, id)?
             let whole = git.repository.whole_tree()
-            list_tree(mut repo, mut out, mut seen, mut trees, tree, "", whole, mut hidden)?
+            list_tree(mut repo, mut out, mut seen, mut trees, tree, "", 1, whole, mut hidden)?
         }
         hide_named(mut repo, mut seen, mut trees, q, mut hidden)?
     }
     let mut written = option.unwrap_or(from.first_end, list.len(from.text))
     list.append(mut out, list.slice(from.text, 0, written))
     let mut wants: List[git.object.Id] = []
-    list_named(mut repo, mut out, mut seen, mut trees, q, mut rows, mut wants)?
+    rows.sole = git.repository.depth_limits(filter, mut rows.limits)
+    // What a named tree holds lies as high as the top tree of a commit, unless that has to pass too.
+    let level = match by {
+        Some(by) if by.provided => 1u64,
+        _ => 0,
+    }
+    list_named(mut repo, mut out, mut seen, mut trees, q, level, mut rows, mut wants)?
     if let Some(mut by) = by {
         by.wants = take wants
         by.named = if let Some(pieces) = view rows.pieces {
@@ -1024,7 +1193,7 @@ fn list_objects(
             Tree(tree) => clone(tree),
             Commit(id) => support_select.tree_of(mut repo, mut run, id)?,
         }
-        list_tree(mut repo, mut out, mut seen, mut trees, tree, "", q.roots, mut rows)?
+        list_tree(mut repo, mut out, mut seen, mut trees, tree, "", 1, q.roots, mut rows)?
         send(mut out)?
     }
     list.append(mut out, list.slice(from.text, written, list.len(from.text)))
@@ -1354,6 +1523,7 @@ pkg fn rev_list(
         return Error("marked counting and '--objects' cannot be used together")
     }
     let filter = git.repository.All(take filters)
+    git.repository.check_patterns(mut repo, filter)?
     let mut passed: Option[git.repository.NameSet] = None
     if own {
         let names = git.repository.promised_names(mut repo)?
