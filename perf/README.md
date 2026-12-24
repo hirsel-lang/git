@@ -52,7 +52,7 @@ pack and the references are packed.
 ```sh
 make install HIRSEL=/path/to/hirsel
 make verification HIRSEL=/path/to/hirsel
-python3 tools/perf/git/measure.py target/git-fixture target/hirsel-git/hirsel-git git
+python3 perf/measure.py target/git-fixture target/hirsel-git/hirsel-git git
 ```
 
 Names of rows after the three programs run only those rows. `ROUNDS` sets the
