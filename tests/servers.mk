@@ -3,7 +3,7 @@
 # stock Git gets an `ssh` with its own settings file, since OpenSSH looks in the home directory whatever HOME says.
 # A newer sshd turns an address away for a while after refused logins, which PerSourcePenalties prevents.
 # HTTPS has five servers: two good ones, and one each whose certificate has an unknown authority, another name
-# and an end in the past.
+# and an end in the past. A sixth listens for CONNECT to the first.
 # The servers end when the shell that started them does, however that ends.
 # On macOS a program can't be given an authority of its own, so only SSH runs there.
 GIT_HTTPS ?=
@@ -68,11 +68,12 @@ transport-interop: stock-git $(if $(WORDING),,wording) $(if $(GIT_HTTPS)$(filter
 			'policy = names' 'unique_subject = no' '[names]' 'commonName = supplied' >ca.cnf && : >index && echo 01 >serial && \
 		authority ca && authority other && \
 		site site DNS:localhost,IP:127.0.0.1 ca 20491231000000Z && site stranger DNS:localhost other 20491231000000Z && \
-		site misnamed DNS:elsewhere.example ca 20491231000000Z && site expired DNS:localhost ca 20210101000000Z; \
+		site misnamed DNS:elsewhere.example ca 20491231000000Z && site expired DNS:localhost ca 20210101000000Z && \
+		site proxy IP:127.0.0.1 ca 20491231000000Z; \
 	} >openssl.log 2>&1 || { cat openssl.log >&2; exit 1; }; \
 	mkfifo port; \
 	HOME="$$root/home" LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' \
-		"$$serve" site.der site.key site.der site.key stranger.der stranger.key misnamed.der misnamed.key expired.der expired.key \
+		"$$serve" site.der site.key site.der site.key stranger.der stranger.key misnamed.der misnamed.key expired.der expired.key proxy.der proxy.key \
 		<held >port 2>requests 8>&- & \
 	read -r ports <port; cd "$$here"; \
 	export PORTS="$$ports" GIT_SSL_CAINFO="$$root/ca.pem" SSL_CERT_FILE="$$root/ca.pem"; \

@@ -1,10 +1,11 @@
 HIRSEL ?= hirsel
 DEST ?= target/hirsel-git
 HTTPS_TRUST ?= System
+HTTPS_PROXY_TRUST ?= System
 WORKSPACE_ROOT ?=
 SSH_AGENT ?=
 SSH_DIR ?=
-export SSH_AGENT SSH_DIR WORKSPACE_ROOT HIRSEL DEST HTTPS_TRUST
+export SSH_AGENT SSH_DIR WORKSPACE_ROOT HIRSEL DEST HTTPS_TRUST HTTPS_PROXY_TRUST
 
 .PHONY: install
 install:
@@ -16,10 +17,10 @@ install:
 	trap 'rm -rf -- "$$work"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
 	src=$$PWD; \
-	if test "$$HTTPS_TRUST$$WORKSPACE_ROOT$$SSH_AGENT$$SSH_DIR" != System; then \
+	if test "$$HTTPS_TRUST$$WORKSPACE_ROOT$$SSH_AGENT$$SSH_DIR" != System || test "$$HTTPS_PROXY_TRUST" != System; then \
 		mkdir "$$work/src"; \
 		(cd tools && "$$HIRSEL" run distribution/stage --frozen --grant Args --dir "$$src" --dir "$$work/src" --grant Stderr -- \
-			git-client "$$HTTPS_TRUST" "$$WORKSPACE_ROOT" "$$SSH_AGENT" "$$SSH_DIR"); \
+			git-client "$$HTTPS_TRUST" "$$WORKSPACE_ROOT" "$$SSH_AGENT" "$$SSH_DIR" "$$HTTPS_PROXY_TRUST"); \
 		src=$$work/src; \
 	fi; \
 	(cd "$$src" && "$$HIRSEL" build cli --frozen --release --grant 'Exec=host' -o "$$work/hirsel-git"); \

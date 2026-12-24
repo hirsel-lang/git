@@ -1,0 +1,262 @@
+// File names and methods are selected for the initial URL. Open files only
+// if this route is actually used (a redirect can cross a no_proxy boundary).
+type TlsOptions: send {
+    ca: Option[String],
+    cert: Option[String],
+    key: Option[String],
+    protected: Option[String],
+    auth: Option[String],
+    origin_cert: Option[String],
+    origin_key: Option[String],
+}
+
+fn encrypted(choice: Choice) -> bool {
+    let Some((scheme, _)) = string.split_once(string.trim_ascii(choice.value), "://") else {
+        return false
+    }
+    protocol(string.as_bytes(scheme)) == Some(Secure)
+}
+
+fn tls_setting(key: String) -> bool {
+    for suffix in [
+        ".proxysslcainfo",
+        ".proxysslcert",
+        ".proxysslkey",
+        ".proxysslcertpasswordprotected",
+        ".sslcert",
+        ".sslkey",
+    ] {
+        if string.ends_with(key, suffix) {
+            return true
+        }
+    }
+    false
+}
+
+// Empty environment values override configuration too. In particular,
+// don't let a configured preemptive Basic method survive an empty override.
+fn environment(
+    get: scoped fn(name: String) -> Result[String, String],
+    name: String,
+) -> Option[String] {
+    match get(name) {
+        Ok(take value) => Some(take value),
+        Error(why) if string.starts_with(why, "cannot read ") => Some(""),
+        Error(_) => None,
+    }
+}
+
+fn tls_environment(get: scoped fn(name: String) -> Result[String, String]) -> TlsOptions {
+    TlsOptions(
+        ca: environment(get, "GIT_PROXY_SSL_CAINFO"),
+        cert: environment(get, "GIT_PROXY_SSL_CERT"),
+        key: environment(get, "GIT_PROXY_SSL_KEY"),
+        protected: environment(get, "GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED"),
+        auth: environment(get, "GIT_HTTP_PROXY_AUTHMETHOD"),
+        origin_cert: environment(get, "GIT_SSL_CERT"),
+        origin_key: environment(get, "GIT_SSL_KEY"),
+    )
+}
+
+fn setting(s: Settings, url: String, key: String, env: Option[String]) -> Option[String] {
+    if env != None {
+        return clone(env)
+    }
+    let rows = git.settings.rows_for_url(s.found, "http", key, string.as_bytes(url))
+    if list.is_empty(rows) {
+        return None
+    }
+    Some(option.unwrap_or(clone(rows[list.len(rows) - 1].value), "true"))
+}
+
+fn tls_options(s: Settings, env: TlsOptions, url: String, remote: String) -> TlsOptions {
+    let mut method = clone(env.auth)
+    if method == None && !string.is_empty(remote) {
+        if let Some(row) = git.settings.last(s.found, "remote.\(remote).proxyauthmethod") {
+            method = clone(row.value)
+        }
+    }
+    TlsOptions(
+        ca: setting(s, url, "proxysslcainfo", env.ca),
+        cert: setting(s, url, "proxysslcert", env.cert),
+        key: setting(s, url, "proxysslkey", env.key),
+        protected: setting(s, url, "proxysslcertpasswordprotected", env.protected),
+        auth: setting(s, url, "proxyauthmethod", method),
+        origin_cert: setting(s, url, "sslcert", env.origin_cert),
+        origin_key: setting(s, url, "sslkey", env.origin_key),
+    )
+}
+
+fn validate(t: TlsOptions) -> Result[(), String] {
+    if t.origin_cert != None {
+        return Error("http.sslCert (GIT_SSL_CERT) is unsupported through an HTTPS proxy")
+    }
+    if t.origin_key != None {
+        return Error("http.sslKey (GIT_SSL_KEY) is unsupported through an HTTPS proxy")
+    }
+    if t.cert != None
+        && t.protected != None
+        && git.settings.boolean(clone(t.protected)) != Some(false) {
+        return Error("http.proxySSLCertPasswordProtected is unsupported")
+    }
+    Ok(())
+}
+
+fn identity(
+    keys: support_credentials.Keys,
+    name: String,
+    t: TlsOptions,
+) -> Result[Option[std.http_client.Identity], String] waits {
+    let Some(path) = t.cert else {
+        return Ok(None)
+    }
+    let read = "error reading X.509 key file: Error while reading file."
+    let mut cert = support_credentials.proxy_file(keys, path, read)?
+    // The certificate file may have a PKCS#8 key after the chain. Never
+    // include that block in the chain passed to the TLS client.
+    let marker = b"-----BEGIN PRIVATE KEY-----"
+    let end = option.unwrap_or(std.list.find_slice(cert, marker), list.len(cert))
+    let separate = if let Some(key_path) = t.key && key_path != path {
+        support_credentials.proxy_file(keys, key_path, read)?
+    } else {
+        []
+    }
+    let data = if let Some(key_path) = t.key && key_path != path {
+        let start = option.unwrap_or(std.list.find_slice(separate, marker), 0)
+        std.list.slice(separate, start, list.len(separate))
+    } else {
+        std.list.slice(cert, end, list.len(cert))
+    }
+    let bad = "http.proxySSLKey requires an unencrypted PKCS#8 private key"
+    let Some(take block) = std.pem.parse_any(data, 1048576) ?=> |_| clone(bad) else {
+        return Error("error reading X.509 key file: The requested data were not available.")
+    }
+    if block.label != b"PRIVATE KEY" {
+        return Error(clone(bad))
+    }
+    let std.pem.AnyBlock(label: _, der: take secret_data) = take block
+    let key = secret.seal(take secret_data, "mtls_client_id(\(name))")
+        ?=> |_| "cannot protect http.proxySSLKey"
+    list.truncate(mut cert, end)
+    let mut chain: List[Bytes] = []
+    let mut reader = std.pem.reader(take cert)
+    while let Some(
+        take block,
+    ) = std.pem.next(mut reader, 1048576) ?=> |_| "invalid http.proxySSLCert" {
+        if block.label != Certificate {
+            return Error("invalid http.proxySSLCert")
+        }
+        let std.pem.Block(label: _, der: take der) = take block
+        list.push(mut chain, take der)
+    }
+    if list.is_empty(chain) {
+        return Error("invalid http.proxySSLCert")
+    }
+    Ok(Some(std.http_client.Identity(names: clone(name), chain: take chain, key: take key)))
+}
+
+// Only explicit basic authorizes a login on the first CONNECT.
+fn credentials(
+    keys: support_credentials.Keys,
+    choice: Choice,
+    t: TlsOptions,
+    take p: std.http_client.Proxy,
+) -> Result[std.http_client.Proxy, String] waits {
+    if !std.http_client.proxy_has_auth(p) {
+        return Ok(take p)
+    }
+    support_credentials.check_proxy_password(keys)?
+    if let Some((scheme, _)) = string.split_once(string.trim_ascii(choice.value), "://") {
+        let kind = protocol(string.as_bytes(scheme))
+        if kind != Some(Connect) && kind != Some(Secure) {
+            return Ok(take p)
+        }
+    }
+    let method = option.unwrap_or(clone(t.auth), "anyauth")
+    match method {
+        "basic" => return Ok(take p),
+        "digest"
+            | "ntlm"
+            | "negotiate" => return Error("unsupported proxy authentication method: \(method)"),
+        "anyauth" => (),
+        _ => support_credentials.proxy_warning(
+            keys,
+            "unsupported proxy authentication method: using anyauth",
+        ),
+    }
+    Ok(std.http_client.proxy_challenge_basic(take p))
+}
+
+fn secure_pool(
+    pools: Pools,
+    keys: support_credentials.Keys,
+    t: TlsOptions,
+    take route: std.http_client.Proxy,
+) -> Result[std.http_client.Pool, String] waits {
+    validate(t)?
+    let trust: Trust = match t.ca {
+        None => System,
+        Some(
+            path,
+        ) => Roots(
+            support_credentials.proxy_file(
+                keys,
+                path,
+                "Problem with the SSL CA cert (path? access rights?)",
+            )?,
+        ),
+    }
+    let cert = identity(keys, std.http_client.proxy_host(route), t)?
+    Ok(
+        std.http_client.pool_with_tls_proxy(
+            pools.network,
+            pools.clock,
+            pools.tasks,
+            clone(pools.trust),
+            take route,
+            take trust,
+            take cert,
+            limits(),
+        )
+            ?=> |_| "cannot open Git HTTPS proxy client",
+    )
+}
+
+fn secure_failure(
+    t: TlsOptions,
+    proxy_name: String,
+    host: String,
+    why: std.http_client.FetchError,
+) -> Option[String] {
+    match why {
+        Proxy(
+            Handshake(Tls(Certificate(NameMismatch))),
+        ) => Some(
+            "SSL: certificate subject name () does not match target hostname '\(proxy_name)'",
+        ),
+        Http(
+            Connect(Tls(Certificate(NameMismatch))),
+        ) => Some("SSL: certificate subject name () does not match target hostname '\(host)'"),
+        Proxy(Handshake(Tls(Certificate(UnknownIssuer)))) => {
+            let path = option.unwrap_or(clone(t.ca), "/etc/ssl/certs/ca-certificates.crt")
+            Some(
+                "SSL certificate verification failed: certificate signer not trusted. (CAfile: \(path) CRLfile: none)",
+            )
+        },
+        Proxy(
+            Handshake(Tls(Certificate(_))),
+        ) => Some("SSL certificate problem at proxy '\(proxy_name)'"),
+        Proxy(Handshake(Denied)) => Some("\(proxy_name) is outside this program's proxy TLS grant"),
+        Proxy(Handshake(Tls(Key))) => Some("invalid http.proxySSLKey for http.proxySSLCert"),
+        Proxy(Handshake(_)) => Some("TLS handshake failed with proxy '\(proxy_name)'"),
+        Proxy(MalformedResponse) => Some("CONNECT tunnel failed, response 0"),
+        Proxy(TunnelClosed)
+            | Http(Connect(Tls(Closed)))
+            | Http(Connect(Tls(Truncated)))
+            | Http(Receive(Tls(Truncated)))
+            | Http(
+                Receive(Tls(Closed)),
+            ) => Some("GnuTLS recv error (-110): The TLS connection was non-properly terminated."),
+        _ => None,
+    }
+}
