@@ -41,7 +41,12 @@ pub type Departure {
     alarms: List[String],
 }
 
-pub type SwitchOutcome = Switched(Departure) | Blocked(List[Block]) | Unresolved(List[String])
+/// `MergeBlocked` has what is in the way of files that only the merge of local changes writes.
+pub type SwitchOutcome =
+    Switched(Departure)
+    | Blocked(List[Block])
+    | MergeBlocked(List[Block])
+    | Unresolved(List[String])
 
 // Refuses a branch whose name needs a directory where a branch is, or the reverse.
 fn check_branch_room(mut repo: Repository, full: String) -> Result[(), String] waits {
@@ -66,14 +71,16 @@ fn check_branch_room(mut repo: Repository, full: String) -> Result[(), String] w
 }
 
 /// Moves HEAD to a branch or commit, bringing the index and worktree along and carrying local
-/// changes that the move does not touch.
+/// changes that the move does not touch. `module_head` finds the checked out commit of the repository in a
+/// folder, for merging local changes.
 pub fn switch_to(
     base: Repository,
     worktree: Dir,
     request: SwitchRequest,
     committer: Signature,
+    module_head: scoped fn(folder: String) -> Result[Option[object.Id], String] waits,
 ) -> Result[SwitchOutcome, String] waits {
-    let outcome = switch_files(base, worktree, request, committer, true)?
+    let outcome = switch_files(base, worktree, request, committer, true, module_head)?
     if let Switched(dep) = view outcome && starts_hooks(base, "switch", ["post-checkout"])? {
         let mut after = reopen(base, worktree)?
         let to = head_id(mut after)?
@@ -92,6 +99,7 @@ fn switch_files(
     request: SwitchRequest,
     committer: Signature,
     ends: bool,
+    module_head: scoped fn(folder: String) -> Result[Option[object.Id], String] waits,
 ) -> Result[SwitchOutcome, String] waits {
     if let Some(name) = request.branch {
         if !valid_ref("refs/heads/\(name)")
@@ -110,7 +118,7 @@ fn switch_files(
                 mut repo: Repository,
                 mut held: Option[lockfile.Lock],
             ) -> Result[SwitchOutcome, String] waits {
-                switch_here(mut repo, worktree, mut held, request, who, ends)
+                switch_here(mut repo, worktree, mut held, request, who, ends, module_head)
             },
         )
     } else {
@@ -120,7 +128,7 @@ fn switch_files(
             return Error("expected a worktree with basic configuration")
         }
         let mut held: Option[lockfile.Lock] = None
-        switch_here(mut repo, worktree, mut held, request, who, ends)
+        switch_here(mut repo, worktree, mut held, request, who, ends, module_head)
     }
 }
 
@@ -131,13 +139,14 @@ fn switch_here(
     request: SwitchRequest,
     who: String,
     ends: bool,
+    module_head: scoped fn(folder: String) -> Result[Option[object.Id], String] waits,
 ) -> Result[SwitchOutcome, String] waits {
     check_or_start(repo, "switch", ["reference-transaction"])?
     check_or_start(repo, "switch", ["post-checkout"])?
     if request.writes_index {
         check_index_hook(repo)?
     }
-    let outcome = carry_switch(mut repo, worktree, mut held, request, who)?
+    let outcome = carry_switch(mut repo, worktree, mut held, request, who, module_head)?
     if let Switched(_) = outcome && ends {
         forget_merge(mut repo)?
     }
@@ -150,6 +159,7 @@ fn carry_switch(
     mut held: Option[lockfile.Lock],
     request: SwitchRequest,
     who: String,
+    module_head: scoped fn(folder: String) -> Result[Option[object.Id], String] waits,
 ) -> Result[SwitchOutcome, String] waits {
     let current = symbolic_target(mut repo, "HEAD", true)?
     let mut from: Option[Revision] = None
@@ -244,7 +254,16 @@ fn carry_switch(
         }
         if let Some(
             take stopped,
-        ) = switch_tree(mut repo, worktree, mut held, request, before, base_label, mut alarms)? {
+        ) = switch_tree(
+            mut repo,
+            worktree,
+            mut held,
+            request,
+            before,
+            base_label,
+            mut alarms,
+            module_head,
+        )? {
             return Ok(take stopped)
         }
     } else if request.writes_index {
@@ -405,6 +424,7 @@ fn switch_tree(
     head: Option[object.Id],
     base_label: String,
     mut alarms: List[String],
+    module_head: scoped fn(folder: String) -> Result[Option[object.Id], String] waits,
 ) -> Result[Option[SwitchOutcome], String] waits {
     let input = index_data(mut repo)?
     // Without an index nothing is checked out yet, so every file is still to come.
@@ -440,96 +460,37 @@ fn switch_tree(
         }
     }
     let mut work = work_files(repo, worktree, request.here, rows)
-    let mut merged: List[MergedFile] = []
     let mut plan = if request.force {
         replace_plan(mut work, mut repo, rows, after, Overwrite)?
-    } else if request.merge {
-        let sw = SwitchMerge(
-            names: SideNames(base: clone(base_label), ours: clone(request.shown), theirs: "local"),
-            style: request.conflict_style,
-        )
-        let (
-            take p,
-            take m,
-        ) = merge_switch_plan(mut work, mut repo, rows, before, after, request.keep_ignored, sw)?
-        merged = take m
-        take p
     } else {
         carry_plan(mut work, mut repo, rows, before, after, request.keep_ignored, [])?
     }
-    let has_staged_block = if request.merge {
-        let mut found = false
-        for row in plan.blocked {
-            if row.loss == StagedChange {
-                found = true
-                break
-            }
-        }
-        found
-    } else {
-        false
-    }
-    if request.merge && (!list.is_empty(merged) || has_staged_block) {
-        let versions = versions_since(mut repo, before, whole_tree(), map.new())?
-        let staged = changes_since(mut repo, take versions, rows, whole_tree(), true, map.new())?
-        if !list.is_empty(staged) {
-            let mut blocks: List[Block] = []
-            for change in staged {
-                list.push(
-                    mut blocks,
-                    Block(path: clone(object.path_bytes(change.path)), loss: StagedChange),
-                )
-            }
-            return Ok(Some(Blocked(take blocks)))
-        }
-        for i in 0u64 .. list.len(plan.rows) {
-            if plan.rows[i].stage == 0 && plan.rows[i].intent_to_add {
-                plan.rows[i].intent_to_add = false
-            }
-        }
+    if request.merge && !request.force && !list.is_empty(plan.blocked) {
+        return merge_into(
+            mut repo,
+            worktree,
+            mut held,
+            request,
+            input,
+            rows,
+            head,
+            after,
+            base_label,
+            mut alarms,
+            module_head,
+        )
     }
     if !list.is_empty(plan.blocked) {
         return Ok(Some(Blocked(clone(plan.blocked))))
     }
     left_alarms(plan, [], mut alarms)
-    if !request.force && list.is_empty(plan.edits) && list.is_empty(merged) && plan.rows == rows {
+    if !request.force && list.is_empty(plan.edits) && plan.rows == rows {
         if request.writes_index {
             index_changed(mut repo, false, false)?
         }
         return Ok(None)
     }
     apply_work(mut work, mut repo, mut plan, None)?
-    if !list.is_empty(merged) {
-        attributes_with(mut repo, plan.rows, true)
-        for file in merged {
-            let written = if file.mode == Link {
-                Held(Object(kind: Blob, body: clone(file.body)))
-            } else {
-                content_for_worktree(
-                    mut repo,
-                    mut work.dirs.real,
-                    file.path,
-                    Held(Object(kind: Blob, body: clone(file.body))),
-                    None,
-                    false,
-                )?
-            }
-            let body = match take written {
-                Held(Object(body: take held, ..)) => Some(take held),
-                Long(take blob) => {
-                    stage_long(work.root, mut work.dirs.real, file.path, file.mode, take blob)?
-                    None
-                },
-            }
-            remove_path(work.root, mut work.dirs.real, file.path)
-                ?=> |_| "cannot replace '\(raw_text(file.path))'"
-            let seen = put_file(mut work, file.path, file.mode, body)?
-            if let Some(at) = find_row(plan.rows, file.path) && plan.rows[at].stage == 0 {
-                record_written(work, mut plan.rows[at], seen)
-            }
-        }
-        forget_attributes(mut repo)
-    }
     let raw = index.write_rows(repo.format, input, plan.rows, false)?
     let file = option.unwrap(replace(mut held, None))
     finish_index_with_tree(mut repo, take file, take raw, AddTrees(None), false)?
