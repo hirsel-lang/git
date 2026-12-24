@@ -9,6 +9,7 @@ endif
 # with a time such as 2020-01-01T00:00:00.
 # tests/bsd holds what a tool of macOS needs to read the rows as GNU does.
 # A row goes on after a command that fails, also in a file that it reads with `.`, where dash would stop.
+# Some rows use dates near today, so both programs run again if midnight passed meanwhile.
 # The search for a repository crosses mounts, so that a /tmp of its own changes no message.
 # At most INTEROP_JOBS cases run at once, and a failing one does not hide the others: xargs starts them,
 # because the make of macOS starts no more after a failure, even with -k.
@@ -79,7 +80,11 @@ $(CASES): case-%:
 			fold="$$tables/fold.sh "; \
 			export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_1=index.sparse GIT_CONFIG_VALUE_1=true; \
 		fi; \
-		GIT="$${fold}git"; run "$$1/expected"; GIT="$${fold}$$client"; run "$$1/actual"; \
+		day=; \
+		until test "$$day" = "$$(date -u +%F)"; do \
+			day=$$(date -u +%F); \
+			GIT="$${fold}git"; run "$$1/expected"; GIT="$${fold}$$client"; run "$$1/actual"; \
+		done; \
 		if cat "$$temp/$$1"/*.missing 2>/dev/null; then echo "$$format $$table: a row did not run"; exit 1; fi; \
 		cd "$$temp/$$1"; \
 		cmp -s expected.out actual.out || "$$wording" expected.out actual.out || exit 1; \
