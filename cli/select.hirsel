@@ -53,6 +53,18 @@ pkg fn cut_names(mut names: Names, count: u64) {
     }
 }
 
+// An object that doesn't fit its name, and the tag that leads to it.
+type Late {
+    id: git.object.Id,
+    from: git.object.Id,
+    claim: String,
+    // What the command or a reference called the first tag.
+    word: String,
+    name: String,
+    exclude: bool,
+    left: bool,
+}
+
 /// The commits a command asked for, as options and revision arguments describe them.
 pkg type Query {
     tips: List[git.repository.WalkTip],
@@ -134,6 +146,11 @@ pkg type Query {
     /// The starting points that aren't stored here, if that is allowed. Then parents may be missing
     /// too.
     lost: Option[List[git.object.Id]],
+    /// What tags that are left out lead to, but which can't be read. It isn't left out then.
+    unfit: List[git.object.Id],
+    /// What tags lead to that doesn't fit its name, if `follow_late` is called once all is named. It
+    /// is taken as it is stored if something else names it.
+    late: Option[List[Late]],
     /// Whether those that are missing are told of.
     tells_lost: bool,
     // Whether a missing commit ends the listing unless a remote promised it.
@@ -242,6 +259,8 @@ pkg fn query_at(prefix: String, take now: git.dates.Here) -> Query {
         ignore_missing: false,
         path_grant: None,
         lost: None,
+        unfit: [],
+        late: None,
         tells_lost: false,
         needs_promise: false,
         now,
@@ -683,6 +702,32 @@ pkg fn ref_glob(pattern: String, name: String) -> bool {
     rest == "" || string.ends_with(pattern, "/") || string.starts_with(rest, "/")
 }
 
+// The kind of something that is named by itself. The content of a tree or file isn't looked at yet.
+fn named_as(
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+) -> Result[git.object.Kind, String] waits {
+    match git.repository.walked_kind(mut repo, id) {
+        Ok(kind) => Ok(kind),
+        Error(take why) => {
+            if let Ok(
+                (kind, _),
+            ) = git.repository.unverified_header(mut repo, id) && (kind == Tree || kind == Blob) {
+                return Ok(kind)
+            }
+            Error(take why)
+        },
+    }
+}
+
+/// The kind of what a tag leads to, as it is stored.
+pkg fn stored_kind(
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+) -> Result[git.object.Kind, String] waits {
+    named_as(mut repo, id)
+}
+
 // Keeps an object that is no commit, and returns whether it did.
 fn note_other(
     mut repo: git.repository.Repository,
@@ -691,7 +736,7 @@ fn note_other(
     word: String,
     exclude: bool,
 ) -> Result[bool, String] waits {
-    let kind = git.repository.walked_kind(mut repo, id)
+    let kind = named_as(mut repo, id)
         ?=> |why| if word != ""
             && list.contains(
                 [
@@ -792,7 +837,7 @@ pkg fn tag_name(body: Bytes) -> String {
 // Every commit that an entry of some log names is a starting point.
 fn add_logged(mut repo: git.repository.Repository, mut q: Query) -> Result[(), String] waits {
     q.given = true
-    let mut met: Map[git.object.Id, ()] = map.new()
+    let mut met = no_ids(repo)
     let mut names: List[String] = ["HEAD"]
     let logs = if q.single {
         git.repository.logged_refs(repo)?
@@ -810,10 +855,9 @@ fn add_logged(mut repo: git.repository.Repository, mut q: Query) -> Result[(), S
         }
         for at in 0 .. git.repository.log_size(log) {
             for id in [git.repository.log_before(log, at), git.repository.log_after(log, at)] {
-                if map.contains(met, id) {
+                if !add_id(mut met, id) {
                     continue
                 }
-                map.insert(mut met, clone(id), ())
                 if git.repository.object_kind(mut repo, id)? == None {
                     continue
                 }
@@ -925,7 +969,11 @@ fn add_refs(
     } else {
         ""
     }
-    let mut met: Map[git.object.Id, ()] = map.new()
+    let mut met = no_ids(repo)
+    // The top trees of the first `seen` starting points, for a file under the name of one of them.
+    let mut trees: Map[git.object.Id, ()] = map.new()
+    let mut seen = 0u64
+    let mut text: Bytes = []
     for at in 0u64 .. git.repository.ref_count(found.entries) {
         let full = git.repository.ref_name(found.entries, at)
         let taken = if let Some(under) = folder {
@@ -943,26 +991,59 @@ fn add_refs(
             if let Some(mut refs) = q.refs {
                 list.push(mut refs, (clone(id), clone(name)))
             }
-            if q.once && map.contains(met, id) {
+            if q.once && has_id(met, id) {
                 continue
             }
             // Reads a packed tag once, for its kind and for what it leads to.
             if let To(_) = git.repository.ref_peels(found.entries, at) {
-                if let Ok(tag) = git.repository.read_walked(mut repo, id) && tag.kind == Tag {
+                if let Ok(Tag) = git.repository.read_walked_into(mut repo, id, mut text) {
                     push_other(repo, mut q, id, "", false, Tag)?
-                    let next = target_in(git.repository.format(repo), id, tag.body)?
-                    if let Ok(Commit) = git.repository.walked_kind(mut repo, next) {
-                        add_ref_tip(mut q, mut met, take next, name, true)
-                    } else if let Some(take end) = commit_under(mut repo, next)? {
-                        add_ref_tip(mut q, mut met, take end, name, true)
-                    }
+                    follow_tag(mut repo, mut q, mut met, id, text, full, base, name, false, false)?
                     continue
                 }
             }
             match note_other(mut repo, mut q, id, "", false) {
-                Ok(false) => add_ref_tip(mut q, mut met, clone(id), name, false),
-                Ok(_) => if let Some(take id) = commit_under(mut repo, id)? {
-                    add_ref_tip(mut q, mut met, take id, name, true)
+                Ok(false) => add_ref_tip(mut q, mut met, clone(id), name),
+                Ok(_) => match q.others[list.len(q.others) - 1].kind {
+                    Tag => {
+                        let tag = git.repository.read_walked(mut repo, id)?
+                        follow_tag(
+                            mut repo,
+                            mut q,
+                            mut met,
+                            id,
+                            tag.body,
+                            full,
+                            base,
+                            name,
+                            false,
+                            false,
+                        )?
+                    },
+                    Blob => {
+                        let Ok(file) = git.repository.read_walked(mut repo, id) else {
+                            continue
+                        }
+                        if !looks_like_tree(file.body) {
+                            continue
+                        }
+                        while seen < list.len(q.tips) {
+                            if let Ok(tip) = git.repository.read_walked(mut repo, q.tips[seen].id) {
+                                if let Some(
+                                    tree,
+                                ) = top_tree(git.repository.format(repo), tip.body) {
+                                    map.insert(mut trees, take tree, ())
+                                }
+                            }
+                            seen += 1
+                        }
+                        if map.contains(trees, id) {
+                            return Error(
+                                "error: object \(git.object.hex(id)) is a tree, not a blob\nfatal: bad object \(told(full))",
+                            )
+                        }
+                    },
+                    _ => (),
                 },
                 Error(why) => {
                     if is_reachable(mut repo, id)? {
@@ -974,13 +1055,24 @@ fn add_refs(
         }
     }
     if whole {
-        if let Some(
-            head,
-        ) = git.repository.readable_head(mut repo)? && !dropped(q.exclusions, "HEAD") {
-            if let Some(mut refs) = q.refs {
-                list.push(mut refs, (clone(head.id), "HEAD"))
-            }
-            add_tip(mut q, clone(head.id), "HEAD", false, false)
+        match git.repository.readable_head(mut repo) {
+            _ if dropped(q.exclusions, "HEAD") => (),
+            Ok(Some(head)) => {
+                if let Some(mut refs) = q.refs {
+                    list.push(mut refs, (clone(head.id), "HEAD"))
+                }
+                add_tip(mut q, clone(head.id), "HEAD", false, false)
+            },
+            Ok(None) => (),
+            Error(why) => {
+                // HEAD may name something else, as any reference may.
+                let Ok(id) = git.repository.resolve_detailed(mut repo, "HEAD") else {
+                    return Error(clone(why))
+                }
+                if !note_other(mut repo, mut q, id, "", false)? {
+                    return Error(clone(why))
+                }
+            },
         }
         if !q.single {
             add_other_heads(mut repo, mut q)?
@@ -1052,24 +1144,33 @@ fn add_other_heads(mut repo: git.repository.Repository, mut q: Query) -> Result[
     Ok(())
 }
 
+fn no_ids(repo: git.repository.Repository) -> git.repository.NameSet {
+    git.repository.new_names(git.object.width(git.repository.format(repo)))
+}
+
+pkg fn has_id(set: git.repository.NameSet, id: git.object.Id) -> bool {
+    let raw = git.object.raw_bytes(id)
+    git.repository.has_name(set, list.slice(inline.as_list(raw), 0, git.object.size(id)))
+}
+
+/// Adds an id, and returns whether it is new.
+pkg fn add_id(mut set: git.repository.NameSet, id: git.object.Id) -> bool {
+    let raw = git.object.raw_bytes(id)
+    git.repository.add_name(mut set, list.slice(inline.as_list(raw), 0, git.object.size(id))).1
+}
+
 fn add_ref_tip(
     mut q: Query,
-    mut met: Map[git.object.Id, ()],
+    mut met: git.repository.NameSet,
     take id: git.object.Id,
     name: String,
-    tagged: bool,
 ) {
     if q.once {
-        if map.contains(met, id) {
+        if !add_id(mut met, id) {
             return
         }
-        map.insert(mut met, clone(id), ())
     }
-    if tagged {
-        add_tagged(mut q, take id, name, false, false)
-    } else {
-        add_tip(mut q, take id, name, false, false)
-    }
+    add_tip(mut q, take id, name, false, false)
 }
 
 pkg fn add_tip(mut q: Query, take id: git.object.Id, name: String, exclude: bool, left: bool) {
@@ -1104,6 +1205,214 @@ pkg fn commit_under(
             _ => return Ok(None),
         }
     }
+}
+
+// Adds the commit that a named tag with this body leads to, if it leads to one. What something
+// named by itself is taken as it is stored, and the rest has to fit its name. If the tag is left out,
+// something that can't be read ends the way with a note. `met` has the commits of references. Errors
+// call the tag `word` without `base` before it.
+fn follow_tag(
+    mut repo: git.repository.Repository,
+    mut q: Query,
+    mut met: git.repository.NameSet,
+    id: git.object.Id,
+    body: Bytes,
+    word: String,
+    base: String,
+    name: String,
+    exclude: bool,
+    left: bool,
+) -> Result[(), String] waits {
+    let next = target_in(git.repository.format(repo), id, body)?
+    let first = take_end(mut repo, mut q, mut met, next, name, exclude, left)
+    if let Ok(true) = first {
+        return Ok(())
+    }
+    let shown = if let Some(rest) = string.strip_prefix(word, base) {
+        clone(rest)
+    } else {
+        clone(word)
+    }
+    let start = Late(
+        id: take next,
+        from: clone(id),
+        claim: claimed(body),
+        word: take shown,
+        name: clone(name),
+        exclude,
+        left,
+    )
+    let waiting = option.is_some(q.late)
+    follow(mut repo, mut q, mut met, take start, take first, waiting)
+}
+
+// Whether a tag leads straight to a commit, tree or file, and not to another tag. A commit is added.
+fn take_end(
+    mut repo: git.repository.Repository,
+    mut q: Query,
+    mut met: git.repository.NameSet,
+    id: git.object.Id,
+    name: String,
+    exclude: bool,
+    left: bool,
+) -> Result[bool, String] waits {
+    match git.repository.tagged_kind(mut repo, id)? {
+        Commit => (),
+        Tag => return Ok(false),
+        _ => return Ok(true),
+    }
+    if q.once {
+        if !add_id(mut met, id) {
+            return Ok(true)
+        }
+    }
+    add_tagged(mut q, clone(id), name, exclude, left)
+    Ok(true)
+}
+
+fn follow(
+    mut repo: git.repository.Repository,
+    mut q: Query,
+    mut met: git.repository.NameSet,
+    take way: Late,
+    take ended: Result[bool, String],
+    waiting: bool,
+) -> Result[(), String] waits {
+    let format = git.repository.format(repo)
+    let mut past: List[git.object.Id] = [clone(way.from)]
+    loop {
+        let hex = git.object.hex(way.id)
+        if list.contains(past, way.id) {
+            return Error("invalid Git tag \(hex)")
+        }
+        let found = match ended {
+            Ok(true) => return Ok(()),
+            Ok(false) => git.repository.read_walked(mut repo, way.id)?,
+            Error(why) => {
+                let misfit = why == git.repository.MISNAMED || is_file(mut repo, way.id)
+                if !misfit && !is_unread(way.id, why) {
+                    return Error(clone(why))
+                }
+                let named = if misfit {
+                    named_kind(q, way.id)
+                } else {
+                    None
+                }
+                if let Some(kind) = named {
+                    if git.object.name(kind) != way.claim {
+                        let mut lie = string.new()
+                        note_lie(mut lie, way.from, way.id, kind, way.claim)
+                        return Error("\(lie)fatal: bad object \(way.word)")
+                    }
+                    if kind == Blob || kind == Tree {
+                        return Ok(())
+                    }
+                    if kind == Commit {
+                        add_tagged(mut q, clone(way.id), way.name, way.exclude, way.left)
+                        return Ok(())
+                    }
+                    git.repository.read_walked(mut repo, way.id)?
+                } else {
+                    if misfit && waiting {
+                        if let Some(mut late) = q.late {
+                            list.push(mut late, take way)
+                        }
+                        return Ok(())
+                    }
+                    if way.exclude == q.excluding {
+                        return Error(
+                            if misfit {
+                                "error: hash mismatch \(hex)\nfatal: bad object \(hex)"
+                            } else {
+                                "bad object \(hex)"
+                            },
+                        )
+                    }
+                    if misfit {
+                        git.repository.return_notes(mut repo, ["error: hash mismatch \(hex)"])
+                    }
+                    list.push(mut q.unfit, clone(way.id))
+                    return Ok(())
+                }
+            },
+        }
+        let further = target_in(git.repository.format(repo), way.id, found.body)?
+        way.claim = claimed(found.body)
+        way.from = clone(way.id)
+        list.push(mut past, clone(way.id))
+        way.id = take further
+        ended = take_end(mut repo, mut q, mut met, way.id, way.name, way.exclude, way.left)
+    }
+}
+
+/// Follows the tags that `q.late` holds, once everything is named.
+pkg fn follow_late(mut repo: git.repository.Repository, mut q: Query) -> Result[(), String] waits {
+    let mut met = no_ids(repo)
+    for take way in option.unwrap_or(replace(mut q.late, None), []) {
+        let ended = take_end(mut repo, mut q, mut met, way.id, way.name, way.exclude, way.left)
+        follow(mut repo, mut q, mut met, take way, take ended, false)?
+    }
+    Ok(())
+}
+
+// The kind of an object that was named by itself.
+fn named_kind(q: Query, id: git.object.Id) -> Option[git.object.Kind] {
+    for tip in q.tips {
+        if tip.id == id && !tip.tagged {
+            return Some(Commit)
+        }
+    }
+    for other in q.others {
+        if other.id == id {
+            return Some(clone(other.kind))
+        }
+    }
+    None
+}
+
+fn is_file(mut repo: git.repository.Repository, id: git.object.Id) -> bool waits {
+    if let Ok((Blob, _)) = git.repository.unverified_header(mut repo, id) {
+        return true
+    }
+    false
+}
+
+// The type that a tag says it names.
+fn claimed(body: Bytes) -> String {
+    let start = std.order.min(support_pretty.line_end(body, 0) + 1, list.len(body))
+    let row = list.slice(body, start, support_pretty.line_end(body, start))
+    if let Some(text) = string.view_utf8(row) {
+        if let Some(kind) = string.strip_prefix(text, "type ") {
+            return clone(kind)
+        }
+    }
+    ""
+}
+
+// Whether a file's content starts as a tree's does. Few files do, and only those need a search.
+fn looks_like_tree(body: Bytes) -> bool {
+    let end = std.order.min(8, list.len(body))
+    let start = list.slice(body, 0, end)
+    list.starts_with(start, b"40000 ")
+        || list.starts_with(start, b"100644 ")
+        || list.starts_with(start, b"100755 ")
+        || list.starts_with(start, b"120000 ")
+        || list.starts_with(start, b"160000 ")
+}
+
+fn top_tree(format: git.object.Format, body: Bytes) -> Option[git.object.Id] {
+    let row = list.slice(body, 0, support_pretty.line_end(body, 0))
+    let hex = string.strip_prefix(string.view_utf8(row)?, "tree ")?
+    git.object.parse(format, hex)
+}
+
+/// What a tag names, taken as it is stored. Only for a tag whose way has been followed already.
+pkg fn stored_target(
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+) -> Result[git.object.Id, String] waits {
+    let obj = git.repository.read_walked(mut repo, id)?
+    target_in(git.repository.format(repo), id, obj.body)
 }
 
 /// What a tag names. Its content is checked, for a tag under another one's name can lead back to
@@ -1314,10 +1623,14 @@ fn add_object(
     }
     if !note_other(mut repo, mut q, id, word, exclude)? {
         add_tip(mut q, clone(id), word, exclude, left)
-    } else if let Some(take found) = commit_under(mut repo, id)? {
-        add_tagged(mut q, take found, word, exclude, left)
+        return Ok(())
     }
-    Ok(())
+    if q.others[list.len(q.others) - 1].kind != Tag {
+        return Ok(())
+    }
+    let tag = git.repository.read_walked(mut repo, id)?
+    let mut met = no_ids(repo)
+    follow_tag(mut repo, mut q, mut met, id, tag.body, word, "", word, exclude, left)
 }
 
 /// Whether a name led past a commit that isn't stored here. Looking it up has said so.
@@ -1942,7 +2255,12 @@ pkg fn tell_notes(
     mut diagnostics: support_errors.Diagnostics,
 ) waits {
     for note in git.repository.take_notes(mut repo) {
-        support_errors.show(mut diagnostics, "warning: \(note)\n")
+        let lead = if string.starts_with(note, "error: ") {
+            ""
+        } else {
+            "warning: "
+        }
+        support_errors.show(mut diagnostics, "\(lead)\(note)\n")
     }
     support_object_names.tell_shared_digits(mut repo, mut diagnostics)
 }
