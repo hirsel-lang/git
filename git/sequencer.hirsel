@@ -40,6 +40,8 @@ pub type PickRequest {
 
 pub type PickNote =
     Merging(String)
+    // What a strategy that is a program printed.
+    | Said(Bytes)
     | Cautioned(String)
     | Made(object.Id)
     | Dropped(object.Id, String)
@@ -60,6 +62,10 @@ pub type PickEnd =
     | Blocked(List[Block])
     // The merge strategy could not begin on this commit, and which files kept it from that.
     | Unmergeable(object.Id, String, List[Block])
+    // A strategy that is a program failed on this commit with a status above 1.
+    | StrategyFailed(object.Id, String, u8)
+    // It claimed to have merged, and left these in the index.
+    | Unsettled(List[(object.Path, object.Id)])
     | Failed(String)
 
 pub type PickOutcome {
@@ -88,6 +94,8 @@ type PickStep {
     conflicts: List[index.Entry],
     // Whether its commit ends the merge that was open.
     closes: bool,
+    // Whether the index and the worktree stay as a strategy that is a program left them.
+    loose: bool,
     end: PickEnd,
 }
 
@@ -206,6 +214,7 @@ pub fn pick(
 ) -> Result[PickOutcome, String] waits {
     let mut merging = !request.options.no_commit && merge_open(base)
     let step_by_step = merging
+        || request.kind == CherryPick && is_program_strategy(request.options.strategy)
         || list.len(request.commits) > 1
             && !request.options.no_commit
             && starts_hooks(
@@ -463,7 +472,7 @@ fn follow_step(
             } else {
                 write_entries(mut repo, [])?
             }
-            return Ok(StepIndex(root: take stays, blocked: clone(plan.blocked)))
+            return Ok(StepIndex(root: take stays, blocked: clone(plan.blocked), unmerged: []))
         }
         if now.root != Some(clone(root)) || !list.is_empty(plan.edits) {
             retake_index(mut repo, mut index_file, now.input, now.rows)?
@@ -482,13 +491,41 @@ fn follow_step(
     }
     now.input = index_data(mut repo)?
     now.rows = rows_to_edit(repo, now.input)?
+    if to == None {
+        let mut unmerged: List[index.Entry] = []
+        for row in now.rows {
+            if row.stage != 0 {
+                list.push(mut unmerged, clone(row))
+            }
+        }
+        if !list.is_empty(unmerged) {
+            let root = if let Some(old) = view now.root {
+                clone(old)
+            } else {
+                write_entries(mut repo, [])?
+            }
+            return Ok(StepIndex(root: take root, blocked: [], unmerged: take unmerged))
+        }
+    }
     let root = if let Some(root) = to {
         clone(root)
     } else {
         staged_tree(mut repo)?
     }
     now.root = Some(clone(root))
-    Ok(StepIndex(root: take root, blocked: []))
+    Ok(StepIndex(root: take root, blocked: [], unmerged: []))
+}
+
+// The tree of the index as the hooks of a step left it.
+fn hooked_tree(
+    mut repo: Repository,
+    follow: scoped fn(mut Repository, Option[object.Id]) -> Result[StepIndex, String] waits,
+) -> Result[object.Id, String] waits {
+    let there = follow(mut repo, None)?
+    if !list.is_empty(there.unmerged) {
+        return staged_tree(mut repo)
+    }
+    Ok(clone(there.root))
 }
 
 // Those of the trees passed through that the worktree has not been brought to for the hooks of a step.
@@ -652,7 +689,8 @@ fn pick_at(
     if carried {
         let known = folder_trees(repo, input)
         from = Some(write_rows(mut repo, clone(rows), None, false, known)?)
-    } else if (!request.options.no_commit || request.resumed) && !list.is_empty(staged) {
+    } else if (!request.options.no_commit || request.resumed && !request.carried)
+        && !list.is_empty(staged) {
         if !only_hidden(mut repo, rows, from, staged)? {
             return Ok(refused(at.tip, StagedChanges))
         }
@@ -704,7 +742,9 @@ fn pick_at(
         if fixed == None && !list.is_empty(steps) {
             attributes_as_checked_out(mut repo, root, known)
         }
-        let dirty = if request.options.no_commit && is_foreign(request) {
+        let dirty = if request.options.no_commit
+            && is_foreign(request)
+            && !is_program_strategy(request.options.strategy) {
             paths_since(mut repo, at.tip, root)?
         } else {
             []
@@ -769,6 +809,21 @@ fn pick_at(
         }
     }
     attributes_from_tree(mut repo, fixed)
+    if let Some(step) = list.last(steps) && step.loose {
+        // A program works on one commit at a time.
+        let next = match step.end {
+            Finished => 1u64,
+            _ => 0,
+        }
+        return Ok(PickRun(
+            outcome: PickOutcome(notes: clone(step.notes), end: clone(step.end)),
+            head: clone(at.tip),
+            next,
+            last: Some(clone(step)),
+            merged: None,
+            closed: false,
+        ))
+    }
     let input = match view standing {
         Some(now) => view now.input,
         None => view input,
@@ -1010,6 +1065,7 @@ fn pick_step(
     let name = object.hex(id)
     let parent = pick_parent(from, name, options.mainline)?
     let command = command_name(request.kind)
+    let picking = request.kind == CherryPick
     let mut step = PickStep(
         id: clone(id),
         root: clone(root),
@@ -1021,9 +1077,11 @@ fn pick_step(
         draft: "",
         conflicts: [],
         closes: false,
+        loose: false,
         end: Finished,
     )
-    if options.forward && request.kind == CherryPick && parent == head {
+    let program = picking && is_program_strategy(options.strategy)
+    if !program && options.forward && picking && parent == head {
         step.root = clone(from.tree)
         if carried {
             let (take whole, take lost) = with_staged(mut repo, head, root, from.tree)?
@@ -1039,7 +1097,6 @@ fn pick_step(
         return Ok(take step)
     }
     let subject = first_line(from.message)
-    let picking = request.kind == CherryPick
     let strategy = if picking {
         clone(options.strategy)
     } else {
@@ -1051,7 +1108,32 @@ fn pick_step(
     } else {
         clone(root)
     }
-    let mut change = merge_change(mut repo, from, parent, base, picking, request.rules, strategy)?
+    let mut message = if picking {
+        kept_message(from.message)
+    } else {
+        revert_message(mut repo, from, subject, parent, request.reference)?
+    }
+    if options.record_origin {
+        message = with_trailer(message, "(cherry picked from commit \(name))")
+    }
+    if options.signoff {
+        if string.is_empty(message) {
+            message = "\n"
+        }
+        message = signed_off(message, request.committer)
+    }
+    if program {
+        step.draft = clone(message)
+    }
+    let mut change = if program {
+        let run = pick_by_program(mut repo, mut step, from, parent, request, follow)?
+        let Some(take change) = run else {
+            return Ok(take step)
+        }
+        take change
+    } else {
+        merge_change(mut repo, from, parent, base, picking, request.rules, strategy)?
+    }
     if !list.is_empty(dirty) {
         change.failed = true
         change.said = []
@@ -1066,7 +1148,7 @@ fn pick_step(
         }
     }
     let stuck = change.failed || option.is_some(blocked)
-    if carried && !stuck {
+    if carried && !stuck && !program {
         let (take whole, take lost) = with_staged(mut repo, head, root, change.merged.root)?
         if !list.is_empty(lost) {
             step.end = Blocked(take lost)
@@ -1075,7 +1157,10 @@ fn pick_step(
         change.merged.root = take whole
     }
     let mut empty = change.merged.clean && !options.no_commit && change.merged.root == base
-    if !stuck && !list.is_empty(hidden) {
+    if program {
+        // Its index holds those submodules already.
+        empty = empty && list.is_empty(hidden)
+    } else if !stuck && !list.is_empty(hidden) {
         let mut lost: List[Block] = []
         for (path, leaf) in hidden {
             let now = lookup(mut repo, change.merged.root, path)?
@@ -1110,20 +1195,6 @@ fn pick_step(
         for text in change.said {
             list.push(mut step.notes, Merging(clone(text)))
         }
-    }
-    let mut message = if picking {
-        kept_message(from.message)
-    } else {
-        revert_message(mut repo, from, subject, parent, request.reference)?
-    }
-    if options.record_origin {
-        message = with_trailer(message, "(cherry picked from commit \(name))")
-    }
-    if options.signoff {
-        if string.is_empty(message) {
-            message = "\n"
-        }
-        message = signed_off(message, request.committer)
     }
     step.draft = clone(message)
     if stuck {
@@ -1226,13 +1297,13 @@ fn pick_step(
         Ok(take draft) => take draft,
         Error(take why) => {
             step.closes = false
-            step.root = clone(follow(mut repo, None)?.root)
+            step.root = hooked_tree(mut repo, follow)?
             step.end = Uncommitted(take why)
             return Ok(take step)
         },
     }
     if hooked {
-        step.root = clone(follow(mut repo, None)?.root)
+        step.root = hooked_tree(mut repo, follow)?
     }
     let text = clean(draft)
     if string.is_empty(text) && options.edit == Some(true) && !options.allow_empty_message {
@@ -1269,6 +1340,68 @@ fn pick_step(
     list.push(mut step.notes, Made(clone(made)))
     step.head = Some(take made)
     Ok(take step)
+}
+
+// Has a strategy that is a program merge the change of one commit into the index and the worktree.
+// None if the step ends with that.
+fn pick_by_program(
+    mut repo: Repository,
+    mut step: PickStep,
+    from: CommitDetails,
+    parent: Option[object.Id],
+    request: PickRequest,
+    follow: scoped fn(mut Repository, Option[object.Id]) -> Result[StepIndex, String] waits,
+) -> Result[Option[MergedChange], String] waits {
+    let options = view request.options
+    let nothing = write_entries(mut repo, [])?
+    let (above, other) = if let Some(id) = parent {
+        (clone(id), clone(pinned(mut repo, id)?.tree))
+    } else {
+        (clone(nothing), clone(nothing))
+    }
+    let ours = match step.head {
+        Some(tip) if !options.no_commit => object.hex(tip),
+        _ => object.hex(step.root),
+    }
+    put_state(repo, "MERGE_MSG", step.draft)?
+    let name = option.unwrap_or(clone(options.strategy), "")
+    let (
+        code,
+        take out,
+    ) = run_strategy(repo, name, options.merge_options, above, ours, object.hex(from.id), None)?
+    if !list.is_empty(out) {
+        list.push(mut step.notes, Said(take out))
+    }
+    let there = follow(mut repo, None)?
+    step.root = clone(there.root)
+    if code == 0 && list.is_empty(there.unmerged) {
+        return Ok(Some(MergedChange(
+            merged: MergeTree(
+                root: clone(there.root),
+                conflicts: [],
+                clean: true,
+                messages: [],
+                warnings: [],
+            ),
+            other: take other,
+            said: [],
+            failed: false,
+        )))
+    }
+    step.loose = true
+    let subject = first_line(from.message)
+    step.end = if code > 1 {
+        StrategyFailed(clone(from.id), take subject, code)
+    } else if code == 1 {
+        Conflicting(clone(from.id), take subject)
+    } else {
+        let mut rows: List[(object.Path, object.Id)] = []
+        for row in there.unmerged {
+            list.push(mut rows, (clone(row.path), clone(row.id)))
+        }
+        Unsettled(take rows)
+    }
+    Ok(None)
 }
 
 type MergedChange {
@@ -1602,7 +1735,7 @@ fn record_progress(
     }
     put_state(repo, "MERGE_MSG", step.draft)?
     let mut marked = match step.end {
-        Conflicting(..) | Unnamed => true,
+        Conflicting(..) | Unnamed | Unsettled(_) => true,
         // Git records a revert only once its commit fails for another reason.
         Uncommitted(
             why,
