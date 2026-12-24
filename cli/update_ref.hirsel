@@ -40,6 +40,19 @@ type Script {
     at: u64,
 }
 
+fn fill_chunk(
+    mut script: Script,
+    read: scoped fn(mut Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if script.from == list.len(script.chunk) && !script.ended {
+        list.clear(mut script.chunk)
+        script.from = 0
+        read(mut script.chunk)?
+        script.ended = list.is_empty(script.chunk)
+    }
+    Ok(())
+}
+
 // The next part of the input up to `end`, and whether that was there.
 fn next_part(
     mut script: Script,
@@ -48,25 +61,17 @@ fn next_part(
 ) -> Result[Option[(Bytes, bool)], String] waits {
     let mut out: Bytes = []
     loop {
-        let size = list.len(script.chunk)
-        if script.from == size {
-            if !script.ended {
-                list.clear(mut script.chunk)
-                script.from = 0
-                read(mut script.chunk)?
-                script.ended = list.is_empty(script.chunk)
-            }
-            if script.ended {
-                return Ok(
-                    if list.is_empty(out) {
-                        None
-                    } else {
-                        Some((take out, false))
-                    },
-                )
-            }
-            continue
+        fill_chunk(mut script, read)?
+        if script.ended {
+            return Ok(
+                if list.is_empty(out) {
+                    None
+                } else {
+                    Some((take out, false))
+                },
+            )
         }
+        let size = list.len(script.chunk)
         if let Some(stop) = std.list.find_byte(script.chunk, script.from, size, end) {
             list.append(mut out, list.slice(script.chunk, script.from, stop))
             script.from = stop + 1
@@ -213,6 +218,99 @@ fn link_target(
         Some(raw) if !list.is_empty(raw) => Ok(Some(ref_name(raw)?)),
         _ => Ok(None),
     }
+}
+
+// Consume a complete unquoted edit with full IDs in place. Leave split records,
+// revision expressions and errors to the general parser without advancing input.
+fn direct_edit(
+    format: git.object.Format,
+    script: Script,
+    manner: Manner,
+    through: bool,
+    mut edits: List[git.repository.RefEdit],
+) -> Option[u64] {
+    let raw = view script.chunk
+    let start = script.from
+    let size = list.len(raw)
+    let width = git.object.width(format) * 2
+    if start + 7 + width + 2 > size {
+        return None
+    }
+    let verb = list.slice(raw, start, start + 7)
+    let create = verb == b"create "
+    if !create && verb != b"update " {
+        return None
+    }
+    let separator = if script.nul {
+        0u8
+    } else {
+        b' '
+    }
+    let end = if script.nul {
+        0u8
+    } else {
+        b'\n'
+    }
+    let split = std.list.find_byte(raw, start + 7, size, separator)?
+    let right = split + 1 + width
+    if right >= size {
+        return None
+    }
+    let digits = string.view_utf8(list.slice(raw, split + 1, right))?
+    let id = git.object.parse(format, digits)?
+    let mut at = right
+    let mut old: git.repository.RefExpectation = Unconditional
+    if create {
+        if git.object.is_zero(id) {
+            return None
+        }
+        old = Absent
+    } else if raw[at] == separator {
+        at += 1
+        if at >= size {
+            return None
+        }
+        if !script.nul || raw[at] != end {
+            if at + width >= size {
+                return None
+            }
+            let before = string.view_utf8(list.slice(raw, at, at + width))?
+            let want = git.object.parse(format, before)?
+            old = if git.object.is_zero(want) {
+                Absent
+            } else {
+                At(take want)
+            }
+            at += width
+        }
+    }
+    if raw[at] != end {
+        return None
+    }
+    let name = string.view_utf8(list.slice(raw, start + 7, split))?
+    if !git.repository.valid_ref(name) || !git.repository.names_itself(name) {
+        return None
+    }
+    let next: git.repository.RefTarget = if git.object.is_zero(id) {
+        Gone
+    } else {
+        Object(take id)
+    }
+    if list.is_empty(edits) {
+        list.reserve(mut edits, (size - start) / (width + 8))
+    }
+    list.push(
+        mut edits,
+        git.repository.RefEdit(
+            name: clone(name),
+            through,
+            old: take old,
+            next: take next,
+            note: option.unwrap_or(clone(manner.note), ""),
+            log: manner.log,
+        ),
+    )
+    Some(at + 1)
 }
 
 // Reads the change that a command asks for.
@@ -430,7 +528,24 @@ fn run_script(
     } else {
         b'\n'
     }
-    while let Some((take line, whole)) = next_part(mut script, read, end)? {
+    let format = git.repository.format(repo)
+    loop {
+        fill_chunk(mut script, read)?
+        if script.ended {
+            break
+        }
+        if session.stage == Open || session.stage == Started {
+            while let Some(next) = direct_edit(format, script, manner, through, mut session.edits) {
+                script.from = next
+                through = manner.through
+            }
+            if script.from == list.len(script.chunk) {
+                continue
+            }
+        }
+        let Some((take line, whole)) = next_part(mut script, read, end)? else {
+            break
+        }
         script.line = take line
         if list.is_empty(script.line) {
             return Error("empty command in input")
@@ -575,6 +690,9 @@ fn give_up(
     edits: List[git.repository.RefEdit],
     zero: String,
 ) -> Result[(), String] waits {
+    if let Ok(None) = git.repository.hook_lookup(repo, "reference-transaction") {
+        return Ok(())
+    }
     let mut lines = string.new()
     for edit in edits {
         let old = match edit.old {
@@ -614,12 +732,31 @@ fn prepare(
     } else {
         None
     }
-    match git.repository.hold_edits(mut repo, clone(session.edits), mut left)? {
+    // Only batch rejections need the old and new values after preparation.
+    let mut names = string.new()
+    let mut ends: List[u64] = []
+    let edits = if batch {
+        clone(session.edits)
+    } else {
+        names = string.with_capacity(list.len(session.edits) * 24)
+        ends = list.with_capacity(list.len(session.edits) + 1)
+        list.push(mut ends, 0)
+        for edit in session.edits {
+            string.push(mut names, edit.name)
+            list.push(mut ends, string.byte_len(names))
+        }
+        replace(mut session.edits, [])
+    }
+    match git.repository.hold_edits(mut repo, take edits, mut left)? {
         Ok(take group) => {
             held = Some(take group)
         },
         Error(stopped) => {
-            let asked = view session.edits[stopped.edit].name
+            let asked = if batch {
+                view session.edits[stopped.edit].name
+            } else {
+                string.slice(names, ends[stopped.edit], ends[stopped.edit + 1])
+            }
             let why = support_ref_changes.edit_fault(mut repo, d, cwd, get, asked, stopped.why)?
             return Error("\(lead)\(why)")
         },
