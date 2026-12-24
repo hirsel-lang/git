@@ -3,6 +3,13 @@ type RefText: key = Direct(object.Id) | Symbolic(String) | Unreadable
 
 type RefTable {
     values: Map[String, RefText],
+    stop: Option[PackedStop],
+}
+
+// Why Git can't read the packed references, and the last one it reads before.
+type PackedStop {
+    why: String,
+    last: Option[String],
 }
 
 // Whether Git keeps a reference of this name beside HEAD.
@@ -23,6 +30,13 @@ fn is_root_ref(name: String) -> bool noalloc {
         }
     }
     string.ends_with(name, "_HEAD")
+}
+
+// Whether a part of the name starts with a dot or ends as lock files do.
+fn is_hidden_ref(name: String) -> bool noalloc {
+    string.contains(name, "/.")
+        || string.contains(name, ".lock/")
+        || string.ends_with(name, ".lock")
 }
 
 fn right_trimmed(raw: Bytes) -> View[Bytes] in raw noalloc {
@@ -102,25 +116,57 @@ fn check_target(mut log: FsckLog, shown: String, target: String) -> RefText {
     Symbolic(clone(target))
 }
 
-// The reference that a symbolic link leads to.
-fn linked_ref(dir: Dir, mut open: Folders, name: String) -> RefText waits {
-    let Some(target) = link_text(dir, mut open, name) else {
-        return Unreadable
+// What a reference says whose file is a symbolic link, or None if it leads to nothing.
+fn linked_ref(
+    mut log: FsckLog,
+    format: object.Format,
+    base: CheckoutBase,
+    mut open: Folders,
+    path: String,
+    shown: String,
+) -> Option[RefText] waits {
+    let Some(target) = link_text(base.dir, mut open, path) else {
+        return Some(Unreadable)
+    }
+    let folder = match std.path.parent(path) {
+        Some(above) => above,
+        None => "",
     }
     let mut full = string.new()
-    if string.starts_with(target, "refs/") {
-        full = clone(target)
-    } else {
-        let folder = match std.path.parent(name) {
-            Some(path) => clone(path),
-            None => "",
-        }
-        std.host_path.join(mut full, folder, target)
+    std.host_path.join(mut full, folder, target)
+    let to = match string.strip_prefix(full, base.at) {
+        Some(own) => own,
+        None => view full,
     }
-    if valid_ref(full) {
-        Symbolic(take full)
-    } else {
-        Unreadable
+    let named = is_root_ref(to) || string.contains(to, "/") && valid_ref("refs/\(to)")
+    // Where an absolute path starts isn't known here.
+    if !named && !string.starts_with(to, "/") {
+        ref_fault(mut log, shown, "badReferentName", raw_bytes("points to invalid refname '\(to)'"))
+    }
+    if string.starts_with(target, "refs/") && valid_ref(target) {
+        return if result.is_ok(ref_stat(base.dir, mut open, "\(base.at)\(target)")) {
+            Some(Symbolic(clone(target)))
+        } else {
+            None
+        }
+    }
+    match link_end(base.dir, mut open, path) {
+        ToNothing | ToFolder(_) => None,
+        ToOther => Some(Unreadable),
+        ToFile(end) => {
+            if valid_ref(to) || to == "HEAD" {
+                return Some(Symbolic(clone(to)))
+            }
+            let mut raw: Bytes = []
+            if result.is_err(read_ref_file(base.dir, mut open, mut raw, end, 1073741824)) {
+                return Some(Unreadable)
+            }
+            // What the file itself holds wrong is not said of the link.
+            let said = replace(mut log.references, false)
+            let value = check_ref_text(mut log, format, shown, raw)
+            log.references = said
+            Some(take value)
+        },
     }
 }
 
@@ -128,25 +174,27 @@ fn check_ref_file(
     mut log: FsckLog,
     mut into: RefTable,
     format: object.Format,
-    dir: Dir,
+    base: CheckoutBase,
     mut open: Folders,
     path: String,
     name: String,
     kind: Kind,
 ) waits {
-    let mut raw: Bytes = []
-    let read = result.is_ok(read_ref_file(dir, mut open, mut raw, path, 1073741824))
     let value: RefText = match kind {
         Symlink => {
             let text = b"use deprecated symbolic link for symref"
             ref_fault(mut log, name, "symlinkRef", text)
-            linked_ref(dir, mut open, path)
+            let Some(take led) = linked_ref(mut log, format, base, mut open, path, name) else {
+                return
+            }
+            take led
         },
         File => {
-            if !read {
-                Unreadable
-            } else {
+            let mut raw: Bytes = []
+            if result.is_ok(read_ref_file(base.dir, mut open, mut raw, path, 1073741824)) {
                 check_ref_text(mut log, format, name, raw)
+            } else {
+                Unreadable
             }
         },
         _ => {
@@ -185,7 +233,7 @@ fn check_loose_refs(
             match walk_next(mut walk, mut plain) {
                 Ok(None) | Error(NotFound) => break,
                 Ok(Some(kind)) => {
-                    if is_directory(kind) || list.ends_with(walk.path, b".lock") {
+                    if is_directory(kind) {
                         continue
                     }
                     let path = raw_text(walk.path)
@@ -214,27 +262,86 @@ fn check_loose_refs(
             list.push(mut found, ("\(base.at)\(entry.name)", entry.kind, true))
         }
     }
+    // Of the ones outside `refs`, Git checks none after the first that is wrong.
+    let speaks = log.references
+    let mut earlier = 0u64
+    let mut outside = false
+    let mut wrong = false
     for (path, kind, direct) in found {
         let name = string.slice(path, string.byte_len(base.at), string.byte_len(path))
         let shown = "\(base.name)\(name)"
-        if verbose {
+        let below = string.starts_with(name, "refs/")
+        if !below {
+            if !outside {
+                outside = true
+                earlier = replace(mut log.report.status, 0)
+            }
+            wrong = wrong || log.report.status != 0
+        }
+        log.references = speaks && !wrong
+        if verbose && !wrong {
             list.append(mut log.report.err, raw_bytes("Checking \(shown)\n"))
         }
-        if string.starts_with(name, "refs/") && !valid_ref(name) {
+        if below && !valid_ref(name) && !string.ends_with(name, ".lock") {
             ref_fault(mut log, shown, "badRefName", b"invalid refname format")
-            map.insert(mut into.values, clone(shown), Unreadable)
-            continue
         }
         if direct {
-            check_ref_file(mut log, mut into, repo.format, base.dir, mut plain, path, shown, kind)
+            check_ref_file(mut log, mut into, repo.format, base, mut plain, path, shown, kind)
         } else {
-            check_ref_file(mut log, mut into, repo.format, base.dir, mut open, path, shown, kind)
+            check_ref_file(mut log, mut into, repo.format, base, mut open, path, shown, kind)
+        }
+        if below && !valid_ref(name) && map.remove(mut into.values, shown) != None {
+            // Git's listings pass over a hidden file.
+            if !is_hidden_ref(name) {
+                map.insert(mut into.values, clone(shown), Unreadable)
+            }
         }
     }
+    log.references = speaks
+    log.report.status |= earlier
     Ok(())
 }
 
-// Adds the packed references that no file replaces. An error stops the whole check, as in Git.
+// Whether this byte may stand between the ID and the name in a packed row.
+fn parts_row(b: u8) -> bool noalloc {
+    b == b' ' || b == b'\t' || b == b'\r'
+}
+
+// Checks one row, or its part after the `^` when it says what the tag above it leads to. Gives the
+// place of its name, or None if Git can't read the row.
+fn check_packed_row(
+    mut log: FsckLog,
+    format: object.Format,
+    spot: String,
+    line: Bytes,
+    peel: bool,
+) -> Option[u64] {
+    let digits = object.width(format) * 2
+    let shown = raw_text(line)
+    let hex = raw_text(list.slice(line, 0, order.min(digits, list.len(line))))
+    let rest = raw_text(list.slice(line, string.byte_len(hex), list.len(line)))
+    let text = match object.parse(format, hex) {
+        None if peel => "'\(shown)' has invalid peeled oid",
+        None => "'\(shown)' has invalid oid",
+        Some(_) if peel => {
+            if rest == "" {
+                return Some(digits)
+            }
+            "has trailing garbage after peeled oid '\(rest)'"
+        },
+        Some(id) => {
+            if list.len(line) > digits && parts_row(line[digits]) {
+                return Some(digits + 1)
+            }
+            "has no space after oid '\(object.hex(id))' but with '\(rest)'"
+        },
+    }
+    ref_fault(mut log, spot, "badPackedRefEntry", raw_bytes(text))
+    None
+}
+
+// Adds the packed references that no file replaces, up to the first row that Git can't read.
+// `into.stop` says why it would stop there.
 fn check_packed_refs(
     mut log: FsckLog,
     mut into: RefTable,
@@ -251,105 +358,123 @@ fn check_packed_refs(
     match read_whole(dir, mut raw, file) {
         Ok(()) => (),
         Error(Missing) => return Ok(()),
-        Error(why) => return Error(read_error(why, "packed-refs")),
+        Error(why) => {
+            if let Ok(Stat(kind: Directory, ..)) = host.stat(dir, file) {
+                ref_fault(mut log, "packed-refs", "badRefFiletype", b"not a regular file")
+                let why = "couldn't read \(place)/packed-refs: Is a directory"
+                into.stop = Some(PackedStop(take why, last: None))
+                return Ok(())
+            }
+            return Error(read_error(why, "packed-refs"))
+        },
     }
     let end = list.len(raw)
     if end == 0 {
         ref_fault(mut log, "packed-refs", "emptyPackedRefsFile", b"file is empty")
     }
-    let sorted = has_trait(raw, "sorted")
     let digits = object.width(format) * 2
     let mut at = 0u64
     let mut number = 0u64
     let mut peelable = false
+    // The first reference that does not follow the one before it, as Git would say it.
+    let mut unsorted: Option[(String, Bytes)] = None
     let mut prior: Option[(u64, u64)] = None
+    let earlier = replace(mut log.report.status, 0)
+    // The last row that is right with all that belongs to it, and the one after it.
+    let mut last: Option[String] = None
+    let mut latest: Option[String] = None
+    let ordered = has_trait(raw, "sorted")
     while at < end {
         number += 1
         let stop = option.unwrap_or(std.list.find_byte(raw, at, end, b'\n'), end)
         let line = list.slice(raw, at, stop)
-        let shown = raw_text(line)
-        let spot = "packed-refs line \(number)"
         let start = at
         at = stop + 1
-        if stop == end {
+        let shown = raw_text(line)
+        let spot = "packed-refs line \(number)"
+        let mut readable = stop < end
+        if !readable {
             let text = raw_bytes("'\(shown)' is not terminated with a newline")
             ref_fault(mut log, spot, "packedRefEntryNotTerminated", text)
         }
-        let unexpected = if stop == end {
-            "unterminated line in \(place)/packed-refs: \(shown)"
-        } else {
-            "unexpected line in \(place)/packed-refs: \(shown)"
-        }
+        let peel = peelable && list.starts_with(line, b"^")
         if number == 1 && list.starts_with(line, b"#") {
             if !list.starts_with(line, b"# pack-refs with: ") {
                 let text = raw_bytes("'\(shown)' does not start with '# pack-refs with: '")
                 ref_fault(mut log, "packed-refs.header", "badPackedRefHeader", text)
-                return Error(unexpected)
+                readable = false
             }
-            if stop == end {
-                return Error(unexpected)
-            }
-            continue
-        }
-        if peelable && list.starts_with(line, b"^") {
+        } else if peel {
             peelable = false
-            let hex = raw_text(list.slice(line, 1, list.len(line)))
-            if object.parse(format, hex) == None {
-                let text = raw_bytes("'\(hex)' has invalid peeled oid")
-                ref_fault(mut log, spot, "badPackedRefEntry", text)
-                return Error(unexpected)
+            let text = list.slice(line, 1, list.len(line))
+            readable = check_packed_row(mut log, format, spot, text, true) != None && readable
+        } else {
+            peelable = true
+            last = replace(mut latest, None)
+            let found = check_packed_row(mut log, format, spot, line, false)
+            readable = readable
+                && match found {
+                    Some(offset) => offset < list.len(line),
+                    None => false,
+                }
+            if let Some(offset) = found {
+                let name = raw_text(list.slice(line, offset, list.len(line)))
+                let below = string.starts_with(name, "refs/") || !string.contains(name, "/")
+                let valid = valid_ref(name) || !below && valid_ref("refs/\(name)")
+                if !valid {
+                    let text = raw_bytes("has bad refname '\(name)'")
+                    ref_fault(mut log, spot, "badRefName", text)
+                }
+                if let Some((from, to)) = prior && unsorted == None {
+                    let was = list.slice(raw, from, to)
+                    if list.compare_bytes(was, list.slice(line, offset, list.len(line))) != Less {
+                        let last = raw_text(was)
+                        let text = "refname '\(name)' is less than previous refname '\(last)'"
+                        unsorted = Some((clone(spot), raw_bytes(text)))
+                    }
+                }
+                prior = Some((start + offset, stop))
+                let ours = string.starts_with(name, "refs/")
+                if readable
+                    && option.is_none(into.stop)
+                    && !valid
+                    && is_dangerous(string.as_bytes(name)) {
+                    let why = "packed refname is dangerous: \(name)"
+                    into.stop = Some(PackedStop(take why, last: replace(mut last, None)))
+                }
+                if readable
+                    && option.is_none(into.stop)
+                    && ours
+                    && !map.contains(into.values, name) {
+                    let id = object.parse(format, raw_text(list.slice(line, 0, digits)))
+                    let value: RefText = match take id {
+                        Some(take id) if valid => Direct(take id),
+                        _ => Unreadable,
+                    }
+                    map.insert(mut into.values, clone(name), take value)
+                }
+                latest = Some(clone(name))
             }
-            if stop == end {
-                return Error(unexpected)
-            }
-            continue
         }
-        let hex = raw_text(list.slice(line, 0, order.min(digits, list.len(line))))
-        let Some(id) = object.parse(format, hex) else {
-            let text = raw_bytes("'\(shown)' has invalid oid")
-            ref_fault(mut log, spot, "badPackedRefEntry", text)
-            return Error(unexpected)
+        // Git looks for the last newline before it reads any row, and it reads a file that doesn't
+        // promise order to its end first, all but the peeled rows.
+        if stop == end || !ordered && !peel && !readable {
+            last = None
         }
-        if list.len(line) <= digits || line[digits] > b' ' {
-            let rest = raw_text(list.slice(line, digits, list.len(line)))
-            let text = raw_bytes("has no space after oid '\(object.hex(id))' but with '\(rest)'")
-            ref_fault(mut log, spot, "badPackedRefEntry", text)
-            return Error(unexpected)
-        }
-        let name = raw_text(list.slice(line, digits + 1, list.len(line)))
-        let valid = valid_ref(name)
-        if !valid {
-            let text = raw_bytes("has bad refname '\(name)'")
-            ref_fault(mut log, spot, "badRefName", text)
-        }
-        if stop == end {
-            return Error(unexpected)
-        }
-        let ours = string.starts_with(name, "refs/")
-        if !valid
-            && (ours && string.contains(name, "/../") || !ours && !valid_ref("refs/\(name)")) {
-            return Error("packed refname is dangerous: \(name)")
-        }
-        let here = (start + digits + 1, stop)
-        if let Some((from, to)) = prior {
-            let before = list.slice(raw, from, to)
-            let next = list.slice(raw, here.0, here.1)
-            if sorted && list.compare_bytes(before, next) != Less {
-                let was = raw_text(before)
-                let text = raw_bytes("refname '\(name)' is less than previous refname '\(was)'")
-                ref_fault(mut log, spot, "packedRefUnsorted", text)
-            }
-        }
-        prior = Some(here)
-        peelable = true
-        if ours && !map.contains(into.values, name) {
-            let value = if valid {
-                Direct(id)
+        if !readable && (stop == end || option.is_none(into.stop)) {
+            let what = if stop == end {
+                "unterminated"
             } else {
-                Unreadable
+                "unexpected"
             }
-            map.insert(mut into.values, clone(name), take value)
+            let why = "\(what) line in \(place)/packed-refs: \(shown)"
+            into.stop = Some(PackedStop(take why, last: clone(last)))
         }
     }
+    // Git compares the rows only once each of them is right.
+    if let Some((spot, text)) = unsorted && ordered && log.report.status == 0 {
+        ref_fault(mut log, spot, "packedRefUnsorted", text)
+    }
+    log.report.status |= earlier
     Ok(())
 }
