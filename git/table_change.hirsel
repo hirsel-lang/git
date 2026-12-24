@@ -728,15 +728,157 @@ fn settle_records(mut rows: List[TableRecord]) {
     rows = take kept
 }
 
+fn geometric_factor(repo: Repository) -> Result[u64, String] {
+    let value = config_number(repo, "reftable.geometricfactor", 2)?
+    Ok(
+        if value == 0 {
+            2
+        } else {
+            value
+        },
+    )
+}
+
+fn compact_range(sizes: List[u64], factor: u64) -> Option[u64] {
+    let n = list.len(sizes)
+    if n < 2 {
+        return None
+    }
+    let mut found: Option[u64] = None
+    let mut i = n - 1
+    while i > 0 {
+        if sizes[i - 1] / factor < sizes[i] {
+            found = Some(i - 1)
+            break
+        }
+        i -= 1
+    }
+    let Some(first) = found else {
+        return None
+    }
+    let mut start = first
+    let mut sum = 0u64
+    for j in start .. n {
+        sum += sizes[j]
+    }
+    while start > 0 && sizes[start - 1] / factor < sum {
+        start -= 1
+        sum += sizes[start]
+    }
+    Some(start)
+}
+
+fn write_compacted(
+    dir: Dir,
+    at: String,
+    width: u64,
+    shape: TableShape,
+    take tables: List[TableFile],
+    drop_deletions: bool,
+) -> Result[(String, lockfile.Held), String] waits {
+    let n = list.len(tables)
+    let least = tables[0].least
+    let most = tables[n - 1].most
+    let (name, take file, take guard) = new_table_file(dir, at, least, most)?
+    let mut w = table_writer(take file, width, shape, least, most)
+    let mut stack = TableStack(version: (0, 0, 0), tables: take tables)
+    let mut merged = merge_tables(mut stack, false, [])?
+    while next_merged(mut merged, mut stack)? {
+        let (place, c) = view merged.cursors[merged.best]
+        if drop_deletions && c.low == 0 {
+            continue
+        }
+        let raw = view c.block.raw
+        let (delta, value_at) = option.unwrap(table_number(raw, c.value, c.end))
+        let index = stack.tables[place].least + delta
+        let value = list.slice(raw, value_at, c.end)
+        add_ref_record(
+            mut w,
+            TableRecord(key: clone(c.key), low: c.low, index, value: clone(value)),
+        )?
+    }
+    let mut merged_logs = merge_tables(mut stack, true, [])?
+    while next_merged(mut merged_logs, mut stack)? {
+        let (_, c) = view merged_logs.cursors[merged_logs.best]
+        if drop_deletions && c.low == 0 {
+            continue
+        }
+        let value = list.slice(c.block.raw, c.value, c.end)
+        add_table_record(mut w, b'g', c.key, c.low, value)?
+    }
+    let _ = finish_table(take w, true)?
+    Ok((take name, take guard))
+}
+
+fn remove_tables(dir: Dir, at: String, names: List[String]) waits {
+    for name in names {
+        let _ = host.remove(dir, "\(at)reftable/\(name)")
+    }
+}
+
+fn compact_tables(
+    repo: Repository,
+    dir: Dir,
+    at: String,
+    automatic: bool,
+) -> Result[(), String] waits {
+    let factor = geometric_factor(repo)?
+    let shape = table_shape(repo)?
+    let lock = lock_tables(repo, dir, at)?
+    let mut stack = open_stack(dir, at, repo.width)?
+    let n = list.len(stack.tables)
+    if n < 2 {
+        let mut guard = take lock
+        let _ = lockfile.release(mut guard.held)
+        return Ok(())
+    }
+    let start = if automatic {
+        let mut sizes: List[u64] = []
+        for table in stack.tables {
+            list.push(mut sizes, table.size)
+        }
+        let Some(at_start) = compact_range(sizes, factor) else {
+            let mut guard = take lock
+            let _ = lockfile.release(mut guard.held)
+            return Ok(())
+        }
+        at_start
+    } else {
+        0u64
+    }
+    let mut kept_names: List[String] = []
+    let mut old_names: List[String] = []
+    let mut sub: List[TableFile] = []
+    let mut i = 0u64
+    for take table in replace(mut stack.tables, []) {
+        if i < start {
+            list.push(mut kept_names, clone(table.name))
+        } else {
+            list.push(mut old_names, clone(table.name))
+            list.push(mut sub, take table)
+        }
+        i += 1
+    }
+    let (name, take guard) = write_compacted(dir, at, repo.width, shape, take sub, start == 0)?
+    let mut made = take guard
+    sync_tables(dir, at)?
+    list.push(mut kept_names, take name)
+    write_table_list(at, take lock, kept_names)?
+    lockfile.retain(mut made)
+    remove_tables(dir, at, old_names)
+    Ok(())
+}
+
 // Makes all changes to each stack at once and lets go of the locks.
 fn finish_work(mut repo: Repository, take work: TableWork) -> Result[(), String] waits {
     let shape = table_shape(repo)?
+    let factor = geometric_factor(repo)?
     let TableWork(stacks: take stacks) = take work
     let mut failed: Result[(), String] = Ok(())
     for take one in stacks {
         let mut held = take one
         if result.is_ok(failed) && !(list.is_empty(held.refs) && list.is_empty(held.logs)) {
-            failed = finish_stack(repo, shape, take held)
+            failed = finish_stack(repo, shape, factor, take held)
         } else {
             let _ = lockfile.release(mut held.lock.held)
         }
@@ -748,6 +890,7 @@ fn finish_work(mut repo: Repository, take work: TableWork) -> Result[(), String]
 fn finish_stack(
     repo: Repository,
     shape: TableShape,
+    factor: u64,
     take one: HeldStack,
 ) -> Result[(), String] waits {
     let mut held = take one
@@ -772,7 +915,47 @@ fn finish_stack(
     }
     // Git syncs references only where core.fsync asks for it. Here a lost block would cost all of
     // them, so tables always reach the disk before the list names them.
-    finish_table(take w, true)?
+    let new_size = finish_table(take w, true)?
+    let mut sizes: List[u64] = []
+    for table in held.stack.tables {
+        list.push(mut sizes, table.size)
+    }
+    list.push(mut sizes, new_size)
+    if let Some(start) = compact_range(sizes, factor) {
+        let dir = held.dir
+        let at = clone(held.at)
+        let Some(
+            take added,
+        ) = open_ref_table(dir, "\(at)reftable/\(name)", name, repo.width)? else {
+            return Error("reference table '\(name)' is missing")
+        }
+        let mut names: List[String] = []
+        let mut old_names: List[String] = []
+        let mut sub: List[TableFile] = []
+        let mut i = 0u64
+        for take table in replace(mut held.stack.tables, []) {
+            if i < start {
+                list.push(mut names, clone(table.name))
+            } else {
+                list.push(mut old_names, clone(table.name))
+                list.push(mut sub, take table)
+            }
+            i += 1
+        }
+        list.push(mut sub, take added)
+        let (
+            compacted,
+            take compacted_guard,
+        ) = write_compacted(dir, at, repo.width, shape, take sub, start == 0)?
+        let mut kept = take compacted_guard
+        sync_tables(dir, at)?
+        list.push(mut names, take compacted)
+        publish_list(take held, names)?
+        lockfile.retain(mut kept)
+        let _ = lockfile.release(mut made)
+        remove_tables(dir, at, old_names)
+        return Ok(())
+    }
     sync_tables(held.dir, held.at)?
     let mut names: List[String] = []
     for table in held.stack.tables {
@@ -801,6 +984,14 @@ fn sync_tables(dir: Dir, at: String) -> Result[(), String] waits {
 // Puts another list in the place of the one that is locked.
 fn publish_list(take one: HeldStack, names: List[String]) -> Result[(), String] waits {
     let HeldStack(at: take at, lock: take lock, ..) = take one
+    write_table_list(at, take lock, names)
+}
+
+fn write_table_list(
+    at: String,
+    take lock: lockfile.Lock,
+    names: List[String],
+) -> Result[(), String] waits {
     let lockfile.Lock(held: take guard, file: take taken) = take lock
     let mut guard = take guard
     let mut file = take taken
