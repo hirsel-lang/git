@@ -1,27 +1,143 @@
-// Objects a command saves together. A few become loose objects and many become one pack, so
-// saving thousands of files does not sync each of them.
+// Objects a command saves together. A few become loose objects and many become one pack.
 type ObjectBatch {
     waiting: List[(object.Id, object.Kind, Bytes)],
     known: Map[object.Id, ()],
-    raw: Bytes,
+    pack: Option[BatchPack],
     set: PackSet,
-    coder: Coder,
+    coder: BatchCoder,
     form: wire.IndexForm,
+}
+
+type BatchPack {
+    dir: Dir,
+    path: String,
+    file: HostFile,
+    staged: List[lockfile.Held],
+    written: u64,
+    chunk: Bytes,
+    incomplete: bool,
+}
+
+type BatchCoder {
+    small: Option[std.flate.Encoder],
+    large: Option[std.flate.Encoder],
+    level: std.flate.Level,
 }
 
 const BATCH_LOOSE: u64 = 16
 
 const BATCH_BYTES: u64 = 67108864
 
+const BATCH_CHUNK: u64 = 65536
+
 fn object_batch(repo: Repository) -> Result[ObjectBatch, String] {
     Ok(ObjectBatch(
         waiting: [],
         known: map.new(),
-        raw: [],
+        pack: None,
         set: new_set(repo.width),
-        coder: new_coder(work_level(repo)?),
+        coder: BatchCoder(small: None, large: None, level: work_level(repo)?),
         form: wire.USUAL_FORM,
     ))
+}
+
+fn batch_size(batch: ObjectBatch) -> u64 {
+    if let Some(pack) = view batch.pack {
+        return pack.written + list.len(pack.chunk)
+    }
+    0
+}
+
+fn batch_open(mut batch: ObjectBatch, mut repo: Repository) -> Result[(), String] waits {
+    if option.is_some(batch.pack) {
+        return Ok(())
+    }
+    check_writable(repo)?
+    let dir = new_pack_dir(mut repo)?
+    let mut path = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut path, "tmp_pack_")
+    let file = wire.spool(dir, mut path)?
+    let held = held_temporary(dir, path)?
+    let mut chunk: Bytes = list.with_capacity(BATCH_CHUNK + 4096)
+    list.append(mut chunk, b"PACK\0\0\0\x02\0\0\0\0")
+    batch
+        .pack = Some(BatchPack(
+        dir,
+        path: take path,
+        file: take file,
+        staged: [take held],
+        written: 0,
+        chunk: take chunk,
+        incomplete: false,
+    ))
+    Ok(())
+}
+
+fn batch_drain(mut pack: BatchPack) -> Result[(), String] waits {
+    if !list.is_empty(pack.chunk) {
+        host.write_at(mut pack.file, pack.written, pack.chunk) ?=> |e| pack_file_error(e.error)
+        pack.written += list.len(pack.chunk)
+        list.clear(mut pack.chunk)
+    }
+    Ok(())
+}
+
+fn batch_deflate(
+    mut slot: Option[std.flate.Encoder],
+    level: std.flate.Level,
+    mut out: Bytes,
+    body: Bytes,
+    emit: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let n = list.len(body)
+    if let Some(mut encoder) = slot {
+        std.flate.reset(mut encoder, Zlib, level)
+    } else {
+        slot = Some(
+            if n <= 4096 {
+                std.flate.compact_encoder(Zlib, level)
+            } else {
+                std.flate.encoder(Zlib, level)
+            },
+        )
+    }
+    if let Some(mut encoder) = slot {
+        let mut at = 0u64
+        loop {
+            if list.len(out) >= BATCH_CHUNK {
+                emit(out)?
+                list.clear(mut out)
+            }
+            list.reserve(
+                mut out,
+                if n <= 4096 {
+                    64u64
+                } else {
+                    4096u64
+                },
+            )
+            if at < n {
+                at += std.flate.encode_step(mut encoder, mut out, body, at, n).consumed
+            } else if let Done = std.flate.finish_step(mut encoder, mut out).stop {
+                return Ok(())
+            }
+        }
+    } else {
+        return Error("missing pack encoder")
+    }
+}
+
+fn batch_encode(
+    mut coder: BatchCoder,
+    mut out: Bytes,
+    body: Bytes,
+    emit: scoped fn(Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if list.len(body) <= 4096 {
+        batch_deflate(mut coder.small, coder.level, mut out, body, emit)
+    } else {
+        batch_deflate(mut coder.large, coder.level, mut out, body, emit)
+    }
 }
 
 fn batch_object(
@@ -39,7 +155,7 @@ fn batch_object(
         return Ok(take id)
     }
     map.insert(mut batch.known, clone(id), ())
-    if list.is_empty(batch.raw) && list.len(batch.waiting) < BATCH_LOOSE {
+    if option.is_none(batch.pack) && list.len(batch.waiting) < BATCH_LOOSE {
         list.push(mut batch.waiting, (clone(id), clone(kind), take body))
         return Ok(take id)
     }
@@ -58,10 +174,11 @@ fn pack_waiting(
     kind: object.Kind,
     take body: Bytes,
 ) -> Result[(), String] waits {
-    if !list.is_empty(batch.raw) && list.len(batch.raw) + list.len(body) > BATCH_BYTES {
+    if option.is_some(batch.pack) && batch_size(batch) + list.len(body) > BATCH_BYTES {
         let _ = install_batch(mut batch, mut repo)?
     }
-    batch_record(mut batch, id, kind, body)
+    batch_open(mut batch, mut repo)?
+    batch_record(mut batch, id, kind, body, [], 0)
 }
 
 fn batch_record(
@@ -69,45 +186,79 @@ fn batch_record(
     id: object.Id,
     kind: object.Kind,
     body: Bytes,
-) -> Result[(), String] {
-    batch_open(mut batch)
-    let start = list.len(batch.raw)
-    put_record_head(mut batch.raw, kind_number(kind), list.len(body))
-    compress_into(mut batch.raw, body, mut batch.coder)
-    batch_close(mut batch, id, start)
-}
-
-fn batch_open(mut batch: ObjectBatch) {
-    if list.is_empty(batch.raw) {
-        list.append(mut batch.raw, b"PACK\0\0\0\x02\0\0\0\0")
+    encoded: Bytes,
+    distance: u64,
+) -> Result[(), String] waits {
+    let start = batch_size(batch)
+    if let Some(mut pack) = batch.pack {
+        pack.incomplete = true
+        let mut counted = list.len(pack.chunk)
+        let mut crc = 0u32
+        if list.is_empty(encoded) {
+            if distance == 0 {
+                put_record_head(mut pack.chunk, kind_number(kind), list.len(body))
+            } else {
+                put_record_head(mut pack.chunk, 6, list.len(body))
+                put_distance(mut pack.chunk, distance)
+            }
+            let mut chunk = replace(mut pack.chunk, [])
+            batch_encode(
+                mut batch.coder,
+                mut chunk,
+                body,
+                scoped fn(part: Bytes) -> Result[(), String] waits {
+                    crc = std.crc32.update(crc, part, counted, list.len(part))
+                    counted = 0
+                    host.write_at(mut pack.file, pack.written, part)
+                        ?=> |e| pack_file_error(e.error)
+                    pack.written += list.len(part)
+                    Ok(())
+                },
+            )?
+            pack.chunk = take chunk
+        } else {
+            list.append(mut pack.chunk, encoded)
+        }
+        crc = std.crc32.update(crc, pack.chunk, counted, list.len(pack.chunk))
+        if list.len(pack.chunk) >= BATCH_CHUNK {
+            batch_drain(mut pack)?
+        }
+        let (
+            row,
+            _,
+        ) = add_entry(
+            mut batch.set,
+            list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
+        )?
+        batch.set.entries[row].out = start
+        set_crc(mut batch.set, row, crc)
+        pack.incomplete = false
+        Ok(())
+    } else {
+        return Error("missing object pack")
     }
-}
-
-// Enters the record that begins at `start` and ends the pack so far.
-fn batch_close(mut batch: ObjectBatch, id: object.Id, start: u64) -> Result[(), String] {
-    let (
-        row,
-        _,
-    ) = add_entry(
-        mut batch.set,
-        list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)),
-    )?
-    batch.set.entries[row].out = start
-    set_crc(mut batch.set, row, std.crc32.update(0, batch.raw, start, list.len(batch.raw)))
-    Ok(())
 }
 
 fn install_batch(mut batch: ObjectBatch, mut repo: Repository) -> Result[String, String] waits {
-    if list.is_empty(batch.raw) {
+    let Some(take mut pack) = replace(mut batch.pack, None) else {
         return Ok("")
     }
-    check_writable(repo)?
-    let mut raw = replace(mut batch.raw, [])
+    if pack.incomplete {
+        return Error("incomplete Git pack record")
+    }
+    batch_drain(mut pack)?
     let set = replace(mut batch.set, new_set(repo.width))
-    list.set_word_be(mut raw, 8, int.narrow::[u64, u32](list.len(set.entries)))
-    let dir = new_pack_dir(mut repo)?
-    let mut staged: List[lockfile.Held] = []
-    let outcome = stage_batch(mut repo, dir, mut staged, set, raw, batch.form)
+    let BatchPack(
+        dir,
+        path: take path,
+        file: take file,
+        staged: take mut staged,
+        written,
+        ..,
+    ) = take pack
+    let part = Emitted(count: list.len(set.entries), size: written, sum: [], cut: true)
+    let finished = finish_cut(dir, mut staged, take path, take file, part, repo.format)?
+    let outcome = stage_batch(mut repo, dir, mut staged, set, finished, batch.form)
     finish_staged(take staged, take outcome)
 }
 
@@ -116,32 +267,22 @@ fn stage_batch(
     dir: Dir,
     mut staged: List[lockfile.Held],
     set: PackSet,
-    raw: Bytes,
+    pack: StagedPack,
     form: wire.IndexForm,
 ) -> Result[String, String] waits {
-    let sum = result.unwrap(std.hex.decode_string(object.checksum(repo.format, raw)))
-    let mut path = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
-    string.push(mut path, "tmp_pack_")
-    let mut file = wire.create_unused(dir, mut path) ?=> |e| pack_file_error(e)
-    list.push(mut staged, held_temporary(dir, path)?)
-    host.write(mut file, raw) ?=> |e| pack_file_error(e.error)
-    host.write(mut file, sum) ?=> |e| pack_file_error(e.error)
-    let mut index = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
-    string.push(mut index, "tmp_idx_")
-    let mut rows = wire.create_unused(dir, mut index) ?=> |e| pack_file_error(e)
-    list.push(mut staged, held_temporary(dir, index)?)
+    let (take index, take mut rows) = open_staged(dir, mut staged, "tmp_idx_")?
     emit_index(
         set,
         name_order(set),
         repo.format,
-        sum,
+        pack.sum,
         form,
         scoped fn(part: Bytes) -> Result[(), String] waits {
             host.write(mut rows, part) ?=> |e| pack_file_error(e.error)
             Ok(())
         },
     )?
-    place_pack(mut repo, dir, "pack-", path, index, None, None, std.hex.encode(sum), None)
+    place_pack(mut repo, dir, "pack-", pack.path, index, None, None, std.hex.encode(pack.sum), None)
 }
 
 // Stores everything in the batch. Nothing in it can be read before.

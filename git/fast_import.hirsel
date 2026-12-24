@@ -31,6 +31,14 @@ const MARK_BYTES: u64 = 32
 
 const MARK_WORDS: u64 = 4096
 
+const IMPORT_TREES: u64 = 16
+
+type ImportBase {
+    row: u64,
+    body: Bytes,
+    index: Option[DeltaIndex],
+}
+
 type ImportState {
     rules: ImportOptions,
     roots: Map[u64, (object.Id, object.Id)],
@@ -42,21 +50,21 @@ type ImportState {
     refs: Map[String, u64],
     branches: List[ImportBranch],
     batch: ObjectBatch,
-    pending: Map[object.Id, Object],
-    cached_bytes: u64,
+    trees: List[Option[ImportBase]],
+    decoder: std.flate.Decoder,
     memory: u64,
+    loose: bool,
     tree_bytes: u64,
     ref_bytes: u64,
-    last_blob: Option[(object.Id, Bytes)],
+    last_blob: Option[ImportBase],
     // Bytes of the last whole blob and the last whole tree, and of their records.
     blob_ratio: (u64, u64),
     tree_ratio: (u64, u64),
     trial: Bytes,
+    whole: Bytes,
     // Where the lines of the last blob begin, as bits of a hash.
     marks: List[u64],
     prior_tree: Option[object.Id],
-    // The earlier versions of trees that still wait in the batch.
-    waiting_priors: Map[object.Id, object.Id],
     edges: Bytes,
     unpack: u64,
 }
@@ -81,15 +89,25 @@ fn import_row(batch: ObjectBatch, id: object.Id) -> Option[u64] {
 }
 
 fn import_known(batch: ObjectBatch, id: object.Id) -> bool {
-    if list.is_empty(batch.raw) {
-        map.contains(batch.known, id)
-    } else {
-        option.is_some(import_row(batch, id))
-    }
+    option.is_some(import_row(batch, id))
 }
 
 fn import_flush(mut repo: Repository, mut state: ImportState) -> Result[(), String] waits {
-    if option.is_some(state.rules.edges) && !list.is_empty(state.batch.raw) {
+    if let Some(pack) = view state.batch.pack && pack.incomplete {
+        return Error("incomplete fast-import pack record")
+    }
+    if state.loose && list.len(state.batch.set.entries) <= state.unpack {
+        for row in 0u64 .. list.len(state.batch.set.entries) {
+            let at = state.batch.set.entries[row].out
+            let obj = import_packed(mut state, at, repo.width)?
+            let saved = write_cached(mut repo, obj.kind, obj.body)?
+            if saved != entry_oid(state.batch.set, row) {
+                return Error("wrong fast-import object name")
+            }
+        }
+        state.batch.pack = None
+        state.batch.set = new_set(repo.width)
+    } else if option.is_some(state.rules.edges) && option.is_some(state.batch.pack) {
         let mut tips: Bytes = []
         for branch in state.branches {
             if let Some(tip) = branch.tip && !branch.tag && import_known(state.batch, tip) {
@@ -112,9 +130,10 @@ fn import_flush(mut repo: Repository, mut state: ImportState) -> Result[(), Stri
     } else {
         finish_batch(mut state.batch, mut repo)?
     }
-    map.clear(mut state.batch.known)
-    map.clear(mut state.pending)
-    state.cached_bytes = 0
+    for i in 0u64 .. IMPORT_TREES {
+        state.trees[i] = None
+    }
+    state.loose = true
     state.last_blob = None
     state.memory = 0
     Ok(())
@@ -132,6 +151,9 @@ fn import_count(mut pair: (u64, u64), duplicate: bool) {
 // take their place.
 fn import_alike(mut state: ImportState, body: Bytes) -> bool {
     let last = replace(mut state.marks, [])
+    if list.len(body) < MARK_BYTES {
+        return true
+    }
     let mut marks: List[u64] = []
     list.fill(mut marks, MARK_WORDS, 0)
     let n = list.len(body)
@@ -172,46 +194,59 @@ fn import_delta(
     if state.rules.depth == 0 || list.len(body) > DELTA_MOST {
         return None
     }
-    let (id, base) = if kind == Blob {
+    let row = if kind == Blob {
         if list.len(body) > state.rules.threshold {
             return None
         }
-        let Some(take pair) = replace(mut state.last_blob, None) else {
+        let Some(last) = view state.last_blob else {
             return None
         }
-        take pair
+        last.row
     } else if kind == Tree {
         let Some(id) = prior else {
             return None
         }
-        let Some(obj) = map.get(state.pending, id) else {
-            return None
-        }
-        (clone(id), clone(obj.body))
+        import_row(state.batch, id)?
     } else {
         return None
     }
-    // No delta is shorter than an object the size of its base's name. Stock Git doesn't count these
-    // as attempts either.
-    if list.is_empty(base) || list.len(base) > DELTA_MOST || list.len(body) <= object.size(id) {
-        return None
-    }
-    let row = import_row(state.batch, id)?
     let depth = depth_of(state.batch.set, row)
-    if int.widen::[u16, u64](depth) >= state.rules.depth {
+    if int.widen::[u16, u64](depth) >= state.rules.depth
+        || list.len(body) <= state.batch.set.width {
         return None
     }
-    if kind == Tree {
-        state.counts.tree_deltas.1 += 1
+    let use_base = scoped fn(
+        mut slot: Option[ImportBase],
+        mut attempts: u64,
+        mut delta: Bytes,
+    ) -> bool {
+        if let Some(mut base) = slot {
+            if base.row != row || list.is_empty(base.body) {
+                return false
+            }
+            attempts += 1
+            if !alike {
+                return false
+            }
+            if option.is_none(base.index) {
+                base.index = Some(index_blocks(base.body))
+            }
+            let Some(index) = view base.index else {
+                return false
+            }
+            let mut hashes = no_hashes()
+            start_hashes(mut hashes, body)
+            encode_delta(mut delta, base.body, index, body, mut hashes, list.len(body))
+        } else {
+            return false
+        }
+    }
+    let made = if kind == Blob {
+        use_base(mut state.last_blob, mut state.counts.blob_deltas.1, mut program)
     } else {
-        state.counts.blob_deltas.1 += 1
+        use_base(mut state.trees[row % IMPORT_TREES], mut state.counts.tree_deltas.1, mut program)
     }
-    if !alike {
-        return None
-    }
-    let mut hashes = no_hashes()
-    start_hashes(mut hashes, body)
-    if encode_delta(mut program, base, index_blocks(base), body, mut hashes, list.len(body)) {
+    if made {
         Some((state.batch.set.entries[row].out, depth + 1))
     } else {
         None
@@ -250,8 +285,30 @@ fn delta_parts(program: Bytes) -> (u64, u64) noalloc {
     (inserted, copies)
 }
 
-// Writes the shorter record of the two. What the last whole object of the kind compressed to tells
-// where only one of them needs making.
+// Count long trial records without keeping their contents. Only a winning long trial needs
+// encoding again, directly to the file.
+fn import_trial(
+    mut coder: BatchCoder,
+    mut record: Bytes,
+    body: Bytes,
+) -> Result[u64, String] waits {
+    let mut sent = 0u64
+    batch_encode(
+        mut coder,
+        mut record,
+        body,
+        scoped fn(part: Bytes) -> Result[(), String] waits {
+            sent += list.len(part)
+            Ok(())
+        },
+    )?
+    let size = sent + list.len(record)
+    if sent > 0 {
+        list.clear(mut record)
+    }
+    Ok(size)
+}
+
 fn import_record(
     mut state: ImportState,
     id: object.Id,
@@ -259,54 +316,58 @@ fn import_record(
     body: Bytes,
     program: Bytes,
     base: Option[(u64, u16)],
-) -> Result[(), String] {
+) -> Result[(), String] waits {
     let row = list.len(state.batch.set.entries)
-    batch_open(mut state.batch)
-    let start = list.len(state.batch.raw)
+    let start = batch_size(state.batch)
     let mut depth = 0u16
-    let mut whole = true
+    let mut distance = 0u64
     let (plain, packed) = if kind == Tree {
         state.tree_ratio
     } else {
         state.blob_ratio
     }
+    list.clear(mut state.trial)
     if let Some((offset, deep)) = base {
         let (inserted, copies) = delta_parts(program)
         if plain == 0 || inserted * packed + copies * plain < list.len(body) * packed {
-            put_record_head(mut state.batch.raw, 6, list.len(program))
-            put_distance(mut state.batch.raw, start - offset)
-            compress_into(mut state.batch.raw, program, mut state.batch.coder)
+            distance = start - offset
+            put_record_head(mut state.trial, 6, list.len(program))
+            put_distance(mut state.trial, distance)
+            let size = import_trial(mut state.batch.coder, mut state.trial, program)?
             depth = deep
-            let size = list.len(state.batch.raw) - start
-            whole = plain == 0 || SURE_GAIN * size * plain > list.len(body) * packed
+            if plain == 0 || SURE_GAIN * size * plain > list.len(body) * packed {
+                list.clear(mut state.whole)
+                put_record_head(mut state.whole, kind_number(kind), list.len(body))
+                let full = import_trial(mut state.batch.coder, mut state.whole, body)?
+                if kind == Tree {
+                    state.tree_ratio = (list.len(body), full)
+                } else {
+                    state.blob_ratio = (list.len(body), full)
+                }
+                if full <= size {
+                    depth = 0
+                    let old = replace(mut state.trial, replace(mut state.whole, []))
+                    state.whole = take old
+                }
+            }
         }
     }
-    if whole {
-        let mut record = replace(mut state.trial, [])
-        list.clear(mut record)
-        put_record_head(mut record, kind_number(kind), list.len(body))
-        compress_into(mut record, body, mut state.batch.coder)
-        let size = list.len(record)
+    if depth > 0 {
+        batch_record(mut state.batch, id, kind, program, state.trial, distance)?
+        if kind == Tree {
+            state.counts.tree_deltas.0 += 1
+        } else {
+            state.counts.blob_deltas.0 += 1
+        }
+    } else {
+        batch_record(mut state.batch, id, kind, body, state.trial, 0)?
+        let size = batch_size(state.batch) - start
         if !list.is_empty(body) {
             if kind == Tree {
                 state.tree_ratio = (list.len(body), size)
             } else if kind == Blob {
                 state.blob_ratio = (list.len(body), size)
             }
-        }
-        if depth == 0 || size <= list.len(state.batch.raw) - start {
-            list.truncate(mut state.batch.raw, start)
-            list.append(mut state.batch.raw, record)
-            depth = 0
-        }
-        state.trial = take record
-    }
-    batch_close(mut state.batch, id, start)?
-    if depth > 0 {
-        if kind == Tree {
-            state.counts.tree_deltas.0 += 1
-        } else {
-            state.counts.blob_deltas.0 += 1
         }
     }
     let mut stored = entry(state.batch.set, row)
@@ -316,34 +377,28 @@ fn import_record(
     Ok(())
 }
 
-// Packs an object, as a delta where that takes less room, and keeps it as a base for the next.
 fn import_store(
     mut state: ImportState,
     id: object.Id,
     kind: object.Kind,
     take body: Bytes,
     prior: Option[object.Id],
-) -> Result[(), String] {
+) -> Result[(), String] waits {
     let mut delta: Bytes = []
     let alike = kind != Blob
         || state.rules.depth == 0
         || list.len(body) > state.rules.threshold
         || import_alike(mut state, body)
+    let row = list.len(state.batch.set.entries)
     let base = import_delta(mut state, kind, body, prior, alike, mut delta)
+    if kind == Blob {
+        state.last_blob = None
+    }
     import_record(mut state, id, kind, body, delta, base)?
-    if kind == Tree && !map.contains(state.pending, id) {
-        if map.len(state.pending) >= 1024 || state.cached_bytes + list.len(body) > 8388608 {
-            map.clear(mut state.pending)
-            state.cached_bytes = 0
-        }
-        state.cached_bytes += list.len(body)
-        map.insert(mut state.pending, clone(id), Object(kind: kind, body: take body))
-    } else if kind == Blob {
-        state.last_blob = if list.len(body) <= state.rules.threshold {
-            Some((clone(id), take body))
-        } else {
-            None
-        }
+    if kind == Tree && list.len(body) <= 32768 {
+        state.trees[row % IMPORT_TREES] = Some(ImportBase(row, body: take body, index: None))
+    } else if kind == Blob && state.rules.depth != 0 && list.len(body) <= state.rules.threshold {
+        state.last_blob = Some(ImportBase(row, body: take body, index: None))
     }
     Ok(())
 }
@@ -373,46 +428,28 @@ fn import_save(
     if duplicate {
         return Ok(take id)
     }
+    let prior = if kind == Tree {
+        replace(mut state.prior_tree, None)
+    } else {
+        None
+    }
     if state.memory + list.len(body) > BATCH_BYTES
-        || list.len(state.batch.raw) + list.len(body) > state.rules.pack_limit
+        || batch_size(state.batch) + list.len(body) > state.rules.pack_limit
         || list.len(state.batch.set.entries) >= 131072 {
         import_flush(mut repo, mut state)?
     }
-    if kind != Blob {
+    if state.loose
+        && (
+            list.len(state.batch.set.entries) >= state.unpack
+                || state.memory + list.len(body) > 8388608
+        ) {
+        state.loose = false
+    }
+    if state.loose || kind != Blob {
         state.memory += list.len(body)
     }
-    if list.is_empty(state.batch.raw)
-        && list.len(state.batch.waiting) < state.unpack
-        && state.memory + list.len(body) <= 8388608 {
-        map.insert(mut state.batch.known, clone(id), ())
-        if kind == Blob {
-            state.memory += list.len(body)
-        } else {
-            state.cached_bytes += list.len(body)
-            map.insert(mut state.pending, clone(id), Object(kind: kind, body: clone(body)))
-        }
-        if kind == Tree {
-            if let Some(take prior) = replace(mut state.prior_tree, None) {
-                map.insert(mut state.waiting_priors, clone(id), take prior)
-            }
-        }
-        list.push(mut state.batch.waiting, (clone(id), kind, take body))
-    } else {
-        if !list.is_empty(state.batch.waiting) {
-            let waiting = replace(mut state.batch.waiting, [])
-            let priors = replace(mut state.waiting_priors, map.new())
-            for take (old, k, data) in waiting {
-                let prior = match map.get(priors, old) {
-                    Some(id) => Some(clone(id)),
-                    None => None,
-                }
-                import_store(mut state, old, k, take data, prior)?
-            }
-            map.clear(mut state.batch.known)
-        }
-        let prior = replace(mut state.prior_tree, None)
-        import_store(mut state, id, kind, take body, prior)?
-    }
+    batch_open(mut state.batch, mut repo)?
+    import_store(mut state, id, kind, take body, prior)?
     Ok(take id)
 }
 
@@ -424,42 +461,66 @@ fn import_kind(
     if let Some(row) = import_row(state.batch, id) {
         return Ok(code_kind(kind_of(state.batch.set, row)))
     }
-    if let Some(obj) = map.get(state.pending, id) {
-        return Ok(obj.kind)
-    }
-    if map.contains(state.batch.known, id) {
-        return Ok(Blob)
-    }
     ref_target_kind(mut repo, id)
 }
 
-// The open pack contains only full records and backwards deltas.
-fn import_packed(raw: Bytes, offset: u64, width: u64) -> Result[Object, String] {
-    let mut at = offset
-    let mut chain: List[Bytes] = []
-    let mut decoder = std.flate.decoder(Zlib)
-    loop {
-        let (base, size, start) = pack_header(list.slice(raw, at, list.len(raw)), at, width)?
-        let mut body: Bytes = list.with_capacity(size + RECORD_SPARE)
-        let step = std.flate.decode_step(mut decoder, mut body, raw, at + start, list.len(raw))
-            ?=> |_| "invalid fast-import pack stream"
-        if step.stop != Done || list.len(body) != size {
-            return Error("wrong fast-import record size")
-        }
-        match base {
-            Full(kind) => {
-                while let Some(take data) = list.pop(mut chain) {
-                    body = apply_delta(body, data) ?=> |fault| load_error(fault)
+// An open pack has only whole records and backwards deltas.
+fn import_packed(mut state: ImportState, offset: u64, width: u64) -> Result[Object, String] waits {
+    if let Some(mut pack) = state.batch.pack {
+        batch_drain(mut pack)?
+        let mut at = offset
+        let mut chain: List[Bytes] = []
+        let mut span = FileSpan(start: 0, data: list.with_capacity(8192))
+        loop {
+            if at >= pack.written {
+                return Error("invalid fast-import pack offset")
+            }
+            let pos = file_span(mut pack.file, mut span, at, order.min(48u64, pack.written - at))?
+            let (
+                base,
+                size,
+                start,
+            ) = pack_header(list.slice(span.data, pos, list.len(span.data)), at, width)?
+            let mut body: Bytes = list.with_capacity(size + RECORD_SPARE)
+            let mut from = pos + start
+            loop {
+                let step = std.flate.decode_step(
+                    mut state.decoder,
+                    mut body,
+                    span.data,
+                    from,
+                    list.len(span.data),
+                )
+                    ?=> |_| "invalid fast-import pack stream"
+                match step.stop {
+                    Done => break,
+                    NeedOutput => return Error("wrong fast-import record size"),
+                    NeedInput => {
+                        let next = span.start + from + step.consumed
+                        from = file_span(mut pack.file, mut span, next, 1)?
+                    },
                 }
-                return Ok(Object(kind: kind, body: take body))
-            },
-            Back(offset) => {
-                list.push(mut chain, take body)
-                at = offset
-                std.flate.next_member(mut decoder)
-            },
-            ById(_) => return Error("unexpected fast-import reference delta"),
+            }
+            std.flate.next_member(mut state.decoder)
+            if list.len(body) != size {
+                return Error("wrong fast-import record size")
+            }
+            match base {
+                Full(kind) => {
+                    while let Some(take data) = list.pop(mut chain) {
+                        body = apply_delta(body, data) ?=> |fault| load_error(fault)
+                    }
+                    return Ok(Object(kind: kind, body: take body))
+                },
+                Back(offset) => {
+                    list.push(mut chain, take body)
+                    at = offset
+                },
+                ById(_) => return Error("unexpected fast-import reference delta"),
+            }
         }
+    } else {
+        return Error("missing fast-import pack")
     }
 }
 
@@ -468,14 +529,12 @@ fn import_object(
     mut state: ImportState,
     id: object.Id,
 ) -> Result[Object, String] waits {
-    if let Some(obj) = map.get(state.pending, id) {
-        return Ok(clone(obj))
-    }
     if let Some(row) = import_row(state.batch, id) {
-        return import_packed(state.batch.raw, state.batch.set.entries[row].out, repo.width)
-    }
-    if map.contains(state.batch.known, id) {
-        import_flush(mut repo, mut state)?
+        if let Some(base) = view state.trees[row % IMPORT_TREES] && base.row == row {
+            return Ok(Object(kind: Tree, body: clone(base.body)))
+        }
+        let at = state.batch.set.entries[row].out
+        return import_packed(mut state, at, repo.width)
     }
     read(mut repo, id)
 }
@@ -1204,8 +1263,9 @@ fn import_begin(
         refs: map.new(),
         branches: [],
         batch: object_batch(repo)?,
-        pending: map.new(),
-        cached_bytes: 0,
+        trees: [],
+        decoder: std.flate.decoder(Zlib),
+        loose: true,
         memory: 0,
         tree_bytes: 0,
         ref_bytes: 0,
@@ -1213,12 +1273,15 @@ fn import_begin(
         blob_ratio: (0, 0),
         tree_ratio: (0, 0),
         trial: [],
+        whole: [],
         marks: [],
         prior_tree: None,
-        waiting_priors: map.new(),
         edges: [],
         unpack: import_limit(repo)?,
     )
+    for _ in 0u64 .. IMPORT_TREES {
+        list.push(mut state.trees, None)
+    }
     state.batch.form = read_index_form(repo, None)
         ?=> |fault| match fault {
             Outside(
