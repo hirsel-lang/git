@@ -10,7 +10,7 @@
 GIT_HTTPS ?=
 .PHONY: git-https
 git-https:
-	@mkdir -p target; cd tools && "$${HIRSEL:-hirsel}" build git_https --frozen --grant 'Exec=host' -o ../target/git_https
+	@mkdir -p target; "$${HIRSEL:-hirsel}" build tools/git_https --frozen --grant 'Exec=host' -o target/git_https
 
 .PHONY: transport-interop
 transport-interop: stock-git $(if $(WORDING),,wording) $(if $(GIT_HTTPS)$(filter Darwin,$(shell uname -s)),,git-https)

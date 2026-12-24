@@ -1,7 +1,7 @@
 .PHONY: verification
 verification:
 	@set -eu; \
-	(cd tools && "$$HIRSEL" test wording --all --frozen -j 2 --test-timeout 300); \
+	"$$HIRSEL" test tools/wording --all --frozen -j 2 --test-timeout 300; \
 	"$$HIRSEL" lock . --locked; \
 	"$$HIRSEL" test proofs/git/replay --all --frozen --grant Tasks -j 2 --test-timeout 300; \
 	"$$HIRSEL" test perf --all --frozen --grant Fs -j 2 --test-timeout 300; \

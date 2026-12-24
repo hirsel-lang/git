@@ -25,7 +25,7 @@ PART_CASES := $(shell echo $(CASES) | tr ' ' '\n' | awk -v part=$(PART) 'BEGIN {
 # Set WORDING to one that is already built where there is no Hirsel.
 .PHONY: wording
 wording:
-	@mkdir -p target; cd tools && "$${HIRSEL:-hirsel}" build wording --frozen --grant Args --dir . --grant Stdout --grant Stderr -o ../target/wording
+	@mkdir -p target; "$${HIRSEL:-hirsel}" build tools/wording --frozen --grant Args --dir . --grant Stdout --grant Stderr -o target/wording
 
 .PHONY: worktree-interop $(CASES)
 worktree-interop: stock-git $(if $(WORDING),,wording)
