@@ -108,7 +108,14 @@ pub type Resumption: key = Continue | Skip
 
 // What waits until HEAD and the state of the rebase are saved. Git still names the commit it picks
 // in `CHERRY_PICK_HEAD` while the hooks after the new commit run.
-type Due = DueHead(Bytes) | DueHook(HookEvent, HookPlace) | DuePicking(object.Id) | DuePicked
+type Due =
+// The move of HEAD that the hook agreed to.
+    DueHead(Bytes, HookPlace)
+    // AUTO_MERGE is gone.
+    | DueMerged(Bytes, HookPlace)
+    | DueHook(HookEvent, HookPlace)
+    | DuePicking(object.Id)
+    | DuePicked
 
 type Trip {
     head: object.Id,
@@ -1012,15 +1019,25 @@ fn replay_head_tx(
     let lock = lockfile.open(repo.head, "HEAD.lock") ?=> |_| "cannot lock ref 'HEAD'"
     transaction_hook(mut repo, Prepared, lines)?
     release_guard(take lock)?
-    list.push(mut trip.due, DueHead(take lines))
+    list.push(mut trip.due, DueHead(take lines, hook_place(repo)))
+    Ok(())
+}
+
+// Takes AUTO_MERGE away, which the hook hears once HEAD is there.
+fn after_merge(mut repo: Repository, mut trip: Trip) -> Result[(), String] waits {
+    let lines = transaction_lines(repo, [HookMove(name: "AUTO_MERGE", old: None, new: None)])?
+    remove_state(repo, ["AUTO_MERGE"])?
+    if !list.is_empty(lines) {
+        list.push(mut trip.due, DueMerged(take lines, hook_place(repo)))
+    }
     Ok(())
 }
 
 // Tells the hook that the moves of HEAD it agreed to don't happen.
 fn drop_moves(mut repo: Repository, trip: Trip) -> Result[(), String] waits {
     for due in trip.due {
-        if let DueHead(lines) = due {
-            transaction_hook(mut repo, Aborted, lines)?
+        if let DueHead(lines, place) = due {
+            let _ = tell_refs(mut repo, Aborted, lines, place)?
         }
     }
     Ok(())
@@ -1786,7 +1803,13 @@ fn steps_alone(repo: Repository, state: Replaying) -> Result[bool, String] waits
     if state.options.patches != None {
         let names: List[
             String,
-        ] = ["applypatch-msg", "pre-applypatch", "post-applypatch", "post-index-change"]
+        ] = [
+            "applypatch-msg",
+            "pre-applypatch",
+            "post-applypatch",
+            "post-index-change",
+            "post-rewrite",
+        ]
         return starts_hooks(repo, "rebase", names)
     }
     starts_hooks(repo, "rebase", step_hooks(true))
@@ -1890,16 +1913,13 @@ fn run_replay(
             }
         }
         // Git writes the index before the first step, and for commits once more.
-        if first_round && state.options.patches != None {
-            index_changed(mut repo, Rows)?
+        if state.options.patches != None {
+            tell_patch_round(mut repo, tools, first_round, opened, discard, list.is_empty(left))?
         } else if first_round && (opened || discard) {
             index_changed(mut repo, Rows)?
             index_changed(mut repo, Rows)?
         }
         opened = false
-        if state.options.patches != None {
-            hear_patches(mut repo, tools)
-        }
         let at = Some(clone(trip.root))
         let (
             take next,
@@ -2411,7 +2431,7 @@ fn finish_replay(
             let over = has_arrived(trip.end)
                 && trip.next == list.len(steps)
                 && list.is_empty(trip.due)
-                && (opening == None || !first.defers)
+                && (opening == None && !discard || !first.defers)
             if over {
                 repo.hook_extra = []
             }
@@ -2529,6 +2549,14 @@ fn finish_replay(
                 put_back_index(mut repo, mut index_file, raw)?
             }
             release_index(mut repo, mut index_file)?
+            if over && state.options.patches != None {
+                // Git tells it before the branch follows.
+                hear_patches(mut repo, tools)
+                let place = hook_place(repo)
+                let pairs = rewritten_with(repo, trip)?
+                tell_rewritten(mut repo, pairs, place)?
+                repo.hook_extra = []
+            }
             Ok((Travelled(trip: take trip, over), take move))
         },
         scoped fn(
@@ -2547,8 +2575,8 @@ fn finish_replay(
     if result.is_err(went) {
         tell_notes(mut repo)
         for due in asked {
-            if let DueHead(lines) = due {
-                transaction_hook(mut repo, Aborted, lines)?
+            if let DueHead(lines, place) = due {
+                let _ = tell_refs(mut repo, Aborted, lines, place)?
             }
         }
     }
@@ -2567,10 +2595,7 @@ fn finish_replay(
     }
     let mut rewritten: List[(object.Id, object.Id)] = []
     if went.over {
-        rewritten = rewritten_before(repo)?
-        for (old, new) in trip.rewritten {
-            list.push(mut rewritten, (clone(old), clone(new)))
-        }
+        rewritten = rewritten_with(repo, trip)?
     }
     if state.options.patches != None {
         save_patches(mut repo, trip, tools, went.over)?
@@ -2593,7 +2618,15 @@ fn finish_replay(
     }
     for due in trip.due {
         match due {
-            DueHead(lines) => transaction_hook(mut repo, Committed, lines)?,
+            DueHead(lines, place) => {
+                let _ = tell_refs(mut repo, Committed, lines, place)?
+            },
+            DueMerged(lines, place) => {
+                let phases: List[HookPhase] = [Aborted, Prepared, Committed]
+                for phase in phases {
+                    let _ = tell_refs(mut repo, phase, lines, place)?
+                }
+            },
             DueHook(event, place) => {
                 let _ = run_hook(mut repo, "rebase", event, place)?
             },
@@ -2601,13 +2634,9 @@ fn finish_replay(
             DuePicked => clear_refs(mut repo, ["CHERRY_PICK_HEAD"], ["CHERRY_PICK_HEAD"])?,
         }
     }
-    if went.over && !list.is_empty(rewritten) {
-        if state.options.patches != None {
-            hear_patches(mut repo, tools)
-        }
+    if went.over && state.options.patches == None {
         let place = hook_place(repo)
-        let _ = run_hook(mut repo, "rebase", PostRewrite("rebase", clone(rewritten)), place)?
-        repo.hook_extra = []
+        tell_rewritten(mut repo, rewritten, place)?
     }
     let outcome = ReplayOutcome(
         notes: clone(trip.notes),
@@ -2622,6 +2651,29 @@ fn finish_replay(
     let mut further = clone(trip)
     further.own = take own
     Ok((take outcome, take further))
+}
+
+// The commits that the whole rebase replaced, with those of `trip` last.
+fn rewritten_with(
+    repo: Repository,
+    trip: Trip,
+) -> Result[List[(object.Id, object.Id)], String] waits {
+    let mut pairs = rewritten_before(repo)?
+    for (old, new) in trip.rewritten {
+        list.push(mut pairs, (clone(old), clone(new)))
+    }
+    Ok(take pairs)
+}
+
+fn tell_rewritten(
+    mut repo: Repository,
+    pairs: List[(object.Id, object.Id)],
+    place: HookPlace,
+) -> Result[(), String] waits {
+    if !list.is_empty(pairs) {
+        let _ = run_hook(mut repo, "rebase", PostRewrite("rebase", clone(pairs)), place)?
+    }
+    Ok(())
 }
 
 // The trees from where a rebase starts to where it got.
@@ -3482,7 +3534,11 @@ pub fn resume_rebase(
                     }
                     if option.is_none(tools.edited_message) {
                         // The commit writes the index as well.
-                        index_changed(mut repo, Rows)?
+                        let action = Some("\(log_action(repo, tools.action)) (continue)")
+                        let before = replace(mut repo.log_action, action)
+                        let told = index_changed(mut repo, Rows)
+                        repo.log_action = take before
+                        told?
                     }
                     if tools.interactive_edit && option.is_none(tools.edited_message) {
                         return Ok(stay(Continuing(take message, take author, amending)))
@@ -3552,7 +3608,7 @@ pub fn resume_rebase(
                         let r = replay_head_tx(mut repo, mut trip, Some(clone(tip)), clone(made))
                         let r = match r {
                             Ok(()) => if edited_here {
-                                remove_merge_ref(mut repo, ["AUTO_MERGE"])
+                                after_merge(mut repo, mut trip)
                             } else {
                                 Ok(())
                             },
@@ -3574,7 +3630,7 @@ pub fn resume_rebase(
                         let r = replay_head_tx(mut repo, mut trip, Some(clone(tip)), clone(made))
                         let r = match r {
                             Ok(()) => if edited_here {
-                                remove_merge_ref(mut repo, ["AUTO_MERGE"])
+                                after_merge(mut repo, mut trip)
                             } else {
                                 Ok(())
                             },
@@ -3602,7 +3658,7 @@ pub fn resume_rebase(
                     }
                     if !amending
                         && starts_hooks(repo, "update Git references", ["reference-transaction"])? {
-                        remove_merge_ref(mut repo, ["AUTO_MERGE"])?
+                        after_merge(mut repo, mut trip)?
                     }
                     concluded(repo, mut trip, tools, made, text, Some(amending), verb)
                     trip.written = Some(uncleaned(raw_msg, text))
