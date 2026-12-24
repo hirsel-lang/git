@@ -98,16 +98,23 @@ pub opaque type HeldEdits {
     staged: List[StagedEdit],
     told: ToldRefs,
     packed: Option[lockfile.Lock],
+    // The locked tables, unless they belong to a change around this one.
+    work: Option[TableWork],
     kinds: Map[object.Id, object.Kind],
 }
 
 // `NoValue` tells whether nothing at all is at the path.
 type StoredRef = Loose(String) | Packed(String) | NoValue(bool) | Garbage
 
+// Whether another process holds a reference, or else the file that locks it, which one in tables
+// has not.
+type PlaceLock = Busy | Locked(Option[HostFile])
+
 type HeldRef {
     place: RefPlace,
     name: String,
-    held: lockfile.Held,
+    // None for one in tables, whose list is locked instead.
+    held: Option[lockfile.Held],
     // The folder it is in, where the lock is known by its name there.
     home: Option[Dir],
     links: Folders,
@@ -242,6 +249,9 @@ fn stored_at(
     dir: Dir,
     at: String,
 ) -> Result[StoredRef, String] waits {
+    if repo.tables {
+        return stored_in_tables(mut repo, place)
+    }
     let mut own = folders()
     let mut free = false
     match plain_stat(dir, mut own, at) {
@@ -308,6 +318,18 @@ fn place_taken(
     place: RefPlace,
     free: bool,
 ) -> Result[Option[String], String] waits {
+    if repo.tables {
+        return with_place(
+            mut repo,
+            place,
+            scoped fn(
+                mut repo: Repository,
+                mut held: HeldStack,
+            ) -> Result[Option[String], String] waits {
+                held_in_way(repo, mut held, place.path)
+            },
+        )
+    }
     if is_shared(place) && !list.contains(["refs/heads", "refs/remotes", "refs/tags"], place.path) {
         if free {
             let mut packed = replace(mut repo.packed, Searched(0))
@@ -431,7 +453,7 @@ fn held_spot(repo: Repository, one: HeldRef) -> (Dir, String) {
     }
 }
 
-// Locks the file of a reference. Returns None if another process holds it.
+// Locks a reference.
 fn hold_place(
     mut repo: Repository,
     mut known_dirs: Map[String, ()],
@@ -439,7 +461,30 @@ fn hold_place(
     name: String,
     aside: bool,
     mut held: List[HeldRef],
-) -> Result[Option[HostFile], String] waits {
+) -> Result[PlaceLock, String] waits {
+    if repo.tables {
+        with_place(
+            mut repo,
+            place,
+            scoped fn(mut repo: Repository, mut held: HeldStack) -> Result[(), String] waits {
+                Ok(())
+            },
+        )?
+        list.push(
+            mut held,
+            HeldRef(
+                place: clone(place),
+                links: folders(),
+                name: clone(name),
+                held: None,
+                home: None,
+                link: false,
+                aside,
+                prune: false,
+            ),
+        )
+        return Ok(Locked(None))
+    }
     let mut real = place_folders(repo, place)
     let mut home: Option[Dir] = None
     let mut opened = match near_lock(mut repo, place) {
@@ -467,16 +512,16 @@ fn hold_place(
                     place: clone(place),
                     links: folders_like(real),
                     name: clone(name),
-                    held: take guard,
+                    held: Some(take guard),
                     home,
                     link: false,
                     aside,
                     prune,
                 ),
             )
-            Ok(Some(take file))
+            Ok(Locked(Some(take file)))
         },
-        Error(Exists) => Ok(None),
+        Error(Exists) => Ok(Busy),
         Error(why) => Error(unlocked_ref(name, why)),
     }
 }
@@ -549,9 +594,18 @@ pub fn hold_edits(
         staged: [],
         told: untold(),
         packed: None,
+        work: None,
         kinds: map.new(),
     )
-    match stage_edits(mut repo, mut group, mut rejected) {
+    let owns = repo.tables && option.is_none(repo.work)
+    if owns {
+        repo.work = Some(no_work())
+    }
+    let outcome = stage_edits(mut repo, mut group, mut rejected)
+    if owns {
+        group.work = replace(mut repo.work, None)
+    }
+    match take outcome {
         Ok(None) => {
             // Git says nothing of a hook where the changes cannot go ahead.
             for hint in hints {
@@ -657,7 +711,10 @@ pub fn abort_edits(mut repo: Repository, take group: HeldEdits) -> Result[(), St
 
 /// Lets go of held changes without making them.
 pub fn end_edits(take group: HeldEdits) -> Result[(), String] waits {
-    let HeldEdits(held: take held, packed: take packed, ..) = take group
+    let HeldEdits(held: take held, packed: take packed, work: take work, ..) = take group
+    if let Some(take work) = take work {
+        end_work(take work)
+    }
     let mut held = take held
     release_places(mut held, 0)
     if let Some(take lock) = take packed {
@@ -670,8 +727,8 @@ fn release_places(mut held: List[HeldRef], first: u64) waits {
     let mut seen: Map[(RefHome, String), ()] = map.new()
     let mut to_prune: List[(Dir, Folders, String)] = []
     for i in first .. list.len(held) {
-        if lockfile.holds(held[i].held) {
-            let _ = lockfile.release(mut held[i].held)
+        if let Some(mut lock) = held[i].held && lockfile.holds(lock) {
+            let _ = lockfile.release(mut lock)
             // Another process may lose sight of its own lock in a folder that is being removed, so
             // folders that this one neither made nor emptied stay.
             if held[i].prune {
@@ -769,7 +826,7 @@ fn stage_edits(
         }
     }
     // Reading every row costs less than a few searches for each of many names.
-    if count > PACKED_FOLDERS {
+    if count > PACKED_FOLDERS && !repo.tables {
         let kept = cached_refs(mut repo)
         repo.packed = match take kept {
             Rows(take rows, near) => Rows(take rows, near),
@@ -820,7 +877,7 @@ fn stage_edits(
             locks += 1
         }
     }
-    if locks > 1 {
+    if locks > 1 && !repo.tables {
         // A concurrent pack-refs must not bring back what goes here.
         group.packed = match hold_packed(repo) {
             Ok(take lock) => Some(take lock),
@@ -859,7 +916,9 @@ fn final_clash(
         let stopped = RefRejection(edit: one.edit, name: take name, why: take why)
         if let Some(mut left) = rejected {
             for i in one.first .. one.end {
-                let _ = lockfile.release(mut group.held[i].held)
+                if let Some(mut lock) = group.held[i].held {
+                    let _ = lockfile.release(mut lock)
+                }
             }
             list.push(mut left, take stopped)
             continue
@@ -907,8 +966,9 @@ fn stage_edit(
         }
         last = list.len(group.held)
         lock = match hold_place(mut repo, mut known_dirs, place, name, false, mut group.held) {
-            Ok(Some(take file)) => Some(take file),
-            Ok(None) => return Ok(Some(FileHeld(clone(place.home), clone(place.path)))),
+            Ok(Locked(take file)) => take file,
+            Ok(Busy) => return Ok(Some(FileHeld(clone(place.home), clone(place.path)))),
+            Error(take why) if repo.tables => return Error(take why),
             Error(take why) => {
                 // A shorter name may be a reference, which has no room for a lock below it.
                 let taken = place_taken(mut repo, mut real, known_dirs, place, false)?
@@ -957,8 +1017,8 @@ fn stage_edit(
                 return Ok(Some(TwiceBelow("HEAD", clone(name))))
             }
             let head = RefPlace(dir: repo.head, home: Here, path: "HEAD")
-            let Some(
-                take file,
+            let Locked(
+                take own,
             ) = hold_place(
                 mut repo,
                 mut known_dirs,
@@ -970,7 +1030,9 @@ fn stage_edit(
                 at = "HEAD"
                 return Ok(Some(FileHeld(Here, "HEAD")))
             }
-            host.close(take file) ?=> |_| "cannot close Git reference lock"
+            if let Some(take file) = take own {
+                host.close(take file) ?=> |_| "cannot close Git reference lock"
+            }
         }
         let Some(take target) = onward else {
             break
@@ -986,21 +1048,20 @@ fn stage_edit(
         group.held[last].link = true
         at = take target
     }
-    let Some(take opened) = take lock else {
-        return Error("cannot write Git reference lock")
-    }
-    let mut file = take opened
     let checked = check_edit(mut repo, mut group.kinds, edit, current, group.held[last].place, at)
     let mut line: Option[String] = None
     let mut written: Result[(), String] = Ok(())
     let later = list.len(group.edits) > 1 && is_shared(group.held[last].place)
     if let Ok(Ok(found)) = view checked {
         line = clone(found.line)
+    }
+    if let Some(take opened) = take lock {
+        let mut file = take opened
         if let Some(text) = view line && !later {
             written = write_ref_line(repo, mut file, text)
         }
+        host.close(take file) ?=> |_| "cannot close Git reference lock"
     }
-    host.close(take file) ?=> |_| "cannot close Git reference lock"
     written?
     match checked? {
         Ok(take found) => {
@@ -1143,6 +1204,10 @@ fn commit_held(
     mut group: HeldEdits,
     committer: Signature,
 ) -> Result[Option[EditFault], String] waits {
+    if repo.tables {
+        commit_in_tables(mut repo, mut group, committer)?
+        return Ok(None)
+    }
     let mut real = ref_places(repo)
     let rule = log_rule(repo)
     let mut logs: List[(u64, u64)] = []
@@ -1234,11 +1299,12 @@ fn commit_held(
         } else if one.line != None && !together[row] {
             let (dir, at) = held_spot(repo, group.held[last])
             let mut own = folders()
-            if result.is_err(ref_publish(mut group.held[last].held, dir, mut own, at)) {
-                // An empty directory may stand where a packed reference gets its loose value.
-                let _ = vacate(dir, mut own, at)
-                ref_publish(mut group.held[last].held, dir, mut own, at)
-                    ?=> |_| "cannot rename Git reference"
+            if let Some(mut lock) = group.held[last].held {
+                if result.is_err(ref_publish(mut lock, dir, mut own, at)) {
+                    // An empty directory may stand where a packed reference gets its loose value.
+                    let _ = vacate(dir, mut own, at)
+                    ref_publish(mut lock, dir, mut own, at) ?=> |_| "cannot rename Git reference"
+                }
             }
         }
     }
@@ -1363,8 +1429,10 @@ fn fill_locks(
             continue
         }
         if let Some(text) = view one.line {
-            let mut file = lockfile.reopen(group.held[one.last].held)
-                ?=> |_| "cannot write Git reference lock"
+            let Some(lock) = view group.held[one.last].held else {
+                continue
+            }
+            let mut file = lockfile.reopen(lock) ?=> |_| "cannot write Git reference lock"
             let written = write_ref_line(repo, mut file, text)
             host.close(take file) ?=> |_| "cannot close Git reference lock"
             written?

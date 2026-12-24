@@ -1,0 +1,899 @@
+// Changes to references and logs that tables hold. Whoever holds the lock of the list may add a
+// table, and nothing of a change counts before the list names that. A process that dies leaves the
+// lock or a table that nobody reads.
+
+// What one command changes, and the locks it holds for that.
+type TableWork {
+    stacks: List[HeldStack],
+}
+
+type HeldStack {
+    dir: Dir,
+    // What the paths in `dir` start with.
+    at: String,
+    lock: lockfile.Lock,
+    stack: TableStack,
+    // The last number that a change has used.
+    last: u64,
+    refs: List[TableRecord],
+    logs: List[TableRecord],
+    // How many lines each log gets.
+    lines: Map[String, u64],
+    // All references, once many are looked up.
+    rows: Option[TableRows],
+}
+
+// The time between two tries to lock the list.
+const TABLE_PAUSE: u64 = 1000000
+
+// From how many changes on all references are read at once.
+const TABLE_MANY: u64 = 64
+
+const TABLES_LOCKED: String = "cannot lock references"
+
+fn no_work() -> TableWork {
+    TableWork(stacks: [])
+}
+
+/// A clock, and what waits until a time in nanoseconds if that is still to come and returns the time.
+pub type Pause {
+    clock: Clock,
+    until: fn(Clock, u64) -> u64 waits,
+}
+
+/// Lets the repository wait a moment for another process that changes the references. Without this
+/// it tries once.
+pub fn use_clock(mut repo: Repository, pause: Pause) {
+    repo.pause = Some(clone(pause))
+}
+
+// How long to wait for the lock in nanoseconds.
+fn table_patience(repo: Repository) -> Result[u64, String] {
+    let key = "reftable.locktimeout"
+    let Some(row) = settings.last(repo.settings, key) else {
+        return Ok(100000000)
+    }
+    let value = option.unwrap_or(clone(row.value), "")
+    match settings.number(value) {
+        Ok(n) if n < 0 => Ok(1u64 << 62),
+        Ok(n) if n < 4611686018427 => Ok(int.narrow::[i64, u64](n) * 1000000),
+        Ok(_) => Ok(1u64 << 62),
+        Error(
+            why,
+        ) => Error(clone(
+            settings.number_problem(value, key, settings.origin(repo.settings, row), why).why,
+        )),
+    }
+}
+
+fn table_shape(repo: Repository) -> Result[TableShape, String] {
+    let page = config_number(repo, "reftable.blocksize", TABLE_PAGE)?
+    if page > TABLE_BLOCK_LIMIT {
+        return Error("reftable block size cannot exceed 16MB")
+    }
+    let every = config_number(repo, "reftable.restartinterval", 16)?
+    if every > TABLE_RESTARTS {
+        return Error("reftable block size cannot exceed 65535")
+    }
+    Ok(TableShape(
+        page: if page == 0 {
+            TABLE_PAGE
+        } else {
+            page
+        },
+        every: if every == 0 {
+            16
+        } else {
+            every
+        },
+    ))
+}
+
+fn lock_tables(repo: Repository, dir: Dir, at: String) -> Result[lockfile.Lock, String] waits {
+    let path = "\(at)\(TABLE_LIST).lock"
+    let mut until: Option[u64] = None
+    loop {
+        match lockfile.open(dir, path) {
+            Ok(take lock) => return Ok(take lock),
+            Error(Exists) => (),
+            Error(why) => return Error("\(TABLES_LOCKED): \(io_reason(why))"),
+        }
+        let Some(pause) = view repo.pause else {
+            return Error(TABLES_LOCKED)
+        }
+        let now = pause.until(pause.clock, 0)
+        let end = match until {
+            Some(end) => end,
+            None => now + table_patience(repo)?,
+        }
+        until = Some(end)
+        if now >= end {
+            return Error(TABLES_LOCKED)
+        }
+        let _ = pause.until(pause.clock, order.min(end, now + TABLE_PAUSE))
+    }
+}
+
+// The place in `work` of the stack whose list lies below `at` in `dir`, locked.
+fn hold_stack(
+    repo: Repository,
+    mut work: TableWork,
+    dir: Dir,
+    at: String,
+) -> Result[u64, String] waits {
+    let version = stack_version(dir, at)?
+    for i in 0u64 .. list.len(work.stacks) {
+        if work.stacks[i].stack.version == version {
+            return Ok(i)
+        }
+    }
+    let lock = lock_tables(repo, dir, at)?
+    let stack = open_stack(dir, at, repo.width)?
+    let count = list.len(stack.tables)
+    let last = if count == 0 {
+        0
+    } else {
+        stack.tables[count - 1].most
+    }
+    list.push(
+        mut work.stacks,
+        HeldStack(
+            dir,
+            at: clone(at),
+            lock: take lock,
+            stack: take stack,
+            last,
+            refs: [],
+            logs: [],
+            lines: map.new(),
+            rows: None,
+        ),
+    )
+    Ok(list.len(work.stacks) - 1)
+}
+
+// The folder whose tables have a reference.
+fn stack_home(repo: Repository, place: RefPlace) -> Dir {
+    if is_shared(place) {
+        let (dir, _) = ref_spot(repo, TABLE_LIST)
+        return dir
+    }
+    place.dir
+}
+
+// The place of a reference of this checkout.
+fn checkout_place(repo: Repository, name: String) -> RefPlace {
+    if private_ref(name) || !string.starts_with(name, "refs/") {
+        RefPlace(dir: repo.head, home: Here, path: clone(name))
+    } else {
+        RefPlace(dir: repo.common, home: Shared, path: clone(name))
+    }
+}
+
+// Reads all references of a stack at once if `count` are about to be looked up.
+fn expect_names(repo: Repository, mut held: HeldStack, count: u64) -> Result[(), String] waits {
+    if count >= TABLE_MANY && option.is_none(held.rows) {
+        held.rows = Some(read_table_rows(repo, mut held.stack, "refs/")?)
+    }
+    Ok(())
+}
+
+// What a reference held when the lock was taken.
+fn held_value(
+    repo: Repository,
+    mut held: HeldStack,
+    name: String,
+) -> Result[Option[String], String] waits {
+    if let Some(rows) = view held.rows && string.starts_with(name, "refs/") {
+        let mut near = 0u64
+        if let Some(take found) = indexed_value(rows.direct, repo.width, name, mut near) {
+            return Ok(Some(take found))
+        }
+        for (link, target) in rows.links {
+            if link == name {
+                return Ok(Some("ref: \(target)"))
+            }
+        }
+        return Ok(None)
+    }
+    stack_value(mut held.stack, name, repo.width)
+}
+
+// The reference that is a folder of `name`, or the first one below it.
+fn held_in_way(
+    repo: Repository,
+    mut held: HeldStack,
+    name: String,
+) -> Result[Option[String], String] waits {
+    let mut at = 0u64
+    while let Some(end) = string.find(name, at, "/") {
+        let path = string.slice(name, 0, end)
+        at = end + 1
+        if !list.contains(["refs", "refs/heads", "refs/remotes", "refs/tags"], path)
+            && held_value(repo, mut held, path)? != None {
+            return Ok(Some(clone(path)))
+        }
+    }
+    let prefix = "\(name)/"
+    if let Some(rows) = view held.rows && string.starts_with(name, "refs/") {
+        let mut first: Option[String] = None
+        let i = packed_start(rows.direct, prefix)
+        if i < list.len(rows.direct.entries)
+            && string.starts_with(packed_name(rows.direct, i), prefix) {
+            first = Some(clone(packed_name(rows.direct, i)))
+        }
+        for (link, _) in rows.links {
+            if string.starts_with(link, prefix) {
+                if first == None || Some(clone(link)) < first {
+                    first = Some(clone(link))
+                }
+                break
+            }
+        }
+        return Ok(take first)
+    }
+    let start = raw_bytes(prefix)
+    let mut merged = merge_tables(mut held.stack, false, start)?
+    while next_merged(mut merged, mut held.stack)? {
+        let (_, c) = view merged.cursors[merged.best]
+        if !list.starts_with(c.key, start) {
+            break
+        }
+        if c.low != 0 {
+            return Ok(Some(raw_text(c.key)))
+        }
+    }
+    Ok(None)
+}
+
+// Whether a reference had a log when the lock was taken.
+fn held_log(mut held: HeldStack, name: String) -> Result[bool, String] waits {
+    let mut found = false
+    each_log_record(
+        mut held.stack,
+        name,
+        scoped fn(key: Bytes, low: u64, value: Bytes) {
+            found = true
+        },
+    )?
+    Ok(found)
+}
+
+// Calls `each` for every entry of a log, the latest first.
+fn each_log_record(
+    mut stack: TableStack,
+    name: String,
+    each: scoped fn(Bytes, u64, Bytes),
+) -> Result[(), String] waits {
+    let mut first = raw_bytes(name)
+    list.push(mut first, 0)
+    let mut merged = merge_tables(mut stack, true, first)?
+    while next_merged(mut merged, mut stack)? {
+        let (_, c) = view merged.cursors[merged.best]
+        if !list.starts_with(c.key, first) {
+            break
+        }
+        if c.low != 0 {
+            each(c.key, c.low, list.slice(c.block.raw, c.value, c.end))
+        }
+    }
+    Ok(())
+}
+
+fn log_key(name: String, index: u64) -> Bytes {
+    let mut key = raw_bytes(name)
+    list.push(mut key, 0)
+    put_big_endian(mut key, 18446744073709551615 - index, 8)
+    take key
+}
+
+// Gives a reference a value, which is an ID or `ref: ` and a name.
+fn put_value(
+    mut repo: Repository,
+    mut held: HeldStack,
+    name: String,
+    text: String,
+) -> Result[(), String] waits {
+    let mut value: Bytes = []
+    let mut low = 1u64
+    if let Some(target) = string.strip_prefix(text, "ref: ") {
+        let raw = raw_bytes(target)
+        low = 3
+        put_table_number(mut value, list.len(raw))
+        list.append(mut value, raw)
+    } else {
+        let Some(id) = object.parse(repo.format, text) else {
+            return Error("invalid Git reference \(name)")
+        }
+        put_table_id(mut value, id)
+        if !string.starts_with(name, "refs/heads/") && !string.starts_with(name, "refs/remotes/") {
+            if let Some(end) = tag_end(mut repo, id) {
+                low = 2
+                put_table_id(mut value, end)
+            }
+        }
+    }
+    list.push(mut held.refs, TableRecord(key: raw_bytes(name), low, index: 0, value: take value))
+    Ok(())
+}
+
+fn put_table_id(mut out: Bytes, id: object.Id) {
+    list.append(mut out, list.slice(inline.as_list(object.raw_bytes(id)), 0, object.size(id)))
+}
+
+// What a tag leads to, or None for another object or one that cannot be read.
+fn tag_end(mut repo: Repository, id: object.Id) -> Option[object.Id] waits {
+    let (kind, _) = result.ok(unverified_header(mut repo, id))?
+    if kind != Tag {
+        return None
+    }
+    let hex = object.hex(id)
+    let obj = result.ok(read(mut repo, id))?
+    let (target, _) = result.ok(peel(mut repo, clone(hex), take obj, Untagged, hex))?
+    object.parse(repo.format, target)
+}
+
+fn put_deletion(mut held: HeldStack, name: String) {
+    list.push(mut held.refs, TableRecord(key: raw_bytes(name), low: 0, index: 0, value: []))
+}
+
+// Deletes the log that a reference has now, before any line that is added.
+fn put_log_deletion(mut held: HeldStack, name: String) -> Result[(), String] waits {
+    let mut gone: List[TableRecord] = []
+    each_log_record(
+        mut held.stack,
+        name,
+        scoped fn(key: Bytes, low: u64, value: Bytes) {
+            list.push(mut gone, TableRecord(key: clone(key), low: 0, index: 0, value: []))
+        },
+    )?
+    for take row in gone {
+        list.push(mut held.logs, take row)
+    }
+    Ok(())
+}
+
+// Gives `to` what the log of `from` says.
+fn put_log_copy(mut held: HeldStack, from: String, to: String) -> Result[(), String] waits {
+    let mut rows: List[TableRecord] = []
+    let lead = raw_bytes(to)
+    each_log_record(
+        mut held.stack,
+        from,
+        scoped fn(key: Bytes, low: u64, value: Bytes) {
+            let mut own = clone(lead)
+            list.append(mut own, list.slice(key, list.len(key) - 9, list.len(key)))
+            list.push(mut rows, TableRecord(key: take own, low, index: 0, value: clone(value)))
+        },
+    )?
+    for take row in rows {
+        list.push(mut held.logs, take row)
+    }
+    Ok(())
+}
+
+fn next_log_key(mut held: HeldStack, name: String) -> Bytes {
+    let count = match map.get(held.lines, name) {
+        Some(n) => n + 1,
+        None => 1,
+    }
+    map.insert(mut held.lines, clone(name), count)
+    log_key(name, held.last + count)
+}
+
+// Says that a reference has a log with nothing in it.
+fn put_empty_log(mut held: HeldStack, name: String, width: u64) {
+    let mut value: Bytes = []
+    // Two zero names, nobody, the time and zone zero, and an empty line.
+    list.fill(mut value, 2 * width + 5, 0)
+    list.append(mut value, b"\x01\n")
+    let key = next_log_key(mut held, name)
+    list.push(mut held.logs, TableRecord(key: take key, low: 1, index: 0, value: take value))
+}
+
+// Adds lines as the files of logs have them.
+fn put_lines(
+    repo: Repository,
+    mut held: HeldStack,
+    name: String,
+    lines: String,
+) -> Result[(), String] {
+    let raw = raw_bytes(lines)
+    if list.is_empty(raw) {
+        put_empty_log(mut held, name, repo.width)
+        return Ok(())
+    }
+    let mut start = 0u64
+    while let Some(end) = std.list.find_byte(raw, start, list.len(raw), b'\n') {
+        let Some(take value) = line_record(repo, list.slice(raw, start, end)) else {
+            return Error("invalid line for the log of '\(name)'")
+        }
+        let key = next_log_key(mut held, name)
+        list.push(mut held.logs, TableRecord(key: take key, low: 1, index: 0, value: take value))
+        start = end + 1
+    }
+    Ok(())
+}
+
+fn line_record(repo: Repository, line: Bytes) -> Option[Bytes] {
+    let digits = 2 * repo.width
+    let size = list.len(line)
+    let ids = 2 * digits + 2
+    if size < ids {
+        return None
+    }
+    let mut out: Bytes = []
+    for at in [0u64, digits + 1] {
+        let hex = string.view_utf8(list.slice(line, at, at + digits))?
+        put_table_id(mut out, object.parse(repo.format, hex)?)
+    }
+    let stop = option.unwrap_or(std.list.find_byte(line, ids, size, b'\t'), size)
+    let mut close = stop
+    while close > ids && line[close - 1] != b'>' {
+        close -= 1
+    }
+    let mut open = close
+    while open > ids && line[open - 1] != b'<' {
+        open -= 1
+    }
+    if close < ids + 2 || open < ids + 1 {
+        return None
+    }
+    let mut end = open - 1
+    if end > ids && line[end - 1] == b' ' {
+        end -= 1
+    }
+    put_table_text(mut out, list.slice(line, ids, end))
+    put_table_text(mut out, list.slice(line, open, close - 1))
+    let rest = string.strip_prefix(string.view_utf8(list.slice(line, close, stop))?, " ")?
+    let (seconds, zone) = string.split_once(rest, " ")?
+    put_table_number(mut out, result.ok(int.parse::[u64](seconds))?)
+    // The digits of a zone count as one number, not as hours and minutes.
+    let size_of_zone = result.ok(int.parse::[u64](string.slice(zone, 1, string.byte_len(zone))))?
+    put_big_endian(
+        mut out,
+        if string.starts_with(zone, "-") && size_of_zone > 0 {
+            65536 - order.min(size_of_zone, 32767)
+        } else {
+            order.min(size_of_zone, 32767)
+        },
+        2,
+    )
+    let mut note: Bytes = []
+    if stop < size {
+        // As in Git, at most half a block of it.
+        let most = result.ok(table_shape(repo))?.page / 2
+        list.append(mut note, list.slice(line, stop + 1, order.min(size, stop + 1 + most)))
+    }
+    list.push(mut note, b'\n')
+    put_table_text(mut out, note)
+    Some(take out)
+}
+
+fn put_table_text(mut out: Bytes, text: Bytes) {
+    put_table_number(mut out, list.len(text))
+    list.append(mut out, text)
+}
+
+// Sorts the records and leaves the last one of each key.
+fn settle_records(mut rows: List[TableRecord]) {
+    list.sort_stable(
+        mut rows,
+        scoped fn(a: TableRecord, b: TableRecord) -> Order {
+            list.compare_bytes(a.key, b.key)
+        },
+    )
+    let mut kept: List[TableRecord] = list.with_capacity(list.len(rows))
+    for take row in replace(mut rows, []) {
+        if let Some(last) = list.last(kept) && last.key == row.key {
+            let _ = list.pop(mut kept)
+        }
+        list.push(mut kept, take row)
+    }
+    rows = take kept
+}
+
+// Makes all changes to each stack at once and lets go of the locks.
+fn finish_work(mut repo: Repository, take work: TableWork) -> Result[(), String] waits {
+    let shape = table_shape(repo)?
+    let TableWork(stacks: take stacks) = take work
+    let mut failed: Result[(), String] = Ok(())
+    for take one in stacks {
+        let mut held = take one
+        if result.is_ok(failed) && !(list.is_empty(held.refs) && list.is_empty(held.logs)) {
+            failed = finish_stack(repo, shape, take held)
+        } else {
+            let _ = lockfile.release(mut held.lock.held)
+        }
+    }
+    repo.packed = Searched(0)
+    take failed
+}
+
+fn finish_stack(
+    repo: Repository,
+    shape: TableShape,
+    take one: HeldStack,
+) -> Result[(), String] waits {
+    let mut held = take one
+    settle_records(mut held.refs)
+    settle_records(mut held.logs)
+    let least = held.last + 1
+    let mut most = least
+    for (_, count) in held.lines {
+        most = order.max(most, held.last + count)
+    }
+    let (name, take file, take guard) = new_table_file(held.dir, held.at, least, most)?
+    let mut made = take guard
+    let mut w = table_writer(take file, repo.width, shape, least, most)
+    for row in held.refs {
+        add_ref_record(
+            mut w,
+            TableRecord(key: clone(row.key), low: row.low, index: least, value: clone(row.value)),
+        )?
+    }
+    for row in held.logs {
+        add_table_record(mut w, b'g', row.key, row.low, row.value)?
+    }
+    finish_table(take w, true)?
+    let mut names: List[String] = []
+    for table in held.stack.tables {
+        list.push(mut names, clone(table.name))
+    }
+    list.push(mut names, take name)
+    publish_list(take held, names)?
+    lockfile.retain(mut made)
+    Ok(())
+}
+
+// Puts another list in the place of the one that is locked.
+fn publish_list(take one: HeldStack, names: List[String]) -> Result[(), String] waits {
+    let HeldStack(at: take at, lock: take lock, ..) = take one
+    let lockfile.Lock(held: take guard, file: take taken) = take lock
+    let mut guard = take guard
+    let mut file = take taken
+    let mut raw: Bytes = []
+    for name in names {
+        list.append(mut raw, string.as_bytes(name))
+        list.push(mut raw, b'\n')
+    }
+    let written = result.is_ok(host.write(mut file, raw)) && harden(mut file, true)
+    if result.is_err(host.close(take file)) || !written {
+        return Error("cannot write '\(TABLE_LIST)'")
+    }
+    lockfile.publish(mut guard, "\(at)\(TABLE_LIST)")
+        ?=> |why| "cannot write '\(TABLE_LIST)': \(io_reason(why))"
+    Ok(())
+}
+
+// Makes a file for the changes from `least` to `most`, which goes away unless it is kept.
+fn new_table_file(
+    dir: Dir,
+    at: String,
+    least: u64,
+    most: u64,
+) -> Result[(String, HostFile, lockfile.Held), String] waits {
+    let (inode, size, time) = stack_version(dir, at)?
+    let words = "\(inode) \(size) \(time) \(least)"
+    let seed = std.crc32.update(0, string.as_bytes(words), 0, string.byte_len(words))
+    for turn in 0u64 .. 1000 {
+        let tail = "\(turn)"
+        let mark = std.crc32.update(seed, string.as_bytes(tail), 0, string.byte_len(tail))
+        let end = padded_hex(int.widen(mark), 8)
+        let name = "0x\(padded_hex(least, 12))-0x\(padded_hex(most, 12))-\(end).ref"
+        let path = "\(at)reftable/\(name)"
+        match host.open(dir, path, CreateNew) {
+            Ok(take file) => {
+                let held = lockfile.hold(dir, path) ?=> |_| "cannot make a reference table"
+                return Ok((take name, take file, take held))
+            },
+            Error(Exists) => (),
+            Error(why) => return Error("cannot make a reference table: \(io_reason(why))"),
+        }
+    }
+    Error("cannot make a reference table")
+}
+
+fn padded_hex(value: u64, width: u64) -> String {
+    let digits = b"0123456789abcdef"
+    let mut out: Bytes = []
+    let mut count = width
+    while count < 16 && value >> 4 * count != 0 {
+        count += 1
+    }
+    for i in 0u64 .. count {
+        list.push(mut out, digits[value >> 4 * (count - 1 - i) & 15])
+    }
+    option.unwrap(result.ok(string.from_utf8(take out)))
+}
+
+// Runs `change`, whose changes to tables take effect together once it succeeds. One inside another
+// belongs to that.
+fn in_work[T](
+    mut repo: Repository,
+    change: scoped fn(mut Repository) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    if option.is_some(repo.work) {
+        return change(mut repo)
+    }
+    repo.work = Some(no_work())
+    let outcome = change(mut repo)
+    let work = option.unwrap(replace(mut repo.work, None))
+    if result.is_err(outcome) {
+        drop(take work)
+        return take outcome
+    }
+    finish_work(mut repo, take work)?
+    take outcome
+}
+
+// Lets go of all locks without a change.
+fn end_work(take work: TableWork) waits {
+    let TableWork(stacks: take stacks) = take work
+    for take one in stacks {
+        let mut held = take one
+        let _ = lockfile.release(mut held.lock.held)
+    }
+}
+
+// What a reference holds, as the tables are now or as they were when they were locked.
+fn stored_in_tables(mut repo: Repository, place: RefPlace) -> Result[StoredRef, String] waits {
+    let dir = stack_home(repo, place)
+    let mut found: Option[String] = None
+    let mut asked = false
+    if let Some(take kept) = replace(mut repo.work, None) {
+        let mut work = take kept
+        let outcome = held_already(repo, mut work, dir, place.path)
+        repo.work = Some(take work)
+        if let Some(take value) = outcome? {
+            found = take value
+            asked = true
+        }
+    }
+    if !asked {
+        let mut packed = replace(mut repo.packed, Searched(0))
+        let outcome = value_in(repo, dir, place.path, mut packed)
+        repo.packed = take packed
+        found = outcome?
+    }
+    Ok(
+        match take found {
+            Some(take text) => Packed(take text),
+            None => NoValue(true),
+        },
+    )
+}
+
+fn value_in(
+    repo: Repository,
+    dir: Dir,
+    name: String,
+    mut packed: PackedNames,
+) -> Result[Option[String], String] waits {
+    let mut kept = take_tables(mut packed)
+    let value = match kept_stack(repo, dir, "", mut kept) {
+        Ok(i) => stack_value(mut kept.stacks[i], name, repo.width),
+        Error(take why) => Error(take why),
+    }
+    packed = Tables(take kept)
+    take value
+}
+
+// The value in a stack that is locked, or None where that one is not.
+fn held_already(
+    repo: Repository,
+    mut work: TableWork,
+    dir: Dir,
+    name: String,
+) -> Result[Option[Option[String]], String] waits {
+    let version = stack_version(dir, "")?
+    for i in 0u64 .. list.len(work.stacks) {
+        if work.stacks[i].stack.version == version {
+            return Ok(Some(held_value(repo, mut work.stacks[i], name)?))
+        }
+    }
+    Ok(None)
+}
+
+// Makes the changes that `group` holds.
+fn commit_in_tables(
+    mut repo: Repository,
+    mut group: HeldEdits,
+    committer: Signature,
+) -> Result[(), String] waits {
+    let own = replace(mut group.work, None)
+    let Some(take work) = take own else {
+        return put_edits(mut repo, group, committer)
+    }
+    repo.work = Some(take work)
+    let outcome = put_edits(mut repo, group, committer)
+    let work = option.unwrap(replace(mut repo.work, None))
+    if result.is_err(outcome) {
+        end_work(take work)
+        return take outcome
+    }
+    finish_work(mut repo, take work)
+}
+
+fn put_edits(
+    mut repo: Repository,
+    group: HeldEdits,
+    committer: Signature,
+) -> Result[(), String] waits {
+    let rule = log_rule(repo)
+    for one in group.staged {
+        let edit = view group.edits[one.edit]
+        if let Kept = edit.next {
+            continue
+        }
+        let gone = removes(edit)
+        // A symbolic reference that goes leaves its log, which says so.
+        let link = match one.raw {
+            Some(raw) => string.starts_with(raw, "ref: "),
+            None => false,
+        }
+        for i in one.first .. one.end {
+            let told = if gone {
+                link
+            } else {
+                one.line != None && one.next != None
+            }
+            if i != one.last || told {
+                put_edit_line(mut repo, group, one, i, rule, committer)?
+            }
+        }
+        if one.line == None && !gone {
+            continue
+        }
+        with_place(
+            mut repo,
+            group.held[one.last].place,
+            scoped fn(mut repo: Repository, mut held: HeldStack) -> Result[(), String] waits {
+                let path = view group.held[one.last].place.path
+                if gone {
+                    if one.raw != None {
+                        put_deletion(mut held, path)
+                    }
+                    if link {
+                        return Ok(())
+                    }
+                    return put_log_deletion(mut held, path)
+                }
+                put_value(mut repo, mut held, path, option.unwrap_or(clone(one.line), ""))
+            },
+        )?
+    }
+    Ok(())
+}
+
+// Logs what one change does to one of the references that it locked.
+fn put_edit_line(
+    mut repo: Repository,
+    group: HeldEdits,
+    one: StagedEdit,
+    i: u64,
+    rule: LogRule,
+    committer: Signature,
+) -> Result[(), String] waits {
+    let edit = view group.edits[one.edit]
+    let row = view group.held[i]
+    let path = view row.place.path
+    let asked = edit.log && !row.aside && (path != "HEAD" || !row.link) || log_by_rule(rule, path)
+    let before = if row.aside {
+        None
+    } else {
+        clone(one.old)
+    }
+    // HEAD follows its branch no further once that is symbolic.
+    let mut after = clone(one.next)
+    if let Link(_) = edit.next && i != one.last && !row.link {
+        after = None
+    }
+    with_place(
+        mut repo,
+        row.place,
+        scoped fn(mut repo: Repository, mut held: HeldStack) -> Result[(), String] waits {
+            if !asked && !held_log(mut held, path)? {
+                return Ok(())
+            }
+            let who = signature_line(committer)?
+            let line = log_line(hex_or_zero(repo, before), hex_or_zero(repo, after), who, edit.note)
+            put_lines(repo, mut held, path, line)
+        },
+    )
+}
+
+// Calls `use` with the locked stack that has `name` for this checkout.
+fn with_stack[T](
+    mut repo: Repository,
+    name: String,
+    use: scoped fn(mut Repository, mut HeldStack) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    let place = checkout_place(repo, name)
+    with_place(mut repo, place, use)
+}
+
+// Calls `use` with the locked stack that has the reference at `place`.
+fn with_place[T](
+    mut repo: Repository,
+    place: RefPlace,
+    use: scoped fn(mut Repository, mut HeldStack) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    if option.is_none(repo.work) {
+        return in_work(
+            mut repo,
+            scoped fn(mut repo: Repository) -> Result[T, String] waits {
+                with_place(mut repo, place, use)
+            },
+        )
+    }
+    let mut work = option.unwrap(replace(mut repo.work, None))
+    let dir = stack_home(repo, place)
+    let outcome = match hold_stack(repo, mut work, dir, "") {
+        Ok(i) => use(mut repo, mut work.stacks[i]),
+        Error(take why) => Error(take why),
+    }
+    repo.work = Some(take work)
+    take outcome
+}
+
+// Locks the stack that has `name`, so that what is read of it from here on stays true.
+fn hold_tables(mut repo: Repository, name: String) -> Result[(), String] waits {
+    with_stack(
+        mut repo,
+        name,
+        scoped fn(mut repo: Repository, mut held: HeldStack) -> Result[(), String] waits {
+            Ok(())
+        },
+    )
+}
+
+// Gives a reference of this checkout a value.
+fn set_in_tables(mut repo: Repository, name: String, text: String) -> Result[(), String] waits {
+    with_stack(
+        mut repo,
+        name,
+        scoped fn(mut repo: Repository, mut held: HeldStack) -> Result[(), String] waits {
+            put_value(mut repo, mut held, name, text)
+        },
+    )
+}
+
+// Deletes a reference of this checkout and its log.
+fn drop_in_tables(mut repo: Repository, name: String) -> Result[(), String] waits {
+    with_stack(
+        mut repo,
+        name,
+        scoped fn(mut repo: Repository, mut held: HeldStack) -> Result[(), String] waits {
+            if held_value(repo, mut held, name)? != None {
+                put_deletion(mut held, name)
+            }
+            put_log_deletion(mut held, name)
+        },
+    )
+}
+
+// Adds lines to the log of a reference of this checkout.
+fn log_in_work(mut repo: Repository, name: String, lines: String) -> Result[(), String] waits {
+    with_stack(
+        mut repo,
+        name,
+        scoped fn(mut repo: Repository, mut held: HeldStack) -> Result[(), String] waits {
+            put_lines(repo, mut held, name, lines)
+        },
+    )
+}
+
+// Whether the settings or a log that is there ask to log a change of `name`.
+fn logs_in_tables(mut repo: Repository, name: String) -> Result[bool, String] waits {
+    if log_by_rule(log_rule(repo), name) {
+        return Ok(true)
+    }
+    with_stack(
+        mut repo,
+        name,
+        scoped fn(mut repo: Repository, mut held: HeldStack) -> Result[bool, String] waits {
+            held_log(mut held, name)
+        },
+    )
+}
