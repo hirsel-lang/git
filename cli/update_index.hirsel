@@ -69,13 +69,20 @@ type Flags {
     version: Shown,
     // Whether to split the index, if the command says so.
     split: Option[bool],
+    // What to do with the cache of untracked files and with the file monitor, likewise.
+    cache: Option[CacheWish],
+    monitor: Option[bool],
 }
+
+type CacheWish: key = Enable | Disable | Test
 
 type Work {
     place: Place,
     flags: Flags,
     out: Bytes,
     stale: bool,
+    // The command only tested the folder, so it writes nothing.
+    tested: bool,
 }
 
 pkg fn update_index(
@@ -84,6 +91,7 @@ pkg fn update_index(
     words: List[Bytes],
     input: Bytes,
     streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
     head_of: scoped fn(
         path: String,
         mut diagnostics: support_errors.Diagnostics,
@@ -117,9 +125,12 @@ pkg fn update_index(
             watched: false,
             version: Unasked,
             split: None,
+            cache: None,
+            monitor: None,
         ),
         out: [],
         stale: false,
+        tested: false,
     )
     let d = work.place.d
     let outcome = git.repository.edit_index(
@@ -130,9 +141,22 @@ pkg fn update_index(
             mut draft: git.repository.IndexDraft,
         ) -> Result[(), String] waits {
             git.repository.draft_tell_marks(mut draft)
-            follow(mut repo, mut draft, mut work, words, input, streams, head_of, mut diagnostics)
+            follow(
+                mut repo,
+                mut draft,
+                mut work,
+                words,
+                input,
+                streams,
+                get,
+                head_of,
+                mut diagnostics,
+            )
         },
     )
+    if work.tested {
+        return Ok(clone(work.out))
+    }
     if let Error(why) = outcome {
         if why == "Git index locked" {
             diagnostics.output = clone(work.out)
@@ -157,6 +181,7 @@ fn follow(
     words: List[Bytes],
     input: Bytes,
     streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
     head_of: scoped fn(
         path: String,
         mut diagnostics: support_errors.Diagnostics,
@@ -343,6 +368,226 @@ fn follow(
         }
         git.repository.draft_split(mut repo, mut draft, split)
     }
+    if let Some(wish) = work.flags.cache {
+        change_cache(mut repo, mut draft, mut work, wish, get, mut diagnostics)?
+    }
+    if let Some(on) = work.flags.monitor {
+        change_monitor(repo, mut draft, mut work, on, get, mut diagnostics)?
+    }
+    Ok(())
+}
+
+fn change_cache(
+    mut repo: git.repository.Repository,
+    mut draft: git.repository.IndexDraft,
+    mut work: Work,
+    wish: CacheWish,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    if wish == Test {
+        need_files(work.place, mut diagnostics)?
+        test_times(work.place, get, mut diagnostics)?
+        work.tested = true
+        return Error("tested")
+    }
+    let on = wish == Enable
+    let found = git.repository.repository_settings(repo)
+    if let Ok(
+        configured,
+    ) = git.settings.flag(found, "core.untrackedcache", on) && configured != on {
+        let action = if on {
+            "enable"
+        } else {
+            "disable"
+        }
+        support_errors.show(
+            mut diagnostics, "warning: core.untrackedCache is set to \(configured); remove or change it, if you really want to \(action) the untracked cache\n",
+        )
+    }
+    let top = if work.place.bare {
+        None
+    } else {
+        Some(clone(work.place.top))
+    }
+    git.repository.draft_untracked_cache(mut repo, mut draft, top, on)
+    if work.flags.verbose {
+        string_out(
+            mut work,
+            if on {
+                "Untracked cache enabled for '\(option.unwrap_or(clone(top), "(null)"))'\n"
+            } else {
+                "Untracked cache disabled\n"
+            },
+        )
+    }
+    Ok(())
+}
+
+fn change_monitor(
+    repo: git.repository.Repository,
+    mut draft: git.repository.IndexDraft,
+    mut work: Work,
+    on: bool,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    // Any text but a false one names a program.
+    let found = git.repository.repository_settings(repo)
+    let configured = git.settings.has(found, "core.fsmonitor")
+        && result.unwrap_or(git.settings.flag(found, "core.fsmonitor", false), true)
+    if on && configured {
+        support_errors.show(
+            mut diagnostics,
+            "warning: this program doesn't use core.fsmonitor; it looks at every file itself\n",
+        )
+    } else if on {
+        support_errors.show(
+            mut diagnostics,
+            "warning: core.fsmonitor is unset; set it if you really want to enable fsmonitor\n",
+        )
+    } else if configured {
+        support_errors.show(
+            mut diagnostics,
+            "warning: core.fsmonitor is set; remove it if you really want to disable fsmonitor\n",
+        )
+    }
+    // A monitor that is asked later reports what changed since this command started.
+    let token = if on {
+        Some("\(get("HIRSEL_GIT_NOW")?)000000000")
+    } else {
+        None
+    }
+    git.repository.draft_file_monitor(repo, mut draft, token)
+    if work.flags.verbose {
+        string_out(
+            mut work,
+            if on {
+                "fsmonitor enabled\n"
+            } else {
+                "fsmonitor disabled\n"
+            },
+        )
+    }
+    Ok(())
+}
+
+// Tests in a new folder of the worktree whether the time of a folder changes with the names in it,
+// and only with those, which a cache of untracked files relies on.
+fn test_times(
+    place: Place,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, "mtime-test-")
+    if let Error(why) = std.dir.create_temp(place.d, mut name) {
+        let reason = git.repository.io_reason(why)
+        return support_path_query.fatal(
+            mut diagnostics, "Could not make temporary directory: \(reason)",
+        )
+    }
+    let mut dots = 0u64
+    let outcome = times_follow(place.d, name, get, mut dots)
+    let cleared = std.dir.remove_all(place.d, name)
+    let mut line = "Testing mtime in '\(place.top)' "
+    string.push_repeat(mut line, ".", dots)
+    support_errors.show(mut diagnostics, line)
+    let problem = match take outcome {
+        Error(take why) => why,
+        Ok(false) => "the time of a folder doesn't follow the names in it here",
+        Ok(true) => match cleared {
+            Ok(_) => {
+                support_errors.show(mut diagnostics, " OK\n")
+                return Ok(())
+            },
+            Error(why) => "cannot remove '\(name)': \(git.repository.io_reason(why))",
+        },
+    }
+    support_errors.stop(mut diagnostics, 1, "\nerror: \(problem)\n")
+}
+
+fn times_follow(
+    d: Dir,
+    name: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut dots: u64,
+) -> Result[bool, String] waits {
+    let file = "\(name)/file"
+    let folder = "\(name)/folder"
+    for step in 0u64 .. 6 {
+        let good = match step {
+            0 => time_moves(d, name, file, false, true, get)?,
+            2 => time_moves(d, name, folder, true, true, get)?,
+            4 => time_moves(d, name, file, false, false, get)?,
+            1 | 3 => {
+                let old = time_of(d, name)?
+                let target = if step == 1 {
+                    clone(file)
+                } else {
+                    "\(folder)/file"
+                }
+                std.file.write(d, target, b"x") ?=> |why| git.repository.io_reason(why)
+                time_of(d, name)? == old
+            },
+            _ => {
+                std.file.remove(d, "\(folder)/file") ?=> |why| git.repository.io_reason(why)
+                time_moves(d, name, folder, true, false, get)?
+            },
+        }
+        if !good {
+            return Ok(false)
+        }
+        dots += 1
+    }
+    Ok(true)
+}
+
+fn time_of(d: Dir, name: String) -> Result[i64, String] waits {
+    let stat = host.stat(d, name) ?=> |why| git.repository.io_reason(why)
+    Ok(stat.modified_ns)
+}
+
+// Makes or removes `path` until that changes the time of `name`. Two changes at almost the same
+// moment may get one time, and some file systems count in steps of two seconds.
+fn time_moves(
+    d: Dir,
+    name: String,
+    path: String,
+    folder: bool,
+    making: bool,
+    get: scoped fn(name: String) -> Result[String, String],
+) -> Result[bool, String] waits {
+    let start = moment(get)?
+    loop {
+        let old = time_of(d, name)?
+        place_probe(d, path, folder, making)?
+        if time_of(d, name)? != old {
+            return Ok(true)
+        }
+        if moment(get)? - start > 5000000000 {
+            return Ok(false)
+        }
+        place_probe(d, path, folder, !making)?
+    }
+}
+
+fn moment(get: scoped fn(name: String) -> Result[String, String]) -> Result[u64, String] {
+    let now = int.parse::[u64](get("HIRSEL_GIT_MONO_NS")?) ?=> |_| "cannot read clock"
+    Ok(now)
+}
+
+fn place_probe(d: Dir, path: String, folder: bool, making: bool) -> Result[(), String] waits {
+    let done = if !making && folder {
+        std.dir.remove_all(d, path)
+    } else if !making {
+        std.file.remove(d, path)
+    } else if folder {
+        host.mkdir(d, path)
+    } else {
+        std.file.write(d, path, b"")
+    }
+    done ?=> |why| git.repository.io_reason(why)
     Ok(())
 }
 
@@ -450,26 +695,19 @@ fn set_flag(
                 Unasked
             }
         },
-        "untracked-cache"
-            | "test-untracked-cache"
-            | "force-untracked-cache"
-            | "fsmonitor" if item.off => {
-            let (key, shown, what) = if item.name == "fsmonitor" {
-                ("core.fsmonitor", "core.fsmonitor", "fsmonitor")
-            } else {
-                ("core.untrackedcache", "core.untrackedCache", "the untracked cache")
-            }
-            let found = git.repository.repository_settings(repo)
-            if let Ok(true) = git.settings.flag(found, key, false) {
-                support_errors.show(
-                    mut diagnostics,
-                    if what == "fsmonitor" {
-                        "warning: core.fsmonitor is set; remove it if you really want to disable fsmonitor\n"
-                    } else {
-                        "warning: \(shown) is set to true; remove or change it, if you really want to disable \(what)\n"
-                    },
-                )
-            }
+        "untracked-cache" | "test-untracked-cache" | "force-untracked-cache" => {
+            flags.cache = Some(
+                if item.off {
+                    Disable
+                } else if item.name == "test-untracked-cache" {
+                    Test
+                } else {
+                    Enable
+                },
+            )
+        },
+        "fsmonitor" => {
+            flags.monitor = Some(on)
         },
         "force-write-index" if item.off => (),
         _ => return Error("unsupported update-index argument '--\(item.name)'"),
