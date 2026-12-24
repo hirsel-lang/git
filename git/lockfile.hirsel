@@ -21,18 +21,219 @@ pub type Lock: send {
     file: HostFile,
 }
 
+/// How `core.sharedRepository` adjusts permissions on repository files.
+pub type SharedMode: key + send = Umask | Group | All | Exact(u16)
+
+/// Parses a `core.sharedRepository` or `init --shared` value, matching Git 2.53.
+pub fn parse_shared(raw: Option[String], key: String) -> Result[SharedMode, String] {
+    let Some(text) = raw else {
+        return Ok(Group)
+    }
+    let mut lower = clone(text)
+    string.make_ascii_lower(mut lower)
+    match lower {
+        "" | "false" | "no" | "off" | "umask" => return Ok(Umask),
+        "true" | "yes" | "on" | "group" => return Ok(Group),
+        "all" | "world" | "everybody" => return Ok(All),
+        _ => (),
+    }
+    if let Ok(mode) = int.parse_uint(lower, 8) {
+        if mode == 0 {
+            return Ok(Umask)
+        }
+        if mode == 1 {
+            return Ok(Group)
+        }
+        if mode == 2 {
+            return Ok(All)
+        }
+        if (mode & 0o600u64) == 0o600u64 {
+            return Ok(Exact(int.narrow::[u64, u16](mode & 0o666u64)))
+        }
+        let mut shown = "0"
+        string.push_uint(mut shown, mode, 8, 3, '0')
+        return Error(
+            "problem with core.sharedRepository filemode value (\(shown)).\nThe owner of files must always have read and write permissions.",
+        )
+    }
+    Error("bad boolean config value '\(text)' for '\(key)'")
+}
+
+/// Formats a `SharedMode` as written to `core.sharedrepository` in `.git/config`.
+pub fn format_shared(mode: SharedMode) -> Option[String] {
+    match mode {
+        Umask => None,
+        Group => Some("1"),
+        All => Some("2"),
+        Exact(bits) => {
+            let mut out = "0"
+            string.push_uint(mut out, int.widen(bits), 8, 3, '0')
+            Some(take out)
+        },
+    }
+}
+
+/// Creates a new file exclusively at `path` under `dir` with `mode` (less umask), falling back
+/// to `CreateNew` when the directory does not hold `SetMode` (for instance in simulated storage).
+pub fn create_file_mode(dir: Dir, path: String, mode: u16) -> Result[HostFile, IoError] waits {
+    if result.is_err(host.restrict(dir, [host.SetMode])) {
+        return host.open(dir, path, CreateNew)
+    }
+    let (parent, leaf_text) = match string.rsplit_once(path, "/") {
+        Some((above, leaf)) => (host.open_dir(dir, above)?, leaf),
+        None => (dir, path),
+    }
+    let Ok(comp) = host.component(string.into_bytes(clone(leaf_text))) else {
+        return host.open(dir, path, CreateNew)
+    }
+    match std.file.create_mode(parent, comp, mode) {
+        Ok(take file) => Ok(take file),
+        Error(why) => match why.error {
+            Denied => host.open(dir, path, CreateNew),
+            other => Error(other),
+        },
+    }
+}
+
+/// Creates a new file exclusively with component `leaf` under `dir` with `mode` (less umask),
+/// falling back to `CreateNew` when `SetMode` is absent.
+pub fn create_leaf_mode(
+    dir: Dir,
+    leaf: host.Component,
+    mode: u16,
+) -> Result[HostFile, IoError] waits {
+    if result.is_err(host.restrict(dir, [host.SetMode])) {
+        return host.open_component(dir, leaf, CreateNew)
+    }
+    match std.file.create_mode(dir, leaf, mode) {
+        Ok(take file) => Ok(take file),
+        Error(why) => match why.error {
+            Denied => host.open_component(dir, leaf, CreateNew),
+            other => Error(other),
+        },
+    }
+}
+
+/// Applies `shared` permissions to an exclusively created open repository file.
+pub fn apply_mode(mut file: HostFile, shared: SharedMode, readonly: bool) waits {
+    apply_mode_flags(mut file, shared, readonly, false)
+}
+
+/// Applies `shared` permissions to an exclusively created open file, optionally preserving execute
+/// bits where read bits are set.
+pub fn apply_mode_flags(
+    mut file: HostFile,
+    shared: SharedMode,
+    readonly: bool,
+    executable: bool,
+) waits {
+    let target: Option[u16] = match shared {
+        Umask => if readonly {
+            match std.file.posix_metadata(file) {
+                Ok(meta) if (meta.mode & 0o222u16) != 0 => Some(meta.mode & 0o444u16),
+                _ => None,
+            }
+        } else {
+            None
+        },
+        Exact(bits) => {
+            let mut m = if readonly {
+                bits & 0o444u16
+            } else {
+                bits
+            }
+            if executable {
+                m = m | ((m & 0o444u16) >> 2)
+            }
+            Some(m)
+        },
+        Group => {
+            let mut m = match std.file.posix_metadata(file) {
+                Ok(meta) => {
+                    let cur = meta.mode & 0o777u16
+                    let base = if readonly {
+                        cur & 0o444u16
+                    } else {
+                        cur
+                    }
+                    base | ((base & 0o600u16) >> 3)
+                },
+                Error(_) => if readonly {
+                    0o444u16
+                } else {
+                    0o664u16
+                },
+            }
+            if executable {
+                m = m | ((m & 0o444u16) >> 2)
+            }
+            Some(m)
+        },
+        All => {
+            let mut m = match std.file.posix_metadata(file) {
+                Ok(meta) => {
+                    let cur = meta.mode & 0o777u16
+                    let base = if readonly {
+                        cur & 0o444u16
+                    } else {
+                        cur
+                    }
+                    base | ((base & 0o600u16) >> 3) | ((base & 0o400u16) >> 6)
+                },
+                Error(_) => if readonly {
+                    0o444u16
+                } else {
+                    0o664u16
+                },
+            }
+            if executable {
+                m = m | ((m & 0o444u16) >> 2)
+            }
+            Some(m)
+        },
+    }
+    if let Some(m) = target {
+        let _ = std.file.set_mode(mut file, m)
+    }
+}
+
 /// Makes the lock file `path`. `Exists` means that another process holds it.
 pub fn open(dir: Dir, path: String) -> Result[Lock, IoError] waits {
-    open_owned(dir, clone(path))
+    open_owned_mode(dir, clone(path), Umask, false)
 }
 
 pkg fn open_owned(dir: Dir, take path: String) -> Result[Lock, IoError] waits {
+    open_owned_mode(dir, take path, Umask, false)
+}
+
+/// Makes the lock file `path` with `shared` permissions (`readonly` uses base `0o444`).
+pub fn open_mode(
+    dir: Dir,
+    path: String,
+    shared: SharedMode,
+    readonly: bool,
+) -> Result[Lock, IoError] waits {
+    open_owned_mode(dir, clone(path), shared, readonly)
+}
+
+pkg fn open_owned_mode(
+    dir: Dir,
+    take path: String,
+    shared: SharedMode,
+    readonly: bool,
+) -> Result[Lock, IoError] waits {
     let mut held = match Held(dir, leaf: None, path: take path, made: false) {
         Ok(take held) => take held,
         Error(_) => return Error(NoSpace),
     }
-    let file = host.open(dir, held.path, CreateNew)?
+    let base = if readonly {
+        0o444u16
+    } else {
+        0o666u16
+    }
+    let mut file = create_file_mode(dir, held.path, base)?
     held.made = true
+    apply_mode(mut file, shared, readonly)
     Ok(Lock(held: take held, file: take file))
 }
 
@@ -46,15 +247,31 @@ pub fn hold(dir: Dir, path: String) -> Result[Held, IoError] {
 
 /// As `open`, for a lock file whose name need not be text.
 pub fn open_leaf(dir: Dir, take leaf: host.Component) -> Result[Lock, IoError] waits {
+    open_leaf_mode(dir, take leaf, Umask, false)
+}
+
+/// As `open_mode`, for a lock file whose name need not be text.
+pub fn open_leaf_mode(
+    dir: Dir,
+    take leaf: host.Component,
+    shared: SharedMode,
+    readonly: bool,
+) -> Result[Lock, IoError] waits {
     let mut held = match Held(dir, leaf: Some(take leaf), path: "", made: false) {
         Ok(take held) => take held,
         Error(_) => return Error(NoSpace),
     }
-    let file = match view held.leaf {
-        Some(name) => host.open_component(dir, name, CreateNew)?,
+    let base = if readonly {
+        0o444u16
+    } else {
+        0o666u16
+    }
+    let mut file = match view held.leaf {
+        Some(name) => create_leaf_mode(dir, name, base)?,
         None => return Error(Other(22)),
     }
     held.made = true
+    apply_mode(mut file, shared, readonly)
     Ok(Lock(held: take held, file: take file))
 }
 
