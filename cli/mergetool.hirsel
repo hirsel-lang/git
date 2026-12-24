@@ -123,11 +123,7 @@ fn description(c: Conflict, n: u16, data: Bytes) -> String {
     }
 }
 
-type Resolution =
-    Prepared(Option[git.index.Entry])
-    | Chosen(u16, Bytes)
-    | Delete(bool)
-    | Restore(String)
+type Resolution = Chosen(u16, Bytes) | Delete(bool)
 
 fn unchanged(rows: List[git.index.Entry], c: Conflict) -> Result[(), String] {
     let mut i = 0u64
@@ -169,6 +165,13 @@ fn install(
     } else {
         save(d, temp, body)?
     }
+    // An empty folder gives way. One with files stays, and so does the conflict.
+    if support_location.is_directory(d, c.name) {
+        if let Error(_) = git.repository.raw_remove(d, git.repository.raw_bytes(c.name)) {
+            drop_file(d, temp)?
+            return Error("the folder '\(c.name)' is not empty; left unresolved")
+        }
+    }
     support_location.rename_file(d, temp, c.name) ?=> |_| "cannot restore '\(c.name)'"
     Ok(())
 }
@@ -189,21 +192,11 @@ fn record(
             unchanged(git.repository.draft_rows(draft, git.object.path_bytes(c.path)), c)?
             let rights = git.repository.EditRights(add: false, replace: false)
             match resolution {
-                Prepared(Some(row)) => {
-                    if option.is_some(git.repository.draft_put(mut draft, clone(row), rights)) {
-                        return Error("cannot stage '\(c.name)'")
-                    }
-                },
-                Prepared(None) => git.repository.draft_drop(mut draft, c.path),
                 Delete(remove) => {
                     if remove {
                         drop_file(d, c.name)?
                     }
                     git.repository.draft_drop(mut draft, c.path)
-                },
-                Restore(backup) => {
-                    support_location.rename_file(d, backup, c.name)
-                        ?=> |_| "cannot restore '\(c.name)'"
                 },
                 Chosen(n, body) => {
                     let source = option.unwrap(stage(c, n))
@@ -262,7 +255,96 @@ fn backup_file(
     Ok(())
 }
 
-type Answer = Settled | Aborted | Ended
+// What stood in the worktree while a conflict is settled.
+type Aside: key =
+// Nothing that leads to a file: it is gone, or a folder or a dangling link is there.
+    Absent
+    // Under the backup's name beside the file, with a copy in its place.
+    | Beside
+    // Copied to the backup in the temporary folder.
+    | Lent(Bytes)
+
+// The place below the grant of the file that this path leads to, through links as well.
+fn file_behind(grant: Dir, cwd: String, name: String) -> Option[String] waits {
+    let Ok(place) = support_location.physical(grant, cwd, name) else {
+        return None
+    }
+    match support_location.stat_place(grant, place) {
+        Ok(Stat(kind: File, ..)) => Some(clone(place)),
+        _ => None,
+    }
+}
+
+// Moves what is there to the backup, as Git does, and puts a copy in its place.
+fn set_aside(
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    name: String,
+    inputs: Inputs,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[Aside, String] waits {
+    let Some(place) = file_behind(grant, cwd, name) else {
+        return Ok(Absent)
+    }
+    let mut body: Bytes = []
+    let read = result.is_ok(support_location.read_place(grant, mut body, place))
+    let plain = match support_location.stat_place(d, name) {
+        Ok(Stat(kind: File, ..)) => true,
+        _ => false,
+    }
+    if read && plain && option.is_some(inputs.folder) {
+        backup_file(d, name, inputs.dir, std.path.name(inputs.backup), body)?
+        return Ok(Lent(take body))
+    }
+    support_location.rename_file(d, name, inputs.backup) ?=> |_| "cannot move '\(name)' aside"
+    if !read {
+        support_errors.show(mut diagnostics, "error: cannot read '\(name)'\n")
+        return Ok(Beside)
+    }
+    // A link to the file is read through the backup's name only while it stays in its folder.
+    if plain {
+        backup_file(d, inputs.backup, d, name, body)?
+    } else {
+        backup_file(grant, place, d, name, body)?
+    }
+    Ok(Beside)
+}
+
+// Moves the backup to `to`, or into the folder there, as `mv` does. A tool may have removed it.
+fn hand_over(inputs: Inputs, d: Dir, aside: Aside, to: String) -> Result[(), String] waits {
+    match aside {
+        Absent => return Ok(()),
+        Beside => {},
+        Lent(body) => {
+            let leaf = std.path.name(inputs.backup)
+            if support_opening.missing(inputs.dir, leaf) {
+                return Ok(())
+            }
+            backup_file(inputs.dir, leaf, d, inputs.backup, body)?
+            drop_file(inputs.dir, leaf)?
+        },
+    }
+    let goal = if support_location.is_directory(d, to) {
+        "\(to)/\(std.path.name(inputs.backup))"
+    } else {
+        clone(to)
+    }
+    match support_location.rename_file(d, inputs.backup, goal) {
+        Ok(()) | Error(NotFound) => Ok(()),
+        Error(_) => Error("cannot move the backup of '\(inputs.files.merged)' to '\(goal)'"),
+    }
+}
+
+fn drop_backup(inputs: Inputs, d: Dir, aside: Aside) -> Result[(), String] waits {
+    match aside {
+        Absent => Ok(()),
+        Beside => drop_file(d, inputs.backup),
+        Lent(_) => drop_file(inputs.dir, std.path.name(inputs.backup)),
+    }
+}
+
+type Answer = Settled | Aborted | Ended | Worktree
 
 fn decide(
     mut repo: git.repository.Repository,
@@ -271,7 +353,6 @@ fn decide(
     what: String,
     local: Bytes,
     remote: Bytes,
-    keep: bool,
     mut talk: support_hunks.Talk,
     mut diagnostics: support_errors.Diagnostics,
 ) -> Result[Answer, String] waits {
@@ -317,16 +398,7 @@ fn decide(
         return Ok(Settled)
     }
     if deleted && selected.mode != Link {
-        if keep {
-            let mut original: Bytes = []
-            support_location.read_place(d, mut original, c.name)
-                ?=> |_| "cannot back up '\(c.name)'"
-            support_location.write_place(d, "\(c.name).orig", original)
-                ?=> |_| "cannot save backup of '\(c.name)'"
-        }
-        let row = git.repository.prepare_resolution(mut repo, d, selected)?
-        record(mut repo, d, c, Prepared(take row))?
-        return Ok(Settled)
+        return Ok(Worktree)
     }
     let body = if n == 2 {
         clone(local)
@@ -476,14 +548,72 @@ fn clear(inputs: Inputs) -> Result[(), String] waits {
     Ok(())
 }
 
-// The backup in the temporary folder, if there is one, goes to its place beside the file.
-fn bring_back(inputs: Inputs, d: Dir, body: Bytes) -> Result[(), String] waits {
-    if option.is_some(inputs.folder) {
-        let leaf = std.path.name(inputs.backup)
-        backup_file(inputs.dir, leaf, d, inputs.backup, body)?
-        drop_file(inputs.dir, leaf)?
+// Stages what is at the path now, as `git add` does for Git. False if the conflict is still there.
+fn stage_result(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    c: Conflict,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut modules: support_modules.Modules,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    let path = git.object.path_bytes(c.path)
+    let mut word: Bytes = []
+    for b in path {
+        // A name with one of these is a pattern otherwise.
+        if list.contains(b"*?[\\:", b) {
+            word = b":(literal)"
+            break
+        }
     }
-    Ok(())
+    list.append(mut word, path)
+    let added = cmd_add.add(
+        mut repo,
+        grant,
+        cwd,
+        d,
+        [b"--", take word],
+        ".",
+        [],
+        None,
+        mut modules,
+        mut diagnostics,
+        get,
+    )
+    if let Error(why) = added {
+        // Git tells it and goes on.
+        if replace(mut diagnostics.status, None) == None {
+            support_errors.show(mut diagnostics, "\(support_errors.fatal(why))\n")
+        }
+        return Ok(list.is_empty(rows_now(repo, c)?))
+    }
+    Ok(true)
+}
+
+fn rows_now(
+    repo: git.repository.Repository,
+    c: Conflict,
+) -> Result[List[git.index.Entry], String] waits {
+    let mut out: List[git.index.Entry] = []
+    for row in git.repository.unmerged_rows(repo)? {
+        if row.path == c.path {
+            list.push(mut out, clone(row))
+        }
+    }
+    Ok(take out)
+}
+
+// When the file at the path was last written, and what it holds.
+fn state(grant: Dir, cwd: String, name: String) -> Option[(i64, Bytes)] waits {
+    let place = file_behind(grant, cwd, name)?
+    let mut body: Bytes = []
+    let Ok(at) = support_location.stat_place(grant, place) else {
+        return None
+    }
+    let _ = support_location.read_place(grant, mut body, place)
+    Some((at.modified_ns, take body))
 }
 
 fn retains(
@@ -501,7 +631,6 @@ fn normal(
     grant: Dir,
     d: Dir,
     cwd: String,
-    prefix: String,
     c: Conflict,
     o: support_tools.Options,
     keep: bool,
@@ -510,6 +639,8 @@ fn normal(
     b: Bytes,
     mut talk: support_hunks.Talk,
     get: scoped fn(name: String) -> Result[String, String],
+    mut modules: support_modules.Modules,
+    mut unstaged: bool,
     mut diagnostics: support_errors.Diagnostics,
 ) -> Result[bool, String] waits {
     let retain = retains(repo, mut diagnostics)
@@ -533,12 +664,16 @@ fn normal(
     } else {
         clone(b)
     }
-    let mut original: Bytes = []
-    support_location.read_place(d, mut original, c.name) ?=> |_| "cannot read '\(c.name)'"
-    let before = support_location.stat_place(d, c.name) ?=> |_| "cannot stat '\(c.name)'"
+    let above = support_location.parent(c.name)
+    if result.is_err(support_location.open_folder(d, above))
+        && result.is_err(support_location.make_folders(d, above)) {
+        support_errors.show(
+            mut diagnostics, "error: '\(above)' is not a folder\nmerge of \(c.name) failed\n",
+        )
+        return Ok(false)
+    }
     let inputs = prepare(repo, grant, d, cwd, c, base, local, remote, get, mut diagnostics)?
-    let backup = view inputs.backup
-    backup_file(d, c.name, inputs.dir, std.path.name(backup), original)?
+    let mut aside = set_aside(grant, d, cwd, c.name, inputs, mut diagnostics)?
     if o.prompt {
         support_tools.say(
             mut diagnostics, "Hit return to start merge resolution tool (\(o.name)): ",
@@ -548,44 +683,77 @@ fn normal(
             return Ok(false)
         }
     }
-    unchanged(git.repository.unmerged_rows(repo)?, c)?
+    let trusted = support_tools.trusts(o, repo, mut diagnostics)
+    if !trusted && aside == Absent {
+        // Git compares the times of the file and its backup, so it makes one here.
+        save(d, inputs.backup, [])?
+        aside = Beside
+    }
+    let before = state(grant, cwd, c.name)
     let status = support_tools.run(
         o,
         inputs.files,
         option.is_some(stage(c, 1)),
         cwd,
-        prefix,
         mut diagnostics,
     )?
     let mut accepted = status == 0
-    if !support_tools.trusts(o, repo, mut diagnostics) {
-        accepted = if let Ok(
-            after,
-        ) = support_location.stat_place(d, c.name) && after.modified_ns > before.modified_ns {
-            true
-        } else {
-            confirm(c, mut talk, mut diagnostics)?
+    if !trusted {
+        let changed = match (state(grant, cwd, c.name), before) {
+            (Some((at, body)), Some((was, old))) => at > was || body != old,
+            (after, _) => option.is_some(after),
         }
+        accepted = changed || confirm(c, mut talk, mut diagnostics)?
     }
     if accepted {
-        let row = git.repository.prepare_resolution(mut repo, d, option.unwrap(stage(c, 2)))?
-        record(mut repo, d, c, Prepared(take row))?
-        if keep {
-            bring_back(inputs, d, original)?
-            support_location.rename_file(d, backup, "\(c.name).orig")
-                ?=> |_| "cannot keep backup of '\(c.name)'"
-        } else {
-            drop_file(inputs.dir, std.path.name(backup))?
+        if !settle(
+            mut repo,
+            grant,
+            d,
+            cwd,
+            c,
+            inputs,
+            aside,
+            keep,
+            get,
+            mut modules,
+            mut diagnostics,
+        )? {
+            unstaged = true
         }
     } else {
-        bring_back(inputs, d, original)?
-        record(mut repo, d, c, Restore(clone(backup)))?
+        if let Lent(_) = aside {
+            drop_file(d, c.name)?
+        }
+        hand_over(inputs, d, aside, c.name)?
         support_errors.show(mut diagnostics, "merge of \(c.name) failed\n")
     }
     if accepted || !retain {
         clear(inputs)?
     }
     Ok(accepted)
+}
+
+// The backup goes to `.orig` or away, and what is in the worktree is staged.
+fn settle(
+    mut repo: git.repository.Repository,
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    c: Conflict,
+    inputs: Inputs,
+    aside: Aside,
+    keep: bool,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut modules: support_modules.Modules,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] waits {
+    if keep {
+        hand_over(inputs, d, aside, "\(c.name).orig")?
+    } else {
+        drop_backup(inputs, d, aside)?
+    }
+    stage_result(mut repo, grant, d, cwd, c, get, mut modules, mut diagnostics)
 }
 
 pkg fn mergetool(
@@ -597,6 +765,7 @@ pkg fn mergetool(
     words: List[Bytes],
     input: Bytes,
     streams: Option[(Stdin, Stdout)],
+    mut modules: support_modules.Modules,
     get: scoped fn(name: String) -> Result[String, String],
     mut diagnostics: support_errors.Diagnostics,
 ) -> Result[Bytes, String] waits {
@@ -627,6 +796,9 @@ pkg fn mergetool(
     if list.is_empty(rows) {
         return Ok(b"No files need merging\n")
     }
+    // The tools and `add` run at the top of the worktree.
+    let (take top, _) = git.repository.place(repo)
+    git.repository.set_place(mut repo, take top, ".", [])
     let mut talk = support_hunks.plain_talk(repo, input, streams)?
     let keep = option.unwrap_or(
         support_tools.setting(repo, "mergetool.keepbackup", mut diagnostics),
@@ -638,7 +810,9 @@ pkg fn mergetool(
     }
     // The status is that of the last file handled.
     let mut failed = false
-    for c in rows {
+    // Git leaves with 0 where the result could not be staged. We do not.
+    let mut unstaged = false
+    for listed in rows {
         if failed {
             let goes_on = loop {
                 support_tools.say(
@@ -654,6 +828,17 @@ pkg fn mergetool(
             }
         }
         support_tools.say(mut diagnostics, "\n")
+        // A tool may have resolved more than its own file.
+        let c = Conflict(
+            path: clone(listed.path),
+            name: clone(listed.name),
+            rows: rows_now(repo, listed)?,
+        )
+        if list.is_empty(c.rows) {
+            support_tools.say(mut diagnostics, "\(c.name): file does not need merging\n")
+            failed = true
+            continue
+        }
         if !o.known {
             support_errors.show(
                 mut diagnostics, "error: mergetool.\(o.name).cmd not set for tool '\(o.name)'\n",
@@ -676,7 +861,6 @@ pkg fn mergetool(
                 grant,
                 d,
                 cwd,
-                prefix,
                 c,
                 o,
                 keep,
@@ -685,31 +869,72 @@ pkg fn mergetool(
                 b,
                 mut talk,
                 get,
+                mut modules,
+                mut unstaged,
                 mut diagnostics,
             )?
         } else {
-            let mut original: Bytes = []
-            let saved = what == "Deleted"
-                && !is_link(c)
-                && result.is_ok(support_location.read_place(d, mut original, c.name))
-            let inputs = if saved || what == "Symbolic link" {
+            let link = what == "Symbolic link"
+            let there = what != "Submodule" && option.is_some(file_behind(grant, cwd, c.name))
+            let inputs = if there || link {
                 let base = content(mut repo, c, 1)?
                 Some(prepare(repo, grant, d, cwd, c, base, a, b, get, mut diagnostics)?)
             } else {
                 None
             }
-            if let Some(made) = view inputs && saved {
-                backup_file(d, c.name, made.dir, std.path.name(made.backup), original)?
+            let aside = if let Some(made) = view inputs && there {
+                set_aside(grant, d, cwd, c.name, made, mut diagnostics)?
+            } else {
+                Absent
             }
-            let answer = decide(mut repo, d, c, what, a, b, keep, mut talk, mut diagnostics)?
+            let saved = aside != Absent
+            let answer = decide(mut repo, d, c, what, a, b, mut talk, mut diagnostics)?
             let mut leave = false
             match answer {
                 Settled => {
                     failed = false
+                    if let Some(made) = view inputs {
+                        // Git always keeps what stood in a link's place.
+                        if link {
+                            hand_over(made, d, aside, "\(c.name).orig")?
+                        } else {
+                            drop_backup(made, d, aside)?
+                        }
+                    }
+                },
+                Worktree => {
+                    failed = false
+                    let staged = if let Some(made) = view inputs {
+                        settle(
+                            mut repo,
+                            grant,
+                            d,
+                            cwd,
+                            c,
+                            made,
+                            aside,
+                            keep,
+                            get,
+                            mut modules,
+                            mut diagnostics,
+                        )?
+                    } else {
+                        stage_result(mut repo, grant, d, cwd, c, get, mut modules, mut diagnostics)?
+                    }
+                    if !staged {
+                        unstaged = true
+                    }
                 },
                 Aborted => {
                     failed = true
-                    leave = !saved || retains(repo, mut diagnostics)
+                    leave = link || !saved || retains(repo, mut diagnostics)
+                    if let Some(made) = view inputs && !leave {
+                        if let Beside = aside {
+                            hand_over(made, d, aside, c.name)?
+                        } else {
+                            drop_backup(made, d, aside)?
+                        }
+                    }
                 },
                 Ended => {
                     failed = true
@@ -718,15 +943,12 @@ pkg fn mergetool(
             }
             if !leave {
                 if let Some(made) = view inputs {
-                    if saved {
-                        drop_file(made.dir, std.path.name(made.backup))?
-                    }
                     clear(made)?
                 }
             }
         }
     }
-    if failed {
+    if failed || unstaged {
         return support_errors.stop(mut diagnostics, 1, "")
     }
     Ok([])
