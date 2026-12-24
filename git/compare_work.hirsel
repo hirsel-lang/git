@@ -1,0 +1,299 @@
+// The rows of an index that the worktree may not match, one at a time.
+type Unsettled {
+    data: Bytes,
+    from: index.Scan,
+    // Whether `from` is at a row, and the place of that row.
+    more: bool,
+    at: u64,
+    // What threads found out before, by the place of a row, or nothing.
+    checked: List[Precheck],
+    reveal: Reveal,
+    // Paths that the index says not to look at, if they are asked for, and the folders it folds.
+    assumed: Option[Map[Bytes, ()]],
+}
+
+fn unsettled(
+    repo: Repository,
+    worktree: Dir,
+    take data: Bytes,
+    modified_ns: i64,
+    roots: Pathspec,
+    keeps_assumed: bool,
+) -> Result[Unsettled, String] waits {
+    let mut from = index.scan_folders(repo.format, data, modified_ns)?
+    let more = index.scan_step(mut from, data)?
+    let mut checked: List[Precheck] = []
+    let count: u64 = int.widen(list.word_be::[u32](data, 8))
+    if repo.worktree_ref_writes && option.is_some(precheck_workers(repo, count)) {
+        if let Some((_, _, live, _, _, _)) = index.scan_meta(repo.format, data, false, false) {
+            checked = precheck_data(
+                repo,
+                worktree,
+                data,
+                modified_ns,
+                count,
+                live,
+                roots,
+                repo.file_times,
+            )
+        }
+    }
+    Ok(Unsettled(
+        data: take data,
+        from: take from,
+        more,
+        at: 0,
+        checked: take checked,
+        reveal: Reveal(real: folders(), missing: []),
+        assumed: if keeps_assumed {
+            Some(map.new())
+        } else {
+            None
+        },
+    ))
+}
+
+fn pass_row(mut walk: Unsettled) -> Result[(), String] {
+    walk.at += 1
+    walk.more = index.scan_step(mut walk.from, walk.data)?
+    Ok(())
+}
+
+// Whether the index says not to look at a file, by its own row or that of a folder above it.
+fn is_assumed(marked: Option[Map[Bytes, ()]], path: Bytes) -> bool {
+    let Some(assumed) = view marked else {
+        return false
+    }
+    let mut start = 0u64
+    while let Some(end) = next_slash(path, start) {
+        start = end + 1
+        if map.contains(assumed, list.slice(path, 0, start)) {
+            return true
+        }
+    }
+    map.contains(assumed, path)
+}
+
+// Whether the times and the size that a row has are those of the file, as Git compares them, which
+// leaves out fractions of a second here.
+fn holds_times(stat: index.Stat, seen: Seen) -> bool noalloc {
+    recorded_as(Seconds, stat, seen)
+        && stat.inode == int.narrow::[u64, u32](seen.inode & 0xffffffff)
+}
+
+// Adds the next selected path that needs a closer look to `rows`: one row, or all of those with a
+// conflict. `known` gets what is known about the file. Returns false after the last one. Files with
+// the times and the content that the index has are passed. With `silent`, nothing is said about how
+// a file is converted.
+fn next_unsettled(
+    mut walk: Unsettled,
+    mut work: WorkFiles,
+    mut repo: Repository,
+    roots: Pathspec,
+    silent: bool,
+    mut rows: List[index.Entry],
+    mut known: List[Option[Result[RowState, String]]],
+) -> Result[bool, String] waits {
+    let every = selects_everything(roots)
+    // Rows of version 4 have only the end of their path in the file.
+    let joined = index.scan_version(walk.from) == 4
+    let mut whole: Bytes = []
+    while walk.more {
+        if joined {
+            whole = clone(index.scan_path(walk.from))
+        }
+        let mode = index.scan_mode(walk.from)
+        let mut skip = index.scan_skip_worktree(walk.from)
+        let mut state: Option[Result[RowState, String]] = None
+        {
+            let path = if joined {
+                list.slice(whole, 0, list.len(whole))
+            } else {
+                index.scan_name(walk.from, walk.data)
+            }
+            if mode == Directory {
+                if let Some(mut assumed) = walk.assumed {
+                    map.insert(mut assumed, clone(path), ())
+                }
+                pass_row(mut walk)?
+                continue
+            }
+            if !object.is_index_path(path) {
+                return Error("invalid Git index path")
+            }
+            if !every && !path_matches(mut repo, roots, path, mode == Submodule)? {
+                pass_row(mut walk)?
+                continue
+            }
+            if skip && !repo.sparse_shown {
+                if let Some(root) = repo.sparse_root {
+                    skip = !reveal_one(root, mut walk.reveal, path)?
+                }
+            }
+            if skip || index.scan_assume_valid(walk.from) {
+                if let Some(mut assumed) = walk.assumed {
+                    map.insert(mut assumed, clone(path), ())
+                }
+                pass_row(mut walk)?
+                continue
+            }
+            if index.scan_stage(walk.from) == 0
+                && repo.worktree_ref_writes
+                && mode != Submodule
+                && !index.scan_intent_to_add(walk.from) {
+                let mut stat = index.scan_raw_stat(walk.from, walk.data)
+                if index.scan_racy(walk.from, walk.data) {
+                    index.doubt(mut stat)
+                }
+                let before: Precheck = if list.is_empty(walk.checked) {
+                    Unchecked
+                } else {
+                    walk.checked[walk.at]
+                }
+                let found: Result[RowState, String] = match before {
+                    Clean(seen) => Ok(Same(seen)),
+                    Changed(status, seen) => Ok(Differs(status, seen)),
+                    _ => {
+                        let warn = if silent {
+                            replace(mut repo.warn, None)
+                        } else {
+                            None
+                        }
+                        let now = scan_entry_state(
+                            mut work,
+                            mut repo,
+                            path,
+                            mode,
+                            stat,
+                            walk.from,
+                            walk.data,
+                        )
+                        if silent {
+                            repo.warn = take warn
+                        }
+                        take now
+                    },
+                }
+                if let Ok(Same(seen)) = view found && holds_times(stat, seen) {
+                    pass_row(mut walk)?
+                    continue
+                }
+                state = Some(take found)
+            }
+        }
+        let first = list.len(rows)
+        loop {
+            let mut row = index.scan_row_in(walk.from, walk.data)?
+            row.skip_worktree = false
+            list.push(mut rows, take row)
+            list.push(mut known, replace(mut state, None))
+            pass_row(mut walk)?
+            if !walk.more || rows[first].stage == 0 {
+                break
+            }
+            let next = index.scan_row_in(walk.from, walk.data)?
+            if next.path != rows[first].path {
+                break
+            }
+        }
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+// Whether something is in the worktree where a sparse index has only a folder.
+fn shows_folded(
+    repo: Repository,
+    data: Bytes,
+    modified_ns: i64,
+    tail: Option[u64],
+) -> Result[bool, String] waits {
+    if repo.sparse_shown || !index.folds(repo.format, data, tail) {
+        return Ok(false)
+    }
+    let Some(root) = repo.sparse_root else {
+        return Ok(false)
+    }
+    let mut state = Reveal(real: folders(), missing: [])
+    let mut from = index.scan_folders(repo.format, data, modified_ns)?
+    while index.scan_step(mut from, data)? {
+        if index.scan_mode(from) == Directory {
+            // Rows of version 4 have only the end of their path in the file.
+            let mut path: Bytes = []
+            if index.scan_version(from) == 4 {
+                list.append(mut path, index.scan_path(from))
+            } else {
+                list.append(mut path, index.scan_name(from, data))
+            }
+            let size = list.len(path) - 1
+            if reveal_one(root, mut state, list.slice(path, 0, size))? {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+
+// Puts what the worktree has in the place of what is staged. `edits` has the places in `rows` of
+// files that differ from their row, with what is there now. Also returns whether one of them has
+// come back to what the commit has.
+fn overlaid(
+    take staged: List[Change],
+    rows: List[index.Entry],
+    take edits: List[(u64, Option[index.Entry])],
+) -> (List[Change], bool) {
+    let mut out: List[Change] = list.with_capacity(list.len(staged) + list.len(edits))
+    let mut back = false
+    let mut left: List[Change] = take staged
+    list.reverse(mut left)
+    for take (at, take file) in take edits {
+        let row = view rows[at]
+        if row.stage != 0 && at != 0 && rows[at - 1].path == row.path {
+            continue
+        }
+        let mut before: Option[(tree.Mode, object.Id)] = if row.stage != 0 || row.intent_to_add {
+            None
+        } else {
+            Some((row.mode, clone(row.id)))
+        }
+        while let Some(take change) = list.pop(mut left) {
+            match list.compare_bytes(object.path_bytes(change.path), object.path_bytes(row.path)) {
+                Less => {
+                    list.push(mut out, take change)
+                },
+                Equal => {
+                    before = clone(change.before)
+                    break
+                },
+                Greater => {
+                    list.push(mut left, take change)
+                    break
+                },
+            }
+        }
+        let after: Option[(tree.Mode, object.Id)] = match take file {
+            Some(now) if !now.intent_to_add => Some((now.mode, clone(now.id))),
+            _ => None,
+        }
+        let status: Option[Status] = match (view before, view after) {
+            (None, None) => None,
+            (None, Some(_)) => Some(Added),
+            (Some(_), None) => Some(Deleted),
+            (Some((was, old)), Some((mode, id))) => {
+                let kind = version_change(was, mode, old == id)
+                back = back || kind == None && mode != Submodule
+                kind
+            },
+        }
+        if let Some(kind) = status {
+            list.push(
+                mut out,
+                Change(path: clone(row.path), status: kind, before: take before, after: take after),
+            )
+        }
+    }
+    while let Some(take change) = list.pop(mut left) {
+        list.push(mut out, take change)
+    }
+    (take out, back)
+}
