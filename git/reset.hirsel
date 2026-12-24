@@ -817,20 +817,150 @@ fn reset_mixed_stream(
     input: Option[(Bytes, i64)],
     request: ResetRequest,
 ) -> Result[ResetOutcome, String] waits {
-    let Some((data, modified_ns)) = input else {
-        return Error("cannot read Git index")
+    let reset = RowReset(
+        root: if let Some(tip) = request.target {
+            Some(clone(tip.tree))
+        } else {
+            None
+        },
+        spec: None,
+        here: clone(request.here),
+        announce: false,
+        refresh: request.refresh,
+    )
+    let mut way = NewFiles(fresh: map.new(), holders: map.new(), clash: false)
+    let (
+        take raw,
+        take unstaged,
+    ) = reset_rows(mut repo, worktree, input, reset, map.new(), mut way)?
+    check_index_hook(repo)?
+    let file = option.unwrap(replace(mut index_file, None))
+    finish_index_with_tree(mut repo, take file, take raw, KeepTrees, true)?
+    Ok(Done(take unstaged, false))
+}
+
+type RowReset {
+    root: Option[object.Id],
+    // The paths to reset, or None for all of them.
+    spec: Option[Pathspec],
+    here: String,
+    // Whether a selected path that the target lacks stays as an announced one.
+    announce: bool,
+    refresh: bool,
+}
+
+// Where new files need the place of rows that are not selected.
+type NewFiles {
+    // The files that the index did not have, and the folders above them and above announced files that
+    // replace one of them.
+    fresh: Map[Bytes, ()],
+    holders: Map[Bytes, ()],
+    // Whether a row written before stands where one of the folders belongs.
+    clash: bool,
+}
+
+// Whether the path is below one of the new files.
+fn below_fresh(fresh: Map[Bytes, ()], name: Bytes) -> bool {
+    if map.is_empty(fresh) {
+        return false
     }
-    let mut work = work_files(repo, worktree, request.here, [])
-    work.sizes = Reading
-    let root = if let Some(tip) = request.target {
-        Some(clone(tip.tree))
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        if map.contains(fresh, list.slice(name, 0, end)) {
+            return true
+        }
+        start = end + 1
+    }
+    false
+}
+
+// Copies a row that stays. With `refresh` its file is compared, and its times recorded. `shown` says
+// that the file of a row marked skip-worktree is there after all.
+fn keep_index_row(
+    mut work: WorkFiles,
+    mut repo: Repository,
+    input: Option[(Bytes, i64)],
+    from: index.Scan,
+    data: Bytes,
+    name: Bytes,
+    shown: bool,
+    refresh: bool,
+    mut next: index.Draft,
+    mut unstaged: List[Unstaged],
+) -> Result[(), String] waits {
+    let merged = index.scan_stage(from) == 0
+    if !merged {
+        let last = list.len(unstaged)
+        if last == 0 || object.path_bytes(unstaged[last - 1].path) != name {
+            let index.Entry(path: take path, ..) = index.scan_row_in(from, data)?
+            list.push(mut unstaged, Unstaged(path: take path, status: Unmerged))
+        }
+    }
+    let watched = merged
+        && !index.scan_assume_valid(from)
+        && (shown || !index.scan_skip_worktree(from))
+    if !refresh || !watched {
+        if shown {
+            let mut row = index.scan_row_in(from, data)?
+            row.skip_worktree = false
+            let _ = index.add_row(mut next, input, row)?
+        } else {
+            let _ = index.copy_row(mut next, input, from, data)?
+        }
+        return Ok(())
+    }
+    let mode = index.scan_mode(from)
+    let recorded = index.scan_raw_stat(from, data)
+    let racy = index.scan_racy(from, data)
+    let mut stat = clone(recorded)
+    if racy {
+        index.doubt(mut stat)
+    }
+    let state = scan_entry_state(mut work, mut repo, name, mode, stat, from, data)?
+    let intent = index.scan_intent_to_add(from)
+    if let Some(status) = unstaged_status(mut work, name, intent, state)? {
+        let index.Entry(path: take path, ..) = index.scan_row_in(from, data)?
+        list.push(mut unstaged, Unstaged(path: take path, status))
+    }
+    let mut fresh = clone(stat)
+    if let Same(seen) = state && mode != Submodule && !intent {
+        fresh = record_stat(work, stat, seen)
+    }
+    if shown || racy || fresh != recorded {
+        let mut row = index.scan_row_in(from, data)?
+        row.stat = take fresh
+        row.skip_worktree = row.skip_worktree && !shown
+        let _ = index.add_row(mut next, input, row)?
     } else {
-        None
+        let _ = index.copy_row(mut next, input, from, data)?
     }
+    Ok(())
+}
+
+// The index with the selected rows as the target has them, and what `refresh` finds changed. The
+// unmerged paths that stay are always among those. Rows that stay are copied, and folders that the
+// index and the target have alike are not read. `gone` has the paths of files that make way.
+fn reset_rows(
+    mut repo: Repository,
+    worktree: Dir,
+    input: Option[(Bytes, i64)],
+    reset: RowReset,
+    gone: Map[Bytes, ()],
+    mut way: NewFiles,
+) -> Result[(Bytes, List[Unstaged]), String] waits {
+    let empty = index.write_rows(repo.format, None, [], false)?
+    let (data, modified_ns) = match input {
+        Some((held, at)) => (view held, at),
+        None => (view empty, 0i64),
+    }
+    let mut work = work_files(repo, worktree, reset.here, [])
+    work.sizes = Reading
     let known = folder_trees(repo, input)
-    let mut files = tree_beside(mut repo, root, take known)?
+    let mut files = tree_beside(mut repo, clone(reset.root), take known)?
     let mut next = index.draft(repo.format, input, room_beside(input))?
     let mut unstaged: List[Unstaged] = []
+    let mut above = index.nested()
+    let mut reveal_state = Reveal(real: folders(), missing: [])
     let mut folder: Bytes = []
     let mut count = 0u64
     let mut from = index.scan(repo.format, data, modified_ns)?
@@ -854,6 +984,7 @@ fn reset_mixed_stream(
             }
         }
         let mut side = Greater
+        let mut stays = false
         let mut same = false
         if has_row {
             let name = if v4 {
@@ -865,13 +996,14 @@ fn reset_mixed_stream(
                 return Error("invalid Git index path")
             }
             let mode = index.scan_mode(from)
+            let merged = index.scan_stage(from) == 0
             if alike {
                 side = if list.starts_with(name, folder) {
                     Equal
                 } else {
                     list.compare_bytes(name, folder)
                 }
-                same = side == Equal && index.scan_stage(from) == 0
+                same = side == Equal && merged
             } else if let Some((path, entry)) = view files.next {
                 side = list.compare_bytes(name, object.path_bytes(path))
                 let wanted: tree.Mode = if entry.mode == GroupWritable {
@@ -880,90 +1012,141 @@ fn reset_mixed_stream(
                     entry.mode
                 }
                 same = side == Equal
-                    && index.scan_stage(from) == 0
+                    && merged
                     && mode == wanted
                     && index.scan_id(from, data) == entry.id
             } else {
                 side = Less
             }
-            if same && request.refresh {
-                let recorded = index.scan_raw_stat(from, data)
-                let racy = index.scan_racy(from, data)
-                let mut stat = clone(recorded)
-                if racy {
-                    index.doubt(mut stat)
+            stays = same
+            if let Some(spec) = view reset.spec {
+                if !same && side != Greater && !(alike && side == Equal) {
+                    stays = !path_matches(mut repo, spec, name, false)?
                 }
-                let state = scan_entry_state(mut work, mut repo, name, mode, stat, from, data)?
-                let intent = index.scan_intent_to_add(from)
-                if let Some(status) = unstaged_status(mut work, name, intent, state)? {
-                    let index.Entry(path: take path, ..) = index.scan_row_in(from, data)?
-                    list.push(mut unstaged, Unstaged(path: take path, status))
+                if stays && merged {
+                    if map.contains(gone, name) || below_fresh(way.fresh, name) {
+                        has_row = index.scan_step(mut from, data)?
+                        continue
+                    }
+                    if index.under_file(mut above, name) {
+                        return Error("Git index file and directory conflict")
+                    }
                 }
-                let mut fresh = clone(stat)
-                if let Same(seen) = state && mode != Submodule && !intent {
-                    fresh = record_stat(work, stat, seen)
+            }
+            if stays {
+                let mut shown = false
+                if index.scan_skip_worktree(from) && !repo.sparse_shown && mode != Directory {
+                    if let Some(root) = repo.sparse_root {
+                        shown = reveal_one(root, mut reveal_state, name)?
+                    }
                 }
-                if racy || fresh != recorded {
-                    let mut row = index.scan_row_in(from, data)?
-                    row.stat = take fresh
-                    let _ = index.add_row(mut next, input, row)?
-                } else {
-                    let _ = index.copy_row(mut next, input, from, data)?
-                }
-            } else if same {
-                let _ = index.copy_row(mut next, input, from, data)?
+                keep_index_row(
+                    mut work,
+                    mut repo,
+                    input,
+                    from,
+                    data,
+                    name,
+                    shown,
+                    reset.refresh,
+                    mut next,
+                    mut unstaged,
+                )?
             }
         }
         if alike && side == Greater {
             pass_file(mut files, mut repo)?
             continue
         }
-        if same || side == Less {
+        if stays || side == Less && !reset.announce {
+            let merged = index.scan_stage(from) == 0
             has_row = index.scan_step(mut from, data)?
-            if same && !alike {
+            // The other versions of an unmerged path still have to be compared with the file.
+            if side == Equal && merged && !alike {
                 pass_file(mut files, mut repo)?
             }
             continue
         }
-        if alike {
+        if alike && side == Equal {
             // A folder with an unmerged file has no recorded tree.
             return Error("unsorted Git index")
+        }
+        if side == Less {
+            let index.Entry(path: take path, ..) = index.scan_row_in(from, data)?
+            has_row = pass_versions(mut from, data, object.path_bytes(path))?
+            if map.contains(gone, object.path_bytes(path)) {
+                continue
+            }
+            if index.under_file(mut above, object.path_bytes(path)) {
+                // The announced file takes the place of the new one above it.
+                let mut below: Map[Bytes, ()] = map.new()
+                occupy(mut below, mut way.holders, object.path_bytes(path))
+                way.clash = true
+            }
+            let mut row: List[index.Entry] = [announced_row(mut repo, path, File)?]
+            if reset.refresh {
+                for take found in unstaged_rows(mut work, mut repo, mut row)? {
+                    list.push(mut unstaged, take found)
+                }
+            }
+            let _ = index.add_row(mut next, input, row[0])?
+            continue
         }
         let Some((path, entry)) = replace(mut files.next, None) else {
             break
         }
         pass_file(mut files, mut repo)?
+        if let Some(spec) = view reset.spec {
+            if side == Greater && !path_matches(mut repo, spec, object.path_bytes(path), false)? {
+                continue
+            }
+        }
         let mut fresh: List[index.Entry] = [new_row(repo, path, entry.mode, entry.id)?]
         if side == Equal {
             index.keep_bits(mut fresh[0], index.scan_row_in(from, data)?, true)
+        } else if outside_sparse(repo, object.path_bytes(path)) {
+            // A file left out of a sparse checkout does not look deleted.
+            fresh[0]
+                .skip_worktree = option.is_none(
+                look(worktree, mut work.dirs.real, object.path_bytes(path))?,
+            )
         }
-        if request.refresh {
+        if option.is_some(reset.spec) {
+            if side == Greater {
+                occupy(mut way.fresh, mut way.holders, object.path_bytes(path))
+                if map.contains(gone, object.path_bytes(path)) {
+                    continue
+                }
+            }
+            way.clash = index.under_file(mut above, object.path_bytes(path)) || way.clash
+        }
+        if reset.refresh {
             for take row in unstaged_rows(mut work, mut repo, mut fresh)? {
                 list.push(mut unstaged, take row)
             }
         }
         let _ = index.add_row(mut next, input, fresh[0])?
-        // The other versions of an unmerged path go with the first.
-        while side == Equal && has_row {
-            has_row = index.scan_step(mut from, data)?
-            if has_row
-                && (
-                    if v4 {
-                        index.scan_path(from)
-                    } else {
-                        index.scan_name(from, data)
-                    }
-                )
-                    != object.path_bytes(path) {
-                break
-            }
+        if side == Equal {
+            has_row = pass_versions(mut from, data, object.path_bytes(path))?
         }
     }
-    check_index_hook(repo)?
-    let raw = index.sealed(take next, input, true)?
-    let file = option.unwrap(replace(mut index_file, None))
-    finish_index_with_tree(mut repo, take file, take raw, KeepTrees, true)?
-    Ok(Done(take unstaged, false))
+    Ok((index.sealed(take next, input, true)?, take unstaged))
+}
+
+// Moves past every version of a path. Returns whether there is a row after them.
+fn pass_versions(mut from: index.Scan, data: Bytes, path: Bytes) -> Result[bool, String] {
+    let v4 = index.scan_version(from) == 4
+    while index.scan_step(mut from, data)? {
+        let name = if v4 {
+            index.scan_path(from)
+        } else {
+            index.scan_name(from, data)
+        }
+        if name != path {
+            return Ok(true)
+        }
+    }
+    Ok(false)
 }
 
 // Marks the files that only `next` has as left out where a sparse checkout leaves them out, so that
@@ -1012,31 +1195,8 @@ fn announced_rows(
     Ok(index.merged_folders(take next, dropped))
 }
 
-// Drops the merged rows that have a file where a `fresh` one needs a folder, or the reverse.
-fn make_way(fresh: Map[Bytes, ()], holders: Map[Bytes, ()], mut rows: List[index.Entry]) {
-    list.retain(
-        mut rows,
-        fn(row: index.Entry) -> bool {
-            let name = object.path_bytes(row.path)
-            if row.stage != 0 {
-                return true
-            }
-            if map.contains(holders, name) {
-                return false
-            }
-            let mut start = 0u64
-            while let Some(end) = next_slash(name, start) {
-                if map.contains(fresh, list.slice(name, 0, end)) {
-                    return false
-                }
-                start = end + 1
-            }
-            true
-        },
-    )
-}
-
-/// Sets the selected index rows to their state in a tree, leaving the worktree alone.
+/// Sets the selected index rows to their state in a tree, leaving the worktree alone. Returns the
+/// files that `refresh` finds changed, and without it only the paths that stay unmerged.
 pub fn reset_paths(
     base: Repository,
     worktree: Dir,
@@ -1046,81 +1206,43 @@ pub fn reset_paths(
     intent_to_add: bool,
     refresh: bool,
 ) -> Result[List[Unstaged], String] waits {
-    with_index(
+    with_index_data(
         base,
         worktree,
+        KeepTrees,
         scoped fn(
             mut repo: Repository,
             input: Option[(Bytes, i64)],
-            rows: List[index.Entry],
             mut next: Option[Bytes],
         ) -> Result[List[Unstaged], String] waits {
             match_below(mut repo, worktree, spec)
-            let known = folder_trees(repo, input)
-            let files = files_beside(mut repo, root, rows, take known)?
-            let mut out: List[index.Entry] = []
-            let mut fresh: Map[Bytes, ()] = map.new()
-            let mut holders: Map[Bytes, ()] = map.new()
-            let mut j = 0u64
-            let mut i = 0u64
-            while i < list.len(rows) || j < list.len(files) {
-                let side = if i == list.len(rows) {
-                    Greater
-                } else if j == list.len(files) {
-                    Less
-                } else {
-                    list.compare_bytes(
-                        object.path_bytes(rows[i].path),
-                        object.path_bytes(files[j].0),
-                    )
-                }
-                let path = if side == Greater {
-                    clone(files[j].0)
-                } else {
-                    clone(rows[i].path)
-                }
-                let selected = path_matches(mut repo, spec, object.path_bytes(path), false)?
-                let first = i
-                let mut same = false
-                while i < list.len(rows) && rows[i].path == path {
-                    if !selected {
-                        list.push(mut out, clone(rows[i]))
-                    } else if side == Equal
-                        && same_record(rows[i], files[j].1.mode, files[j].1.id) {
-                        same = true
-                        list.push(mut out, clone(rows[i]))
-                    }
-                    i += 1
-                }
-                if selected && side != Less && !same {
-                    let entry = view files[j].1
-                    let mut row = new_row(repo, path, entry.mode, entry.id)?
-                    if side == Equal {
-                        index.keep_bits(mut row, rows[first], true)
-                    } else {
-                        occupy(mut fresh, mut holders, object.path_bytes(path))
-                    }
-                    list.push(mut out, take row)
-                } else if selected && side == Less && intent_to_add {
-                    list.push(mut out, announced_row(mut repo, path, File)?)
-                }
-                if side != Less {
-                    j += 1
-                }
+            let reset = RowReset(
+                root: clone(root),
+                spec: Some(clone(spec)),
+                here: clone(here),
+                announce: intent_to_add,
+                refresh,
+            )
+            let mut way = NewFiles(fresh: map.new(), holders: map.new(), clash: false)
+            let (
+                take raw,
+                take unstaged,
+            ) = reset_rows(mut repo, worktree, input, reset, map.new(), mut way)?
+            if !way.clash {
+                next = Some(take raw)
+                return Ok(take unstaged)
             }
-            if !map.is_empty(fresh) {
-                make_way(fresh, holders, mut out)
+            // A row that was already written is a folder in the target.
+            let mut clear = NewFiles(fresh: map.new(), holders: map.new(), clash: false)
+            let (
+                take cleared,
+                take found,
+            ) = reset_rows(mut repo, worktree, input, reset, way.holders, mut clear)?
+            if clear.clash {
+                return Error("Git index file and directory conflict")
             }
-            check_shape(out)?
-            let mut work = work_files(repo, worktree, here, rows)
-            leave_outside(repo, worktree, mut work, rows, mut out)?
-            let mut unstaged: List[Unstaged] = []
-            if refresh {
-                work.sizes = Reading
-                unstaged = unstaged_rows(mut work, mut repo, mut out)?
-            }
-            next = Some(index.write_rows(repo.format, input, out, true)?)
-            Ok(take unstaged)
+            next = Some(take cleared)
+            Ok(take found)
         },
     )
 }
