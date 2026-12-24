@@ -2,10 +2,13 @@ pkg type Options {
     name: String,
     command: Option[String],
     path: String,
+    // Whether Git knows the tool or the settings give its command.
+    known: bool,
     prompt: bool,
-    trust: bool,
     meld_output: Option[bool],
     meld_auto: Option[bool],
+    // The file with the order of the paths, or an empty name.
+    order: String,
     args: List[Bytes],
 }
 
@@ -49,9 +52,10 @@ pkg fn say(mut diagnostics: support_errors.Diagnostics, text: String) waits {
     support_errors.print(mut diagnostics, git.repository.raw_bytes(text))
 }
 
-/// One answer in lower case, or nothing at the end of the input.
+/// One answer in lower case, or nothing at the end of the input. A last line without its end is no
+/// answer.
 pkg fn answer(mut talk: support_hunks.Talk) -> Result[Option[String], String] waits {
-    let Some(line) = support_hunks.read_line(mut talk)? else {
+    let Some(line) = support_hunks.whole_line(mut talk)? else {
         return Ok(None)
     }
     let mut text = clone(string.trim_ascii(string.lossy_utf8(line)))
@@ -59,15 +63,126 @@ pkg fn answer(mut talk: support_hunks.Talk) -> Result[Option[String], String] wa
     Ok(Some(take text))
 }
 
+const USAGE: String =
+    "usage: git mergetool [--tool=tool] [--tool-help] [-y|--no-prompt|--prompt] [-g|--gui|--no-gui] [-O<orderfile>] [file to merge] ...\n"
+
+/// A boolean setting of `mergetool`. A value that is no boolean counts as not set, and is told.
+pkg fn setting(
+    repo: git.repository.Repository,
+    key: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Option[bool] waits {
+    match git.repository.config_switch(repo, key) {
+        Ok(on) => on,
+        Error(why) => {
+            support_errors.show(mut diagnostics, "\(support_errors.fatal(why))\n")
+            None
+        },
+    }
+}
+
+// Whether the settings ask for the gui tool where the command line leaves it open.
+fn gui_by_default(
+    repo: git.repository.Repository,
+    display: String,
+    mut diagnostics: support_errors.Diagnostics,
+) -> Result[bool, String] {
+    let key = "mergetool.guidefault"
+    if let Some(value) = git.repository.config_value(repo, key) {
+        let mut lower = clone(value)
+        string.make_ascii_lower(mut lower)
+        if lower == "auto" {
+            return Ok(!string.is_empty(display))
+        }
+    }
+    match git.repository.config_switch(repo, key) {
+        Ok(on) => Ok(option.unwrap_or(on, false)),
+        Error(why) => support_errors.stop(mut diagnostics, 2, "\(support_errors.fatal(why))\n"),
+    }
+}
+
+// The tools to look for when none is chosen, the likeliest first.
+fn candidates(display: String, editor: String) -> List[String] {
+    let mut out: List[String] = []
+    if string.is_empty(display) {
+        list.push(mut out, "tortoisemerge")
+    } else {
+        for name in [
+            "opendiff",
+            "kdiff3",
+            "tkdiff",
+            "xxdiff",
+            "meld",
+            "tortoisemerge",
+            "gvimdiff",
+            "diffuse",
+            "diffmerge",
+            "ecmerge",
+            "p4merge",
+            "araxis",
+            "bc",
+            "codecompare",
+            "smerge",
+        ] {
+            list.push(mut out, clone(name))
+        }
+    }
+    let last: List[String] = if string.contains(editor, "nvim") {
+        ["nvimdiff", "vimdiff", "emerge"]
+    } else if string.contains(editor, "vim") {
+        ["vimdiff", "nvimdiff", "emerge"]
+    } else {
+        ["emerge", "vimdiff", "nvimdiff"]
+    }
+    for name in last {
+        list.push(mut out, clone(name))
+    }
+    take out
+}
+
+// The first tool with a program of its own name. An empty name if there is none.
+fn found_tool(
+    grant: Dir,
+    cwd: String,
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: support_errors.Diagnostics,
+) -> String waits {
+    let editor = result.unwrap_or(get("VISUAL"), result.unwrap_or(get("EDITOR"), ""))
+    let names = candidates(result.unwrap_or(get("DISPLAY"), ""), editor)
+    let mut listed = ""
+    for name in names {
+        if !string.is_empty(listed) {
+            string.push(mut listed, " ")
+        }
+        string.push(mut listed, name)
+    }
+    support_errors.show(
+        mut diagnostics, "\nmerge.tool names no tool ('git mergetool --tool-help' lists them). Looking for one of:\n\(listed)\n",
+    )
+    let path = result.unwrap_or(get("PATH"), "")
+    for name in names {
+        if available(grant, cwd, path, name) {
+            return clone(name)
+        }
+    }
+    support_errors.show(mut diagnostics, "No known merge tool is available.\n")
+    ""
+}
+
+/// Reads the command line and the settings. Nothing if the command line only asks for the usage.
 pkg fn options(
     repo: git.repository.Repository,
+    grant: Dir,
+    cwd: String,
     words: List[Bytes],
+    get: scoped fn(name: String) -> Result[String, String],
     mut diagnostics: support_errors.Diagnostics,
-) -> Result[Options, String] {
-    let mut gui = false
+) -> Result[Option[Options], String] waits {
+    let mut gui: Option[bool] = None
     let mut name = ""
     let mut args: List[Bytes] = []
-    let mut prompt = git.repository.config_switch(repo, "mergetool.prompt")?
+    let mut order = ""
+    let mut prompt = setting(repo, "mergetool.prompt", mut diagnostics)
     let mut i = 1u64
     while i < list.len(words) {
         let w = support_argument.shown(words[i])
@@ -77,52 +192,54 @@ pkg fn options(
                 list.push(mut args, clone(arg))
             }
             break
+        } else if w == "-h" {
+            return Ok(None)
         } else if w == "-y" || w == "--no-prompt" {
             prompt = Some(false)
         } else if w == "--prompt" {
             prompt = Some(true)
         } else if w == "-g" || w == "--gui" || w == "--no-gui" {
-            gui = w != "--no-gui"
-        } else if w == "-t" || w == "--tool" {
-            if i == list.len(words) {
-                return Error("option '\(w)' requires a value")
-            }
+            gui = Some(w != "--no-gui")
+        } else if (w == "-t" || w == "--tool") && i < list.len(words) {
             name = support_argument.shown(words[i])
             i += 1
         } else if let Some(tool) = string.strip_prefix(w, "--tool=") {
             name = clone(tool)
-        } else if string.starts_with(w, "-t") && string.byte_len(w) > 2 {
-            name = clone(string.slice(w, 2, string.byte_len(w)))
+        } else if let Some(file) = string.strip_prefix(w, "-O") {
+            order = clone(file)
         } else if string.starts_with(w, "-") {
-            return support_errors.stop(
-                mut diagnostics,
-                1,
-                option.unwrap_or(cmd_help.usage_of("mergetool"), ""),
-            )
+            return support_errors.stop(mut diagnostics, 1, USAGE)
         } else {
             list.push(mut args, clone(words[i - 1]))
         }
     }
+    let mut guessed = false
     if string.is_empty(name) {
-        let set = if gui {
-            git.repository.config_value(repo, "merge.guitool")
-        } else {
-            None
+        let wants = match gui {
+            Some(on) => on,
+            None => gui_by_default(repo, result.unwrap_or(get("DISPLAY"), ""), mut diagnostics)?,
         }
-        if let Some(take found) = set {
-            name = take found
-        } else if let Some(take found) = git.repository.config_value(repo, "merge.tool") {
-            name = take found
+        if wants {
+            name = option.unwrap_or(git.repository.config_value(repo, "merge.guitool"), "")
         }
-    }
-    let ask = option.unwrap_or(prompt, string.is_empty(name))
-    if string.is_empty(name) {
-        name = "vimdiff"
+        if string.is_empty(name) {
+            name = option.unwrap_or(git.repository.config_value(repo, "merge.tool"), "")
+        }
+        if !string.is_empty(name) && !named(repo, name) {
+            support_errors.show(
+                mut diagnostics, "git config option merge.tool set to unknown tool: \(name)\nResetting to default...\n",
+            )
+            name = ""
+        }
+        if string.is_empty(name) {
+            guessed = true
+            name = found_tool(grant, cwd, get, mut diagnostics)
+        }
     }
     let command = git.repository.config_value(repo, "mergetool.\(name).cmd")
     let path = option.unwrap_or(
         git.repository.config_value(repo, "mergetool.\(name).path"),
-        executable(name),
+        merger(name),
     )
     let meld = name == "meld" && option.is_none(command)
     let mut meld_output: Option[bool] = None
@@ -136,27 +253,55 @@ pkg fn options(
             meld_auto = Some(value)
         }
     }
-    let trust = option.unwrap_or(
-        git.repository.config_switch(repo, "mergetool.\(name).trustexitcode")?,
-        option.is_none(command)
-            && (
-                vim(name)
-                    || list.contains(
-                        ["deltawalker", "diffmerge", "emerge", "guiffy", "kdiff3", "tkdiff"],
-                        name,
-                    )
-            ),
-    )
-    Ok(Options(
+    let known = !string.is_empty(name) && named(repo, name)
+    Ok(Some(Options(
         name: take name,
         command: take command,
         path: take path,
-        prompt: ask,
-        trust,
+        known,
+        prompt: guessed || option.unwrap_or(prompt, false),
         meld_output,
         meld_auto,
+        order: take order,
         args: take args,
-    ))
+    )))
+}
+
+/// Whether the exit status of the tool says that the file is merged.
+pkg fn trusts(
+    o: Options,
+    repo: git.repository.Repository,
+    mut diagnostics: support_errors.Diagnostics,
+) -> bool waits {
+    if let Some(on) = setting(repo, "mergetool.\(o.name).trustexitcode", mut diagnostics) {
+        return on
+    }
+    option.is_none(o.command)
+        && (
+            vim(o.name)
+                || list.contains(
+                    ["deltawalker", "diffmerge", "emerge", "guiffy", "kdiff3", "tkdiff"],
+                    o.name,
+                )
+        )
+}
+
+// Whether `name` is a tool with a command in the settings or one Git knows.
+fn named(repo: git.repository.Repository, name: String) -> bool {
+    option.is_some(git.repository.config_value(repo, "mergetool.\(name).cmd"))
+        || list.contains(tools(true), name)
+}
+
+pkg fn usage() -> Bytes {
+    string.into_bytes(clone(USAGE))
+}
+
+// The program of a tool that merges. One of them has another for comparing.
+fn merger(name: String) -> String {
+    if name == "codecompare" {
+        return "CodeMerge"
+    }
+    executable(name)
 }
 
 pkg fn vim(name: String) -> bool {
@@ -371,10 +516,6 @@ pkg fn help(
         "\nSome of the tools listed above only work in a windowed\nenvironment. If run in a terminal-only session, they will fail.\n",
     )
     string.into_bytes(take out)
-}
-
-pkg fn known(o: Options) -> bool {
-    option.is_some(o.command) || list.contains(tools(true), o.name)
 }
 
 fn vim_merge(name: String, f: Files, ancestor: bool) -> List[String] {
@@ -649,11 +790,10 @@ pkg fn run(
             mut diagnostics,
             128 + n, "error: git-mergetool died of signal \(n)\n",
         ),
-        Missing => {
-            support_errors.show(
-                mut diagnostics, "The merge tool \(o.name) is not available as '\(o.path)'\n",
-            )
-            Ok(127)
-        },
+        // Git stops the whole command here, and what was made for the tool stays.
+        Missing => support_errors.stop(
+            mut diagnostics,
+            1, "The merge tool \(o.name) is not available as '\(o.path)'\n",
+        ),
     }
 }
