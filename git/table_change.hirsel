@@ -20,14 +20,52 @@ type HeldStack {
     logs: List[TableRecord],
     // How many lines each log gets.
     lines: Map[String, u64],
-    // All references, once many are looked up.
+    // Sorted batches walk the affected range. Scattered lookups use all the rows.
+    bulk: bool,
+    names: TableWalk,
+    deletions: TableWalk,
     rows: Option[TableRows],
+}
+
+type TableWalk {
+    last: Bytes,
+    merged: Option[MergedTables],
+    present: bool,
+    seeks: u64,
+}
+
+fn new_table_walk() -> TableWalk {
+    TableWalk(last: [], merged: None, present: false, seeks: 0)
+}
+
+fn walk_to(
+    mut stack: TableStack,
+    mut walk: TableWalk,
+    logs: bool,
+    key: Bytes,
+) -> Result[bool, String] waits {
+    let forward = list.compare_bytes(walk.last, key) == Less
+    list.clear(mut walk.last)
+    list.append(mut walk.last, key)
+    if let Some(mut merged) = walk.merged && forward {
+        for _ in 0u64 .. 16 {
+            if !walk.present || list.compare_bytes(merged.cursors[merged.best].1.key, key) != Less {
+                return Ok(walk.present)
+            }
+            walk.present = next_merged(mut merged, mut stack)?
+        }
+    }
+    walk.seeks += 1
+    let mut merged = merge_tables(mut stack, logs, key)?
+    walk.present = next_merged(mut merged, mut stack)?
+    walk.merged = Some(take merged)
+    Ok(walk.present)
 }
 
 // The time between two tries to lock the list.
 const TABLE_PAUSE: u64 = 1000000
 
-// From how many changes on all references are read at once.
+// From how many changes on to keep the position in the stack.
 const TABLE_MANY: u64 = 64
 
 const TABLES_LOCKED: String = "cannot lock references"
@@ -152,6 +190,9 @@ fn hold_stack(
             refs: [],
             logs: [],
             lines: map.new(),
+            bulk: false,
+            names: new_table_walk(),
+            deletions: new_table_walk(),
             rows: None,
         ),
     )
@@ -176,9 +217,10 @@ fn checkout_place(repo: Repository, name: String) -> RefPlace {
     }
 }
 
-// Reads all references of a stack at once if `count` are about to be looked up.
+// Retain the position between lookups, switching to a full scan for random access.
 fn expect_names(repo: Repository, mut held: HeldStack, count: u64) -> Result[(), String] waits {
-    if count >= TABLE_MANY && option.is_none(held.rows) {
+    held.bulk = held.bulk || count >= TABLE_MANY
+    if held.bulk && held.names.seeks >= TABLE_MANY && option.is_none(held.rows) {
         held.rows = Some(read_table_rows(repo, mut held.stack, "refs/")?)
     }
     Ok(())
@@ -190,6 +232,21 @@ fn held_value(
     mut held: HeldStack,
     name: String,
 ) -> Result[Option[String], String] waits {
+    if held.bulk && option.is_none(held.rows) && string.starts_with(name, "refs/") {
+        if held.names.seeks < TABLE_MANY {
+            let key = raw_bytes(name)
+            if walk_to(mut held.stack, mut held.names, false, key)? {
+                if let Some(merged) = view held.names.merged {
+                    let c = view merged.cursors[merged.best].1
+                    if c.key == key {
+                        return Ok(table_text(c, repo.width))
+                    }
+                }
+            }
+            return Ok(None)
+        }
+        expect_names(repo, mut held, TABLE_MANY)?
+    }
     if let Some(rows) = view held.rows && string.starts_with(name, "refs/") {
         let mut near = 0u64
         if let Some(take found) = indexed_value(rows.direct, repo.width, name, mut near) {
@@ -480,16 +537,25 @@ fn put_deletion(mut held: HeldStack, name: String) {
 
 // Deletes the log that a reference has now, before any line that is added.
 fn put_log_deletion(mut held: HeldStack, name: String) -> Result[(), String] waits {
-    let mut gone: List[TableRecord] = []
-    each_log_record(
-        mut held.stack,
-        name,
-        scoped fn(key: Bytes, low: u64, value: Bytes) {
-            list.push(mut gone, TableRecord(key: clone(key), low: 0, index: 0, value: []))
-        },
-    )?
-    for take row in gone {
-        list.push(mut held.logs, take row)
+    let mut key = raw_bytes(name)
+    list.push(mut key, 0)
+    if !walk_to(mut held.stack, mut held.deletions, true, key)? {
+        return Ok(())
+    }
+    if let Some(mut merged) = held.deletions.merged {
+        while held.deletions.present {
+            let c = view merged.cursors[merged.best].1
+            if !list.starts_with(c.key, key) {
+                break
+            }
+            if c.low != 0 {
+                list.push(
+                    mut held.logs,
+                    TableRecord(key: clone(c.key), low: 0, index: 0, value: []),
+                )
+            }
+            held.deletions.present = next_merged(mut merged, mut held.stack)?
+        }
     }
     Ok(())
 }
