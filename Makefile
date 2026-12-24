@@ -23,7 +23,11 @@ install:
 			git-client "$$HTTPS_TRUST" "$$WORKSPACE_ROOT" "$$SSH_AGENT" "$$SSH_DIR" "$$HTTPS_PROXY_TRUST"); \
 		src=$$work/src; \
 	fi; \
-	(cd "$$src" && "$$HIRSEL" build cli --frozen --release --grant 'Exec=host' -o "$$work/hirsel-git"); \
+	if test "$$src" = "$$PWD"; then \
+		(cd "$$src" && "$$HIRSEL" build cli --frozen --release --grant 'Exec=host' --approve sha256:4496f4d1e61b7af853fd46f7bc5e4c8d4fe5c212d91aae40414ac30f74d9e525 -o "$$work/hirsel-git"); \
+	else \
+		(cd "$$src" && "$$HIRSEL" build cli --frozen --release --grant 'Exec=host' -o "$$work/hirsel-git"); \
+	fi; \
 	mkdir -p -- "$$(dirname -- "$$DEST")"; \
 	mkdir -- "$$DEST" || { echo "Destination already exists: $$DEST" >&2; exit 1; }; \
 	cp -- README.md LICENSE NOTICE "$$DEST/"; \
