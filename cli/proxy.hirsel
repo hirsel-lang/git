@@ -4,6 +4,7 @@ pkg opaque type Settings: send {
     https: Option[Choice],
     except: String,
     env: Option[TlsOptions],
+    origin: ClientFiles,
 }
 
 type Choice: key + send {
@@ -23,7 +24,8 @@ type Overrides {
 }
 
 pkg opaque type Bypass {
-    initial: Route,
+    initial: Option[Route],
+    origin: Option[ClientFiles],
     except: String,
     overrides: Option[Overrides],
 }
@@ -110,6 +112,11 @@ pkg fn settings(
     Settings(
         found: take proxies,
         env: take env,
+        origin: ClientFiles(
+            cert: environment(get, "GIT_SSL_CERT"),
+            key: environment(get, "GIT_SSL_KEY"),
+            protected: environment(get, "GIT_SSL_CERT_PASSWORD_PROTECTED"),
+        ),
         http: take http,
         https: take https,
         except: take except,
@@ -205,7 +212,9 @@ pkg fn check(s: Settings, url: String, remote: String) -> Result[Option[Bypass],
     if !secure && !string.starts_with(url, "http://") {
         return Ok(None)
     }
-    let mut bypass: Option[Bypass] = None
+    let origin = origin_files(s, url)?
+    let mut initial: Option[Route] = None
+    let mut overrides: Option[Overrides] = None
     if let Some(env) = s.env {
         if let Some(take choice) = choice_for(s, url, remote, secure) {
             let active = !excluded(s.except, url)
@@ -216,7 +225,6 @@ pkg fn check(s: Settings, url: String, remote: String) -> Result[Option[Bypass],
             if active && encrypted(choice) {
                 validate(options)?
             }
-            let mut overrides: Option[Overrides] = None
             if !string.starts_with(choice.name, "remote.") {
                 for row in s.found.rows {
                     if string.starts_with(row.key, "http.")
@@ -231,17 +239,21 @@ pkg fn check(s: Settings, url: String, remote: String) -> Result[Option[Bypass],
                     }
                 }
             }
-            bypass = Some(Bypass(
-                initial: Route(choice: take choice, options: take options),
-                except: clone(s.except),
-                overrides: take overrides,
-            ))
+            initial = Some(Route(choice: take choice, options: take options))
         }
     }
     if !secure {
         return Error("unsupported Git transport 'http'")
     }
-    Ok(take bypass)
+    if option.is_none(initial) && option.is_none(origin) {
+        return Ok(None)
+    }
+    Ok(Some(Bypass(
+        initial: take initial,
+        origin: take origin,
+        except: clone(s.except),
+        overrides: take overrides,
+    )))
 }
 
 type Protocol: key = Connect | Secure | Four | FourA | Five
@@ -301,14 +313,20 @@ fn route_for(rule: Bypass, url: String) -> Option[Route] {
         return None
     }
     let Some(s) = rule.overrides else {
-        return Some(clone(rule.initial))
+        return clone(rule.initial)
     }
     let rows = git.settings.rows_for_url(s.found, "http", "proxy", string.as_bytes(url))
     if list.is_empty(rows) || rows[list.len(rows) - 1].key == "http.proxy" {
-        return Some(clone(rule.initial))
+        return clone(rule.initial)
     }
     let choice = configured(rows[list.len(rows) - 1])?
-    let options = tls_options(s.found, s.env, url, s.remote)
+    let mut options = tls_options(s.found, s.env, url, s.remote)
+    // A redirect may choose another proxy. Its TLS peer must never receive
+    // the credentials configured for the first proxy.
+    if let Some(first) = rule.initial && first.choice.value != choice.value {
+        options.cert = None
+        options.key = None
+    }
     Some(Route(choice: take choice, options: take options))
 }
 
@@ -324,6 +342,7 @@ pkg fn pool(
     clock: Clock,
     tasks: Tasks,
     take trust: Trust,
+    take origins: List[std.http_client.Identity],
     take policy: std.http_client.ProxyPolicy,
 ) -> Result[std.http_client.Pool, String] {
     let mut cfg = limits()
@@ -337,7 +356,7 @@ pkg fn pool(
             tasks,
             take trust,
             PublicWeb1,
-            [],
+            take origins,
             take policy,
             cfg,
         )
@@ -356,7 +375,8 @@ fn limits() -> std.http_client.Limits {
 
 // Keep direct and tunnelled connections separate, including after a POST redirect.
 pkg opaque type Pools {
-    direct: std.http_client.Pool,
+    direct: Option[std.http_client.Pool],
+    name: String,
     tunnel: Option[(Route, std.http_client.Pool)],
     bypass: Option[Bypass],
     network: Net,
@@ -369,19 +389,36 @@ pkg fn pools(
     network: Net,
     clock: Clock,
     tasks: Tasks,
+    name: String,
     take trust: Trust,
     take bypass: Option[Bypass],
-) -> Result[Pools, String] {
-    let direct = pool(network, clock, tasks, clone(trust), NoProxy)?
-    Ok(Pools(
-        direct: take direct,
+) -> Pools {
+    Pools(
+        direct: None,
+        name: clone(name),
         tunnel: None,
         bypass: take bypass,
         network,
         clock,
         tasks,
         trust: take trust,
-    ))
+    )
+}
+
+// Bind every pool to the original verification name, even if a redirect
+// opens the pool for the first time on the far side of a no_proxy boundary.
+fn origins(
+    pools: Pools,
+    keys: support_credentials.Keys,
+) -> Result[List[std.http_client.Identity], String] waits {
+    if let Some(by) = pools.bypass {
+        if let Some(files) = by.origin {
+            if let Some(take id) = identity(keys, pools.name, files.cert, files.key, false)? {
+                return Ok([take id])
+            }
+        }
+    }
+    Ok([])
 }
 
 pkg fn handle(
@@ -389,26 +426,49 @@ pkg fn handle(
     keys: support_credentials.Keys,
     url: String,
 ) -> Result[std.http_client.Client, String] waits {
-    if let Some(by) = pools.bypass {
-        let Some(take rule) = route_for(by, url) else {
-            return Ok(std.http_client.handle(pools.direct))
-        }
+    let route = match pools.bypass {
+        Some(by) => route_for(by, url),
+        None => None,
+    }
+    if let Some(take rule) = take route {
         if let Some((active, tunnel)) = pools.tunnel && active == rule {
             return Ok(std.http_client.handle(tunnel))
         }
         let parsed = parse(rule.choice)?
         let p = credentials(keys, rule.choice, rule.options, take parsed)?
+        let ids = origins(pools, keys) ?=> |why| "unable to access '\(url)/': \(why)"
         let tunnel = if encrypted(rule.choice) {
-            secure_pool(pools, keys, rule.options, take p)
+            secure_pool(pools, keys, rule.options, take ids, take p)
                 ?=> |why| "unable to access '\(url)/': \(why)"
         } else {
-            pool(pools.network, pools.clock, pools.tasks, clone(pools.trust), Route(take p))?
+            pool(
+                pools.network,
+                pools.clock,
+                pools.tasks,
+                clone(pools.trust),
+                take ids,
+                Route(take p),
+            )?
         }
         let handle = std.http_client.handle(tunnel)
         pools.tunnel = Some((take rule, take tunnel))
         return Ok(take handle)
     }
-    Ok(std.http_client.handle(pools.direct))
+    if let Some(direct) = pools.direct {
+        return Ok(std.http_client.handle(direct))
+    }
+    let ids = origins(pools, keys) ?=> |why| "unable to access '\(url)/': \(why)"
+    let direct = pool(
+        pools.network,
+        pools.clock,
+        pools.tasks,
+        clone(pools.trust),
+        take ids,
+        NoProxy,
+    )?
+    let handle = std.http_client.handle(direct)
+    pools.direct = Some(take direct)
+    Ok(take handle)
 }
 
 pkg fn failure(
