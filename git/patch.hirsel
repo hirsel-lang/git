@@ -216,6 +216,7 @@ pub type ApplyOptions {
     three_way: bool,
     // Which side a three-way merge takes where both changed the same lines.
     favor: Favor,
+    style: ConflictStyle,
     reverse: bool,
     // Whether hunks that don't fit go to a file of their own while the others are applied.
     reject: bool,
@@ -241,6 +242,7 @@ pub fn apply_options(fit: Fit) -> ApplyOptions {
         cached: false,
         three_way: false,
         favor: Neither,
+        style: TwoSides,
         reverse: false,
         reject: false,
         no_add: false,
@@ -775,6 +777,133 @@ fn is_same_kind(a: tree.Mode, b: tree.Mode) -> bool {
         && (a == Directory) == (b == Directory)
 }
 
+fn no_merge(name: String, why: String) -> String {
+    "\(why)\nerror: cannot read the current contents of '\(name)'\nerror: \(name): patch does not apply"
+}
+
+// The file of the index that a patch creates again, to merge the two. None if there is none.
+fn file_in_the_way(
+    mut repo: Repository,
+    d: Dir,
+    mut plan: PatchPlan,
+    opts: ApplyOptions,
+    name: Bytes,
+    mode: tree.Mode,
+    mut said: PatchNotes,
+) -> Result[Option[PatchSource], String] waits {
+    let Some(path) = object.path(name) else {
+        return Ok(None)
+    }
+    let Some(at) = map.get(plan.previous, path) else {
+        return Ok(None)
+    }
+    if map.contains(plan.leaving, name) || opts.cached && plan.current[at].intent_to_add {
+        return Ok(None)
+    }
+    let shown = raw_text(name)
+    if mode == Submodule {
+        return Error("\(shown): patch does not apply")
+    }
+    list.push(mut said.notes, ApplyLine("Performing three-way merge..."))
+    // The file has to be as the index says even if only the index changes.
+    let mut whole = clone(opts)
+    whole.cached = false
+    match source_before(mut repo, d, mut plan, whole, name, None, new_file_patch()) {
+        Ok(Some(take found)) => Ok(Some(take found)),
+        Ok(None) => Error(no_merge(shown, "\(shown): does not exist in index")),
+        Error(why) => Error(no_merge(shown, why)),
+    }
+}
+
+// What both sides of a merge started from.
+type SharedBase {
+    id: object.Id,
+    mode: tree.Mode,
+    body: Bytes,
+}
+
+// Merges what a patch makes of a file into the file as it is, and notes a conflict in the plan.
+// Without a base both sides added the file.
+fn merge_patched(
+    mut repo: Repository,
+    mut plan: PatchPlan,
+    opts: ApplyOptions,
+    raw_name: Bytes,
+    base: Option[SharedBase],
+    row: Option[u64],
+    data: Bytes,
+    mode: tree.Mode,
+    take theirs: Bytes,
+    mut said: PatchNotes,
+) -> Result[Bytes, String] waits {
+    let name = raw_text(raw_name)
+    let mut old: Bytes = []
+    if let Some(shared) = base {
+        old = clone(shared.body)
+    }
+    let names = SideNames(base: "base", ours: "ours", theirs: "theirs")
+    let mut rules = text_rules()
+    rules.favor = opts.favor
+    rules.style = opts.style
+    let whole = !is_binary(old) && !is_binary(data) && !is_binary(theirs)
+    let merged = if data == old {
+        Combined(clone(theirs), 0)
+    } else if theirs == old || data == theirs {
+        Combined(clone(data), 0)
+    } else if mode == Link && whole {
+        let (take body, count) = merge_text(old, data, theirs, names, rules)?
+        Combined(take body, count)
+    } else {
+        merge_content(mut repo, raw_name, old, data, theirs, side_labels(names), rules, false)?
+    }
+    let (take result, conflict) = match take merged {
+        Combined(take body, clash) => (take body, clash > 0),
+        BinaryContent(Theirs) => (clone(theirs), false),
+        BinaryContent(Ours) => (clone(data), false),
+        BinaryContent(_) => {
+            list.push(
+                mut said.notes,
+                ApplyLine("warning: Cannot merge binary files: \(name) (ours vs. theirs)"),
+            )
+            (clone(data), true)
+        },
+    }
+    if !conflict {
+        list.push(mut said.notes, ApplyLine("Applied patch to '\(name)' cleanly."))
+        return Ok(take result)
+    }
+    list.push(mut said.notes, ApplyLine("Applied patch to '\(name)' with conflicts."))
+    list.push(mut plan.clashed, clone(name))
+    let mut ours = if let Some(i) = row {
+        clone(plan.current[i])
+    } else {
+        index.folder(joined([], raw_name)?, object.identify(repo.format, Blob, data))
+    }
+    ours.stage = 2
+    let ours_id = object.identify(repo.format, Blob, data)
+    if row == None || ours_id != ours.id {
+        list.push(mut plan.extra, clone(data))
+    }
+    ours.id = take ours_id
+    ours.mode = mode
+    ours.skip_worktree = false
+    if let Some(shared) = base {
+        ours.mode = shared.mode
+        let mut ancestor = clone(ours)
+        ancestor.stage = 1
+        ancestor.id = clone(shared.id)
+        list.push(mut plan.conflicts, take ancestor)
+    }
+    let mut other = clone(ours)
+    other.stage = 3
+    other.mode = mode
+    other.id = object.identify(repo.format, Blob, theirs)
+    list.push(mut plan.conflicts, take ours)
+    list.push(mut plan.conflicts, take other)
+    list.push(mut plan.extra, take theirs)
+    Ok(take result)
+}
+
 fn plan_file(
     mut repo: Repository,
     d: Dir,
@@ -858,7 +987,13 @@ fn plan_file(
         return refuse_name(mut plan, target)
     }
     let mut room = true
-    if file.overwrites {
+    let mut stands: Option[PatchSource] = None
+    if opts.three_way && creates && !moves {
+        stands = file_in_the_way(mut repo, d, mut plan, opts, target, mode, mut said)?
+    }
+    if option.is_some(stands) {
+        // The merge takes its place.
+    } else if file.overwrites {
         if !opts.cached && !map.contains(plan.found, target) {
             let _ = source_before(mut repo, d, mut plan, opts, target, onward, new_file_patch())?
         }
@@ -876,9 +1011,7 @@ fn plan_file(
                     return Error(take why)
                 }
                 list.push(mut said.notes, ApplyLine("Performing three-way merge..."))
-                return Error(
-                    "\(shown): does not exist in index\nerror: cannot read the current contents of '\(shown)'\nerror: \(shown): patch does not apply",
-                )
+                return Error(no_merge(shown, "\(shown): does not exist in index"))
             },
         }
     }
@@ -919,7 +1052,7 @@ fn plan_file(
             check_checkout_mode(d, mut plan.checked, mode)?
         }
     }
-    if later {
+    if later || option.is_some(stands) {
         // Only the last part of a patch that names a file says what the index keeps of it.
         let mut others: List[index.Entry] = []
         for take entry in replace(mut plan.conflicts, []) {
@@ -932,7 +1065,22 @@ fn plan_file(
     let mut result: Bytes = []
     let mut merged = false
     let mut fits: List[bool] = []
-    if opts.three_way {
+    if let Some(there) = stands {
+        let theirs = apply_fragments(repo.format, file, data, opts.fit, mut said)?
+        result = merge_patched(
+            mut repo,
+            mut plan,
+            opts,
+            target,
+            None,
+            there.row,
+            there.data,
+            mode,
+            take theirs,
+            mut said,
+        )?
+        merged = true
+    } else if opts.three_way {
         if moves || creates || file.delete || row == None && !later || was == Submodule {
             list.push(mut said.notes, ApplyLine("Falling back to direct application..."))
         } else {
@@ -955,82 +1103,20 @@ fn plan_file(
                         )
                     },
                     Ok(take theirs) => {
-                        let mut conflict = true
-                        let names = SideNames(base: "base", ours: "ours", theirs: "theirs")
-                        let mut rules = text_rules()
-                        rules.favor = opts.favor
-                        let merged_file = if data == base_body {
-                            Combined(clone(theirs), 0)
-                        } else if theirs == base_body || data == theirs {
-                            Combined(clone(data), 0)
-                        } else if mode == Link {
-                            let (
-                                take body,
-                                count,
-                            ) = merge_text(base_body, data, theirs, names, rules)?
-                            Combined(take body, count)
-                        } else {
-                            merge_content(
-                                mut repo,
-                                raw_name,
-                                base_body,
-                                data,
-                                theirs,
-                                side_labels(names),
-                                rules,
-                                false,
-                            )?
-                        }
-                        match take merged_file {
-                            Combined(take body, clash) => {
-                                result = take body
-                                conflict = clash > 0
-                            },
-                            BinaryContent(favor) => {
-                                result = if favor == Theirs {
-                                    clone(theirs)
-                                } else {
-                                    clone(data)
-                                }
-                                conflict = favor == Neither || favor == Union
-                            },
-                        }
+                        let old = SharedBase(id: take base, mode: was, body: take base_body)
+                        result = merge_patched(
+                            mut repo,
+                            mut plan,
+                            opts,
+                            raw_name,
+                            Some(take old),
+                            row,
+                            data,
+                            mode,
+                            take theirs,
+                            mut said,
+                        )?
                         merged = true
-                        if conflict {
-                            list.push(
-                                mut said.notes,
-                                ApplyLine("Applied patch to '\(name)' with conflicts."),
-                            )
-                            list.push(mut plan.clashed, clone(name))
-                            let mut ancestor = if let Some(i) = row {
-                                clone(plan.current[i])
-                            } else {
-                                index.folder(joined([], raw_name)?, base)
-                            }
-                            ancestor.stage = 1
-                            ancestor.id = clone(base)
-                            ancestor.mode = was
-                            ancestor.skip_worktree = false
-                            let mut ours = clone(ancestor)
-                            ours.stage = 2
-                            ours.id = object.identify(repo.format, Blob, data)
-                            let mut other = clone(ancestor)
-                            other.stage = 3
-                            other.mode = mode
-                            other.id = object.identify(repo.format, Blob, theirs)
-                            list.push(mut plan.conflicts, take ancestor)
-                            list.push(mut plan.conflicts, take ours)
-                            list.push(mut plan.conflicts, take other)
-                            if later {
-                                list.push(mut plan.extra, clone(data))
-                            }
-                            list.push(mut plan.extra, take theirs)
-                        } else {
-                            list.push(
-                                mut said.notes,
-                                ApplyLine("Applied patch to '\(name)' cleanly."),
-                            )
-                        }
                     },
                 }
             } else {
@@ -1099,7 +1185,6 @@ fn rows_of_patch(
     raw: Bytes,
     modified_ns: i64,
     files: List[FilePatch],
-    cached: bool,
 ) -> Result[List[index.Entry], String] waits {
     let mut named: Map[Bytes, ()] = map.new()
     for file in files {
@@ -1112,9 +1197,6 @@ fn rows_of_patch(
     let mut from = index.scan_inspect(repo.format, raw, modified_ns)?
     while index.scan_next(mut from, raw)? {
         if index.scan_stage(from) != 0 {
-            if !cached {
-                return Error("unsupported patch index entry")
-            }
             continue
         }
         if index.scan_skip_worktree(from) || map.contains(named, index.scan_path(from)) {
@@ -1160,8 +1242,13 @@ fn changed_index(
     let mut unmerged = false
     let mut from = index.scan(repo.format, data, modified_ns)?
     let mut more = true
+    // The unmerged file that a change has taken the place of. All its rows go.
+    let mut settled: Bytes = []
     while more {
         more = index.scan_next(mut from, data)?
+        if more && index.scan_stage(from) != 0 && settled == index.scan_path(from) {
+            continue
+        }
         let mut old: Option[index.Entry] = None
         while at < list.len(changes) {
             let (path, now) = view changes[at]
@@ -1171,6 +1258,7 @@ fn changed_index(
                     Greater => break,
                     Equal => {
                         old = Some(index.scan_row(from, data)?)
+                        settled = clone(name)
                     },
                     Less => (),
                 }
@@ -1297,7 +1385,7 @@ fn patch_plan(
         None
     }
     if let Some((raw, modified_ns)) = input {
-        plan.current = rows_of_patch(repo, raw, modified_ns, files, opts.cached)?
+        plan.current = rows_of_patch(repo, raw, modified_ns, files)?
         for i in 0u64 .. list.len(plan.current) {
             map.insert(mut plan.previous, clone(plan.current[i].path), i)
         }
@@ -1818,7 +1906,19 @@ fn announced_index(
     files: List[FilePatch],
 ) -> Result[Option[Bytes], String] waits {
     let input = index_data(mut repo)?
-    let mut rows = rows_to_edit(repo, input)?
+    let mut created: Map[Bytes, ()] = map.new()
+    for file in files {
+        if file.create {
+            map.insert(mut created, clone(file.name), ())
+        }
+    }
+    let mut rows: List[index.Entry] = []
+    for take row in rows_to_edit(repo, input)? {
+        // The new file settles a conflict about its name.
+        if row.stage == 0 || !map.contains(created, object.path_bytes(row.path)) {
+            list.push(mut rows, take row)
+        }
+    }
     let mut new: List[index.Entry] = []
     for file in files {
         if file.create && find_row(rows, file.name) == None {
