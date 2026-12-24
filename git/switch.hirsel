@@ -54,6 +54,8 @@ pub type Departure {
     from: Option[object.Id],
     /// Whether the named branch was there already.
     existed: bool,
+    /// True when the switch already confirmed an empty local change list.
+    clean: bool,
     /// Warnings about files outside a sparse checkout's patterns that stay.
     alarms: List[String],
 }
@@ -329,6 +331,7 @@ fn carry_switch(
         }
     }
     let mut alarms: List[String] = []
+    let mut clean = false
     let moves = if let (Some(tip), Some(wanted)) = (view from, view request.target) {
         request.tree && tip.tree != wanted.tree
     } else {
@@ -377,6 +380,7 @@ fn carry_switch(
             before,
             base_label,
             mut alarms,
+            mut clean,
             module_head,
         )? {
             return Ok(take stopped)
@@ -417,7 +421,13 @@ fn carry_switch(
         let at = Position(branch: clone(current), tip: clone(old_id))
         point_head(mut repo, request, who, at, option.unwrap_or(clone(branch), ""))?
     }
-    Ok(Switched(Departure(branch: take branch, from: take old_id, existed, alarms: take alarms)))
+    Ok(Switched(Departure(
+        branch: take branch,
+        from: take old_id,
+        existed,
+        clean,
+        alarms: take alarms,
+    )))
 }
 
 fn check_stops(stops: Option[String]) -> Result[(), String] {
@@ -618,6 +628,7 @@ fn switch_tree(
     head: Option[object.Id],
     base_label: String,
     mut alarms: List[String],
+    mut clean: bool,
     module_head: scoped fn(folder: String) -> Result[Option[object.Id], String] waits,
 ) -> Result[Option[SwitchOutcome], String] waits {
     let input = index_data(mut repo)?
@@ -645,6 +656,8 @@ fn switch_tree(
             after,
             input,
             mut alarms,
+            request.listed && request.make == Existing,
+            mut clean,
         )
     }
     if let Some(
@@ -837,6 +850,8 @@ fn switch_stream(
     after: Option[object.Id],
     input: Option[(Bytes, i64)],
     mut alarms: List[String],
+    listed: bool,
+    mut confirmed: bool,
 ) -> Result[Option[SwitchOutcome], String] waits {
     let Some((raw_index, modified_ns)) = input else {
         return Ok(None)
@@ -1333,6 +1348,7 @@ fn switch_stream(
         )
     }
 
+    let no_attrs = list.is_empty(next_attrs)
     apply_work(mut work, mut repo, mut plan, Some(next_attrs))?
 
     for row in plan.rows {
@@ -1351,6 +1367,27 @@ fn switch_stream(
 
     let mut d = index.draft_same(repo.format, raw_index, room_beside(input))?
     let mut from = index.scan(repo.format, raw_index, modified_ns)?
+    let mut clean = listed
+        && !v4
+        && !has_sparse
+        && option.is_some(after)
+        && no_attrs
+        && runs_hook(repo, "post-index-change") == Ok(false)
+        && runs_hook(repo, "reference-transaction") == Ok(false)
+        && !replaces_objects(mut repo)
+        && result.is_ok(big_file_threshold(repo))
+    if clean {
+        attributes_with(mut repo, [], false)
+        for row in plan.rows {
+            if !regular_mode(row.mode)
+                || row.skip_worktree
+                || row.intent_to_add
+                || !plain_checkout_path(mut repo, object.path_bytes(row.path)) {
+                clean = false
+                break
+            }
+        }
+    }
     let mut touched: Map[Bytes, ()] = map.new()
     let mut ei = 0u64
     while index.scan_step(mut from, raw_index)? {
@@ -1387,7 +1424,14 @@ fn switch_stream(
             }
             ei += 1
         } else {
-            index.copy_patched(mut d, from, raw_index)?
+            if clean {
+                clean = verified_checkout_file(mut repo, mut work, from, raw_index, path)
+            }
+            if clean {
+                index.copy_verified(mut d, from, raw_index)?
+            } else {
+                index.copy_patched(mut d, from, raw_index)?
+            }
         }
     }
     while ei < list.len(final_edits) {
@@ -1397,7 +1441,7 @@ fn switch_stream(
         }
         ei += 1
     }
-    let raw = index.sealed_patched(
+    let mut raw = index.sealed_patched(
         take d,
         raw_index,
         index.scan_tail(from),
@@ -1406,8 +1450,77 @@ fn switch_stream(
         false,
     )?
     let file = option.unwrap(replace(mut held, None))
+    if clean && !index.unsettled(repo.format, raw) {
+        if let Ok(Filled(root, next: take next)) = fill_folders(mut repo, raw, UNDOUBTED, Present) {
+            confirmed = root == after
+            if let Some(take full) = take next {
+                raw = take full
+            }
+            finish_index_with_tree(mut repo, take file, take raw, KeepTrees, false)?
+            return Ok(None)
+        }
+    }
     finish_index_with_tree(mut repo, take file, take raw, AddTrees(None), false)?
     Ok(None)
+}
+
+fn plain_checkout_path(mut repo: Repository, name: Bytes) -> bool waits {
+    if string.view_utf8(name) == None {
+        return false
+    }
+    let Ok(rule) = conversion(mut repo, name, false) else {
+        return false
+    }
+    !converts(rule)
+}
+
+fn verified_checkout_file(
+    mut repo: Repository,
+    mut work: WorkFiles,
+    from: index.Scan,
+    data: Bytes,
+    path: Bytes,
+) -> bool waits {
+    let mode = index.scan_mode(from)
+    if !regular_mode(mode)
+        || index.scan_skip_worktree(from)
+        || index.scan_assume_valid(from)
+        || index.scan_intent_to_add(from)
+        || index.scan_unproven(from, data) {
+        return false
+    }
+    let stat = index.scan_raw_stat(from, data)
+    let racy = index.scan_racy(from, data)
+    if racy && !plain_checkout_path(mut repo, path) {
+        return false
+    }
+    let Ok(Some((seen, take opened))) = observe_open(mut work, path, mode) else {
+        return false
+    }
+    if seen.mode != mode || !recorded_as(recorded_times(work.times), stat, seen) {
+        close_opened(take opened)
+        return false
+    }
+    if !racy && proves(work.times, stat, seen) {
+        close_opened(take opened)
+        return true
+    }
+    if seen.size > SHORT || seen.size == 0 {
+        close_opened(take opened)
+        return false
+    }
+    let mut file = match take opened {
+        Some(take held) => take held,
+        None => match read_path_file(work.root, mut work.dirs.real, path) {
+            Ok(take held) => take held,
+            Error(_) => return false,
+        },
+    }
+    let read = read_into(mut file, seen.size, mut work.body)
+    let closed = host.close(take file)
+    result.is_ok(read)
+        && result.is_ok(closed)
+        && object.matches(index.scan_id(from, data), Blob, work.body)
 }
 
 // Points a branch at a commit, through any symbolic links. Returns the links and where they lead.
