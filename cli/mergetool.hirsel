@@ -210,8 +210,14 @@ fn save(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
     Ok(())
 }
 
-fn backup_file(d: Dir, name: String, backup: String, body: Bytes) -> Result[(), String] waits {
-    let mut source = support_location.open_place(d, name) ?=> |_| "cannot open '\(name)'"
+fn backup_file(
+    from: Dir,
+    name: String,
+    d: Dir,
+    backup: String,
+    body: Bytes,
+) -> Result[(), String] waits {
+    let mut source = support_location.open_place(from, name) ?=> |_| "cannot open '\(name)'"
     let runs = host.classify_executable(mut source) ?=> |_| "cannot inspect '\(name)'"
     if !runs {
         return save(d, backup, body)
@@ -226,6 +232,8 @@ fn backup_file(d: Dir, name: String, backup: String, body: Bytes) -> Result[(), 
     Ok(())
 }
 
+type Answer = Settled | Aborted | Ended
+
 fn decide(
     mut repo: git.repository.Repository,
     d: Dir,
@@ -236,7 +244,7 @@ fn decide(
     keep: bool,
     mut talk: support_hunks.Talk,
     mut diagnostics: support_errors.Diagnostics,
-) -> Result[bool, String] waits {
+) -> Result[Answer, String] waits {
     let deleted = what == "Deleted"
     let n = loop {
         support_tools.say(
@@ -248,10 +256,10 @@ fn decide(
             },
         )
         let Some(line) = support_tools.answer(mut talk)? else {
-            return Ok(false)
+            return Ok(Ended)
         }
         if string.starts_with(line, "a") {
-            return Ok(false)
+            return Ok(Aborted)
         }
         if deleted {
             if string.starts_with(line, "d") {
@@ -275,7 +283,7 @@ fn decide(
     }
     let Some(selected) = stage(c, n) else {
         record(mut repo, d, c, Delete(what != "Submodule"))?
-        return Ok(true)
+        return Ok(Settled)
     }
     if deleted && selected.mode != Link {
         if keep {
@@ -287,7 +295,7 @@ fn decide(
         }
         let row = git.repository.prepare_resolution(mut repo, d, selected)?
         record(mut repo, d, c, Prepared(take row))?
-        return Ok(true)
+        return Ok(Settled)
     }
     let body = if n == 2 {
         clone(local)
@@ -295,7 +303,7 @@ fn decide(
         clone(remote)
     }
     record(mut repo, d, c, Chosen(n, take body))?
-    Ok(true)
+    Ok(Settled)
 }
 
 fn filename(name: String, label: String, pid: String) -> String {
@@ -303,6 +311,15 @@ fn filename(name: String, label: String, pid: String) -> String {
         return "\(stem)_\(label)_\(pid).\(ext)"
     }
     "\(name)_\(label)_\(pid)"
+}
+
+fn is_link(c: Conflict) -> bool {
+    for row in c.rows {
+        if row.mode == Link {
+            return true
+        }
+    }
+    false
 }
 
 fn hidden(base: Bytes, a: Bytes, b: Bytes, ours: bool) -> Result[Bytes, String] {
@@ -425,6 +442,20 @@ fn clear(inputs: Inputs) -> Result[(), String] waits {
     Ok(())
 }
 
+// The backup in the temporary folder, if there is one, goes to its place beside the file.
+fn bring_back(inputs: Inputs, d: Dir, body: Bytes) -> Result[(), String] waits {
+    if option.is_some(inputs.folder) {
+        let leaf = std.path.name(inputs.backup)
+        backup_file(inputs.dir, leaf, d, inputs.backup, body)?
+        drop_file(inputs.dir, leaf)?
+    }
+    Ok(())
+}
+
+fn retains(repo: git.repository.Repository) -> Result[bool, String] {
+    Ok(option.unwrap_or(git.repository.config_switch(repo, "mergetool.keeptemporaries")?, false))
+}
+
 fn normal(
     mut repo: git.repository.Repository,
     grant: Dir,
@@ -441,10 +472,7 @@ fn normal(
     get: scoped fn(name: String) -> Result[String, String],
     mut diagnostics: support_errors.Diagnostics,
 ) -> Result[bool, String] waits {
-    let retain = option.unwrap_or(
-        git.repository.config_switch(repo, "mergetool.keeptemporaries")?,
-        false,
-    )
+    let retain = retains(repo)?
     let hide = option.unwrap_or(
         git.repository.config_switch(repo, "mergetool.\(o.name).hideresolved")?,
         option.unwrap_or(git.repository.config_switch(repo, "mergetool.hideresolved")?, false),
@@ -464,7 +492,7 @@ fn normal(
     let before = support_location.stat_place(d, c.name) ?=> |_| "cannot stat '\(c.name)'"
     let inputs = prepare(repo, grant, d, cwd, c, base, local, remote, get, diagnostics.programs)?
     let backup = view inputs.backup
-    backup_file(d, c.name, backup, original)?
+    backup_file(d, c.name, inputs.dir, std.path.name(backup), original)?
     if o.prompt {
         support_tools.say(
             mut diagnostics, "Hit return to start merge resolution tool (\(o.name)): ",
@@ -484,7 +512,7 @@ fn normal(
         mut diagnostics,
     )?
     let mut accepted = status == 0
-    if !o.trust && status < 126 {
+    if !o.trust {
         accepted = if let Ok(
             after,
         ) = support_location.stat_place(d, c.name) && after.modified_ns > before.modified_ns {
@@ -497,12 +525,14 @@ fn normal(
         let row = git.repository.prepare_resolution(mut repo, d, option.unwrap(stage(c, 2)))?
         record(mut repo, d, c, Prepared(take row))?
         if keep {
+            bring_back(inputs, d, original)?
             support_location.rename_file(d, backup, "\(c.name).orig")
                 ?=> |_| "cannot keep backup of '\(c.name)'"
         } else {
-            drop_file(d, backup)?
+            drop_file(inputs.dir, std.path.name(backup))?
         }
     } else {
+        bring_back(inputs, d, original)?
         record(mut repo, d, c, Restore(clone(backup)))?
         support_errors.show(mut diagnostics, "merge of \(c.name) failed\n")
     }
@@ -601,16 +631,40 @@ pkg fn mergetool(
                 mut diagnostics,
             )?
         } else {
-            let links = if what == "Symbolic link" {
+            let mut original: Bytes = []
+            let saved = what == "Deleted"
+                && !is_link(c)
+                && result.is_ok(support_location.read_place(d, mut original, c.name))
+            let inputs = if saved || what == "Symbolic link" {
                 let base = content(mut repo, c, 1)?
                 Some(prepare(repo, grant, d, cwd, c, base, a, b, get, diagnostics.programs)?)
             } else {
                 None
             }
-            failed = !decide(mut repo, d, c, what, a, b, keep, mut talk, mut diagnostics)?
-            if !failed {
-                if let Some(inputs) = view links {
-                    clear(inputs)?
+            if let Some(made) = view inputs && saved {
+                backup_file(d, c.name, made.dir, std.path.name(made.backup), original)?
+            }
+            let answer = decide(mut repo, d, c, what, a, b, keep, mut talk, mut diagnostics)?
+            let mut leave = false
+            match answer {
+                Settled => {
+                    failed = false
+                },
+                Aborted => {
+                    failed = true
+                    leave = !saved || retains(repo)?
+                },
+                Ended => {
+                    failed = true
+                    leave = true
+                },
+            }
+            if !leave {
+                if let Some(made) = view inputs {
+                    if saved {
+                        drop_file(made.dir, std.path.name(made.backup))?
+                    }
+                    clear(made)?
                 }
             }
         }
