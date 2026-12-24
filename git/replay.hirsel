@@ -16,9 +16,17 @@ pub type ReplayTools {
     // Whether the CLI wants to open an editor for reword/squash/--continue messages.
     interactive_edit: bool,
     // The message edited by the CLI for a paused Rewording/Squashing/Continuing step.
-    edited_message: Option[String],
+    edited_message: Option[EditedMessage],
     // What to apply for each commit of a rebase that applies patches.
     mails: Map[object.Id, RebaseMail],
+}
+
+pub type EditedMessage {
+    text: String,
+    // What to commit. What is staged once the message is being written stays staged.
+    tree: object.Id,
+    // Whether pre-commit staged something. Git commits that and then stops.
+    stops: bool,
 }
 
 pub type ReplayRequest {
@@ -95,6 +103,10 @@ pub type ReplayOutcome {
 
 pub type Resumption: key = Continue | Skip
 
+// What waits until HEAD and the state of the rebase are saved. Git still names the commit it picks
+// in `CHERRY_PICK_HEAD` while the hooks after the new commit run.
+type Due = DueHook(HookEvent, HookPlace) | DuePicking(object.Id) | DuePicked
+
 type Trip {
     head: object.Id,
     root: object.Id,
@@ -133,6 +145,13 @@ type Trip {
     combined: bool,
     // The message of a merge that had nothing to join, until the next commit.
     unused: Option[String],
+    // Whether something else than HEAD's files is staged. The next commit takes it along.
+    staged: bool,
+    // Whether the next commit is refused instead, as in Git.
+    wary: bool,
+    // Whether hooks that run after a commit wait until HEAD is there, and those that do.
+    defers: bool,
+    due: List[Due],
     // Folder trees the index recorded before the replay started, when objects are replaced.
     known: Map[Bytes, object.Id],
     end: ReplayEnd,
@@ -167,6 +186,10 @@ fn new_trip(state: Replaying, head: Revision, total: u64) -> Trip {
         outside: None,
         combined: false,
         unused: None,
+        staged: false,
+        wary: false,
+        defers: false,
+        due: [],
         known: map.new(),
         end: Arrived,
     )
@@ -273,10 +296,15 @@ fn travel(
     steps: List[TodoStep],
     take from: Trip,
     limit: Option[u64],
+    follow: scoped fn(mut Repository, Option[object.Id]) -> Result[StepIndex, String] waits,
     clean: scoped fn(String) -> String,
     sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
 ) -> Result[Trip, String] waits {
     let mut trip = take from
+    match trip.end {
+        Arrived => (),
+        _ => return Ok(take trip),
+    }
     let fixed = clone(repo.attributes.tree)
     let known = staged_attributes(mut repo)?
     while trip.next < list.len(steps) && Some(trip.next) != limit {
@@ -309,7 +337,7 @@ fn travel(
             },
             LabelStep => map.insert(mut trip.labels, clone(step.rest), clone(trip.head)),
             ResetStep => replay_reset(mut repo, tools, mut trip, step)?,
-            MergeStep => replay_merge(mut repo, state, tools, mut trip, step, clean, sign)?,
+            MergeStep => replay_merge(mut repo, state, tools, mut trip, step, follow, clean, sign)?,
             UpdateRefStep => {
                 if starts_hooks(repo, "update Git references", ["reference-transaction"])? {
                     remove_merge_ref(mut repo, ["AUTO_MERGE"])?
@@ -330,6 +358,7 @@ fn travel(
                 step,
                 melds_next(steps, trip.next),
                 None,
+                follow,
                 clean,
                 sign,
             )?,
@@ -434,6 +463,7 @@ fn replay_pick(
     more: bool,
     // What kept a strategy other than ort from changing the working tree.
     blocked: Option[Block],
+    follow: scoped fn(mut Repository, Option[object.Id]) -> Result[StepIndex, String] waits,
     clean: scoped fn(String) -> String,
     sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
 ) -> Result[(), String] waits {
@@ -450,10 +480,21 @@ fn replay_pick(
         trip.end = Broken(clone(step), "error: cannot fixup root commit\n")
         return Ok(())
     }
+    if trip.wary {
+        trip.repeat = true
+        trip.marked = Some(clone(id))
+        trip.end = Unclean([], clone(step))
+        return Ok(())
+    }
     let word = todo_word(step.verb)
     if !adds && !rewrites_all(state, tools) && from.parents == replay_parents(trip) {
+        let Some(take root) = beside_staged(mut repo, mut trip, step, from.tree)? else {
+            return Ok(())
+        }
         announce_step(mut repo, Some(clone(trip.head)), id)?
-        trip.root = clone(from.tree)
+        trip.staged = root != from.tree
+        trip.wary = trip.staged
+        trip.root = take root
         move_to(mut trip, id, "\(log_action(repo, tools.action)): fast-forward")
         if step.verb == EditStep {
             trip.end = Edited(clone(step))
@@ -482,7 +523,13 @@ fn replay_pick(
     }
     let strategy = view state.options.strategy
     let foreign = is_foreign_strategy(strategy)
-    let made = merge_change(mut repo, from, parent, trip.root, true, tools.rules, strategy)
+    // What is staged beside HEAD is no part of the merge, and stays staged around it.
+    let base = if trip.staged {
+        clone(pinned(mut repo, trip.head)?.tree)
+    } else {
+        clone(trip.root)
+    }
+    let made = merge_change(mut repo, from, parent, base, true, tools.rules, strategy)
     if let Error(why) = made && unpermitted(why) {
         // The store takes nothing new, so the step waits until it does.
         let line = first_line(why)
@@ -499,6 +546,10 @@ fn replay_pick(
         change.merged.warnings = []
         list.push(mut trip.notes, Kept(clone(row)))
     }
+    let Some(take whole) = beside_staged(mut repo, mut trip, step, change.merged.root)? else {
+        return Ok(())
+    }
+    change.merged.root = take whole
     let merged = view change.merged
     for text in merged.warnings {
         list.push(mut trip.notes, Warned(clone(text)))
@@ -518,7 +569,7 @@ fn replay_pick(
         Some(clone(merged.root))
     }
     trip.author = clone(from.author)
-    let unchanged = merged.clean && !change.failed && merged.root == trip.root
+    let unchanged = merged.clean && !change.failed && merged.root == base
     if unchanged && change.other != from.tree {
         if state.options.empties == DropEmpties {
             list.push(mut trip.notes, Dropping(clone(id), take subject))
@@ -586,6 +637,7 @@ fn replay_pick(
             merged.root,
             unchanged,
             more,
+            follow,
             clean,
             sign,
         )
@@ -602,10 +654,13 @@ fn replay_pick(
         }
         write_hooked_ref(mut repo, "CHERRY_PICK_HEAD", object.hex(id))?
     }
+    if had_msg_hooks && !brings(mut repo, mut trip, step, tree, follow)? {
+        return Ok(())
+    }
     message = match hook_message(mut repo, "rebase", message, Given, false) {
         Ok(take text) => take text,
         Error(take why) => {
-            trip.root = take tree
+            trip.root = clone(follow(mut repo, None)?.root)
             trip.pending = []
             refuse(mut trip, tools, step, take why)
             return Ok(())
@@ -619,16 +674,23 @@ fn replay_pick(
             return Ok(())
         },
         Ok(take made) => {
-            trip.root = take tree
+            trip.root = clone(tree)
+            trip.staged = false
             trip.unused = None
             if had_msg_hooks {
                 trip.written = Some(clone(message))
             }
             replay_head_tx(mut repo, Some(clone(trip.head)), clone(made))?
             let place = hook_place(repo)
-            let _ = run_hook(mut repo, "rebase", PostCommit, place)?
+            if watched && trip.defers {
+                list.push(mut trip.due, DuePicking(clone(id)))
+            }
+            after_commit(mut repo, mut trip, PostCommit, place)?
             if watched {
-                clear_refs(mut repo, ["CHERRY_PICK_HEAD"], ["CHERRY_PICK_HEAD"])?
+                after_pick(mut repo, mut trip)?
+            }
+            if had_msg_hooks {
+                stands_on(mut repo, mut trip, tree, follow)?
             }
             move_to(mut trip, made, replay_line(repo, tools, word, message))
         },
@@ -659,6 +721,70 @@ fn refuse(mut trip: Trip, tools: ReplayTools, step: TodoStep, take why: String) 
     trip.end = Refused(clone(step), take why)
 }
 
+type StepIndex {
+    root: object.Id,
+    blocked: List[Block],
+}
+
+// Stops before a step that would overwrite local changes.
+fn holds_back(mut trip: Trip, step: TodoStep, blocked: List[Block]) {
+    trip.repeat = true
+    trip.merged = None
+    trip.marked = clone(step.commit)
+    trip.end = InTheWay(clone(blocked), Some(clone(step)))
+}
+
+// Has the index and the worktree as the step's hooks are to find them.
+fn brings(
+    mut repo: Repository,
+    mut trip: Trip,
+    step: TodoStep,
+    tree: object.Id,
+    follow: scoped fn(mut Repository, Option[object.Id]) -> Result[StepIndex, String] waits,
+) -> Result[bool, String] waits {
+    let there = follow(mut repo, Some(clone(tree)))?
+    if list.is_empty(there.blocked) {
+        return Ok(true)
+    }
+    holds_back(mut trip, step, there.blocked)
+    trip.root = clone(there.root)
+    Ok(false)
+}
+
+// What the hooks of a commit of `tree` staged stays staged.
+fn stands_on(
+    mut repo: Repository,
+    mut trip: Trip,
+    tree: object.Id,
+    follow: scoped fn(mut Repository, Option[object.Id]) -> Result[StepIndex, String] waits,
+) -> Result[(), String] waits {
+    trip.root = clone(follow(mut repo, None)?.root)
+    trip.staged = trip.root != tree
+    Ok(())
+}
+
+// The files of `next` with what is staged, or None where the step has to wait, for it would change
+// a staged file.
+fn beside_staged(
+    mut repo: Repository,
+    mut trip: Trip,
+    step: TodoStep,
+    next: object.Id,
+) -> Result[Option[object.Id], String] waits {
+    if !trip.staged {
+        return Ok(Some(clone(next)))
+    }
+    let (take whole, take lost) = with_staged(mut repo, Some(clone(trip.head)), trip.root, next)?
+    if list.is_empty(lost) {
+        return Ok(Some(take whole))
+    }
+    holds_back(mut trip, step, lost)
+    if let Some(id) = step.commit {
+        trip.author = clone(details_of(mut repo, id)?.author)
+    }
+    Ok(None)
+}
+
 fn replay_head_tx(
     mut repo: Repository,
     old: Option[object.Id],
@@ -671,21 +797,40 @@ fn replay_head_tx(
     announce_ref(mut repo, "HEAD", lines)
 }
 
-fn after_amend(mut repo: Repository, old: object.Id, next: object.Id) -> Result[(), String] waits {
-    let place = hook_place(repo)
-    after_amend_at(mut repo, old, next, place)
+// Runs a hook that follows a commit, or has it wait until HEAD is there.
+fn after_commit(
+    mut repo: Repository,
+    mut trip: Trip,
+    event: HookEvent,
+    place: HookPlace,
+) -> Result[(), String] waits {
+    if trip.defers {
+        list.push(mut trip.due, DueHook(clone(event), clone(place)))
+    } else {
+        let _ = run_hook(mut repo, "rebase", event, place)?
+    }
+    Ok(())
 }
 
-fn after_amend_at(
+// Takes the name of the picked commit away, after the hooks that wait.
+fn after_pick(mut repo: Repository, mut trip: Trip) -> Result[(), String] waits {
+    if trip.defers {
+        list.push(mut trip.due, DuePicked)
+        return Ok(())
+    }
+    clear_refs(mut repo, ["CHERRY_PICK_HEAD"], ["CHERRY_PICK_HEAD"])
+}
+
+fn after_amend(
     mut repo: Repository,
+    mut trip: Trip,
     old: object.Id,
     next: object.Id,
     place: HookPlace,
 ) -> Result[(), String] waits {
     replay_head_tx(mut repo, Some(clone(old)), clone(next))?
-    let _ = run_hook(mut repo, "rebase", PostCommit, place)?
-    let _ = run_hook(mut repo, "rebase", PostRewrite("amend", [(clone(old), clone(next))]), place)?
-    Ok(())
+    after_commit(mut repo, mut trip, PostCommit, place)?
+    after_commit(mut repo, mut trip, PostRewrite("amend", [(clone(old), clone(next))]), place)
 }
 
 // Commits HEAD again with its message as the editor leaves it.
@@ -712,12 +857,21 @@ fn reword(
         return Ok(())
     }
     let (author, who) = replay_people(state, tools, top.author)?
-    match write_signed_commit(mut repo, top.tree, top.parents, author, who, text, sign) {
+    let tree = if trip.staged {
+        clone(trip.root)
+    } else {
+        clone(top.tree)
+    }
+    match write_signed_commit(mut repo, tree, top.parents, author, who, text, sign) {
         Error(take why) => {
             trip.end = Unwritten(clone(step), take why)
         },
         Ok(take made) => {
-            after_amend(mut repo, trip.head, made)?
+            let old = clone(trip.head)
+            let place = hook_place(repo)
+            after_amend(mut repo, mut trip, old, made, place)?
+            trip.staged = false
+            trip.wary = false
             move_to(mut trip, made, replay_line(repo, tools, todo_word(step.verb), text))
             list.push(mut trip.notes, Reported(take made, true))
             trip.written = Some(uncleaned(top.message, text))
@@ -736,6 +890,7 @@ fn meld(
     root: object.Id,
     unchanged: bool,
     more: bool,
+    follow: scoped fn(mut Repository, Option[object.Id]) -> Result[StepIndex, String] waits,
     clean: scoped fn(String) -> String,
     sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
 ) -> Result[(), String] waits {
@@ -774,10 +929,14 @@ fn meld(
         return Ok(())
     }
     let (author, who) = replay_people(state, tools, top.author)?
-    let watched = starts_hooks(repo, "update Git references", ["reference-transaction"])?
-        || starts_hooks(repo, "rebase", commit_hooks(false, false))?
+    let had_msg_hooks = starts_hooks(repo, "rebase", commit_hooks(false, false))?
+    let watched = had_msg_hooks
+        || starts_hooks(repo, "update Git references", ["reference-transaction"])?
     if watched && !is_foreign_strategy(view state.options.strategy) {
         note_merge_tree(mut repo, root)?
+    }
+    if had_msg_hooks && !brings(mut repo, mut trip, step, tree, follow)? {
+        return Ok(())
     }
     let text = hook_message(mut repo, "rebase", text, Given, false)?
     match write_signed_commit(mut repo, tree, top.parents, author, who, text, sign) {
@@ -794,9 +953,15 @@ fn meld(
             return Ok(())
         },
         Ok(take made) => {
-            after_amend(mut repo, trip.head, made)?
+            let old = clone(trip.head)
+            let place = hook_place(repo)
+            after_amend(mut repo, mut trip, old, made, place)?
+            trip.staged = false
+            if had_msg_hooks {
+                stands_on(mut repo, mut trip, tree, follow)?
+            }
             if watched {
-                clear_refs(mut repo, ["CHERRY_PICK_HEAD"], ["CHERRY_PICK_HEAD"])?
+                after_pick(mut repo, mut trip)?
             }
             move_to(mut trip, made, replay_line(repo, tools, todo_word(step.verb), text))
         },
@@ -858,8 +1023,13 @@ fn replay_reset(
             empty_commit(mut repo, tools.author, tools.committer)?
         }
         trip.nothing = Some(clone(empty))
+        let bare = write_entries(mut repo, [])?
+        let Some(take root) = beside_staged(mut repo, mut trip, step, bare)? else {
+            return Ok(())
+        }
         announce_step(mut repo, None, empty)?
-        trip.root = write_entries(mut repo, [])?
+        trip.staged = root != bare
+        trip.root = take root
         move_to(mut trip, empty, "\(action) (reset): '\(step.rest)'")
         return Ok(())
     }
@@ -869,8 +1039,13 @@ fn replay_reset(
         trip.end = Broken(clone(step), "error: could not resolve '\(name)'\n")
         return Ok(())
     }
+    let tree = clone(pinned(mut repo, id)?.tree)
+    let Some(take root) = beside_staged(mut repo, mut trip, step, tree)? else {
+        return Ok(())
+    }
     announce_step(mut repo, None, id)?
-    trip.root = clone(pinned(mut repo, id)?.tree)
+    trip.staged = root != tree
+    trip.root = take root
     move_to(mut trip, id, "\(action) (reset): '\(name)'")
     Ok(())
 }
@@ -890,6 +1065,7 @@ fn replay_merge(
     tools: ReplayTools,
     mut trip: Trip,
     step: TodoStep,
+    follow: scoped fn(mut Repository, Option[object.Id]) -> Result[StepIndex, String] waits,
     clean: scoped fn(String) -> String,
     sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
 ) -> Result[(), String] waits {
@@ -934,8 +1110,13 @@ fn replay_merge(
             )
             return Ok(())
         }
+        let tree = clone(pinned(mut repo, sides[0])?.tree)
+        let Some(take root) = beside_staged(mut repo, mut trip, step, tree)? else {
+            return Ok(())
+        }
         announce_step(mut repo, Some(clone(trip.head)), sides[0])?
-        trip.root = clone(pinned(mut repo, sides[0])?.tree)
+        trip.staged = root != tree
+        trip.root = take root
         forward(mut trip, step, sides[0], log_action(repo, tools.action))
         return Ok(())
     }
@@ -948,8 +1129,12 @@ fn replay_merge(
             list.push(mut parents, clone(side))
         }
         if found.parents == parents && step.flag == "-C" && !rewrites_all(state, tools) {
+            let Some(take root) = beside_staged(mut repo, mut trip, step, found.tree)? else {
+                return Ok(())
+            }
             announce_step(mut repo, Some(clone(trip.head)), id)?
-            trip.root = clone(found.tree)
+            trip.staged = root != found.tree
+            trip.root = take root
             forward(mut trip, step, id, log_action(repo, tools.action))
             return Ok(())
         }
@@ -1007,13 +1192,16 @@ fn replay_merge(
     } else {
         merge_revisions(mut repo, ours, theirs, "HEAD", label, tools.rules, true, false)?
     }
+    let Some(take whole) = beside_staged(mut repo, mut trip, step, merged.root)? else {
+        return Ok(())
+    }
     if outside {
         trip.original = Some(clone(trip.head))
     }
     for text in merged.warnings {
         list.push(mut trip.notes, Warned(clone(text)))
     }
-    trip.root = clone(merged.root)
+    trip.root = clone(whole)
     trip.merged = if foreign {
         None
     } else {
@@ -1052,7 +1240,16 @@ fn replay_merge(
     let (by, who) = replay_people(state, tools, author)?
     let parents: List[object.Id] = [clone(trip.head), clone(side)]
     let tree = index_tree(mut repo, clone(merged.root), trip.known)?
-    trip.root = clone(tree)
+    let root = if whole == merged.root {
+        clone(tree)
+    } else {
+        take whole
+    }
+    trip.root = clone(root)
+    let had_msg_hooks = starts_hooks(repo, "rebase", commit_hooks(false, false))?
+    if had_msg_hooks && !brings(mut repo, mut trip, step, root, follow)? {
+        return Ok(())
+    }
     if outside {
         let Some(take text) = outside_message(mut repo, side, message, clean)? else {
             list.push(
@@ -1094,12 +1291,16 @@ fn replay_merge(
                 }
                 let action = log_action(repo, "merge \(object.hex(side))")
                 place.action = Some(clone(action))
-                let _ = run_hook(mut repo, "rebase", PostMerge(false), place)?
+                after_commit(mut repo, mut trip, PostMerge(false), place)?
                 "\(action): \(how)"
             } else {
                 place.action = Some("\(log_action(repo, tools.action)) (merge)")
-                let _ = run_hook(mut repo, "rebase", PostCommit, place)?
+                after_commit(mut repo, mut trip, PostCommit, place)?
                 replay_line(repo, tools, "merge", message)
+            }
+            trip.staged = root != tree
+            if had_msg_hooks {
+                stands_on(mut repo, mut trip, tree, follow)?
             }
             move_to(mut trip, made, note)
         },
@@ -1258,6 +1459,7 @@ pub fn begin_rebase(
                 option.unwrap_or(clone(state.squash_onto), clone(state.onto)),
             )?
             let mut first = new_trip(state, start, step_count(steps))
+            first.defers = steps_alone(repo, state)?
             let mut line = "\(log_action(repo, tools.action)) (start): checkout \(request.shown)"
             // Leading picks that already stand in place belong to where the rebase starts.
             while first.next < list.len(steps)
@@ -1287,7 +1489,7 @@ pub fn begin_rebase(
             }
             let head = clone(first.head)
             move_to(mut first, head, line)
-            finish_replay(
+            run_replay(
                 mut repo,
                 mut index_file,
                 worktree,
@@ -1313,6 +1515,116 @@ type Travelled {
     over: bool,
 }
 
+// Whether each step is brought to HEAD, the index and the worktree before the next, because hooks
+// run that look at them and can stage files.
+fn steps_alone(repo: Repository, state: Replaying) -> Result[bool, String] waits {
+    Ok(state.options.patches == None && starts_hooks(repo, "rebase", commit_hooks(false, true))?)
+}
+
+// Takes a rebase as far as it goes, from where it starts step by step if hooks run.
+fn run_replay(
+    mut repo: Repository,
+    mut index_file: Option[lockfile.Lock],
+    worktree: Dir,
+    state: Replaying,
+    tools: ReplayTools,
+    steps: List[TodoStep],
+    input: Option[(Bytes, i64)],
+    rows: List[index.Entry],
+    from: Option[object.Id],
+    first: Trip,
+    opening: Option[String],
+    done: String,
+    discard: bool,
+    clean: scoped fn(String) -> String,
+    sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
+) -> Result[ReplayOutcome, String] waits {
+    let single = first.defers
+    let (
+        take outcome,
+        take trip,
+    ) = finish_replay(
+        mut repo,
+        mut index_file,
+        worktree,
+        state,
+        tools,
+        steps,
+        input,
+        rows,
+        from,
+        first,
+        opening,
+        done,
+        discard,
+        if single {
+            Some(0)
+        } else {
+            None
+        },
+        clean,
+        sign,
+    )?
+    let mut outcome = take outcome
+    let mut trip = take trip
+    let mut left = clone(steps)
+    let mut past = clone(done)
+    while single && outcome.tip == None && has_arrived(outcome.end) {
+        string.push(mut past, todo_lines(clone(list.slice(left, 0, trip.next))))
+        left = clone(list.slice(left, trip.next, list.len(left)))
+        trip.next = 0
+        trip.moves = []
+        trip.notes = []
+        trip.roots = []
+        trip.rewritten = []
+        trip.labels = map.new()
+        trip.written = None
+        trip.original = None
+        trip.due = []
+        let now = index_data(mut repo)?
+        let held = rows_to_edit(repo, now)?
+        trip.root = staged_tree(mut repo)?
+        trip.staged = trip.root != pinned(mut repo, trip.head)?.tree
+        let at = Some(clone(trip.root))
+        let (
+            take next,
+            take further,
+        ) = finish_replay(
+            mut repo,
+            mut index_file,
+            worktree,
+            state,
+            tools,
+            left,
+            now,
+            held,
+            at,
+            trip,
+            None,
+            past,
+            false,
+            Some(1),
+            clean,
+            sign,
+        )?
+        let mut notes = replace(mut outcome.notes, [])
+        for note in next.notes {
+            list.push(mut notes, clone(note))
+        }
+        outcome = take next
+        outcome.notes = take notes
+        trip = take further
+    }
+    Ok(take outcome)
+}
+
+fn has_arrived(end: ReplayEnd) -> bool {
+    match end {
+        Arrived => true,
+        _ => false,
+    }
+}
+
 // Travels the list from `first`, brings the worktree, index, HEAD and branch along, and records
 // where it stopped. `from` is the tree the worktree starts at when that is not HEAD's.
 // `opening` is the copy to keep of the list that the user was shown, for a rebase that begins.
@@ -1330,9 +1642,11 @@ fn finish_replay(
     opening: Option[String],
     done: String,
     discard: bool,
+    // How many steps to take at most.
+    pace: Option[u64],
     clean: scoped fn(String) -> String,
     sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
-) -> Result[ReplayOutcome, String] waits {
+) -> Result[(ReplayOutcome, Trip), String] waits {
     let who = signature_line(tools.committer)?
     repo.attributes.held = true
     let went = with_replay_head(
@@ -1397,16 +1711,59 @@ fn finish_replay(
                     list.push(mut names, raw_text(found.path))
                 }
             }
+            if let Some(n) = pace && first.next + n < list.len(steps) {
+                limit = Some(first.next + n)
+            }
+            let mut stuck: Option[u64] = None
             if !list.is_empty(names) {
                 for i in first.next .. list.len(steps) {
                     if takes_commit(steps[i].verb) && steps[i].verb != DropStep {
                         limit = Some(i)
+                        stuck = Some(i)
                         break
                     }
                 }
             }
-            let mut trip = travel(mut repo, state, tools, steps, take start, limit, clean, sign)?
-            if let Some(stop) = limit && trip.next == stop {
+            let mut standing: Option[HeldIndex] = None
+            let mut trip = travel(
+                mut repo,
+                state,
+                tools,
+                steps,
+                take start,
+                limit,
+                scoped fn(
+                    mut repo: Repository,
+                    to: Option[object.Id],
+                ) -> Result[StepIndex, String] waits {
+                    let mut now = match replace(mut standing, None) {
+                        Some(take there) => take there,
+                        None => HeldIndex(
+                            input: clone(input),
+                            rows: clone(rows),
+                            root: clone(place),
+                        ),
+                    }
+                    let moved = follow_step(mut repo, worktree, mut index_file, mut now, to)
+                    standing = Some(take now)
+                    moved
+                },
+                clean,
+                sign,
+            )?
+            let input = match view standing {
+                Some(now) => view now.input,
+                None => view input,
+            }
+            let rows = match view standing {
+                Some(now) => view now.rows,
+                None => view rows,
+            }
+            if let Some(now) = view standing {
+                place = clone(now.root)
+                work = work_files(repo, worktree, "", now.rows)
+            }
+            if let Some(stop) = stuck && trip.next == stop {
                 trip.next += 1
                 trip.count += 1
                 trip.merged = None
@@ -1472,6 +1829,7 @@ fn finish_replay(
                         steps,
                         clone(first),
                         Some(stop),
+                        no_follow,
                         clean,
                         sign,
                     )?
@@ -1493,6 +1851,7 @@ fn finish_replay(
                             steps[stop],
                             melds_next(steps, trip.next),
                             Some(clone(trial.blocked[0])),
+                            no_follow,
                             clean,
                             sign,
                         )?
@@ -1534,10 +1893,10 @@ fn finish_replay(
                     list.slice(steps, first.next, list.len(steps)),
                 )?
             }
-            let over = match trip.end {
-                Arrived => true,
-                _ => false,
-            }
+            // A hook that is due finds the rebase still going on.
+            let over = has_arrived(trip.end)
+                && trip.next == list.len(steps)
+                && list.is_empty(trip.due)
             let mut passed: List[object.Id] = [clone(first.root)]
             for root in trip.roots {
                 list.push(mut passed, clone(root))
@@ -1651,12 +2010,15 @@ fn finish_replay(
         InTheWay(_, None)
             | Undiscarded(
                 _,
-            ) => return Ok(ReplayOutcome(
-            notes: [],
-            end: clone(trip.end),
-            remembered: "",
-            tip: None,
-            rewritten: [],
+            ) => return Ok((
+            ReplayOutcome(
+                notes: [],
+                end: clone(trip.end),
+                remembered: "",
+                tip: None,
+                rewritten: [],
+            ),
+            clone(trip),
         )),
         _ => (),
     }
@@ -1678,11 +2040,20 @@ fn finish_replay(
     if let Some(id) = view trip.original {
         let _ = note_original(repo, object.hex(id))?
     }
+    for due in trip.due {
+        match due {
+            DueHook(event, place) => {
+                let _ = run_hook(mut repo, "rebase", event, place)?
+            },
+            DuePicking(id) => write_pseudoref(repo, "CHERRY_PICK_HEAD", object.hex(id))?,
+            DuePicked => clear_refs(mut repo, ["CHERRY_PICK_HEAD"], ["CHERRY_PICK_HEAD"])?,
+        }
+    }
     if went.over && !list.is_empty(rewritten) {
         let place = hook_place(repo)
         let _ = run_hook(mut repo, "rebase", PostRewrite("rebase", clone(rewritten)), place)?
     }
-    Ok(ReplayOutcome(
+    let outcome = ReplayOutcome(
         notes: clone(trip.notes),
         end: clone(trip.end),
         remembered: "",
@@ -1692,7 +2063,14 @@ fn finish_replay(
             None
         },
         rewritten: take rewritten,
-    ))
+    )
+    Ok((take outcome, clone(trip)))
+}
+
+// For a step taken again only as far as where it stops.
+fn no_follow(mut repo: Repository, _: Option[object.Id]) -> Result[StepIndex, String] waits {
+    let _ = view repo
+    Error("cannot run the hooks of a step twice")
 }
 
 // The changed files that stay outside a sparse checkout's patterns once a plan is carried out.
@@ -2313,7 +2691,7 @@ pub fn resume_rebase(
                     let id = state_id(repo, "rebase-apply/original-commit")?
                     list.push(mut trip.rewritten, (take id, clone(tip)))
                 }
-                let mut outcome = finish_replay(
+                let mut outcome = run_replay(
                     mut repo,
                     mut index_file,
                     worktree,
@@ -2351,6 +2729,7 @@ pub fn resume_rebase(
             let mut trip = new_trip(state, head, step_count(steps))
             trip.count = done_count(done)
             trip.total += trip.count
+            trip.defers = steps_alone(repo, state)?
             restore_chain(mut repo, mut trip)?
             let more = melds_next(steps, 0)
             let mut from = clone(head.tree)
@@ -2405,7 +2784,8 @@ pub fn resume_rebase(
                     } else {
                         None
                     }
-                    after_amend(mut repo, tip, made)?
+                    let place = hook_place(repo)
+                    after_amend(mut repo, mut trip, tip, made, place)?
                     concluded(repo, mut trip, tools, made, text, shown, "continue")
                     if let Some(raw) = uncut {
                         trip.written = Some(uncleaned(raw, text))
@@ -2472,7 +2852,7 @@ pub fn resume_rebase(
                         draft,
                         edited_here,
                     ) = if let Some(edited_msg) = tools.edited_message {
-                        (clone(edited_msg), clone(edited_msg), true)
+                        (clone(edited_msg.text), clone(edited_msg.text), true)
                     } else {
                         let d = hook_message(
                             mut repo,
@@ -2488,9 +2868,12 @@ pub fn resume_rebase(
                         return Error("Aborting commit due to empty commit message.")
                     }
                     let (by, who) = replay_people(state, tools, author)?
-                    let made = write_signed_commit(mut repo, from, parents, by, who, text, sign)?
+                    let tree = match view tools.edited_message {
+                        Some(edited) => clone(edited.tree),
+                        None => clone(from),
+                    }
+                    let made = write_signed_commit(mut repo, tree, parents, by, who, text, sign)?
                     rerere(mut repo, worktree, tools.remembering, mut remembered)?
-                    trip.root = clone(from)
                     let verb = if edited_here {
                         if amending && melding {
                             "squash"
@@ -2537,14 +2920,13 @@ pub fn resume_rebase(
                         }
                         match r {
                             Ok(()) => {
-                                let _ = run_hook(mut repo, "rebase", PostCommit, place)?
-                                let _ = run_hook(
+                                after_commit(mut repo, mut trip, PostCommit, place)?
+                                after_commit(
                                     mut repo,
-                                    "rebase",
+                                    mut trip,
                                     PostRewrite("amend", [(clone(tip), clone(made))]),
                                     place,
-                                )?
-                                Ok(())
+                                )
                             },
                             Error(take why) => Error(take why),
                         }
@@ -2559,10 +2941,7 @@ pub fn resume_rebase(
                             Error(take why) => Error(take why),
                         }
                         match r {
-                            Ok(()) => {
-                                let _ = run_hook(mut repo, "rebase", PostCommit, place)?
-                                Ok(())
-                            },
+                            Ok(()) => after_commit(mut repo, mut trip, PostCommit, place),
                             Error(take why) => Error(take why),
                         }
                     }
@@ -2571,6 +2950,16 @@ pub fn resume_rebase(
                         repo.hook_extra = take saved_extra
                     }
                     hooked?
+                    if starts_hooks(repo, "rebase", commit_hooks(false, true))? {
+                        input = index_data(mut repo)?
+                        rows = rows_to_edit(repo, input)?
+                        from = staged_tree(mut repo)?
+                    }
+                    trip.root = clone(from)
+                    trip.staged = from != tree
+                    if let Some(edited) = view tools.edited_message && edited.stops {
+                        trip.wary = true
+                    }
                     if !amending
                         && starts_hooks(repo, "update Git references", ["reference-transaction"])? {
                         remove_merge_ref(mut repo, ["AUTO_MERGE"])?
@@ -2590,7 +2979,7 @@ pub fn resume_rebase(
                 trip.chain = no_chain()
                 settle_pending(mut trip)
             }
-            let mut outcome = finish_replay(
+            let mut outcome = run_replay(
                 mut repo,
                 mut index_file,
                 worktree,
@@ -2706,7 +3095,7 @@ pub fn pause_invalid_rebase(
             let head = clone(first.head)
             move_to(mut first, head, line)
             first.end = Unreadable("")
-            let outcome = finish_replay(
+            let outcome = run_replay(
                 mut repo,
                 mut index_file,
                 worktree,

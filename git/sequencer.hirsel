@@ -34,6 +34,8 @@ pub type PickRequest {
     committer: Signature,
     // Whether the CLI wants to open an editor for each clean pick/revert step.
     interactive_edit: bool,
+    // Whether this command's editor or hooks left what is staged. The next commit takes it along.
+    carried: bool,
 }
 
 pub type PickNote =
@@ -209,7 +211,7 @@ pub fn pick(
             && starts_hooks(
                 base,
                 command_name(request.kind),
-                ["post-commit", "reference-transaction"],
+                ["prepare-commit-msg", "post-commit", "reference-transaction"],
             )?
     if !step_by_step || list.is_empty(request.commits) {
         return pick_batch(base, worktree, request, None, clean, sign)
@@ -222,6 +224,7 @@ pub fn pick(
         let mut slice_req = clone(request)
         slice_req.commits = clone(list.slice(request.commits, i, total))
         slice_req.resumed = request.resumed || i > 0
+        slice_req.carried = request.carried || i > 0
         let outcome = pick_batch(repo, worktree, slice_req, Some(1), clean, sign)?
         for note in outcome.notes {
             list.push(mut all_notes, clone(note))
@@ -337,12 +340,13 @@ fn pick_batch(
     )
 }
 
-/// Commits the staged tree after an interactive `cherry-pick -e` or `revert -e` edit without
-/// re-running `pre-commit`, `prepare-commit-msg`, or `commit-msg`.
+/// Commits `tree`, what was staged before an interactive `cherry-pick -e` or `revert -e` edit,
+/// without re-running `pre-commit`, `prepare-commit-msg`, or `commit-msg`.
 pub fn commit_edited_pick(
     base: Repository,
     worktree: Dir,
     kind: PickKind,
+    tree: object.Id,
     message: String,
     author_line: Option[String],
     author: Signature,
@@ -364,8 +368,6 @@ pub fn commit_edited_pick(
         ) -> Result[object.Id, String] waits {
             check_or_start(repo, command, ["reference-transaction"])?
             let sides = open_sides(repo)?
-            let mut input = index_data(mut repo)?
-            let tree = write_held_tree(mut repo, mut index_file, mut input)?
             let next_action = Some(log_action(repo, command))
             let saved_action = replace(mut repo.log_action, take next_action)
             let saved_extra = replace(mut repo.hook_extra, author_hook_env(by))
@@ -426,6 +428,123 @@ pub fn commit_edited_pick(
             Ok(take made)
         },
     )
+}
+
+// What the index holds while the steps of a command follow each other, and its tree.
+type HeldIndex {
+    input: Option[(Bytes, i64)],
+    rows: List[index.Entry],
+    root: Option[object.Id],
+}
+
+// Brings the index and the worktree to a tree before the hooks of a step run, or, without a tree,
+// takes the index as they left it.
+fn follow_step(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index_file: Option[lockfile.Lock],
+    mut now: HeldIndex,
+    to: Option[object.Id],
+) -> Result[StepIndex, String] waits {
+    if let Some(root) = to {
+        let mut work = work_files(repo, worktree, "", now.rows)
+        let mut plan = carry_plan(
+            mut work,
+            mut repo,
+            now.rows,
+            now.root,
+            Some(clone(root)),
+            false,
+            [],
+        )?
+        if !list.is_empty(plan.blocked) {
+            let stays = if let Some(old) = view now.root {
+                clone(old)
+            } else {
+                write_entries(mut repo, [])?
+            }
+            return Ok(StepIndex(root: take stays, blocked: clone(plan.blocked)))
+        }
+        if now.root != Some(clone(root)) || !list.is_empty(plan.edits) {
+            retake_index(mut repo, mut index_file, now.input, now.rows)?
+            let mut published = false
+            publish_commit_work(
+                mut work,
+                mut repo,
+                mut plan,
+                mut index_file,
+                now.input,
+                [],
+                mut published,
+            )?
+            release_index(mut repo, mut index_file)?
+        }
+    }
+    now.input = index_data(mut repo)?
+    now.rows = rows_to_edit(repo, now.input)?
+    let root = if let Some(root) = to {
+        clone(root)
+    } else {
+        staged_tree(mut repo)?
+    }
+    now.root = Some(clone(root))
+    Ok(StepIndex(root: take root, blocked: []))
+}
+
+// The files of `next` with what the staged tree `root` changes in those of `tip`, and the staged
+// changes that would be lost there.
+fn with_staged(
+    mut repo: Repository,
+    tip: Option[object.Id],
+    root: object.Id,
+    next: object.Id,
+) -> Result[(object.Id, List[Block]), String] waits {
+    let below = files_at(mut repo, tip)?
+    let mut lost: List[Block] = []
+    let mut kept: List[(object.Path, Option[Leaf])] = []
+    for path in paths_since(mut repo, tip, root)? {
+        let held = lookup(mut repo, root, path)?
+        let there = lookup(mut repo, next, path)?
+        if held == there {
+            continue
+        }
+        if there != lookup(mut repo, below, path)? || crosses_file(mut repo, next, path)? {
+            block(mut lost, object.path_bytes(path), StagedChange)
+            continue
+        }
+        let leaf = match held {
+            Some(row) => Some(Leaf(mode: row.mode, id: clone(row.id))),
+            None => None,
+        }
+        list.push(mut kept, (clone(path), take leaf))
+    }
+    if !list.is_empty(lost) || list.is_empty(kept) {
+        return Ok((clone(next), take lost))
+    }
+    match edit_tree(mut repo, Some(clone(next)), kept, [], 0, 0)? {
+        Some(take whole) => Ok((take whole, [])),
+        None => Ok((write_entries(mut repo, [])?, [])),
+    }
+}
+
+// Whether a tree has a file where a path needs a folder.
+fn crosses_file(
+    mut repo: Repository,
+    root: object.Id,
+    path: object.Path,
+) -> Result[bool, String] waits {
+    let raw = object.path_bytes(path)
+    let mut at = 0u64
+    while let Some(end) = std.list.find_byte(raw, at, list.len(raw), b'/') {
+        let folder = option.unwrap(object.path(clone(list.slice(raw, 0, end))))
+        match lookup(mut repo, root, folder)? {
+            None => return Ok(false),
+            Some(row) if row.mode != Directory => return Ok(true),
+            Some(_) => (),
+        }
+        at = end + 1
+    }
+    Ok(false)
 }
 
 type PickRun {
@@ -510,7 +629,11 @@ fn pick_at(
         let known = folder_trees(repo, input)
         from = Some(write_rows(mut repo, clone(rows), None, false, known)?)
     }
-    if (!request.options.no_commit || request.resumed) && !list.is_empty(staged) {
+    let carried = request.carried && !request.options.no_commit && !list.is_empty(staged)
+    if carried {
+        let known = folder_trees(repo, input)
+        from = Some(write_rows(mut repo, clone(rows), None, false, known)?)
+    } else if (!request.options.no_commit || request.resumed) && !list.is_empty(staged) {
         if !only_hidden(mut repo, rows, from, staged)? {
             return Ok(refused(at.tip, StagedChanges))
         }
@@ -551,6 +674,7 @@ fn pick_at(
     let fixed = clone(repo.attributes.tree)
     let known = staged_attributes(mut repo)?
     release_index(mut repo, mut index_file)?
+    let mut standing: Option[HeldIndex] = None
     for id in request.commits {
         if let Some(limit) = max_steps && list.len(steps) >= limit {
             break
@@ -580,6 +704,19 @@ fn pick_at(
             dirty,
             held,
             None,
+            carried,
+            scoped fn(
+                mut repo: Repository,
+                to: Option[object.Id],
+            ) -> Result[StepIndex, String] waits {
+                let mut now = match replace(mut standing, None) {
+                    Some(take there) => take there,
+                    None => HeldIndex(input: clone(input), rows: clone(rows), root: clone(from)),
+                }
+                let moved = follow_step(mut repo, worktree, mut index_file, mut now, to)
+                standing = Some(take now)
+                moved
+            },
             clean,
             sign,
         ) {
@@ -611,6 +748,18 @@ fn pick_at(
         }
     }
     attributes_from_tree(mut repo, fixed)
+    let input = match view standing {
+        Some(now) => view now.input,
+        None => view input,
+    }
+    let rows = match view standing {
+        Some(now) => view now.rows,
+        None => view rows,
+    }
+    if let Some(now) = view standing {
+        from = clone(now.root)
+        work = work_files(repo, worktree, "", now.rows)
+    }
     // What was staged of hidden submodules stays staged until a step commits it.
     if !list.is_empty(hidden) && tip == at.tip && root == start {
         start = clone(option.unwrap(clone(from)))
@@ -664,6 +813,8 @@ fn pick_at(
                         [],
                         [],
                         Some(clone(trial.blocked)),
+                        false,
+                        no_follow,
                         clean,
                         sign,
                     )?
@@ -768,17 +919,21 @@ fn is_foreign(request: PickRequest) -> bool {
     request.kind == CherryPick && is_foreign_strategy(request.options.strategy)
 }
 
+fn files_at(mut repo: Repository, tip: Option[object.Id]) -> Result[object.Id, String] waits {
+    if let Some(id) = tip {
+        Ok(clone(pinned(mut repo, id)?.tree))
+    } else {
+        write_entries(mut repo, [])
+    }
+}
+
 // The paths where a tree differs from a commit's.
 fn paths_since(
     mut repo: Repository,
     tip: Option[object.Id],
     root: object.Id,
 ) -> Result[List[object.Path], String] waits {
-    let from = if let Some(id) = tip {
-        clone(pinned(mut repo, id)?.tree)
-    } else {
-        write_entries(mut repo, [])?
-    }
+    let from = files_at(mut repo, tip)?
     let mut out: List[object.Path] = []
     for row in tree_changes(mut repo, from, root, whole_tree())? {
         list.push(mut out, clone(row.path))
@@ -787,7 +942,7 @@ fn paths_since(
 }
 
 // `sides` are the commits an open merge brings in. `dirty` is what is staged already, which only ort works around. `blocked` names the files that
-// would lose changes, once that is known.
+// would lose changes, once that is known. `carried` says that `root` holds more than `head`.
 fn pick_step(
     mut repo: Repository,
     id: object.Id,
@@ -799,6 +954,8 @@ fn pick_step(
     dirty: List[object.Path],
     hidden: List[(object.Path, Option[Leaf])],
     blocked: Option[List[Block]],
+    carried: bool,
+    follow: scoped fn(mut Repository, Option[object.Id]) -> Result[StepIndex, String] waits,
     clean: scoped fn(String) -> String,
     sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
 ) -> Result[PickStep, String] waits {
@@ -823,6 +980,15 @@ fn pick_step(
     )
     if options.forward && request.kind == CherryPick && parent == head {
         step.root = clone(from.tree)
+        if carried {
+            let (take whole, take lost) = with_staged(mut repo, head, root, from.tree)?
+            if !list.is_empty(lost) {
+                step.root = clone(root)
+                step.end = Blocked(take lost)
+                return Ok(take step)
+            }
+            step.root = take whole
+        }
         step.head = Some(clone(id))
         step.action = Some("cherry-pick: fast-forward")
         return Ok(take step)
@@ -834,7 +1000,13 @@ fn pick_step(
     } else {
         None
     }
-    let mut change = merge_change(mut repo, from, parent, root, picking, request.rules, strategy)?
+    // What is staged beside HEAD is no part of the merge, and stays staged around it.
+    let base = if carried {
+        files_at(mut repo, head)?
+    } else {
+        clone(root)
+    }
+    let mut change = merge_change(mut repo, from, parent, base, picking, request.rules, strategy)?
     if !list.is_empty(dirty) {
         change.failed = true
         change.said = []
@@ -849,7 +1021,15 @@ fn pick_step(
         }
     }
     let stuck = change.failed || option.is_some(blocked)
-    let mut empty = change.merged.clean && !options.no_commit && change.merged.root == root
+    if carried && !stuck {
+        let (take whole, take lost) = with_staged(mut repo, head, root, change.merged.root)?
+        if !list.is_empty(lost) {
+            step.end = Blocked(take lost)
+            return Ok(take step)
+        }
+        change.merged.root = take whole
+    }
+    let mut empty = change.merged.clean && !options.no_commit && change.merged.root == base
     if !stuck && !list.is_empty(hidden) {
         let mut lost: List[Block] = []
         for (path, leaf) in hidden {
@@ -967,15 +1147,41 @@ fn pick_step(
         step.end = Editing(clone(id), take message)
         return Ok(take step)
     }
-    let watched = starts_hooks(repo, "update Git references", ["reference-transaction"])?
-        || starts_hooks(repo, command, commit_hooks(false, false))?
+    let hooked = starts_hooks(repo, command, commit_hooks(false, false))?
+    let watched = hooked || starts_hooks(repo, "update Git references", ["reference-transaction"])?
     if watched && !step.foreign {
         note_merge_tree(mut repo, merged.root)?
     }
     if watched && picking {
         write_hooked_ref(mut repo, "CHERRY_PICK_HEAD", object.hex(id))?
     }
-    let draft = hook_message(mut repo, command, message, Given, false)?
+    let tree = if rewrites_trees(mut repo) {
+        let saved = index_data(mut repo)?
+        let known = folder_trees(repo, saved)
+        index_tree(mut repo, merged.root, known)?
+    } else {
+        clone(merged.root)
+    }
+    step.root = clone(tree)
+    if hooked {
+        let there = follow(mut repo, Some(clone(tree)))?
+        if !list.is_empty(there.blocked) {
+            step.end = Blocked(clone(there.blocked))
+            return Ok(take step)
+        }
+    }
+    let draft = match hook_message(mut repo, command, message, Given, false) {
+        Ok(take draft) => take draft,
+        Error(take why) => {
+            step.closes = false
+            step.root = clone(follow(mut repo, None)?.root)
+            step.end = Uncommitted(take why)
+            return Ok(take step)
+        },
+    }
+    if hooked {
+        step.root = clone(follow(mut repo, None)?.root)
+    }
     let text = clean(draft)
     if string.is_empty(text) && options.edit == Some(true) && !options.allow_empty_message {
         step.closes = false
@@ -996,14 +1202,6 @@ fn pick_step(
     } else {
         signature_line(request.author)?
     }
-    let tree = if rewrites_trees(mut repo) {
-        let saved = index_data(mut repo)?
-        let known = folder_trees(repo, saved)
-        index_tree(mut repo, merged.root, known)?
-    } else {
-        clone(merged.root)
-    }
-    step.root = clone(tree)
     let made = match write_signed_commit(mut repo, tree, parents, author, who, text, sign) {
         Ok(take made) => take made,
         Error(take why) => {
@@ -1354,7 +1552,10 @@ fn record_progress(
     let mut marked = match step.end {
         Conflicting(..) | Unnamed => true,
         // Git records a revert only once its commit fails for another reason.
-        Uncommitted(why) => request.kind == CherryPick || !unpermitted(why) && !unsigned(why),
+        Uncommitted(
+            why,
+        ) => request.kind == CherryPick
+            || !unpermitted(why) && !unsigned(why) && !string.ends_with(why, "' hook failed"),
         Editing(..) => request.kind == CherryPick,
         Emptied => {
             put_state(repo, "COMMIT_EDITMSG", step.draft)?
