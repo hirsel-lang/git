@@ -1077,7 +1077,15 @@ fn finish_work(mut repo: Repository, take work: TableWork) -> Result[(), String]
     for take one in stacks {
         let mut held = take one
         if result.is_ok(failed) && !(list.is_empty(held.refs) && list.is_empty(held.logs)) {
-            failed = finish_stack(repo, shape, factor, take held)
+            failed = finish_stack(
+                repo,
+                shape,
+                factor,
+                take held,
+                scoped fn(mut _: TableWriter) -> Result[(), String] waits {
+                    Ok(())
+                },
+            )
         } else {
             let _ = lockfile.release(mut held.lock.held)
         }
@@ -1091,6 +1099,7 @@ fn finish_stack(
     shape: TableShape,
     factor: u64,
     take one: HeldStack,
+    stream: scoped fn(mut TableWriter) -> Result[(), String] waits,
 ) -> Result[(), String] waits {
     let mut held = take one
     settle_records(mut held.refs)
@@ -1099,6 +1108,7 @@ fn finish_stack(
     let (name, take file, take guard) = new_table_file(held.dir, held.at, least, most)?
     let mut made = take guard
     let mut w = table_writer(take file, repo.width, shape, least, most)
+    stream(mut w)?
     let mut encoded: Bytes = []
     for row in held.refs {
         list.clear(mut encoded)
@@ -1366,6 +1376,125 @@ fn held_already(
     Ok(None)
 }
 
+// When every changed branch has one log entry and no aliases except HEAD,
+// the locked edits themselves are the ordered input to the writer.
+fn ordered_branches(repo: Repository, group: HeldEdits, work: TableWork) -> bool {
+    if list.len(group.staged) < TABLE_MANY
+        || list.len(work.stacks) != 1
+        || work.shared != Some(0)
+        || !list.is_empty(work.stacks[0].refs)
+        || !list.is_empty(work.stacks[0].logs)
+        || !log_by_rule(log_rule(repo), "HEAD") {
+        return false
+    }
+    let mut head = false
+    for i in 0u64 .. list.len(group.staged) {
+        let one = view group.staged[i]
+        let path = view group.held[one.last].place.path
+        if one.first != one.last
+            || one.line == None
+            || one.next == None
+            || !string.starts_with(path, "refs/heads/")
+            || !names_itself(path)
+            || i > 0 && group.held[group.staged[i - 1].last].place.path >= path {
+            return false
+        }
+        let Object(id) = group.edits[one.edit].next else {
+            return false
+        }
+        if object.size(id) != repo.width {
+            return false
+        }
+        if one.end != one.last + 1 {
+            let extra = view group.held[one.last + 1]
+            if head || one.end != one.last + 2 || extra.place.path != "HEAD" || extra.aside {
+                return false
+            }
+            head = true
+        }
+    }
+    true
+}
+
+fn write_branches(
+    repo: Repository,
+    group: HeldEdits,
+    committer: Signature,
+    mut w: TableWriter,
+) -> Result[(), String] waits {
+    let mut head: Option[u64] = None
+    let mut value: Bytes = []
+    let mut key: Bytes = []
+    let who = signature_line(committer)?
+    for i in 0u64 .. list.len(group.staged) {
+        let one = view group.staged[i]
+        if one.end != one.last + 1 {
+            head = Some(i)
+        }
+        let path = view group.held[one.last].place.path
+        list.clear(mut value)
+        list.push(mut value, 0)
+        let Some(id) = view one.next else {
+            return Error("invalid Git reference \(path)")
+        }
+        put_table_id(mut value, id)
+        add_table_record(mut w, b'r', string.as_bytes(path), 1, value)?
+    }
+    let mut last: Option[u64] = None
+    let mut body: Bytes = []
+    for pos in 0u64 .. list.len(group.staged) + 1 {
+        let i = if pos == 0 {
+            let Some(i) = head else {
+                continue
+            }
+            i
+        } else {
+            pos - 1
+        }
+        let one = view group.staged[i]
+        let path = if pos == 0 {
+            "HEAD"
+        } else {
+            view group.held[one.last].place.path
+        }
+        let note = view group.edits[one.edit].note
+        list.clear(mut key)
+        list.append(mut key, string.as_bytes(path))
+        list.push(mut key, 0)
+        list.put_word_be(mut key, 18446744073709551615 - w.least)
+        list.clear(mut value)
+        if let Some(prior) = last && group.edits[prior].note == note {
+            if let Some(id) = view one.old {
+                put_table_id(mut value, id)
+            } else {
+                list.fill(mut value, repo.width, 0)
+            }
+            let Some(id) = view one.next else {
+                return Error("invalid line for the log of '\(path)'")
+            }
+            put_table_id(mut value, id)
+            list.append(mut value, body)
+        } else {
+            let line = raw_bytes(log_line(
+                hex_or_zero(repo, one.old),
+                hex_or_zero(repo, one.next),
+                who,
+                note,
+            ))
+            let Some(
+                take record,
+            ) = line_record(repo, list.slice(line, 0, list.len(line) - 1)) else {
+                return Error("invalid line for the log of '\(path)'")
+            }
+            value = take record
+            body = clone(list.slice(value, 2 * repo.width, list.len(value)))
+            last = Some(one.edit)
+        }
+        add_table_record(mut w, b'g', key, 1, value)?
+    }
+    Ok(())
+}
+
 // Makes the changes that `group` holds.
 fn commit_in_tables(
     mut repo: Repository,
@@ -1375,6 +1504,22 @@ fn commit_in_tables(
     let own = replace(mut group.work, None)
     let Some(take work) = take own else {
         return put_edits(mut repo, group, committer)
+    }
+    if ordered_branches(repo, group, work) {
+        let TableWork(stacks: take all, ..) = take work
+        let mut stacks = take all
+        let held = option.unwrap(list.pop(mut stacks))
+        let result = finish_stack(
+            repo,
+            table_shape(repo)?,
+            geometric_factor(repo)?,
+            take held,
+            scoped fn(mut w: TableWriter) -> Result[(), String] waits {
+                write_branches(repo, group, committer, mut w)
+            },
+        )
+        repo.packed = Searched(0)
+        return take result
     }
     repo.work = Some(take work)
     let outcome = put_edits(mut repo, group, committer)
