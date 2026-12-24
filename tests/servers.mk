@@ -4,6 +4,7 @@
 # A newer sshd turns an address away for a while after refused logins, which PerSourcePenalties prevents.
 # HTTPS has five servers: two good ones, and one each whose certificate has an unknown authority, another name
 # and an end in the past. The last two take CONNECT to the first over HTTPS and HTTP.
+# Each `git http-backend` has a log of its own, since it writes a line in pieces that could join a line of another process.
 # The servers end when the shell that started them does, however that ends.
 # On macOS a program can't be given an authority of its own, so only SSH runs there.
 GIT_HTTPS ?=
@@ -71,8 +72,9 @@ transport-interop: stock-git $(if $(WORDING),,wording) $(if $(GIT_HTTPS)$(filter
 		site misnamed DNS:elsewhere.example ca 20491231000000Z && site expired DNS:localhost ca 20210101000000Z && \
 		site proxy IP:127.0.0.1 ca 20491231000000Z; \
 	} >openssl.log 2>&1 || { cat openssl.log >&2; exit 1; }; \
-	mkfifo port; \
-	HOME="$$root/home" LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' \
+	mkfifo port; mkdir serve logs; : >logs/0; \
+	printf '%s\n' '#!/bin/sh' "exec '$$(command -v git)' \"\$$@\" 2>>'$$root/logs/'\$$\$$" >serve/git; chmod +x serve/git; \
+	HOME="$$root/home" PATH="$$root/serve:$$PATH" LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' \
 		"$$serve" site.der site.key site.der site.key stranger.der stranger.key misnamed.der misnamed.key expired.der expired.key proxy.der proxy.key proxy.der proxy.key \
 		<held >port 2>requests 8>&- & \
 	read -r ports <port; cd "$$here"; \
