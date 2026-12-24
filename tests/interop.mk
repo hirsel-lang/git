@@ -224,14 +224,14 @@ pack-reader: PROGRAM := tests/pack
 native-tree: PROGRAM := tools/native_tree
 pack-reader native-tree:
 	@set -eu; \
-	mkdir -p target; \
+	mkdir -p target; out=$$PWD/target/$@; \
 	work=$$(mktemp -d target/program.XXXXXXXX); \
+	trap 'exit 1' HUP INT TERM; \
 	trap 'rm -rf -- "$$work"' EXIT; \
 	cp -R source_tree "$$work/source_tree"; cp -R git "$$work/git"; cp -R $(PROGRAM) "$$work/program"; \
 	mkdir -p "$$work/cli/vendor"; cp cli/vendor/regex.hpkg cli/vendor/tz.hpkg "$$work/cli/vendor/"; \
 	echo 'pkg_v1.Workspace(members: ["source_tree", "git", "program"])' > "$$work/hirsel.hdata"; \
-	(cd "$$work" && "$$HIRSEL" lock . && "$$HIRSEL" build program --release --frozen $(if $(TRIPLE),--target $(TRIPLE)) -o $@); \
-	mv "$$work/$@" target/$@
+	(cd "$$work" && "$$HIRSEL" lock . && "$$HIRSEL" build program --release --frozen $(if $(TRIPLE),--target $(TRIPLE)) -o "$$out")
 
 # Native trees against stock Git's trees, comparisons and merges.
 native-interop:

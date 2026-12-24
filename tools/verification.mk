@@ -5,6 +5,7 @@ verification:
 	mkdir -p target; \
 	work=$$(mktemp -d target/git-check.XXXXXXXX); \
 	trap 'rm -rf -- "$$work"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
 	cp -R source_tree "$$work/source_tree"; \
 	cp -R git "$$work/git"; \
 	mkdir -p "$$work/cli/vendor"; cp cli/vendor/regex.hpkg cli/vendor/tz.hpkg "$$work/cli/vendor/"; \

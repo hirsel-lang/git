@@ -11,23 +11,22 @@ install:
 	@set -eu; \
 	test ! -e "$$DEST" && test ! -L "$$DEST" || { echo "Destination already exists: $$DEST" >&2; exit 1; }; \
 	"$$HIRSEL" lock . --locked; \
-	mkdir -p tools/target; \
-	work=$$(mktemp -d tools/target/git-build.XXXXXXXX); \
+	mkdir -p target; \
+	work=$$(cd "$$(mktemp -d target/build.XXXXXXXX)" && pwd); \
 	trap 'rm -rf -- "$$work"' EXIT; \
-	mkdir "$$work/bin"; \
+	trap 'exit 1' HUP INT TERM; \
+	src=$$PWD; \
 	if test "$$HTTPS_TRUST$$WORKSPACE_ROOT$$SSH_AGENT$$SSH_DIR" != System; then \
 		mkdir "$$work/src"; \
-		root=$$PWD; (cd tools && "$$HIRSEL" build distribution/stage --frozen --grant Args --dir "$$root" --dir "$$root/$$work/src" --grant Stderr -o "$${work#tools/}/stage"); \
-		"$$work/stage" git-client "$$HTTPS_TRUST" "$$WORKSPACE_ROOT" "$$SSH_AGENT" "$$SSH_DIR"; \
-		(cd "$$work/src" && "$$HIRSEL" lock . --offline && "$$HIRSEL" build cli --frozen --release --grant 'Exec=host' -o hirsel-git); \
-		mv "$$work/src/hirsel-git" "$$work/bin/"; \
-	else \
-		"$$HIRSEL" build cli --frozen --release --grant 'Exec=host' -o "$$work/bin/hirsel-git"; \
+		(cd tools && "$$HIRSEL" run distribution/stage --frozen --grant Args --dir "$$src" --dir "$$work/src" --grant Stderr -- \
+			git-client "$$HTTPS_TRUST" "$$WORKSPACE_ROOT" "$$SSH_AGENT" "$$SSH_DIR"); \
+		src=$$work/src; \
 	fi; \
-	cp README.md LICENSE NOTICE "$$work/bin/"; \
+	(cd "$$src" && "$$HIRSEL" build cli --frozen --release --grant 'Exec=host' -o "$$work/hirsel-git"); \
 	mkdir -p -- "$$(dirname -- "$$DEST")"; \
 	mkdir -- "$$DEST" || { echo "Destination already exists: $$DEST" >&2; exit 1; }; \
-	mv -- "$$work/bin/README.md" "$$work/bin/LICENSE" "$$work/bin/NOTICE" "$$work/bin/hirsel-git" "$$DEST/"; \
+	cp -- README.md LICENSE NOTICE "$$DEST/"; \
+	mv -- "$$work/hirsel-git" "$$DEST/"; \
 	printf 'Installed %s/hirsel-git\n' "$$DEST"
 
 include tests/stock.mk
