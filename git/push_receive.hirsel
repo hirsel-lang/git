@@ -22,6 +22,13 @@ pub type ReceiveRules {
 const LOCK_ADVICE: String =
     "Another Git command may be at work in this repository, perhaps an open editor.\nLet it finish and try again. If none is running, an earlier one crashed:\ndelete the .lock file, then try again."
 
+const NO_QUARANTINE: String = "unable to create temporary object directory"
+
+const NOT_MIGRATED: String = "unable to migrate objects to permanent storage"
+
+// What a receiver says of a pack that the sender gave up on before it sent any of it.
+const NO_PACK: String = "eof before pack header was fully read"
+
 type Denial: key = Allowed | Warned | Denied | Unset | UpdateInstead
 
 fn denial(repo: Repository, key: String) -> Result[Denial, String] {
@@ -547,9 +554,6 @@ fn check_incoming(
 ) -> Result[Incoming, String] waits {
     let hooked = starts_hooks(peer, "push", ["pre-receive"])?
     let mut kept = !list.is_empty(shown)
-    if !hooked && !shallow && kept {
-        return Ok(Incoming(accepted: true, kept, tried: false))
-    }
     let objects = if string.is_empty(peer.base) {
         peer.store
     } else {
@@ -557,7 +561,12 @@ fn check_incoming(
     }
     let mut name = string.with_capacity(32 + host.TEMP_NAME_SPARE_BYTES)
     string.push(mut name, "tmp_objdir-incoming-")
-    let dir = std.dir.create_temp(objects, mut name) ?=> |_| "cannot create object quarantine"
+    let dir = std.dir.create_temp(objects, mut name) ?=> |_| NO_QUARANTINE
+    if !hooked && !shallow && kept {
+        // Making the folder has shown that the receiver can take objects.
+        host.remove_tree(objects, name) ?=> |_| "cannot remove object quarantine"
+        return Ok(Incoming(accepted: true, kept, tried: false))
+    }
     let original = stores(peer)
     peer.store = dir
     peer.base = ""
@@ -692,11 +701,7 @@ fn push_beside(
         // As in Git, the pusher's setting stops the packing and the receiver's the indexing.
         if let Error(why) = index_form(repo, None) {
             pass_on(repo, string.into_bytes("fatal: \(why)\n"))
-            return Ok(all_refused(
-                commands,
-                Some("eof before pack header was fully read"),
-                "unpacker error",
-            ))
+            return Ok(unsent_push(commands))
         }
         let mut check = screen(how.checks, how.unpack)
         if let Some(mut rules) = check {
@@ -708,11 +713,7 @@ fn push_beside(
         // Here the packing stops before it has sent anything.
         if let Error(why) = check_holds(mut repo, own) {
             pass_on(repo, string.into_bytes("fatal: \(why)\n"))
-            return Ok(all_refused(
-                commands,
-                Some("eof before pack header was fully read"),
-                "unpacker error",
-            ))
+            return Ok(unsent_push(commands))
         }
         let mut said: Bytes = []
         sound = names_whole(mut peer, own, mut said)?
@@ -739,7 +740,7 @@ fn push_beside(
             mut notes,
         ) {
             Ok(incoming) => incoming,
-            Error(why) => return unindexed(peer, commands, why, check, mut notes),
+            Error(why) => return unindexed(mut repo, peer, commands, own, why, check, mut notes),
         }
         if !incoming.accepted {
             return Ok(all_refused(commands, None, "pre-receive hook declined"))
@@ -757,7 +758,9 @@ fn push_beside(
                 mut check,
             ) {
                 Ok(copied) => copied,
-                Error(why) => return unindexed(peer, commands, why, check, mut notes),
+                Error(
+                    why,
+                ) => return unindexed(mut repo, peer, commands, own, why, check, mut notes),
             }
             let vouchers = TheseTips(take own)
             whole = result
@@ -803,6 +806,100 @@ fn push_beside(
     Ok(take done)
 }
 
+/// The report of a push whose objects this side could not send.
+pub fn unsent_push(commands: List[protocol.Command]) -> protocol.Pushed {
+    all_refused(commands, Some(NO_PACK), "unpacker error")
+}
+
+/// What Git says of a push whose objects could not be read here for the reason `why`. `chosen` is
+/// what was being sent, if it came to that, and `held` what the receiver said it has.
+pub fn unsent_text(
+    mut repo: Repository,
+    commands: List[protocol.Command],
+    chosen: List[object.Id],
+    held: List[object.Id],
+    why: String,
+) -> String waits {
+    if why == "invalid loose Git object" {
+        // The packing copies files as they are and does not say which one is damaged.
+        for id in chosen {
+            if let Error(fault) = read(mut repo, id) {
+                return "fatal: \(fault)\n"
+            }
+        }
+    }
+    let Some(lost) = string.strip_prefix(why, "missing Git object ") else {
+        return "fatal: \(why)\n"
+    }
+    let mut tips: List[object.Id] = []
+    for id in new_ids(commands) {
+        let mut at = clone(id)
+        loop {
+            if object.hex(at) == lost {
+                return "fatal: bad object \(lost)\n"
+            }
+            // A tag stands for what it leads to.
+            let Ok(Object(kind: Tag, body: take body)) = read(mut repo, at) else {
+                list.push(mut tips, take at)
+                break
+            }
+            let Ok(target) = field(body, "object ", 1) else {
+                break
+            }
+            let Some(take next) = object.parse(repo.format, target) else {
+                break
+            }
+            at = take next
+        }
+    }
+    let mut end = "revision walk setup failed"
+    let mut shared = false
+    for id in held {
+        shared = shared || has_now(mut repo, id) == Ok(true)
+    }
+    if !shared {
+        if let Ok(Some(child)) = child_of(mut repo, tips, lost) {
+            end = "Failed to traverse parents of commit \(object.hex(child))"
+        }
+    }
+    "error: Could not read \(lost)\nfatal: \(end)\n"
+}
+
+// The first commit found from `tips` on that has `lost` as a parent.
+fn child_of(
+    mut repo: Repository,
+    tips: List[object.Id],
+    lost: String,
+) -> Result[Option[object.Id], String] waits {
+    let mut history = open_history(mut repo)?
+    let mut todo: List[u64] = []
+    for tip in tips {
+        if let Some(pos) = history_ref(mut repo, mut history, tip)? {
+            list.push(mut todo, pos)
+        }
+    }
+    let mut seen: Bytes = []
+    let mut parents: List[u64] = []
+    let mut next = 0u64
+    while next < list.len(todo) {
+        let pos = todo[next]
+        next += 1
+        cover(mut seen, history)
+        if seen[pos] != 0 {
+            continue
+        }
+        seen[pos] = 1
+        history_links(mut repo, mut history, pos, mut parents)?
+        for parent in parents {
+            if object.hex(history_id(mut history, parent)?) == lost {
+                return Ok(Some(history_id(mut history, pos)?))
+            }
+            list.push(mut todo, parent)
+        }
+    }
+    Ok(None)
+}
+
 fn all_refused(
     commands: List[protocol.Command],
     unpack: Option[String],
@@ -815,14 +912,35 @@ fn all_refused(
     protocol.Pushed(unpack: clone(unpack), refused: take refused, silent: [], end: Closed)
 }
 
-// What a push ends in when the receiver could not index the pack for the reason `why`.
+// Whether `why` says that the receiver could not store what it was given.
+fn unstored(why: String) -> bool {
+    for start in [
+        wire.NO_SPOOL,
+        "cannot create a file to store the pack in",
+        "cannot install Git ",
+        "cannot create Git directory ",
+        "insufficient permission ",
+    ] {
+        if string.starts_with(why, start) {
+            return true
+        }
+    }
+    false
+}
+
+// What a push ends in when its objects did not reach the receiver for the reason `why`.
 fn unindexed(
+    mut repo: Repository,
     peer: Repository,
     commands: List[protocol.Command],
+    own: List[object.Id],
     why: String,
     check: Option[Screen],
     mut notes: String,
-) -> Result[protocol.Pushed, String] {
+) -> Result[protocol.Pushed, String] waits {
+    if why == NO_QUARANTINE {
+        return Ok(all_refused(commands, Some(NO_QUARANTINE), "unpacker error"))
+    }
     if let Error(bad) = index_form(peer, None) && why == "fatal: \(bad)\(NO_INDEX)" {
         string.push(mut notes, "fatal: \(bad)\n")
         return Ok(all_refused(commands, Some(UNINDEXED), "unpacker error"))
@@ -841,7 +959,15 @@ fn unindexed(
         string.push(mut notes, "fatal: \(said)\n")
         return Ok(all_refused(commands, Some(UNPACKED), "unpacker error"))
     }
-    Error(clone(why))
+    if unstored(why) {
+        pass_on(peer, string.into_bytes("error: \(why)\n"))
+        return Ok(all_refused(commands, None, NOT_MIGRATED))
+    }
+    if string.starts_with(why, "unsupported ") {
+        return Error(clone(why))
+    }
+    pass_on(peer, string.into_bytes(unsent_text(mut repo, commands, [], own, why)))
+    Ok(unsent_push(commands))
 }
 
 fn after_push(
@@ -1347,24 +1473,68 @@ fn name_links(
     take out
 }
 
+// The directory of the receiver, as Git names it in what it says about a lock.
+fn told_folder(peer: Repository) -> String {
+    if let Some(site) = view peer.hook_site {
+        "\(site.whole_git_dir)/."
+    } else {
+        "."
+    }
+}
+
+// Whether the reference of a change already is as the change makes it.
+fn is_made(mut peer: Repository, prefix: String, change: RefChange) -> bool waits {
+    let mut real = ref_places(peer)
+    let mut packed = cached_refs(mut peer)
+    direct_in(peer, in_namespace(prefix, change.name), mut real, mut packed)
+        == Ok(clone(change.next))
+}
+
+// Makes the changes of a push. Returns None, with the reason in `notes`, if the repository could not
+// be written to. What a hook refuses, and a push nobody can be named for, is an error.
 fn commit_push(
     mut peer: Repository,
     prefix: String,
     changes: List[RefChange],
     committer: scoped fn() -> Result[Signature, String],
     atomic: bool,
-) -> Result[List[Option[RefFault]], String] waits {
+    mut notes: String,
+) -> Result[Option[List[Option[RefFault]]], String] waits {
+    let mut unnamed = false
     let signed = scoped fn() -> Result[String, String] {
-        signature_line(committer()?)
-    }
-    if string.is_empty(prefix) {
-        return move_refs(mut peer, changes, signed, atomic, true)
+        let line = signature_line(
+            committer()
+                ?=> |why| {
+                    unnamed = true
+                    clone(why)
+                },
+        )
+        unnamed = result.is_err(line)
+        line
     }
     let mut full = clone(changes)
     for i in 0 .. list.len(full) {
         full[i].name = in_namespace(prefix, changes[i].name)
     }
-    move_refs(mut peer, full, signed, atomic, true)
+    match move_refs(mut peer, full, signed, atomic, true) {
+        Ok(take faults) => Ok(Some(take faults)),
+        Error(why) if unnamed || why == "ref updates aborted by hook" => Error(clone(why)),
+        Error(why) => {
+            let start = "Unable to create './"
+            let shown = if let Some((lead, rest)) = std.string.split_once(why, start) {
+                "\(lead)Unable to create '\(told_folder(peer))/\(rest)"
+            } else {
+                clone(why)
+            }
+            let advice = if string.ends_with(why, ".lock': File exists") {
+                ".\n\n\(LOCK_ADVICE)"
+            } else {
+                ""
+            }
+            string.push(mut notes, "error: \(shown)\(advice)\n")
+            Ok(None)
+        },
+    }
 }
 
 fn move_all(
@@ -1399,11 +1569,30 @@ fn move_all(
             }
         }
         // Removals come first, since they can make room for new names.
+        let mut stopped = false
         for part in [take gone, take kept] {
             if list.is_empty(part) {
                 continue
             }
-            let faults = commit_push(mut peer, seen.prefix, part, committer, false)?
+            let mut faults: List[Option[RefFault]] = []
+            if !stopped {
+                match commit_push(mut peer, seen.prefix, part, committer, false, mut notes)? {
+                    Some(take each) => {
+                        faults = take each
+                    },
+                    None => {
+                        stopped = true
+                    },
+                }
+            }
+            if stopped {
+                for change in part {
+                    if !is_made(mut peer, seen.prefix, change) {
+                        map.insert(mut out.refused, clone(change.name), "failed to update refs")
+                    }
+                }
+                continue
+            }
             for i in 0 .. list.len(part) {
                 let Some(fault) = faults[i] else {
                     continue
@@ -1444,9 +1633,21 @@ fn move_all(
             }
         }
     }
+    let mut stopped = false
     if objection == None {
-        let faults = commit_push(mut peer, seen.prefix, changes, committer, true)?
+        let mut faults: List[Option[RefFault]] = []
+        match commit_push(mut peer, seen.prefix, changes, committer, true, mut notes)? {
+            Some(take each) => {
+                faults = take each
+            },
+            None => {
+                stopped = true
+            },
+        }
         for i in 0 .. list.len(changes) {
+            if stopped {
+                break
+            }
             let Some(fault) = faults[i] else {
                 continue
             }
@@ -1458,7 +1659,7 @@ fn move_all(
             }
             let what = match fault {
                 Locked
-                    | HeadLocked => "Unable to create './\(file).lock': File exists.\n\n\(LOCK_ADVICE)",
+                    | HeadLocked => "Unable to create '\(told_folder(peer))/\(file).lock': File exists.\n\n\(LOCK_ADVICE)",
                 Moved => "it changed during the push",
                 Blocked(other) => {
                     let mut beside = false
@@ -1478,6 +1679,9 @@ fn move_all(
     }
     if let Some(why) = objection {
         string.push(mut notes, "error: \(why)\n")
+        stopped = true
+    }
+    if stopped {
         for change in changes {
             map.insert(mut out.refused, clone(change.name), "atomic transaction failed")
         }
