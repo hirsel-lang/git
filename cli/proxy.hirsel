@@ -6,16 +6,26 @@ pkg opaque type Settings: send {
     env: Option[TlsOptions],
 }
 
-type Choice: send {
+type Choice: key + send {
     name: String,
     value: String,
 }
 
-// Git selects the proxy for the original URL, but tests no_proxy at each hop.
-pkg opaque type Bypass {
+type Route: key {
     choice: Choice,
-    except: String,
     options: TlsOptions,
+}
+
+type Overrides {
+    found: git.settings.Settings,
+    env: TlsOptions,
+    remote: String,
+}
+
+pkg opaque type Bypass {
+    initial: Route,
+    except: String,
+    overrides: Option[Overrides],
 }
 
 // An empty value still overrides lower-priority choices.
@@ -202,14 +212,29 @@ pkg fn check(s: Settings, url: String, remote: String) -> Result[Option[Bypass],
             if active {
                 let _ = parse(choice)?
             }
-            let options = tls_options(s, env, url, remote)
+            let options = tls_options(s.found, env, url, remote)
             if active && encrypted(choice) {
                 validate(options)?
             }
+            let mut overrides: Option[Overrides] = None
+            if !string.starts_with(choice.name, "remote.") {
+                for row in s.found.rows {
+                    if string.starts_with(row.key, "http.")
+                        && row.key != "http.proxy"
+                        && string.ends_with(row.key, ".proxy") {
+                        overrides = Some(Overrides(
+                            found: clone(s.found),
+                            env: clone(env),
+                            remote: clone(remote),
+                        ))
+                        break
+                    }
+                }
+            }
             bypass = Some(Bypass(
-                choice: take choice,
+                initial: Route(choice: take choice, options: take options),
                 except: clone(s.except),
-                options: take options,
+                overrides: take overrides,
             ))
         }
     }
@@ -241,10 +266,6 @@ fn protocol(scheme: Bytes) -> Option[Protocol] noalloc {
 }
 
 fn parse(choice: Choice) -> Result[std.http_client.Proxy, String] {
-    route_for(choice, true)
-}
-
-fn route_for(choice: Choice, original: bool) -> Result[std.http_client.Proxy, String] {
     let bad = "unsupported proxy setting '\(choice.name)'"
     let raw = string.trim_ascii(choice.value)
     let url = if string.contains(raw, "://") {
@@ -271,16 +292,29 @@ fn route_for(choice: Choice, original: bool) -> Result[std.http_client.Proxy, St
     } else {
         clone(url)
     }
-    if let Some(info) = uri.userinfo && !original {
-        let bare = "\(string.slice(full, 0, info.start))\(string.slice(full, info.end + 1, string.byte_len(full)))"
-        return Ok(std.http_client.proxy(bare, "") ?=> |_| clone(bad))
-    }
     Ok(std.http_client.proxy(full, "") ?=> |_| clone(bad))
+}
+
+// A redirect keeps the proxy unless the destination explicitly selects a different route.
+fn route_for(rule: Bypass, url: String) -> Option[Route] {
+    if excluded(rule.except, url) {
+        return None
+    }
+    let Some(s) = rule.overrides else {
+        return Some(clone(rule.initial))
+    }
+    let rows = git.settings.rows_for_url(s.found, "http", "proxy", string.as_bytes(url))
+    if list.is_empty(rows) || rows[list.len(rows) - 1].key == "http.proxy" {
+        return Some(clone(rule.initial))
+    }
+    let choice = configured(rows[list.len(rows) - 1])?
+    let options = tls_options(s.found, s.env, url, s.remote)
+    Some(Route(choice: take choice, options: take options))
 }
 
 pkg fn applies(bypass: Option[Bypass], url: String) -> bool {
     if let Some(rule) = bypass {
-        return !excluded(rule.except, url)
+        return option.is_some(route_for(rule, url))
     }
     false
 }
@@ -323,8 +357,7 @@ fn limits() -> std.http_client.Limits {
 // Keep direct and tunnelled connections separate, including after a POST redirect.
 pkg opaque type Pools {
     direct: std.http_client.Pool,
-    tunnel: Option[std.http_client.Pool],
-    original: bool,
+    tunnel: Option[(Route, std.http_client.Pool)],
     bypass: Option[Bypass],
     network: Net,
     clock: Clock,
@@ -343,7 +376,6 @@ pkg fn pools(
     Ok(Pools(
         direct: take direct,
         tunnel: None,
-        original: true,
         bypass: take bypass,
         network,
         clock,
@@ -355,21 +387,16 @@ pkg fn pools(
 pkg fn handle(
     mut pools: Pools,
     keys: support_credentials.Keys,
-    first: client.Endpoint,
     url: String,
 ) -> Result[std.http_client.Client, String] waits {
-    if pools.original && !option.is_none(pools.bypass) {
-        let here = client.endpoint(url) ?=> |_| "invalid Git URL"
-        if here != first {
-            pools.tunnel = None
-            pools.original = false
+    if let Some(by) = pools.bypass {
+        let Some(take rule) = route_for(by, url) else {
+            return Ok(std.http_client.handle(pools.direct))
         }
-    }
-    if let Some(rule) = pools.bypass && applies(pools.bypass, url) {
-        if let Some(tunnel) = pools.tunnel {
+        if let Some((active, tunnel)) = pools.tunnel && active == rule {
             return Ok(std.http_client.handle(tunnel))
         }
-        let parsed = route_for(rule.choice, pools.original)?
+        let parsed = parse(rule.choice)?
         let p = credentials(keys, rule.choice, rule.options, take parsed)?
         let tunnel = if encrypted(rule.choice) {
             secure_pool(pools, keys, rule.options, take p)
@@ -378,7 +405,7 @@ pkg fn handle(
             pool(pools.network, pools.clock, pools.tasks, clone(pools.trust), Route(take p))?
         }
         let handle = std.http_client.handle(tunnel)
-        pools.tunnel = Some(take tunnel)
+        pools.tunnel = Some((take rule, take tunnel))
         return Ok(take handle)
     }
     Ok(std.http_client.handle(pools.direct))
@@ -390,10 +417,10 @@ pkg fn failure(
     host: String,
     why: std.http_client.FetchError,
 ) -> Option[String] {
-    let Some(rule) = pools.bypass else {
+    let Some((rule, _)) = pools.tunnel else {
         return None
     }
-    if excluded(rule.except, url) {
+    if !applies(pools.bypass, url) {
         return None
     }
     let raw = string.trim_ascii(rule.choice.value)
