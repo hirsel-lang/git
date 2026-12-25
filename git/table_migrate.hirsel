@@ -20,26 +20,78 @@ pub fn migrate_refs(
     if result.is_ok(host.stat(repo.head, "commondir")) || !list.is_empty(linked_records(repo)?) {
         return Error("migrating repositories with worktrees is not supported yet")
     }
+    if dry_run {
+        let refs = collect_migration_refs(repo)?
+        let mut temp = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let stage = std.dir.create_temp(repo.common, mut temp)
+            ?=> |_| "cannot create migration directory"
+        let built = if to_tables {
+            stage_reftable(mut repo, stage, refs, repo.hardens.reference)
+        } else {
+            match stage_files(mut repo, stage, refs, repo.hardens.reference) {
+                Ok(_) => Ok(()),
+                Error(take why) => Error(take why),
+            }
+        }
+        if let Error(take why) = built {
+            let _ = std.dir.remove_all(repo.common, temp)
+            return Error(take why)
+        }
+        return Ok(Some(take temp))
+    }
+    let cfg_lock = lockfile.open(repo.shared, "config.lock")
+        ?=> |_| "could not lock config file .git/config: File exists"
+    if config_text(repo.shared)? != repo.config {
+        return Error("Git config changed before publication")
+    }
+    let tables_lock: Option[lockfile.Lock] = if to_tables {
+        None
+    } else {
+        Some(
+            lockfile.open(repo.common, "\(TABLE_LIST).lock") ?=> |_| "cannot lock reference tables",
+        )
+    }
+    let packed_lock = lockfile.open(repo.common, "packed-refs.lock")
+        ?=> |_| "cannot lock ref 'packed-refs': Unable to create 'packed-refs.lock': File exists."
+    let head_lock = lockfile.open(repo.common, "HEAD.lock")
+        ?=> |_| "cannot lock ref 'HEAD': Unable to create 'HEAD.lock': File exists."
     let refs = collect_migration_refs(repo)?
     let mut temp = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let stage = std.dir.create_temp(repo.common, mut temp)
         ?=> |_| "cannot create migration directory"
-    let built = if to_tables {
-        stage_reftable(mut repo, stage, refs)
-    } else {
-        stage_files(repo, stage, refs)
-    }
-    if let Error(take why) = built {
-        let _ = std.dir.remove_all(repo.common, temp)
-        return Error(take why)
-    }
-    if dry_run {
-        return Ok(Some(take temp))
-    }
+    let hard = true
     let applied = if to_tables {
-        apply_reftable_migration(mut repo, temp, refs)
+        match stage_reftable(mut repo, stage, refs, hard) {
+            Ok(
+                (),
+            ) => apply_reftable_migration(
+                mut repo,
+                temp,
+                refs,
+                take cfg_lock,
+                take packed_lock,
+                take head_lock,
+                hard,
+            ),
+            Error(take why) => Error(take why),
+        }
     } else {
-        apply_files_migration(mut repo, temp, refs)
+        match stage_files(mut repo, stage, refs, hard) {
+            Ok(
+                take packed_bytes,
+            ) => apply_files_migration(
+                mut repo,
+                temp,
+                refs,
+                take packed_bytes,
+                take cfg_lock,
+                option.unwrap(take tables_lock),
+                take packed_lock,
+                take head_lock,
+                hard,
+            ),
+            Error(take why) => Error(take why),
+        }
     }
     let _ = std.dir.remove_all(repo.common, temp)
     applied?
@@ -105,16 +157,122 @@ fn collect_migration_refs(repo: Repository) -> Result[List[(String, String)], St
     Ok(take out)
 }
 
+fn sync_dir_safe(dir: Dir, hard: bool, message: String) -> Result[(), String] waits {
+    if !hard {
+        return Ok(())
+    }
+    match host.sync_dir(dir) {
+        Ok(()) | Error(Other(22 | 45 | 95)) => Ok(()),
+        Error(_) => Error(clone(message)),
+    }
+}
+
+fn sync_tree_dirs(dir: Dir, hard: bool) -> Result[(), String] waits {
+    if !hard {
+        return Ok(())
+    }
+    let mut rows: List[std.dir.Entry] = []
+    std.dir.list(dir, mut rows, None) ?=> |_| "cannot list migrated directory"
+    for entry in rows {
+        if is_directory(entry.kind) {
+            let child = host.open_dir(dir, entry.name) ?=> |_| "cannot open migrated directory"
+            sync_tree_dirs(child, hard)?
+        }
+    }
+    sync_dir_safe(dir, hard, "cannot sync migrated directory")
+}
+
+fn write_migrated_file(
+    dir: Dir,
+    path: String,
+    data: Bytes,
+    hard: bool,
+    message: String,
+) -> Result[(), String] waits {
+    let mut file = host.open(dir, path, Write) ?=> |_| clone(message)
+    let wrote = host.write(mut file, data)
+    let synced = result.is_ok(wrote) && harden(mut file, hard)
+    let closed = host.close(take file)
+    if result.is_err(wrote) || !synced || result.is_err(closed) {
+        return Error(clone(message))
+    }
+    Ok(())
+}
+
+fn publish_migrated_lock(
+    take lock: lockfile.Lock,
+    target: String,
+    data: Bytes,
+    hard: bool,
+    message: String,
+) -> Result[(), String] waits {
+    let lockfile.Lock(held: take guard, file: take taken) = take lock
+    let mut held = take guard
+    let mut file = take taken
+    let wrote = host.write(mut file, data)
+    let synced = result.is_ok(wrote) && harden(mut file, hard)
+    let closed = host.close(take file)
+    if result.is_err(wrote) || !synced || result.is_err(closed) {
+        let _ = lockfile.release(mut held)
+        return Error(clone(message))
+    }
+    lockfile.publish(mut held, target) ?=> |_| clone(message)
+    Ok(())
+}
+
+fn release_migrated_lock(take lock: lockfile.Lock) waits {
+    let lockfile.Lock(held: take guard, file: take taken) = take lock
+    let mut held = take guard
+    let _ = host.close(take taken)
+    let _ = lockfile.release(mut held)
+}
+
+fn clear_dir_children(dir: Dir, sub: String) -> Result[(), String] waits {
+    let Ok(folder) = host.open_dir(dir, sub) else {
+        return Ok(())
+    }
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(folder, mut entries, None) ?=> |_| "cannot list '\(sub)'"
+    for entry in entries {
+        if is_directory(entry.kind) {
+            std.dir.remove_all(folder, entry.name) ?=> |_| "cannot clear '\(sub)'"
+        } else {
+            host.remove(folder, entry.name) ?=> |_| "cannot clear '\(sub)'"
+        }
+    }
+    Ok(())
+}
+
+fn has_other_extensions(cfg: Bytes) -> bool {
+    for entry in config_file.parse(cfg).entries {
+        if string.starts_with(entry.key, "extensions.") {
+            return true
+        }
+    }
+    false
+}
+
 fn stage_reftable(
     mut repo: Repository,
     stage: Dir,
     refs: List[(String, String)],
+    hard: bool,
 ) -> Result[(), String] waits {
     start_folders(stage, ["refs", "reftable"])?
-    std.file.write(stage, "HEAD", b"ref: refs/heads/.invalid\n")
-        ?=> |_| "cannot write migrated HEAD"
-    std.file.write(stage, "refs/heads", b"this repository uses the reftable format\n")
-        ?=> |_| "cannot write migrated refs stub"
+    write_migrated_file(
+        stage,
+        "HEAD",
+        b"ref: refs/heads/.invalid\n",
+        hard,
+        "cannot write migrated HEAD",
+    )?
+    write_migrated_file(
+        stage,
+        "refs/heads",
+        b"this repository uses the reftable format\n",
+        hard,
+        "cannot write migrated refs stub",
+    )?
     std.file.write(stage, TABLE_LIST, b"") ?=> |_| "cannot write migrated tables.list"
     let shape = table_shape(repo)?
     let mut log_rows: List[TableRecord] = []
@@ -202,10 +360,17 @@ fn stage_reftable(
     for row in log_rows {
         add_table_record(mut w, b'g', row.key, row.low, row.value)?
     }
-    finish_table(take w, repo.hardens.reference)?
-    sync_tables(stage, "", repo.hardens.reference)?
-    std.file.write(stage, TABLE_LIST, raw_bytes("\(name)\n"))
-        ?=> |_| "cannot write migrated tables.list"
+    finish_table(take w, hard)?
+    sync_tables(stage, "", hard)?
+    write_migrated_file(
+        stage,
+        TABLE_LIST,
+        raw_bytes("\(name)\n"),
+        hard,
+        "cannot write migrated tables.list",
+    )?
+    sync_tables(stage, "", hard)?
+    sync_tree_dirs(stage, hard)?
     lockfile.retain(mut made)
     Ok(())
 }
@@ -232,19 +397,61 @@ fn encode_table_ref(mut repo: Repository, value: String) -> Result[(u64, Bytes),
     Ok((1, take out))
 }
 
+fn build_packed_refs(
+    mut repo: Repository,
+    refs: List[(String, String)],
+) -> Result[Bytes, String] waits {
+    let mut out: Bytes = b"# pack-refs with: peeled fully-peeled sorted \n"
+    for (name, value) in refs {
+        if !string.starts_with(name, "refs/") || string.starts_with(value, "ref: ") {
+            continue
+        }
+        append_raw_bytes(mut out, value)
+        list.push(mut out, b' ')
+        append_raw_bytes(mut out, name)
+        list.push(mut out, b'\n')
+        if let Some(id) = object.parse(repo.format, value) {
+            if let Ok((Tag, _)) = unverified_header(mut repo, id) {
+                if let Some(peeled) = tag_leads(mut repo, id)? {
+                    list.push(mut out, b'^')
+                    append_raw_bytes(mut out, peeled)
+                    list.push(mut out, b'\n')
+                }
+            }
+        }
+    }
+    Ok(take out)
+}
+
 fn stage_files(
-    repo: Repository,
+    mut repo: Repository,
     stage: Dir,
     refs: List[(String, String)],
-) -> Result[(), String] waits {
+    hard: bool,
+) -> Result[Bytes, String] waits {
     start_folders(stage, ["refs", "refs/heads", "refs/tags"])?
+    let packed_bytes = build_packed_refs(mut repo, refs)?
+    write_migrated_file(
+        stage,
+        "packed-refs",
+        packed_bytes,
+        hard,
+        "cannot write migrated packed-refs",
+    )?
     for (name, value) in refs {
+        if string.starts_with(name, "refs/") && !string.starts_with(value, "ref: ") {
+            continue
+        }
         if let Some(parent) = std.path.parent(name) {
             let _ = std.dir.create_dir_all(stage, parent)
                 ?=> |_| "cannot create migrated reference directory"
         }
-        std.file.write(stage, name, raw_bytes("\(value)\n"))
-            ?=> |_| "cannot write migrated reference '\(name)'"
+        write_migrated_file(
+            stage,
+            name,
+            raw_bytes("\(value)\n"),
+            hard, "cannot write migrated reference '\(name)'",
+        )?
     }
     let mut stack = open_stack(repo.common, "", repo.width)?
     visit_table_logs(
@@ -259,59 +466,129 @@ fn stage_files(
                 let _ = std.dir.create_dir_all(stage, parent)
                     ?=> |_| "cannot create migrated log directory"
             }
-            std.file.write(stage, path, raw) ?=> |_| "cannot write migrated log '\(name)'"
-            Ok(())
+            write_migrated_file(stage, path, raw, hard, "cannot write migrated log '\(name)'")
         },
-    )
+    )?
+    sync_tree_dirs(stage, hard)?
+    Ok(take packed_bytes)
 }
 
 fn apply_reftable_migration(
     mut repo: Repository,
     temp: String,
     refs: List[(String, String)],
+    take cfg_lock: lockfile.Lock,
+    take packed_lock: lockfile.Lock,
+    take head_lock: lockfile.Lock,
+    hard: bool,
 ) -> Result[(), String] waits {
     let dir = repo.common
-    let _ = std.dir.remove_all(dir, "reftable")
+    if result.is_ok(host.stat(dir, "reftable")) {
+        std.dir.remove_all(dir, "reftable") ?=> |_| "cannot clear stale reftable directory"
+    }
     host.rename_dir(dir, "\(temp)/reftable", "reftable") ?=> |_| "cannot install migrated reftable"
-    let _ = std.dir.remove_all(dir, "refs")
-    host.rename_dir(dir, "\(temp)/refs", "refs") ?=> |_| "cannot install migrated refs stub"
-    let _ = host.remove(dir, "packed-refs")
+    sync_tables(dir, "", hard)?
+    sync_dir_safe(dir, hard, "cannot sync Git directory")?
+
+    let mut cfg = config_text(repo.shared)?
+    cfg = config_set(cfg, "core.repositoryformatversion", "1", false)?
+    cfg = config_set(cfg, "extensions.refstorage", "reftable", false)?
+    commit_config_lock(mut repo, take cfg_lock, cfg, hard)?
+
+    publish_migrated_lock(
+        take head_lock,
+        "HEAD",
+        b"ref: refs/heads/.invalid\n",
+        hard,
+        "cannot install migrated HEAD",
+    )?
+    if result.is_ok(host.stat(dir, "packed-refs")) {
+        let _ = host.remove(dir, "packed-refs")
+    }
+    release_migrated_lock(take packed_lock)
+    clear_dir_children(dir, "refs")?
+    host.rename(dir, "\(temp)/refs/heads", "refs/heads") ?=> |_| "cannot install migrated refs stub"
+    if let Ok(refs_dir) = host.open_dir(dir, "refs") {
+        sync_dir_safe(refs_dir, hard, "cannot sync refs directory")?
+    }
     let _ = std.dir.remove_all(dir, "logs")
     for (name, _) in refs {
         if !string.starts_with(name, "refs/") && name != "HEAD" {
             let _ = host.remove(dir, name)
         }
     }
-    host.rename(dir, "\(temp)/HEAD", "HEAD") ?=> |_| "cannot install migrated HEAD"
-    let mut cfg = config_text(dir)?
-    cfg = config_set(cfg, "core.repositoryformatversion", "1", false)?
-    cfg = config_set(cfg, "extensions.refstorage", "reftable", false)?
-    write_config(mut repo, cfg)
+    sync_dir_safe(dir, hard, "cannot sync Git directory")
 }
 
 fn apply_files_migration(
     mut repo: Repository,
     temp: String,
     refs: List[(String, String)],
+    take packed_bytes: Bytes,
+    take cfg_lock: lockfile.Lock,
+    take tables_lock: lockfile.Lock,
+    take packed_lock: lockfile.Lock,
+    take head_lock: lockfile.Lock,
+    hard: bool,
 ) -> Result[(), String] waits {
     let dir = repo.common
-    let _ = std.dir.remove_all(dir, "refs")
-    host.rename_dir(dir, "\(temp)/refs", "refs") ?=> |_| "cannot install migrated refs"
-    let _ = std.dir.remove_all(dir, "logs")
+    publish_migrated_lock(
+        take packed_lock,
+        "packed-refs",
+        packed_bytes,
+        hard,
+        "cannot install migrated packed-refs",
+    )?
+    if result.is_ok(host.stat(dir, "logs")) {
+        std.dir.remove_all(dir, "logs") ?=> |_| "cannot clear stale logs directory"
+    }
     if result.is_ok(host.stat(dir, "\(temp)/logs")) {
         host.rename_dir(dir, "\(temp)/logs", "logs") ?=> |_| "cannot install migrated logs"
     }
-    for (name, _) in refs {
-        if !string.starts_with(name, "refs/") {
-            host.rename(dir, "\(temp)/\(name)", name)
-                ?=> |_| "cannot install migrated reference '\(name)'"
+    let _ = std.dir.create_dir_all(dir, "refs") ?=> |_| "cannot create refs directory"
+    clear_dir_children(dir, "refs")?
+    start_folders(dir, ["refs", "refs/heads", "refs/tags"])?
+    let mut head_value: Option[String] = None
+    for (name, value) in refs {
+        if name == "HEAD" {
+            head_value = Some(clone(value))
+            continue
         }
+        if string.starts_with(name, "refs/") {
+            if !string.starts_with(value, "ref: ") {
+                continue
+            }
+            if let Some(parent) = std.path.parent(name) {
+                let _ = std.dir.create_dir_all(dir, parent)
+                    ?=> |_| "cannot create migrated reference directory"
+            }
+        }
+        host.rename(dir, "\(temp)/\(name)", name)
+            ?=> |_| "cannot install migrated reference '\(name)'"
     }
-    let _ = std.dir.remove_all(dir, "reftable")
-    let mut cfg = config_text(dir)?
+    let refs_dir = host.open_dir(dir, "refs") ?=> |_| "cannot open refs directory"
+    sync_tree_dirs(refs_dir, hard)?
+    if let Some(value) = head_value {
+        publish_migrated_lock(
+            take head_lock,
+            "HEAD",
+            raw_bytes("\(value)\n"),
+            hard,
+            "cannot install migrated HEAD",
+        )?
+    } else {
+        release_migrated_lock(take head_lock)
+    }
+    sync_dir_safe(dir, hard, "cannot sync Git directory")?
+
+    let mut cfg = config_text(repo.shared)?
     cfg = config_drop(cfg, "extensions.refstorage")
-    if config_file.count(cfg, "extensions.objectformat") == 0 {
+    if !has_other_extensions(cfg) {
         cfg = config_set(cfg, "core.repositoryformatversion", "0", false)?
     }
-    write_config(mut repo, cfg)
+    commit_config_lock(mut repo, take cfg_lock, cfg, hard)?
+
+    release_migrated_lock(take tables_lock)
+    let _ = std.dir.remove_all(dir, "reftable")
+    sync_dir_safe(dir, hard, "cannot sync Git directory")
 }

@@ -167,3 +167,197 @@ fn a_cut_leaves_a_change_in_tables_done_or_not_begun(tasks: Tasks) waits {
     }
     assert(stop > 3)
 }
+
+fn tag_of(repo: Repository, target: object.Id, name: String) -> object.Id waits {
+    let who = "A <a@example.org> 1000 +0000"
+    let body = "object \(object.hex(target))\ntype commit\ntag \(name)\ntagger \(who)\n\n\(name)\n"
+    result.unwrap(write(repo, Tag, string.as_bytes(body)))
+}
+
+fn prepare_migration_repo(d: Dir) -> (object.Id, object.Id, object.Id) waits {
+    let mut repo = result.unwrap(initialize(d, true, Sha1, "main"))
+    let cfg = result.unwrap(config_set(config_raw(repo), "core.logallrefupdates", "always", false))
+    result.unwrap(write_config(mut repo, cfg))
+    let a = commit_of(repo, "a")
+    let b = commit_of(repo, "b")
+    let tag = tag_of(repo, a, "v1")
+    result
+        .unwrap(change_in_tables(
+        d,
+        [
+            edit_to("refs/heads/main", Object(clone(a))),
+            edit_to("refs/heads/side", Object(clone(a))),
+            edit_to("refs/tags/v1", Object(clone(tag))),
+            edit_to("refs/remotes/origin/HEAD", Link("refs/heads/main")),
+            edit_to("ORIG_HEAD", Object(clone(a))),
+        ],
+    ))
+    result.unwrap(change_in_tables(d, [edit_to("refs/heads/main", Object(clone(b)))]))
+    reach_disk(d)
+    (take a, take b, take tag)
+}
+
+fn run_migration(d: Dir, to_tables: bool) -> Result[(), String] waits {
+    let mut repo = open(d, d, Verified)?
+    let _ = migrate_refs(mut repo, to_tables, false)?
+    Ok(())
+}
+
+fn assert_migrated_state(d: Dir, a: object.Id, b: object.Id, tag: object.Id) -> bool waits {
+    let mut repo = result.unwrap(open(d, d, Structural))
+    let tables = repo.tables
+    let report = result.unwrap(verify_refs(mut repo, false, false, "."))
+    assert(report.status == 0 && report.fatal == None)
+    assert(result.unwrap(symbolic_target(mut repo, "HEAD", false)) == Some("refs/heads/main"))
+    assert(result.unwrap(direct(repo, "refs/heads/main")) == Some(clone(b)))
+    assert(result.unwrap(direct(repo, "refs/heads/side")) == Some(clone(a)))
+    assert(result.unwrap(direct(repo, "refs/tags/v1")) == Some(clone(tag)))
+    assert(
+        result.unwrap(symbolic_target(mut repo, "refs/remotes/origin/HEAD", false))
+            == Some("refs/heads/main"),
+    )
+    assert(result.unwrap(direct(repo, "ORIG_HEAD")) == Some(clone(a)))
+    assert(log_lines(mut repo, "refs/heads/main") == 2)
+    assert(log_lines(mut repo, "refs/heads/side") == 1)
+    tables
+}
+
+fn synced_config_commits(trace: List[std.sim.fs.IoEvent]) -> u64 {
+    let mut unsynced: Map[u64, ()] = map.new()
+    let mut commits = 0u64
+    for event in trace {
+        match event {
+            FileChanged(node) => map.insert(mut unsynced, node, ()),
+            FileSynced(node) => {
+                let _ = map.remove(mut unsynced, node)
+            },
+            Renamed(_, name, _, names) if name == b"config" => {
+                for (_, node) in names {
+                    assert(!map.contains(unsynced, node))
+                }
+                commits += 1
+            },
+            _ => (),
+        }
+    }
+    commits
+}
+
+fn check_migration_cuts(
+    tasks: Tasks,
+    c: Clock,
+    image: std.sim.fs.Fs,
+    to_tables: bool,
+    a: object.Id,
+    b: object.Id,
+    tag: object.Id,
+) -> std.sim.fs.Fs waits {
+    let (seen, seen_port) = provide.dir(bytes 65536)
+    let observed = task.spawn(tasks, bytes 8388608, (clone(image), c, take seen_port), observe_disk)
+    result.unwrap(run_migration(seen, to_tables))
+    drop(seen)
+    assert(synced_config_commits(result.unwrap(task.join(take observed))) == 1)
+    let mut stop = 0u64
+    let mut finished = false
+    let mut done_image = clone(image)
+    while !finished {
+        let (d, port) = provide.dir(bytes 65536)
+        let (
+            arm,
+            gates,
+        ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+        let (fired, _stopped): (Sender[bool], Receiver[bool]) = channel.new(1)
+        result
+            .unwrap(channel.send(
+            arm,
+            ArmStop(after: stop, scope: WriteOrBarrier, fired: take fired),
+        ))
+        let disk = task.spawn(
+            tasks,
+            bytes 8388608,
+            (clone(image), c, take port, take gates),
+            cut_disk,
+        )
+        finished = result.is_ok(run_migration(d, to_tables))
+        drop(d)
+        drop(take arm)
+        let left = result.unwrap(task.join(take disk))
+        if finished {
+            done_image = clone(left)
+        }
+        for loss in 0u64 .. 16 {
+            let mut after = clone(left)
+            if loss > 0 {
+                let mut plan = std.sim.world.plan(stop * 37 + loss)
+                std.sim.fs.crash(mut after, mut plan)
+            }
+            let (e, reopened) = std.sim.fs.mount(tasks, c, take after, 65536, bytes 8388608)
+            let tables = assert_migrated_state(e, clone(a), clone(b), clone(tag))
+            if finished && loss == 0 {
+                assert(tables == to_tables)
+            }
+            drop(e)
+            let _ = result.unwrap(task.join(take reopened))
+        }
+        stop += 1
+    }
+    assert(stop > 5)
+    take done_image
+}
+
+@test
+fn a_cut_leaves_ref_migration_in_either_format_with_every_ref_and_log(tasks: Tasks) waits {
+    let (c, _hand) = provide.clock(1, 0)
+    let (first, server) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 8388608)
+    let (a, b, tag) = prepare_migration_repo(first)
+    drop(first)
+    let mut files_image = result.unwrap(task.join(take server))
+    let mut calm = std.sim.world.plan(1)
+    std.sim.fs.crash(mut files_image, mut calm)
+    let mut tables_image = check_migration_cuts(
+        tasks,
+        c,
+        files_image,
+        true,
+        clone(a),
+        clone(b),
+        clone(tag),
+    )
+    let (
+        settled,
+        settle_server,
+    ) = std.sim.fs.mount(tasks, c, take tables_image, 65536, bytes 8388608)
+    reach_disk(settled)
+    drop(settled)
+    tables_image = result.unwrap(task.join(take settle_server))
+    let mut calm2 = std.sim.world.plan(2)
+    std.sim.fs.crash(mut tables_image, mut calm2)
+    let _ = check_migration_cuts(tasks, c, tables_image, false, a, b, tag)
+}
+
+@test
+fn migration_refuses_held_locks_without_changing_the_repository(tasks: Tasks) waits {
+    let (c, _hand) = provide.clock(1, 0)
+    let (d, server) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 8388608)
+    let (a, b, tag) = prepare_migration_repo(d)
+    for lock_path in ["config.lock", "packed-refs.lock", "HEAD.lock"] {
+        result.unwrap(std.file.write(d, lock_path, b"held"))
+        assert(result.is_err(run_migration(d, true)))
+        assert(result.is_ok(host.stat(d, lock_path)))
+        result.unwrap(host.remove(d, lock_path))
+        assert(!assert_migrated_state(d, clone(a), clone(b), clone(tag)))
+    }
+    result.unwrap(run_migration(d, true))
+    assert(assert_migrated_state(d, clone(a), clone(b), clone(tag)))
+    for lock_path in ["config.lock", "reftable/tables.list.lock", "packed-refs.lock", "HEAD.lock"] {
+        result.unwrap(std.file.write(d, lock_path, b"held"))
+        assert(result.is_err(run_migration(d, false)))
+        assert(result.is_ok(host.stat(d, lock_path)))
+        result.unwrap(host.remove(d, lock_path))
+        assert(assert_migrated_state(d, clone(a), clone(b), clone(tag)))
+    }
+    result.unwrap(run_migration(d, false))
+    assert(!assert_migrated_state(d, a, b, tag))
+    drop(d)
+    let _ = result.unwrap(task.join(take server))
+}
