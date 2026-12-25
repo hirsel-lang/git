@@ -1,0 +1,818 @@
+// Property laws verifying protocol v2, v0/v1, push_pack, and wire.Response
+// parsing produce identical results under arbitrary byte-level chunking.
+
+fn chunk_mix(state: u64) -> u64 noalloc {
+    let mut z = int.wrapping_add(state, 0x9e3779b97f4a7c15)
+    z = int.wrapping_mul(z ^ z >> 30, 0xbf58476d1ce4e5b9)
+    z = int.wrapping_mul(z ^ z >> 27, 0x94d049bb133111eb)
+    z ^ z >> 31
+}
+
+fn chunk_size(mode: u64, seed: u64, remaining: u64) -> u64 noalloc {
+    if remaining == 0 {
+        return 0
+    }
+    let rng = chunk_mix(seed)
+    let raw = match mode {
+        0 => 1u64,
+        1 => 1 + rng % 7,
+        2 => 1 + rng % 131,
+        _ => match rng % 5 {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            3 => 4,
+            _ => 5 + rng % 19,
+        },
+    }
+    order.min(raw, remaining)
+}
+
+fn chunk_slice_bytes(data: Bytes, mode: u64, seed: u64) -> List[Bytes] {
+    let mut parts: List[Bytes] = []
+    let mut at = 0u64
+    let mut rng = seed
+    let total = list.len(data)
+    while at < total {
+        rng = chunk_mix(rng)
+        let n = chunk_size(mode, rng, total - at)
+        list.push(mut parts, clone(list.slice(data, at, at + n)))
+        at += n
+    }
+    take parts
+}
+
+fn chunk_append_u32_be(mut out: Bytes, value: u64) {
+    list.push(mut out, int.narrow(value >> 24 & 255))
+    list.push(mut out, int.narrow(value >> 16 & 255))
+    list.push(mut out, int.narrow(value >> 8 & 255))
+    list.push(mut out, int.narrow(value & 255))
+}
+
+fn chunk_append_entry_head(mut out: Bytes, kind: u64, size: u64) {
+    let mut rest = size >> 4
+    let mut first = kind << 4 | size & 15
+    if rest != 0 {
+        first = first | 128
+    }
+    list.push(mut out, int.narrow(first))
+    while rest != 0 {
+        let mut byte = rest & 127
+        rest = rest >> 7
+        if rest != 0 {
+            byte = byte | 128
+        }
+        list.push(mut out, int.narrow(byte))
+    }
+}
+
+fn chunk_hash_bytes(format: object.Format, data: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    match format {
+        Sha1 => {
+            let mut sum = std.sha1.start()
+            std.sha1.add(mut sum, data, 0, list.len(data))
+            let digest = std.sha1.finish(sum)
+            list.append(mut out, inline.as_list(digest))
+        },
+        Sha256 => {
+            let mut sum = std.sha256.start()
+            std.sha256.add(mut sum, data, 0, list.len(data))
+            let digest = std.sha256.finish(sum)
+            list.append(mut out, inline.as_list(digest))
+        },
+    }
+    take out
+}
+
+fn chunk_build_pack(format: object.Format, bodies: List[Bytes]) -> Bytes {
+    let mut raw: Bytes = []
+    list.append(mut raw, b"PACK")
+    chunk_append_u32_be(mut raw, 2)
+    chunk_append_u32_be(mut raw, list.len(bodies))
+    let level = option.unwrap(std.flate.checked_level(1))
+    for body in bodies {
+        chunk_append_entry_head(mut raw, 3, list.len(body))
+        std.flate.encode(mut raw, Zlib, body, level)
+    }
+    let digest = chunk_hash_bytes(format, raw)
+    list.append(mut raw, digest)
+    take raw
+}
+
+fn chunk_write_idx(parent: Dir, mut pack: wire.Pack) -> Result[Bytes, String] waits {
+    let mut idx_name = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut idx_name, "idx_")
+    let idx_file = wire.spool(parent, mut idx_name)?
+    wire.write_index(mut pack, take idx_file)?
+    let mut idx_bytes: Bytes = []
+    std.file.read(parent, mut idx_bytes, idx_name) ?=> |_| "cannot read idx temp"
+    host.remove(parent, idx_name) ?=> |_| "cannot remove idx temp"
+    Ok(take idx_bytes)
+}
+
+fn chunk_band(mut out: Bytes, channel: u8, data: Bytes, max_payload: u64) {
+    let digits = b"0123456789abcdef"
+    let mut at = 0u64
+    while at < list.len(data) {
+        let stop = order.min(at + max_payload, list.len(data))
+        let size = stop - at + 5
+        for shift in [12u64, 8u64, 4u64, 0u64] {
+            list.push(mut out, digits[size >> shift & 15])
+        }
+        list.push(mut out, channel)
+        list.append(mut out, list.slice(data, at, stop))
+        at = stop
+    }
+}
+
+fn chunk_id(format: object.Format, seed: u64) -> object.Id {
+    object.identify(format, Blob, string.as_bytes("chunk-id-\(seed)"))
+}
+
+fn chunk_same_refs(a: List[Ref], b: List[Ref]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i].name != b[i].name
+            || a[i].id != b[i].id
+            || a[i].target != b[i].target
+            || a[i].peeled != b[i].peeled {
+            return false
+        }
+    }
+    true
+}
+
+fn chunk_same_map(a: Map[String, String], b: Map[String, String]) -> bool {
+    if map.len(a) != map.len(b) {
+        return false
+    }
+    for (k, v) in a {
+        let Some(other) = map.get(b, k) else {
+            return false
+        }
+        if other != v {
+            return false
+        }
+    }
+    true
+}
+
+type V2ChunkCase: send {
+    sha256: bool,
+    stateless: bool,
+    unborn: bool,
+    ref_count: u64,
+    blob_count: u64,
+    note_count: u64,
+    band_split: u64,
+    chunk_mode: u64,
+    seed: u64,
+}
+
+type V2Outcome {
+    version: u64,
+    format: object.Format,
+    refs: List[Ref],
+    unborn: Option[String],
+    shallow: List[object.Id],
+    unshallow: List[object.Id],
+    notes: Bytes,
+    index: Bytes,
+    bodies: List[Bytes],
+}
+
+fn run_v2_fetch(
+    parent: Dir,
+    format: object.Format,
+    stateless: bool,
+    wants: List[object.Id],
+    bodies: List[Bytes],
+    phases: List[Bytes],
+    chunked: bool,
+    mode: u64,
+    seed: u64,
+) -> Result[V2Outcome, String] waits {
+    let mut parts: List[Bytes] = []
+    if chunked {
+        let mut s = seed
+        if stateless {
+            for phase in phases {
+                s = chunk_mix(s)
+                for slice in chunk_slice_bytes(phase, mode, s) {
+                    list.push(mut parts, clone(slice))
+                }
+            }
+        } else {
+            let mut merged: Bytes = []
+            for phase in phases {
+                list.append(mut merged, phase)
+            }
+            parts = chunk_slice_bytes(merged, mode, s)
+        }
+    } else {
+        parts = clone(phases)
+    }
+    let mut at = 0u64
+    let mut notes: Bytes = []
+    let talk = scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits {
+        match step {
+            Receive => {
+                if at >= list.len(parts) {
+                    return Ok(0)
+                }
+                let n = list.len(parts[at])
+                list.append(mut into, parts[at])
+                at += 1
+                Ok(n)
+            },
+            Note => {
+                list.append(mut notes, data)
+                Ok(0)
+            },
+            _ => Ok(0),
+        }
+    }
+    let mut session = greet(talk, stateless)?
+    list_refs(talk, mut session, [])?
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let store = wire.spool(parent, mut name)?
+    let ask = Fetch(
+        wants: clone(wants),
+        shallow: [],
+        depth: Unchanged,
+        since: None,
+        without: [],
+        filter: None,
+        tags: false,
+        progress: true,
+        watch: false,
+        unpack: 1,
+        measure: None,
+        help: None,
+    )
+    let got = fetch(
+        talk,
+        mut session,
+        ask,
+        scoped fn(_common: List[object.Id], _count: u64) -> Result[List[object.Id], String] waits {
+            Ok([])
+        },
+        wire.peer_limits(),
+        take store,
+    )
+    let Ok(
+        Fetched(pack: take pack_val, shallow: take shallow, unshallow: take unshallow),
+    ) = take got else {
+        let _ = host.remove(parent, name)
+        return Error("fetch failed")
+    }
+    let mut pack = take pack_val
+    let index = chunk_write_idx(parent, mut pack)?
+    let width = object.width(format)
+    let mut read_bodies: List[Bytes] = []
+    for body in bodies {
+        let id = object.identify(format, Blob, body)
+        let raw_id = clone(list.slice(inline.as_list(object.raw_bytes(id)), 0, width))
+        let content = wire.object(mut pack, raw_id, Blob)?
+        list.push(mut read_bodies, take content)
+    }
+    drop(take pack)
+    let _ = host.remove(parent, name)
+    Ok(V2Outcome(
+        version: session.version,
+        format: session.format,
+        refs: clone(session.refs),
+        unborn: clone(session.unborn),
+        shallow: take shallow,
+        unshallow: take unshallow,
+        notes: take notes,
+        index: take index,
+        bodies: take read_bodies,
+    ))
+}
+
+fn check_v2_chunk_case(take item: std.prop.Case[V2ChunkCase, ()]) -> Result[(), String] waits {
+    let std.prop.Case(value: take c, tasks, ..) = take item
+    let format: object.Format = if c.sha256 {
+        Sha256
+    } else {
+        Sha1
+    }
+    let fmt_name = wire.format_name(format)
+    let mut hello: Bytes = []
+    if c.stateless {
+        wire.line(mut hello, "# service=git-upload-pack")
+        list.append(mut hello, b"0000")
+    }
+    wire.line(mut hello, "version 2")
+    wire.line(mut hello, "agent=chunk-law")
+    wire.line(mut hello, "ls-refs=unborn")
+    wire.line(mut hello, "fetch=shallow wait-for-done")
+    wire.line(mut hello, "object-format=\(fmt_name)")
+    list.append(mut hello, b"0000")
+
+    let mut listing: Bytes = []
+    let main_id = chunk_id(format, c.seed + 1)
+    if c.unborn {
+        wire.line(mut listing, "unborn HEAD symref-target:refs/heads/main")
+    } else {
+        wire.line(mut listing, "\(object.hex(main_id)) HEAD symref-target:refs/heads/main")
+    }
+    for i in 0u64 .. c.ref_count {
+        let id = chunk_id(format, c.seed + 10 + i * 2)
+        if i % 3 == 0 {
+            let peeled = chunk_id(format, c.seed + 11 + i * 2)
+            wire.line(mut listing, "\(object.hex(id)) refs/tags/v\(i) peeled:\(object.hex(peeled))")
+        } else {
+            wire.line(mut listing, "\(object.hex(id)) refs/heads/b\(i)")
+        }
+    }
+    list.append(mut listing, b"0000")
+
+    let mut bodies: List[Bytes] = []
+    for i in 0u64 .. c.blob_count {
+        let mut body: Bytes = []
+        let size = 17 + (c.seed + i * 73) % 257
+        for j in 0u64 .. size {
+            list.push(mut body, int.narrow((c.seed + i * 31 + j * 13) & 255))
+        }
+        list.push(mut bodies, take body)
+    }
+    let pack = chunk_build_pack(format, bodies)
+    let mut answer: Bytes = []
+    wire.line(mut answer, "shallow-info")
+    wire.line(mut answer, "shallow \(object.hex(main_id))")
+    list.append(mut answer, b"0001")
+    wire.line(mut answer, "packfile")
+    if c.note_count > 0 {
+        chunk_band(mut answer, 2, b"Counting objects: 1\n", 64)
+    }
+    let mid = list.len(pack) / 2
+    chunk_band(mut answer, 1, list.slice(pack, 0, mid), c.band_split)
+    if c.note_count > 1 {
+        chunk_band(mut answer, 2, b"Compressing objects: 100%\n", 64)
+    }
+    chunk_band(mut answer, 1, list.slice(pack, mid, list.len(pack)), c.band_split)
+    list.append(mut answer, b"0000")
+
+    let phases: List[Bytes] = [take hello, take listing, take answer]
+    let (clock, _hand) = provide.clock(1, 0)
+    let (d, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    let base = run_v2_fetch(
+        d,
+        format,
+        c.stateless,
+        [clone(main_id)],
+        bodies,
+        phases,
+        false,
+        0,
+        c.seed,
+    )
+    let frag = run_v2_fetch(
+        d,
+        format,
+        c.stateless,
+        [clone(main_id)],
+        bodies,
+        phases,
+        true,
+        c.chunk_mode,
+        c.seed,
+    )
+    drop(d)
+    let _ = result.unwrap(task.join(take server))
+    let Ok(a) = take base else {
+        return Error("baseline v2 fetch failed")
+    }
+    let Ok(b) = take frag else {
+        return Error("chunked v2 fetch failed")
+    }
+    if a.version != b.version || a.format != b.format || a.unborn != b.unborn {
+        return Error("v2 version/format/unborn differed under chunking")
+    }
+    if !chunk_same_refs(a.refs, b.refs) {
+        return Error("v2 ls-refs differed under chunking")
+    }
+    if a.shallow != b.shallow || a.unshallow != b.unshallow {
+        return Error("v2 shallow-info differed under chunking")
+    }
+    if a.notes != b.notes {
+        return Error("v2 sideband-2 notes differed under chunking")
+    }
+    if a.index != b.index || a.bodies != b.bodies {
+        return Error("v2 pack index or resolved objects differed under chunking")
+    }
+    Ok(())
+}
+
+@test
+fn protocol_v2_greet_ls_refs_and_fetch_are_invariant_under_chunking(tasks: Tasks) waits {
+    let mut cfg = std.prop.config()
+    cfg.cases = 40
+    cfg.case_steps = 80000000
+    cfg.gen_steps = 40000000
+    cfg.case_bytes = 33554432
+    let gen = std.prop.make(
+        fn(mut s: std.prop.Source) -> V2ChunkCase {
+            V2ChunkCase(
+                sha256: std.prop.below(mut s, 2) == 1,
+                stateless: std.prop.below(mut s, 2) == 1,
+                unborn: std.prop.below(mut s, 2) == 1,
+                ref_count: 1 + std.prop.below(mut s, 10),
+                blob_count: std.prop.below(mut s, 6),
+                note_count: std.prop.below(mut s, 3),
+                band_split: 7 + std.prop.below(mut s, 128),
+                chunk_mode: std.prop.below(mut s, 4),
+                seed: 1 + std.prop.below(mut s, 100000),
+            )
+        },
+        fn(c: V2ChunkCase, mut out: String) {
+            string.push(
+                mut out, "sha256=\(c.sha256) stateless=\(c.stateless) refs=\(c.ref_count) blobs=\(c.blob_count) mode=\(c.chunk_mode) seed=\(c.seed)",
+            )
+        },
+    )
+    let _ = std.prop.check_tasks(tasks, (), cfg, gen, check_v2_chunk_case)
+}
+
+type PushChunkCase: send {
+    sha256: bool,
+    stateless: bool,
+    sideband: bool,
+    unpack_fail: bool,
+    ref_count: u64,
+    cmd_count: u64,
+    chunk_mode: u64,
+    seed: u64,
+}
+
+type PushOutcome {
+    refs: List[Ref],
+    haves: List[object.Id],
+    roots: List[object.Id],
+    pushed: Pushed,
+    notes: Bytes,
+}
+
+fn run_v0_push(
+    stateless: bool,
+    commands: List[Command],
+    phases: List[Bytes],
+    chunked: bool,
+    mode: u64,
+    seed: u64,
+) -> Result[PushOutcome, String] waits {
+    let mut parts: List[Bytes] = []
+    if chunked {
+        let mut s = seed
+        if stateless {
+            for phase in phases {
+                s = chunk_mix(s)
+                for slice in chunk_slice_bytes(phase, mode, s) {
+                    list.push(mut parts, clone(slice))
+                }
+            }
+        } else {
+            let mut merged: Bytes = []
+            for phase in phases {
+                list.append(mut merged, phase)
+            }
+            parts = chunk_slice_bytes(merged, mode, s)
+        }
+    } else {
+        parts = clone(phases)
+    }
+    let mut at = 0u64
+    let mut notes: Bytes = []
+    let talk = scoped fn(step: Step, data: Bytes, mut into: Bytes) -> Result[u64, String] waits {
+        match step {
+            Receive => {
+                if at >= list.len(parts) {
+                    return Ok(0)
+                }
+                let n = list.len(parts[at])
+                list.append(mut into, parts[at])
+                at += 1
+                Ok(n)
+            },
+            Note => {
+                list.append(mut notes, data)
+                Ok(0)
+            },
+            _ => Ok(0),
+        }
+    }
+    let mut session = greet(talk, stateless)?
+    let pushed = push(
+        talk,
+        mut session,
+        commands,
+        scoped fn(put: scoped fn(Bytes) -> Result[(), String] waits) -> Result[(), String] waits {
+            put(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00")
+        },
+        PushTerms(certificate: None, atomic: false, quiet: false, options: [], shallow: []),
+    )
+        ?=> |_| "push failed"
+    Ok(PushOutcome(
+        refs: clone(session.refs),
+        haves: clone(session.haves),
+        roots: clone(session.roots),
+        pushed: take pushed,
+        notes: take notes,
+    ))
+}
+
+fn check_v0_push_chunk_case(
+    take item: std.prop.Case[PushChunkCase, ()],
+) -> Result[(), String] waits {
+    let std.prop.Case(value: take c, ..) = take item
+    let format: object.Format = if c.sha256 {
+        Sha256
+    } else {
+        Sha1
+    }
+    let fmt_name = wire.format_name(format)
+    let sb = if c.sideband {
+        " side-band-64k"
+    } else {
+        ""
+    }
+    let mut hello: Bytes = []
+    if c.stateless {
+        wire.line(mut hello, "# service=git-receive-pack")
+        list.append(mut hello, b"0000")
+    }
+    let head_id = chunk_id(format, c.seed + 1)
+    wire.line(
+        mut hello, "\(object.hex(head_id)) HEAD\0report-status delete-refs ofs-delta symref=HEAD:refs/heads/main object-format=\(fmt_name)\(sb)",
+    )
+    for i in 0u64 .. c.ref_count {
+        let id = chunk_id(format, c.seed + 20 + i * 2)
+        wire.line(mut hello, "\(object.hex(id)) refs/heads/r\(i)")
+        if i % 3 == 0 {
+            let peeled = chunk_id(format, c.seed + 21 + i * 2)
+            wire.line(mut hello, "\(object.hex(peeled)) refs/heads/r\(i)^{}")
+        }
+    }
+    wire.line(mut hello, "\(object.hex(chunk_id(format, c.seed + 99))) .have")
+    wire.line(mut hello, "shallow \(object.hex(head_id))")
+    list.append(mut hello, b"0000")
+
+    let mut commands: List[Command] = []
+    let mut inner: Bytes = []
+    wire.line(
+        mut inner,
+        if c.unpack_fail {
+            "unpack index-pack failed"
+        } else {
+            "unpack ok"
+        },
+    )
+    for i in 0u64 .. c.cmd_count {
+        let name = "refs/heads/p\(i)"
+        let old_id = chunk_id(format, c.seed + 200 + i)
+        let new_id = chunk_id(format, c.seed + 300 + i)
+        list.push(mut commands, Command(name: clone(name), old: Some(old_id), new: Some(new_id)))
+        if (c.seed + i) % 3 == 0 {
+            wire.line(mut inner, "ng \(name) non-fast-forward")
+        } else {
+            wire.line(mut inner, "ok \(name)")
+        }
+    }
+    list.append(mut inner, b"0000")
+    let mut report_wire: Bytes = []
+    if c.sideband {
+        chunk_band(mut report_wire, 2, b"remote: checking connectivity\n", 19)
+        chunk_band(mut report_wire, 1, inner, 23)
+        chunk_band(mut report_wire, 2, b"remote: done\n", 19)
+        list.append(mut report_wire, b"0000")
+    } else {
+        report_wire = take inner
+    }
+    let phases: List[Bytes] = [take hello, take report_wire]
+    let base = run_v0_push(c.stateless, commands, phases, false, 0, c.seed)?
+    let frag = run_v0_push(c.stateless, commands, phases, true, c.chunk_mode, c.seed)?
+    if !chunk_same_refs(base.refs, frag.refs)
+        || base.haves != frag.haves
+        || base.roots != frag.roots {
+        return Error("v0 greet refs/haves/roots differed under chunking")
+    }
+    if base.pushed.unpack != frag.pushed.unpack
+        || !chunk_same_map(base.pushed.refused, frag.pushed.refused)
+        || base.pushed.silent != frag.pushed.silent
+        || base.pushed.end != frag.pushed.end {
+        return Error("v0 push report differed under chunking")
+    }
+    if base.notes != frag.notes {
+        return Error("v0 push sideband notes differed under chunking")
+    }
+    Ok(())
+}
+
+@test
+fn protocol_v0_greet_and_push_report_are_invariant_under_chunking(tasks: Tasks) waits {
+    let mut cfg = std.prop.config()
+    cfg.cases = 40
+    cfg.case_steps = 60000000
+    cfg.gen_steps = 30000000
+    cfg.case_bytes = 33554432
+    let gen = std.prop.make(
+        fn(mut s: std.prop.Source) -> PushChunkCase {
+            PushChunkCase(
+                sha256: std.prop.below(mut s, 2) == 1,
+                stateless: std.prop.below(mut s, 2) == 1,
+                sideband: std.prop.below(mut s, 2) == 1,
+                unpack_fail: std.prop.below(mut s, 3) == 0,
+                ref_count: 1 + std.prop.below(mut s, 8),
+                cmd_count: 1 + std.prop.below(mut s, 6),
+                chunk_mode: std.prop.below(mut s, 4),
+                seed: 1 + std.prop.below(mut s, 100000),
+            )
+        },
+        fn(c: PushChunkCase, mut out: String) {
+            string.push(
+                mut out, "sha256=\(c.sha256) sb=\(c.sideband) refs=\(c.ref_count) cmds=\(c.cmd_count) mode=\(c.chunk_mode)",
+            )
+        },
+    )
+    let _ = std.prop.check_tasks(tasks, (), cfg, gen, check_v0_push_chunk_case)
+}
+
+type StreamChunkCase: send {
+    sha256: bool,
+    cmd_count: u64,
+    blob_count: u64,
+    chunk_mode: u64,
+    seed: u64,
+}
+
+fn run_push_pack_stream(
+    parent: Dir,
+    format: object.Format,
+    wire_bytes: Bytes,
+    chunked: bool,
+    mode: u64,
+    seed: u64,
+) -> Result[(List[String], Bytes), String] waits {
+    let parts = if chunked {
+        chunk_slice_bytes(wire_bytes, mode, seed)
+    } else {
+        [clone(wire_bytes)]
+    }
+    let mut at = 0u64
+    let talk = scoped fn(step: Step, _data: Bytes, mut into: Bytes) -> Result[u64, String] waits {
+        if step != Receive || at >= list.len(parts) {
+            return Ok(0)
+        }
+        let n = list.len(parts[at])
+        list.append(mut into, parts[at])
+        at += 1
+        Ok(n)
+    }
+    let mut s = new_session(false)
+    let mut lines: List[String] = []
+    while let Some(line) = push_line(talk, mut s)? {
+        list.push(mut lines, take line)
+    }
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let store = wire.spool(parent, mut name)?
+    let mut stream = wire.stream(format, wire.peer_limits(), take store)
+    push_pack(talk, mut s, mut stream)?
+    let mut pack = wire.close_pack(take stream)?
+    let idx = chunk_write_idx(parent, mut pack)?
+    drop(take pack)
+    let _ = host.remove(parent, name)
+    Ok((take lines, take idx))
+}
+
+fn run_wire_upload(
+    parent: Dir,
+    format: object.Format,
+    payload: Bytes,
+    chunked: bool,
+    mode: u64,
+    seed: u64,
+) -> Result[Bytes, String] waits {
+    let parts = if chunked {
+        chunk_slice_bytes(payload, mode, seed)
+    } else {
+        [clone(payload)]
+    }
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let store = wire.spool(parent, mut name)?
+    let mut resp = wire.response(Upload(format, "HEAD"), false, Some(take store))
+    let mut b = wire.budget("chunk-law", wire.peer_limits())
+    let mut done = false
+    for part in parts {
+        done = wire.consume(mut resp, mut b, part)?
+    }
+    if !done {
+        let _ = host.remove(parent, name)
+        return Error("wire.Response did not finish")
+    }
+    let wire.Received(take pack_val) = wire.finish(take resp)? else {
+        let _ = host.remove(parent, name)
+        return Error("expected Received pack")
+    }
+    let mut pack = take pack_val
+    let idx = chunk_write_idx(parent, mut pack)?
+    drop(take pack)
+    let _ = host.remove(parent, name)
+    Ok(take idx)
+}
+
+fn check_stream_chunk_case(
+    take item: std.prop.Case[StreamChunkCase, ()],
+) -> Result[(), String] waits {
+    let std.prop.Case(value: take c, tasks, ..) = take item
+    let format: object.Format = if c.sha256 {
+        Sha256
+    } else {
+        Sha1
+    }
+    let mut bodies: List[Bytes] = []
+    for i in 0u64 .. c.blob_count {
+        let mut body: Bytes = []
+        let size = 32 + (c.seed + i * 97) % 512
+        for j in 0u64 .. size {
+            list.push(mut body, int.narrow((c.seed + i * 19 + j * 7) & 255))
+        }
+        list.push(mut bodies, take body)
+    }
+    let pack = chunk_build_pack(format, bodies)
+
+    // 1. push_line + push_pack (pkt-line commands followed immediately by raw pack bytes).
+    let mut push_wire: Bytes = []
+    for i in 0u64 .. c.cmd_count {
+        let old_id = chunk_id(format, c.seed + i)
+        let new_id = chunk_id(format, c.seed + 50 + i)
+        wire.line(mut push_wire, "\(object.hex(old_id)) \(object.hex(new_id)) refs/heads/s\(i)")
+    }
+    list.append(mut push_wire, b"0000")
+    list.append(mut push_wire, pack)
+
+    // 2. wire.Response Upload framing over sideband packets.
+    let mut upload_wire: Bytes = []
+    wire.line(mut upload_wire, "packfile")
+    chunk_band(mut upload_wire, 2, b"progress\n", 17)
+    chunk_band(mut upload_wire, 1, pack, 37)
+    list.append(mut upload_wire, b"0000")
+
+    let (clock, _hand) = provide.clock(1, 0)
+    let (d, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    let p_base = run_push_pack_stream(d, format, push_wire, false, 0, c.seed)
+    let p_frag = run_push_pack_stream(d, format, push_wire, true, c.chunk_mode, c.seed)
+    let w_base = run_wire_upload(d, format, upload_wire, false, 0, c.seed)
+    let w_frag = run_wire_upload(d, format, upload_wire, true, c.chunk_mode, c.seed)
+    drop(d)
+    let _ = result.unwrap(task.join(take server))
+    let Ok((base_lines, base_idx)) = take p_base else {
+        return Error("baseline push_pack failed")
+    }
+    let Ok((frag_lines, frag_idx)) = take p_frag else {
+        return Error("chunked push_pack failed")
+    }
+    if base_lines != frag_lines || base_idx != frag_idx {
+        return Error("push_line/push_pack differed under chunking")
+    }
+    let Ok(w_base_idx) = take w_base else {
+        return Error("baseline wire.Response upload failed")
+    }
+    let Ok(w_frag_idx) = take w_frag else {
+        return Error("chunked wire.Response upload failed")
+    }
+    if w_base_idx != w_frag_idx || w_base_idx != base_idx {
+        return Error("wire.Response upload index differed under chunking")
+    }
+    Ok(())
+}
+
+@test
+fn protocol_push_pack_and_wire_response_are_invariant_under_chunking(tasks: Tasks) waits {
+    let mut cfg = std.prop.config()
+    cfg.cases = 40
+    cfg.case_steps = 80000000
+    cfg.gen_steps = 40000000
+    cfg.case_bytes = 33554432
+    let gen = std.prop.make(
+        fn(mut s: std.prop.Source) -> StreamChunkCase {
+            StreamChunkCase(
+                sha256: std.prop.below(mut s, 2) == 1,
+                cmd_count: 1 + std.prop.below(mut s, 5),
+                blob_count: 1 + std.prop.below(mut s, 6),
+                chunk_mode: std.prop.below(mut s, 4),
+                seed: 1 + std.prop.below(mut s, 100000),
+            )
+        },
+        fn(c: StreamChunkCase, mut out: String) {
+            string.push(
+                mut out, "sha256=\(c.sha256) cmds=\(c.cmd_count) blobs=\(c.blob_count) mode=\(c.chunk_mode)",
+            )
+        },
+    )
+    let _ = std.prop.check_tasks(tasks, (), cfg, gen, check_stream_chunk_case)
+}
