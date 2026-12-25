@@ -4,6 +4,17 @@
 
 type TableSource = StoredTable(HostFile) | PendingTable(Bytes)
 
+type TableBlockCache {
+    blocks: Map[(u64, u64), TableBlock],
+    order: List[(u64, u64)],
+    head: u64,
+    bytes: u64,
+}
+
+fn empty_block_cache() -> TableBlockCache {
+    TableBlockCache(blocks: map.new(), order: [], head: 0, bytes: 0)
+}
+
 type TableFile {
     name: String,
     file: TableSource,
@@ -19,6 +30,10 @@ type TableFile {
     lookup: Option[(Bytes, TableCursor)],
     objects: TablePart,
     logs: TablePart,
+    index_cache: TableBlockCache,
+    data_cache: TableBlockCache,
+    decoder: Option[std.flate.Decoder],
+    scratch: Bytes,
 }
 
 // Where the blocks of one kind are, and the first block of their index. Zero stands for no index.
@@ -28,6 +43,7 @@ type TablePart: plain {
     to: u64,
     index: u64,
     index_end: u64,
+    data_end: u64,
 }
 
 type TableBlock {
@@ -60,8 +76,94 @@ const TABLE_BLOCK_LIMIT: u64 = 16777215
 
 const TABLE_PAGE: u64 = 4096
 
+// Bounded decoded block caches so repeated seeks skip disk reads and inflation without RSS growth.
+const TABLE_INDEX_CACHE_BYTES: u64 = 262144
+
+const TABLE_INDEX_CACHE_SLOTS: u64 = 64
+
+const TABLE_DATA_CACHE_BYTES: u64 = 524288
+
+const TABLE_DATA_CACHE_SLOTS: u64 = 128
+
+const TABLE_CACHE_BLOCK_MAX: u64 = 131072
+
 // Levels of an index, far more than files of any size need.
 const TABLE_LEVELS: u64 = 16
+
+fn cache_get(cache: TableBlockCache, key: (u64, u64)) -> Option[TableBlock] {
+    if map.is_empty(cache.blocks) {
+        return None
+    }
+    if let Some(block) = map.get(cache.blocks, key) {
+        return Some(clone(block))
+    }
+    None
+}
+
+fn cache_put(
+    mut cache: TableBlockCache,
+    key: (u64, u64),
+    block: TableBlock,
+    max_bytes: u64,
+    max_slots: u64,
+) {
+    let cost = list.len(block.raw)
+    if cost > TABLE_CACHE_BLOCK_MAX || map.contains(cache.blocks, key) {
+        return
+    }
+    while (cache.bytes + cost > max_bytes || map.len(cache.blocks) >= max_slots)
+        && cache.head < list.len(cache.order) {
+        let old = cache.order[cache.head]
+        cache.head += 1
+        if let Some(removed) = map.remove(mut cache.blocks, old) {
+            cache.bytes -= list.len(removed.raw)
+        }
+    }
+    if cache.head >= 64 && cache.head * 2 >= list.len(cache.order) {
+        let rem = list.len(cache.order) - cache.head
+        if rem > 0 {
+            list.copy_within(mut cache.order, cache.head, 0, rem)
+        }
+        list.truncate(mut cache.order, rem)
+        cache.head = 0
+    }
+    if cache.bytes + cost <= max_bytes {
+        map.insert(mut cache.blocks, key, clone(block))
+        list.push(mut cache.order, key)
+        cache.bytes += cost
+    }
+}
+
+fn cached_data_end(t: TableFile, part: TablePart) -> u64 noalloc {
+    if part.data_end != 0 {
+        return part.data_end
+    }
+    let saved = if part.kind == b'r' {
+        t.refs
+    } else if part.kind == b'o' {
+        t.objects
+    } else {
+        t.logs
+    }
+    if saved.kind == part.kind && saved.from == part.from && saved.index == part.index {
+        saved.data_end
+    } else {
+        0
+    }
+}
+
+fn remember_data_end(mut t: TableFile, part: TablePart, end: u64) noalloc {
+    if part.kind == b'r' && t.refs.from == part.from && t.refs.index == part.index {
+        t.refs.data_end = end
+        t.refs.to = end
+    } else if part.kind == b'o' && t.objects.from == part.from && t.objects.index == part.index {
+        t.objects.data_end = end
+        t.objects.to = end
+    } else if part.kind == b'g' && t.logs.from == part.from && t.logs.index == part.index {
+        t.logs.data_end = end
+        t.logs.to = end
+    }
+}
 
 fn table_damaged(name: String, what: String) -> String {
     "reference table '\(name)' is damaged: \(what)"
@@ -230,6 +332,7 @@ fn read_ref_table(
             },
             index: starts[0],
             index_end: ends[0],
+            data_end: 0,
         ),
         objects: TablePart(
             kind: b'o',
@@ -241,6 +344,7 @@ fn read_ref_table(
             },
             index: starts[2],
             index_end: ends[2],
+            data_end: 0,
         ),
         logs: TablePart(
             kind: b'g',
@@ -252,12 +356,24 @@ fn read_ref_table(
             },
             index: starts[4],
             index_end: ends[4],
+            data_end: 0,
         ),
+        index_cache: empty_block_cache(),
+        data_cache: empty_block_cache(),
+        decoder: None,
+        scratch: [],
     )))
 }
 
 // Reads the block at `at`, which has to end by `to`.
 fn read_table_block(mut t: TableFile, at: u64, to: u64) -> Result[TableBlock, String] waits {
+    let key = (at, to)
+    if let Some(take cached) = cache_get(t.index_cache, key) {
+        return Ok(take cached)
+    }
+    if let Some(take cached) = cache_get(t.data_cache, key) {
+        return Ok(take cached)
+    }
     // The first block counts from the start of the file.
     let base = if at == 0 {
         t.head
@@ -268,35 +384,40 @@ fn read_table_block(mut t: TableFile, at: u64, to: u64) -> Result[TableBlock, St
     if room < base + 4 {
         return Error(table_damaged(t.name, "a block is cut off"))
     }
-    let mut raw: Bytes = []
     let page = order.min(room, order.max(t.aligned, TABLE_PAGE))
-    if !table_bytes(mut t.file, at, page, mut raw) {
+    if !table_bytes(mut t.file, at, page, mut t.scratch) {
         return Error(table_damaged(t.name, "a block is cut off"))
     }
-    let kind = raw[base]
-    let size = big_endian(raw, base + 1, 3)
+    let kind = t.scratch[base]
+    let size = big_endian(t.scratch, base + 1, 3)
     if size < base + 4 + 5 {
         return Error(table_damaged(t.name, "a block is too short"))
     }
     let mut next = at + size
+    let mut raw: Bytes = []
     if kind == b'g' {
-        next = inflate_table_block(mut t, mut raw, at, base + 4, room, size)?
+        let (after, take inflated) = inflate_table_block(mut t, at, base + 4, room, size)?
+        next = after
+        raw = take inflated
     } else {
         if size > room {
             return Error(table_damaged(t.name, "a block is cut off"))
         }
-        if size > list.len(raw) && !table_bytes(mut t.file, at, size, mut raw) {
+        let have = list.len(t.scratch)
+        if size <= have {
+            raw = list.with_capacity(size)
+            list.append(mut raw, list.slice(t.scratch, 0, size))
+        } else if !table_bytes(mut t.file, at, size, mut raw) {
             return Error(table_damaged(t.name, "a block is cut off"))
         }
         if t.aligned != 0 && next < to && size % t.aligned != 0 {
-            let filler = if size < list.len(raw) {
-                raw[size]
+            let filler = if size < have {
+                t.scratch[size]
             } else {
-                let mut one: Bytes = []
-                if !table_bytes(mut t.file, next, 1, mut one) {
+                if !table_bytes(mut t.file, next, 1, mut t.scratch) {
                     return Error(table_damaged(t.name, "a block is cut off"))
                 }
-                one[0]
+                t.scratch[0]
             }
             if filler == 0 {
                 next = order.min(to, next + (t.aligned - size % t.aligned))
@@ -308,7 +429,7 @@ fn read_table_block(mut t: TableFile, at: u64, to: u64) -> Result[TableBlock, St
     if restarts == 0 || restarts * 3 + 2 > size - base - 4 {
         return Error(table_damaged(t.name, "a block has no room for its records"))
     }
-    Ok(TableBlock(
+    let block = TableBlock(
         kind,
         raw: take raw,
         at,
@@ -316,38 +437,62 @@ fn read_table_block(mut t: TableFile, at: u64, to: u64) -> Result[TableBlock, St
         stop: size - 2 - restarts * 3,
         restarts,
         next,
-    ))
+    )
+    if kind == b'i' {
+        cache_put(mut t.index_cache, key, block, TABLE_INDEX_CACHE_BYTES, TABLE_INDEX_CACHE_SLOTS)
+    } else {
+        cache_put(mut t.data_cache, key, block, TABLE_DATA_CACHE_BYTES, TABLE_DATA_CACHE_SLOTS)
+    }
+    Ok(take block)
 }
 
-// Replaces the start of a block of logs, of which `plain` bytes are not packed, by the whole block,
-// and says where the next one starts.
+// Unpacks a block of logs from `t.scratch`, of which `plain` bytes are not packed, and says
+// where the next block starts. Reuses the table's zlib decoder and scratch buffer.
 fn inflate_table_block(
     mut t: TableFile,
-    mut raw: Bytes,
     at: u64,
     plain: u64,
     room: u64,
     size: u64,
-) -> Result[u64, String] waits {
+) -> Result[(u64, Bytes), String] waits {
     // What does not get smaller is stored with a few bytes for each part.
     let most = order.min(room, size + size / 1024 + 64)
-    if most > list.len(raw) && !table_bytes(mut t.file, at, most, mut raw) {
+    if most > list.len(t.scratch) && !table_bytes(mut t.file, at, most, mut t.scratch) {
         return Error(table_damaged(t.name, "a block is cut off"))
     }
     let mut out: Bytes = []
     let Ok(()) = list.try_reserve(mut out, size + 1) else {
         return Error("out of memory reading reference table '\(t.name)'")
     }
-    list.append(mut out, list.slice(raw, 0, plain))
-    let mut decoder = std.flate.decoder(Zlib)
-    let Ok(step) = std.flate.decode_step(mut decoder, mut out, raw, plain, list.len(raw)) else {
-        return Error(table_damaged(t.name, "a block of logs cannot be unpacked"))
+    list.append(mut out, list.slice(t.scratch, 0, plain))
+    let mut decoder = match replace(mut t.decoder, None) {
+        Some(take existing) => take existing,
+        None => std.flate.decoder(Zlib),
+    }
+    let step = match std.flate.decode_step(
+        mut decoder,
+        mut out,
+        t.scratch,
+        plain,
+        list.len(t.scratch),
+    ) {
+        Ok(step) => step,
+        Error(_) => {
+            if list.capacity(t.scratch) > TABLE_CACHE_BLOCK_MAX {
+                t.scratch = []
+            }
+            return Error(table_damaged(t.name, "a block of logs cannot be unpacked"))
+        },
+    }
+    if list.capacity(t.scratch) > TABLE_CACHE_BLOCK_MAX {
+        t.scratch = []
     }
     if step.stop != Done || list.len(out) != size {
         return Error(table_damaged(t.name, "a block of logs has the wrong size"))
     }
-    raw = take out
-    Ok(at + plain + step.consumed)
+    std.flate.next_member(mut decoder)
+    t.decoder = Some(take decoder)
+    Ok((at + plain + step.consumed, take out))
 }
 
 // A number of the format, and where it ends.
@@ -650,6 +795,11 @@ fn search_index(
     mut part: TablePart,
     key: Bytes,
 ) -> Result[Option[u64], String] waits {
+    let known_end = cached_data_end(t, part)
+    if known_end != 0 {
+        part.to = known_end
+        part.data_end = known_end
+    }
     let mut at = part.index
     let mut root = true
     for _ in 0u64 .. TABLE_LEVELS {
@@ -659,8 +809,11 @@ fn search_index(
         }
         let next = block.next
         let mut c = cursor_at(part, take block)
-        if at == part.index {
-            part.to = table_data_end(mut t, mut c)?
+        if at == part.index && part.data_end == 0 {
+            let end = table_data_end(mut t, mut c)?
+            part.to = end
+            part.data_end = end
+            remember_data_end(mut t, part, end)
         }
         if !seek_in_block(mut c, t, key)? {
             if !root || next >= part.index_end {
