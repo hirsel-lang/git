@@ -178,7 +178,13 @@ narrow-refusal: stock-git
 	trap 'rm -rf -- "$$work"' EXIT; \
 	export HOME="$$work" GIT_CONFIG_NOSYSTEM=1; \
 	export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="*"; \
-	$(MAKE) --no-print-directory install WORKSPACE_ROOT="$$work/in" DEST="$$work/bin"; \
+	if ! $(MAKE) --no-print-directory install WORKSPACE_ROOT="$$work/in" DEST="$$work/bin" </dev/null >"$$work/review" 2>&1; then \
+		grep -Fq "Dir  $$work/in, read and write" "$$work/review" || { cat "$$work/review" >&2; exit 1; }; \
+		! grep -Fq "Dir  /, read and write" "$$work/review" || { cat "$$work/review" >&2; exit 1; }; \
+		approve=$$(sed -n 's/.*--approve \(sha256:[0-9a-f]*\).*/\1/p' "$$work/review" | tail -n 1); \
+		test -n "$$approve" || { cat "$$work/review" >&2; exit 1; }; \
+		$(MAKE) --no-print-directory install WORKSPACE_ROOT="$$work/in" DEST="$$work/bin" APPROVE="$$approve" </dev/null; \
+	fi; \
 	git init -q "$$work/in"; git init -q "$$work/out"; ln -s ../out "$$work/in/link"; \
 	try() { \
 		dir=$$1; shift; status=0; \

@@ -11,7 +11,13 @@
 GIT_HTTPS ?=
 .PHONY: git-https
 git-https:
-	@mkdir -p target; "$${HIRSEL:-hirsel}" build tools/git_https --frozen --grant 'Exec=host' --approve sha256:13f6c3d84caecb3d1a1ca5ab2aa9b7ecb0f471f9a6bd2ed662aa489731cd9252 -o target/git_https
+	@set -eu; mkdir -p target; \
+	case "$$(uname -s)-$$(uname -m)" in \
+		Linux-x86_64) approve=sha256:13f6c3d84caecb3d1a1ca5ab2aa9b7ecb0f471f9a6bd2ed662aa489731cd9252 ;; \
+		Linux-aarch64|Linux-arm64) approve=sha256:ce21afc9be2ee36ef5304f7bc8447c4dd48e80e2a5221c4df488844bdba3a9c4 ;; \
+		*) echo "Unsupported host for git_https approval digest: $$(uname -s)-$$(uname -m)" >&2; exit 1 ;; \
+	esac; \
+	"$${HIRSEL:-hirsel}" build tools/git_https --frozen --grant 'Exec=host' --approve "$$approve" -o target/git_https
 
 .PHONY: transport-interop
 transport-interop: stock-git $(if $(WORDING),,wording) $(if $(GIT_HTTPS)$(filter Darwin,$(shell uname -s)),,git-https)
