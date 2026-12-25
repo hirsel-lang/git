@@ -65,9 +65,13 @@ pub type BlameStats: key + plain {
 type BlameHome {
     path: object.Path,
     id: object.Id,
-    body: Option[Bytes],
+    body: BlameBody,
     runs: List[BlameRun],
 }
+
+type BlameBody = InitialText | SavedText(Bytes) | ReadText
+
+const BLAME_CACHE: u64 = 8388608
 
 // The version of the file in a neighbouring commit.
 type BlameSource {
@@ -87,6 +91,8 @@ pub opaque type Blame {
     first: u64,
     start: BlameSource,
     waiting: Map[u64, List[BlameHome]],
+    cached: u64,
+    spare: Bytes,
     queue: CommitQueue,
     turn: u64,
     // In reverse, the followed commits that come after each node.
@@ -257,9 +263,9 @@ pub fn start_blame(
     let mut fresh: Option[u64] = None
     let mut text: Bytes = []
     let mut id: Option[object.Id] = None
-    if let Some(content) = view request.content {
-        text = clone(content)
+    if let Some(take content) = replace(mut request.content, None) {
         id = Some(object.identify(repo.format, Blob, content))
+        text = take content
         let none = object.zero(repo.format)
         let place = stray_place(mut walk, none)
         start = add_node(mut walk, place)
@@ -306,6 +312,8 @@ pub fn start_blame(
         first: start,
         start: BlameSource(node: start, path: take path, id: take blob),
         waiting: map.new(),
+        cached: 0,
+        spare: [],
         queue: commit_queue(),
         turn: 0,
         after: take after,
@@ -348,9 +356,8 @@ pub fn limit_blame(mut b: Blame, ranges: List[(u64, u64)]) {
             list.push(mut runs, BlameRun(line, start: line, count, guessed: false, stuck: false))
         }
     }
-    let text = clone(b.text)
     let start = clone(b.start)
-    hand_over(mut b, start, Some(take text), take runs)
+    hand_over(mut b, start, InitialText, take runs)
 }
 
 fn blob_body(mut repo: Repository, id: object.Id) -> Result[Bytes, String] waits {
@@ -373,7 +380,14 @@ fn read_blob(
         map.insert(mut b.blobs_seen, take key, ())
         b.read_blobs += 1
     }
-    let data = blob_body(mut repo, id)?
+    let mut data = replace(mut b.spare, [])
+    if walk_check(repo) == Unverified {
+        if read_walked_into(mut repo, id, mut data)? != Blob {
+            return Error("invalid Git blob")
+        }
+    } else {
+        data = blob_body(mut repo, id)?
+    }
     if b.request.converts {
         if let Some(
             take converted,
@@ -444,12 +458,7 @@ fn bring_forward(mut b: Blame, node: u64, places: List[BlameSource]) {
     map.insert(mut b.waiting, node, take sorted)
 }
 
-fn hand_over(
-    mut b: Blame,
-    source: BlameSource,
-    take body: Option[Bytes],
-    take runs: List[BlameRun],
-) {
+fn hand_over(mut b: Blame, source: BlameSource, take body: BlameBody, take runs: List[BlameRun]) {
     if !list.is_empty(runs) {
         hand_home(
             mut b,
@@ -461,6 +470,14 @@ fn hand_over(
                 runs: take runs,
             ),
         )
+    } else if let SavedText(take unused) = take body {
+        recycle_blame(mut b, take unused)
+    }
+}
+
+fn recycle_blame(mut b: Blame, take data: Bytes) {
+    if list.capacity(data) <= BLAME_CACHE && list.capacity(data) > list.capacity(b.spare) {
+        b.spare = take data
     }
 }
 
@@ -472,11 +489,24 @@ fn hand_home(mut b: Blame, node: u64, take home: BlameHome) {
     let mut last = take home
     for take waits_there in option.unwrap_or(map.remove(mut b.waiting, node), []) {
         if waits_there.path == last.path {
-            let mut runs = clone(waits_there.runs)
+            let BlameHome(body: take previous, runs: take earlier, ..) = take waits_there
+            if let SavedText(take discarded) = take previous {
+                b.cached -= list.capacity(discarded)
+                recycle_blame(mut b, take discarded)
+            }
+            let mut runs = take earlier
             std.list.extend(mut runs, last.runs)
             last.runs = take runs
         } else {
             list.push(mut others, take waits_there)
+        }
+    }
+    if let SavedText(data) = view last.body {
+        let size = list.capacity(data)
+        if size <= BLAME_CACHE - b.cached {
+            b.cached += size
+        } else {
+            last.body = ReadText
         }
     }
     list.push(mut others, take last)
@@ -558,6 +588,9 @@ pub fn next_blame(
         let mut homes = take waiting
         let mut found: List[BlameFind] = []
         while let Some(take home) = list.pop(mut homes) {
+            if let SavedText(data) = view home.body {
+                b.cached -= list.capacity(data)
+            }
             if let Some(take find) = settle_home(mut repo, mut b, next.node, take home)? {
                 list.push(mut found, take find)
             }
@@ -628,7 +661,7 @@ fn settle_home(
             continue
         }
         let rows = changes_from(mut repo, mut b, near[i], at, path, id)?
-        if let Some(take source) = renamed_from(mut repo, near[i], rows, path, held)? {
+        if let Some(take source) = renamed_from(mut repo, near[i], rows, path, held, b.text)? {
             if source.id == id {
                 hand_over(mut b, source, take held, take runs)
                 return Ok(None)
@@ -663,10 +696,15 @@ fn settle_home(
     let mut body: Bytes = []
     list.sort_stable(mut runs, run_order)
     if !list.is_empty(near) {
-        body = if let Some(take own) = take held {
-            take own
+        let initial = if let InitialText = view held {
+            true
         } else {
-            read_blob(mut repo, mut b, at, path, id)?
+            false
+        }
+        body = match take held {
+            InitialText => replace(mut b.text, []),
+            SavedText(take own) => take own,
+            ReadText => read_blob(mut repo, mut b, at, path, id)?,
         }
         for i in 0u64 .. list.len(near) {
             if !list.is_empty(runs) {
@@ -690,7 +728,7 @@ fn settle_home(
             let mut same: List[BlameRun] = []
             let mut rest: List[BlameRun] = []
             divide_runs(runs, changed, mut same, mut rest)
-            hand_over(mut b, source, Some(take other), take same)
+            hand_over(mut b, source, SavedText(take other), take same)
             runs = take rest
         }
         // Runs that overlap here are out of order once they are split.
@@ -710,6 +748,11 @@ fn settle_home(
                 }
                 list.sort_stable(mut runs, run_order)
             }
+        }
+        if initial {
+            b.text = take body
+        } else {
+            recycle_blame(mut b, take body)
         }
         let mut small: List[BlameRun] = []
         if let Some(least) = b.request.moves {
@@ -911,7 +954,8 @@ fn renamed_from(
     near: u64,
     rows: List[Change],
     path: object.Path,
-    body: Option[Bytes],
+    body: BlameBody,
+    initial: Bytes,
 ) -> Result[Option[BlameSource], String] waits {
     let mut ends: List[Change] = []
     for row in rows {
@@ -920,8 +964,10 @@ fn renamed_from(
         }
     }
     let mut bodies: Map[object.Path, Bytes] = map.new()
-    if let Some(own) = body {
-        map.insert(mut bodies, clone(path), clone(own))
+    match view body {
+        InitialText => map.insert(mut bodies, clone(path), clone(initial)),
+        SavedText(own) => map.insert(mut bodies, clone(path), clone(own)),
+        ReadText => (),
     }
     let pairs = detect_moves(
         mut repo,
@@ -1061,13 +1107,14 @@ fn hand_blocks(
                     }
                 }
             }
+            recycle_blame(mut b, take other)
         }
         let mut left: List[BlameRun] = []
         let mut stay: List[BlameRun] = []
         for i in 0u64 .. list.len(runs) {
             if let Some((block, k)) = best[i] && block.score >= least {
                 let taken = cut_run(runs[i], block, mut left)
-                hand_over(mut b, places[k], None, [taken])
+                hand_over(mut b, places[k], ReadText, [taken])
             } else {
                 list.push(mut stay, runs[i])
             }
@@ -1541,7 +1588,7 @@ fn guess_origins(
             }
         }
     }
-    hand_over(mut b, source, Some(take old), take handed)
+    hand_over(mut b, source, SavedText(take old), take handed)
     runs = take rest
     Ok(())
 }
