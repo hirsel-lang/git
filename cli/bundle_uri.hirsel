@@ -1,6 +1,9 @@
 // The longest file that is read as a list of bundles.
 const LONGEST_LIST: u64 = 1048576
 
+// The largest bundle download permitted over HTTPS.
+const MAX_BUNDLE_BYTES: u64 = 1073741824
+
 // How deep a list may name further lists.
 const DEEPEST_LIST: u64 = 4
 
@@ -116,14 +119,54 @@ fn on_web(uri: String) -> bool {
 
 // Files on this machine and on HTTPS servers can be read. Git gives up on others in the same words.
 fn path_of(uri: String) -> Option[String] {
-    if let Some(path) = string.strip_prefix(uri, "file://") {
-        return Some(clone(path))
+    if let Some(rest) = string.strip_prefix(uri, "file://") {
+        if string.starts_with(rest, "/") {
+            return Some(clone(rest))
+        }
+        if let Some(
+            (host, tail),
+        ) = string.split_once(rest, "/") && std.string.eq_ignore_ascii_case(host, "localhost") {
+            return Some("/\(tail)")
+        }
+        return None
     }
     if string.contains(uri, "://") {
         None
     } else {
         Some(clone(uri))
     }
+}
+
+fn origin_of(uri: String) -> Option[String] {
+    let base = match string.split_once(uri, "#") {
+        Some((head, _)) => head,
+        None => view uri,
+    }
+    let Some((scheme, rest)) = string.split_once(base, "://") else {
+        return None
+    }
+    let mut end = string.byte_len(rest)
+    for mark in ["/", "?"] {
+        if let Some((host, _)) = string.split_once(rest, mark) && string.byte_len(host) < end {
+            end = string.byte_len(host)
+        }
+    }
+    let authority = string.slice(rest, 0, end)
+    let host_port = match string.rsplit_once(authority, "@") {
+        Some((_, after)) => after,
+        None => view authority,
+    }
+    let mut norm = "\(scheme)://\(host_port)"
+    string.make_ascii_lower(mut norm)
+    Some(take norm)
+}
+
+// A remote's proxy applies only when the bundle lives on the same origin as that remote.
+fn bundle_remote(home: String, uri: String, remote: String) -> String {
+    if let (Some(a), Some(b)) = (origin_of(home), origin_of(uri)) && a == b {
+        return clone(remote)
+    }
+    ""
 }
 
 // The file at an address, or none if it can't be had.
@@ -201,7 +244,7 @@ fn download(
     manner.file_beside = Some(clone(site.home))
     manner.settings = Some(clone(site.found))
     let call = network.Call(
-        bypass: proxy.check(site.rules.routes, uri, site.remote)?,
+        bypass: proxy.check(site.rules.routes, uri, bundle_remote(site.home, uri, site.remote))?,
         url: clone(uri),
         typed: false,
         quiet: true,
@@ -216,18 +259,72 @@ fn download(
             talk: scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
             _: bool,
         ) -> Result[(), String] waits {
-            let mut part: Bytes = []
-            let _ = talk(Open, b"", mut part)?
-            loop {
-                list.clear(mut part)
-                list.reserve(mut part, 65536)
-                if talk(Receive, b"", mut part)? == 0 {
-                    return Ok(())
-                }
-                host.write(mut into, part) ?=> |_| "cannot store a bundle"
-            }
+            stream_bundle(talk, mut into, MAX_BUNDLE_BYTES)
         },
     )
+}
+
+fn stream_bundle(
+    talk: scoped fn(git.protocol.Step, Bytes, mut Bytes) -> Result[u64, String] waits,
+    mut into: HostFile,
+    limit: u64,
+) -> Result[(), String] waits {
+    let mut part: Bytes = []
+    let _ = talk(Open, b"", mut part)?
+    let mut total = 0u64
+    loop {
+        list.clear(mut part)
+        list.reserve(mut part, 65536)
+        let n = talk(Receive, b"", mut part)?
+        if n == 0 {
+            return Ok(())
+        }
+        if n > limit || total > limit - n {
+            return Error("bundle download exceeded maximum size")
+        }
+        total += n
+        host.write(mut into, part) ?=> |_| "cannot store a bundle"
+    }
+}
+
+fn read_bundle_list(folder: Dir, place: String, limit: u64) -> Option[Bytes] waits {
+    let Ok(mut f) = support_location.open_place(folder, place) else {
+        return None
+    }
+    let Ok(Stat(kind: File, size, ..)) = host.stat_file(mut f) else {
+        let _ = host.close(take f)
+        return None
+    }
+    if size > limit {
+        let _ = host.close(take f)
+        return None
+    }
+    let mut raw: Bytes = []
+    let mut chunk: Bytes = list.with_capacity(65536)
+    let mut ok = true
+    loop {
+        list.clear(mut chunk)
+        match host.read(mut f, mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if n > limit || list.len(raw) > limit - n {
+                    ok = false
+                    break
+                }
+                list.append(mut raw, chunk)
+            },
+            Error(_) => {
+                ok = false
+                break
+            },
+        }
+    }
+    let _ = host.close(take f)
+    if ok {
+        Some(take raw)
+    } else {
+        None
+    }
 }
 
 fn gather(
@@ -262,35 +359,30 @@ fn gather(
             return Ok(Failed)
         },
     }
-    if let Ok(
-        Stat(size, ..),
-    ) = support_location.stat_place(held.folder, held.place) && size <= LONGEST_LIST {
+    if let Some(raw) = read_bundle_list(held.folder, held.place, LONGEST_LIST) {
         // An empty file is a list of nothing.
-        if size == 0 {
+        if list.is_empty(raw) {
             return Ok(Stored)
         }
-        let mut raw: Bytes = []
-        if result.is_ok(support_location.read_place(held.folder, mut raw, held.place)) {
-            let found = git.config_file.parse(raw)
-            match listed(found, uri, mut diagnostics) {
-                BadLine(
-                    line,
-                ) => support_errors.show(
-                    mut diagnostics, "error: bad config line \(line) in file \(held.path)\n",
-                ),
-                // Sorted by tokens, a list without any has nothing new.
-                Bundles(
-                    listing,
-                ) if listing.newest_first
-                    && !list.is_empty(listing.entries)
-                    && listing.entries[0].token == 0 => (),
-                Bundles(listing) => if depth < DEEPEST_LIST {
-                    let got = follow(mut repo, site, uri, listing, depth, fetch, mut diagnostics)?
-                    if got != Unread {
-                        return Ok(got)
-                    }
-                },
-            }
+        let found = git.config_file.parse(raw)
+        match listed(found, uri, mut diagnostics) {
+            BadLine(
+                line,
+            ) => support_errors.show(
+                mut diagnostics, "error: bad config line \(line) in file \(held.path)\n",
+            ),
+            // Sorted by tokens, a list without any has nothing new.
+            Bundles(
+                listing,
+            ) if listing.newest_first
+                && !list.is_empty(listing.entries)
+                && listing.entries[0].token == 0 => (),
+            Bundles(listing) => if depth < DEEPEST_LIST {
+                let got = follow(mut repo, site, uri, listing, depth, fetch, mut diagnostics)?
+                if got != Unread {
+                    return Ok(got)
+                }
+            },
         }
     }
     support_errors.show(
