@@ -353,3 +353,1024 @@ fn virtual_clock_racy_stat_detects_same_second_equal_size_edits(tasks: Tasks) wa
         let _ = result.unwrap(task.join(take server))
     }
 }
+
+// Forward a DirOp call to a backing Dir while optionally coercing POSIX ctime
+// to mtime (modelling coarse kernel timestamps where distinct files share exact
+// mtime/ctime/uid/size and differ only by inode) and optionally aliasing a
+// case-folded directory onto the canonical directory (modelling a case-insensitive FS
+// where two spellings resolve to the same inode).
+type FoldProxyConfig: key + send {
+    coarse_ctime: bool,
+    case_insensitive: bool,
+    fold_from: Bytes,
+    fold_to: Bytes,
+}
+
+fn fold_rewrite_path(cfg: FoldProxyConfig, raw: Bytes) -> Bytes {
+    if !cfg.case_insensitive || list.is_empty(cfg.fold_from) {
+        return clone(raw)
+    }
+    let n = list.len(cfg.fold_from)
+    if raw == cfg.fold_from {
+        return clone(cfg.fold_to)
+    }
+    if list.len(raw) > n && list.slice(raw, 0, n) == cfg.fold_from && raw[n] == b'/' {
+        let mut out = clone(cfg.fold_to)
+        list.append(mut out, list.slice(raw, n, list.len(raw)))
+        return take out
+    }
+    // Also alias parent prefix of fold_from (e.g. "a" -> "A" when fold_from is "a/b").
+    let mut at = 0u64
+    while let Some(slash) = next_slash(cfg.fold_from, at) {
+        let from_pref = list.slice(cfg.fold_from, 0, slash)
+        let to_pref = list.slice(cfg.fold_to, 0, slash)
+        if raw == from_pref {
+            return clone(to_pref)
+        }
+        at = slash + 1
+    }
+    clone(raw)
+}
+
+fn fold_rewrite_at(cfg: FoldProxyConfig, prefix: Bytes, raw: Bytes) -> Bytes {
+    if !cfg.case_insensitive || list.is_empty(cfg.fold_from) {
+        return clone(raw)
+    }
+    if list.is_empty(prefix) {
+        return fold_rewrite_path(cfg, raw)
+    }
+    let full = path_in(prefix, raw)
+    let rewritten = fold_rewrite_path(cfg, full)
+    let plen = list.len(prefix)
+    if list.len(rewritten) > plen + 1
+        && list.slice(rewritten, 0, plen) == prefix
+        && rewritten[plen] == b'/' {
+        return clone(list.slice(rewritten, plen + 1, list.len(rewritten)))
+    }
+    // Also match when prefix is already the canonical parent (e.g. prefix="A", raw="b" -> "B" when fold_from="a/b", fold_to="A/B").
+    let mut at = 0u64
+    while let Some(slash) = next_slash(cfg.fold_to, at) {
+        let to_pref = list.slice(cfg.fold_to, 0, slash)
+        if to_pref == prefix {
+            let from_rest = list.slice(cfg.fold_from, slash + 1, list.len(cfg.fold_from))
+            let to_rest = list.slice(cfg.fold_to, slash + 1, list.len(cfg.fold_to))
+            if raw == from_rest {
+                return clone(to_rest)
+            }
+            let rlen = list.len(from_rest)
+            if list.len(raw) > rlen && list.slice(raw, 0, rlen) == from_rest && raw[rlen] == b'/' {
+                let mut out = clone(to_rest)
+                list.append(mut out, list.slice(raw, rlen, list.len(raw)))
+                return take out
+            }
+        }
+        at = slash + 1
+    }
+    clone(raw)
+}
+
+fn fold_dir_prefix(dir_prefixes: Map[u64, Bytes], dir: u64) -> Bytes {
+    match map.get(dir_prefixes, dir) {
+        Some(p) => clone(p),
+        None => [],
+    }
+}
+
+fn fold_read_payload(c: Call[DirOp], field: u64, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    provide.payload(c, field, mut out)
+    take out
+}
+
+fn fold_answer(mut s: Served[DirOp], take c: Call[DirOp], r: DirReply) {
+    let _ = provide.reply(mut s, take c, provide.dir_reply(r))
+}
+
+fn fold_proxy_serve(take job: (Dir, Served[DirOp], FoldProxyConfig)) waits {
+    let (backing, take port, cfg) = take job
+    let mut s = take port
+    let mut dirs: Map[u64, Dir] = map.new()
+    let mut dir_prefixes: Map[u64, Bytes] = map.new()
+    map.insert(mut dirs, 0, backing)
+    map.insert(mut dir_prefixes, 0, [])
+    let mut files: Map[u64, HostFile] = map.new()
+    let mut listings: Map[u64, HostEntries] = map.new()
+    let mut next_id = 1u64
+
+    while let Some(take call) = provide.next(mut s) {
+        let op = provide.dir_op(call)
+        match op {
+            Open(dir, path: n, mode) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let raw = fold_read_payload(call, 1, n)
+                let p = fold_rewrite_at(cfg, fold_dir_prefix(dir_prefixes, dir), raw)
+                match host.open(d, string.lossy_utf8(p), mode) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        fold_answer(mut s, take call, File(id))
+                    },
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            OpenRegular(dir, path: n) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let raw = fold_read_payload(call, 1, n)
+                let p = fold_rewrite_at(cfg, fold_dir_prefix(dir_prefixes, dir), raw)
+                match host.open_regular_at(d, p) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        fold_answer(mut s, take call, File(id))
+                    },
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            OpenDir(dir, path: n) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let raw = fold_read_payload(call, 1, n)
+                let pref = fold_dir_prefix(dir_prefixes, dir)
+                let p = fold_rewrite_at(cfg, pref, raw)
+                match host.open_dir(d, string.lossy_utf8(p)) {
+                    Ok(child) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut dirs, id, child)
+                        let full = if list.is_empty(pref) {
+                            clone(p)
+                        } else {
+                            path_in(pref, p)
+                        }
+                        map.insert(mut dir_prefixes, id, take full)
+                        fold_answer(mut s, take call, Dir(id))
+                    },
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Stat(dir, path: n) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let raw = fold_read_payload(call, 1, n)
+                let p = fold_rewrite_at(cfg, fold_dir_prefix(dir_prefixes, dir), raw)
+                match host.stat(d, string.lossy_utf8(p)) {
+                    Ok(st) => fold_answer(mut s, take call, Stat(st)),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            PosixMetadata(dir, path: n) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let raw = fold_read_payload(call, 1, n)
+                let p = fold_rewrite_at(cfg, fold_dir_prefix(dir_prefixes, dir), raw)
+                match host.posix_metadata(d, string.lossy_utf8(p)) {
+                    Ok(mut m) => {
+                        if cfg.coarse_ctime {
+                            m.changed_ns = m.modified_ns
+                        }
+                        fold_answer(mut s, take call, PosixMetadata(m))
+                    },
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            FilePosixMetadata(file) => {
+                let Some(f) = map.get(files, file) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                match host.posix_metadata_file(f) {
+                    Ok(mut m) => {
+                        if cfg.coarse_ctime {
+                            m.changed_ns = m.modified_ns
+                        }
+                        fold_answer(mut s, take call, PosixMetadata(m))
+                    },
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            ClassifyExecutable(file) => {
+                let Some(mut f) = map.remove(mut files, file) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let res = host.classify_executable(mut f)
+                map.insert(mut files, file, take f)
+                match res {
+                    Ok(yes) => fold_answer(mut s, take call, Executable(yes)),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            EffectiveUid(dir) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                match host.effective_uid(d) {
+                    Ok(uid) => fold_answer(mut s, take call, EffectiveUid(uid)),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Mkdir(dir, path: n) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let raw = fold_read_payload(call, 1, n)
+                let p = if dir == 0 {
+                    fold_rewrite_path(cfg, raw)
+                } else {
+                    take raw
+                }
+                match host.mkdir(d, string.lossy_utf8(p)) {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Remove(dir, path: n) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let raw = fold_read_payload(call, 1, n)
+                let p = if dir == 0 {
+                    fold_rewrite_path(cfg, raw)
+                } else {
+                    take raw
+                }
+                match host.remove(d, string.lossy_utf8(p)) {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            RemoveTree(dir, path: n) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let raw = fold_read_payload(call, 1, n)
+                let p = if dir == 0 {
+                    fold_rewrite_path(cfg, raw)
+                } else {
+                    take raw
+                }
+                match host.remove_tree(d, string.lossy_utf8(p)) {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Rename(dir, from: fn_len, to: tn_len) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let fraw = fold_read_payload(call, 1, fn_len)
+                let traw = fold_read_payload(call, 2, tn_len)
+                let fp = if dir == 0 {
+                    fold_rewrite_path(cfg, fraw)
+                } else {
+                    take fraw
+                }
+                let tp = if dir == 0 {
+                    fold_rewrite_path(cfg, traw)
+                } else {
+                    take traw
+                }
+                match host.rename(d, string.lossy_utf8(fp), string.lossy_utf8(tp)) {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            RenameDir(dir, from: fn_len, to: tn_len) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let fraw = fold_read_payload(call, 1, fn_len)
+                let traw = fold_read_payload(call, 2, tn_len)
+                let fp = if dir == 0 {
+                    fold_rewrite_path(cfg, fraw)
+                } else {
+                    take fraw
+                }
+                let tp = if dir == 0 {
+                    fold_rewrite_path(cfg, traw)
+                } else {
+                    take traw
+                }
+                match host.rename_dir(d, string.lossy_utf8(fp), string.lossy_utf8(tp)) {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            SyncDir(dir) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                match host.sync_dir(d) {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            SyncDirAt(dir, path: n) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let raw = fold_read_payload(call, 1, n)
+                let p = if dir == 0 {
+                    fold_rewrite_path(cfg, raw)
+                } else {
+                    take raw
+                }
+                match host.sync_dir_at(d, string.lossy_utf8(p)) {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Entries(dir, path: n) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let at = if n == 0 {
+                    None
+                } else {
+                    let raw = fold_read_payload(call, 1, n)
+                    let p = fold_rewrite_at(cfg, fold_dir_prefix(dir_prefixes, dir), raw)
+                    Some(string.lossy_utf8(p))
+                }
+                match host.entries(d, at) {
+                    Ok(take h) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut listings, id, take h)
+                        fold_answer(mut s, take call, Entries(id))
+                    },
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            NextEntries(entries, room) => {
+                let Some(mut h) = map.remove(mut listings, entries) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let mut buf: Bytes = list.with_capacity(room)
+                let res = host.next_entries(mut h, mut buf)
+                map.insert(mut listings, entries, take h)
+                match res {
+                    Ok(count) => {
+                        let mut c = take call
+                        let _ = provide.fill(mut s, mut c, buf)
+                        fold_answer(mut s, take c, Count(count))
+                    },
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Read(file, room) => {
+                let Some(mut f) = map.remove(mut files, file) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let mut buf: Bytes = list.with_capacity(room)
+                let res = host.read(mut f, mut buf)
+                map.insert(mut files, file, take f)
+                match res {
+                    Ok(got) => {
+                        let mut c = take call
+                        let _ = provide.fill(mut s, mut c, buf)
+                        fold_answer(mut s, take c, Count(got))
+                    },
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            ReadAt(file, at, room) => {
+                let Some(mut f) = map.remove(mut files, file) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let mut buf: Bytes = list.with_capacity(room)
+                let res = host.read_at(mut f, at, mut buf)
+                map.insert(mut files, file, take f)
+                match res {
+                    Ok(got) => {
+                        let mut c = take call
+                        let _ = provide.fill(mut s, mut c, buf)
+                        fold_answer(mut s, take c, Count(got))
+                    },
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Write(file, len) => {
+                let Some(mut f) = map.remove(mut files, file) else {
+                    fold_answer(
+                        mut s,
+                        take call,
+                        WriteFailed(WriteError(error: NotFound, written: 0)),
+                    )
+                    continue
+                }
+                let data = fold_read_payload(call, 1, len)
+                let res = host.write(mut f, data)
+                map.insert(mut files, file, take f)
+                match res {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, WriteFailed(e)),
+                }
+            },
+            WriteAt(file, at, len) => {
+                let Some(mut f) = map.remove(mut files, file) else {
+                    fold_answer(
+                        mut s,
+                        take call,
+                        WriteFailed(WriteError(error: NotFound, written: 0)),
+                    )
+                    continue
+                }
+                let data = fold_read_payload(call, 1, len)
+                let res = host.write_at(mut f, at, data)
+                map.insert(mut files, file, take f)
+                match res {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, WriteFailed(e)),
+                }
+            },
+            StatFile(file) => {
+                let Some(mut f) = map.remove(mut files, file) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let res = host.stat_file(mut f)
+                map.insert(mut files, file, take f)
+                match res {
+                    Ok(st) => fold_answer(mut s, take call, Stat(st)),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Sync(file) => {
+                let Some(mut f) = map.remove(mut files, file) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let res = host.sync(mut f)
+                map.insert(mut files, file, take f)
+                match res {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            TryLock(file) => {
+                let Some(mut f) = map.remove(mut files, file) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let res = host.try_lock(mut f)
+                map.insert(mut files, file, take f)
+                match res {
+                    Ok(yes) => fold_answer(mut s, take call, Locked(yes)),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            TryLockShared(file) => {
+                let Some(mut f) = map.remove(mut files, file) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let res = host.try_lock_shared(mut f)
+                map.insert(mut files, file, take f)
+                match res {
+                    Ok(yes) => fold_answer(mut s, take call, Locked(yes)),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Unlock(file) => {
+                let Some(mut f) = map.remove(mut files, file) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let res = host.unlock(mut f)
+                map.insert(mut files, file, take f)
+                match res {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Close(file) => {
+                if let Some(take f) = map.remove(mut files, file) {
+                    let res = host.close(take f)
+                    match res {
+                        Ok(()) => fold_answer(mut s, take call, Done),
+                        Error(e) => fold_answer(mut s, take call, Failed(e)),
+                    }
+                } else {
+                    fold_answer(mut s, take call, Done)
+                }
+            },
+            Mkstemp(dir, prefix: n, room) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let pref = fold_read_payload(call, 1, n)
+                let mut name = string.with_capacity(n + room)
+                string.push(mut name, string.lossy_utf8(pref))
+                match host.mkstemp(d, mut name) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        let mut c = take call
+                        let nb = string.as_bytes(name)
+                        let _ = provide.fill(mut s, mut c, list.slice(nb, n, list.len(nb)))
+                        fold_answer(mut s, take c, File(id))
+                    },
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Mkdtemp(dir, prefix: n, room) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let pref = fold_read_payload(call, 1, n)
+                let mut name = string.with_capacity(n + room)
+                string.push(mut name, string.lossy_utf8(pref))
+                match host.mkdtemp(d, mut name) {
+                    Ok(child) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut dirs, id, child)
+                        let mut c = take call
+                        let nb = string.as_bytes(name)
+                        let _ = provide.fill(mut s, mut c, list.slice(nb, n, list.len(nb)))
+                        fold_answer(mut s, take c, Dir(id))
+                    },
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            DirWindowsBacked(..) => fold_answer(mut s, take call, WindowsBacked(false)),
+            ZeroExtension(..) => fold_answer(mut s, take call, ZeroExtensionSupported(true)),
+            CreateMode(dir, path: n, mode) => {
+                let Some(d) = map.get(dirs, dir) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let raw = fold_read_payload(call, 1, n)
+                let p = if dir == 0 {
+                    fold_rewrite_path(cfg, raw)
+                } else {
+                    take raw
+                }
+                match std.dir.component(take p) {
+                    Ok(comp) => match host.create_mode(d, comp, mode) {
+                        Ok(take f) => {
+                            let id = next_id
+                            next_id += 1
+                            map.insert(mut files, id, take f)
+                            fold_answer(mut s, take call, File(id))
+                        },
+                        Error(e) => fold_answer(mut s, take call, CreatedFailed(e.error)),
+                    },
+                    Error(_) => fold_answer(mut s, take call, Failed(Denied)),
+                }
+            },
+            SetMode(file, mode) => {
+                let Some(mut f) = map.remove(mut files, file) else {
+                    fold_answer(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let res = host.set_mode(mut f, mode)
+                map.insert(mut files, file, take f)
+                match res {
+                    Ok(()) => fold_answer(mut s, take call, Done),
+                    Error(e) => fold_answer(mut s, take call, Failed(e)),
+                }
+            },
+            Released(id) => {
+                let _ = map.remove(mut dirs, id)
+                let _ = map.remove(mut dir_prefixes, id)
+                let _ = map.remove(mut listings, id)
+            },
+            _ => fold_answer(mut s, take call, Failed(Denied)),
+        }
+    }
+    drop(take listings)
+    drop(take files)
+    drop(take dirs)
+}
+
+type CaseFoldStatCase: key + send {
+    sha256: bool,
+    // 0: single-level Q/f vs q/f; 1: nested A/B/f vs a/b/f; 2: mixed A/b/f vs a/B/f; 3: two-file sibling pair
+    layout: u8,
+    // 0: equal size, coarse identical mtime/ctime; 1: equal size, distinct mtime; 2: distinct size, coarse identical mtime/ctime
+    timing_shape: u8,
+    // false: distinct inodes on case-sensitive FS; true: aliased same-inode on case-insensitive FS
+    same_inode: bool,
+    // Whether the first `add_paths` crosses a whole-second boundary after file creation.
+    cross_second_before_first_add: bool,
+    // 0: Default (Changed); 1: trustctime=false (Modified); 2: checkstat=minimal (Seconds)
+    checkstat_mode: u8,
+    // Whether to test adding explicit pathspec vs whole_tree on the second pass.
+    explicit_second_add: bool,
+    // Optional post-add edit to the canonical file before a third pass.
+    edit_canonical_later: bool,
+}
+
+fn case_fold_expected_blob(format: object.Format, body: Bytes) -> object.Id {
+    object.identify(format, Blob, body)
+}
+
+fn case_fold_find_row(rows: List[index.Entry], path: Bytes) -> Option[index.Entry] {
+    for row in rows {
+        if object.path_bytes(row.path) == path {
+            return Some(clone(row))
+        }
+    }
+    None
+}
+
+fn case_fold_check(take item: std.prop.Case[CaseFoldStatCase, ()]) -> Result[(), String] waits {
+    let std.prop.Case(value: c, tasks, ..) = take item
+    let format: object.Format = if c.sha256 {
+        object.Sha256
+    } else {
+        object.Sha1
+    }
+    let rights: List[
+        host.DirRight,
+    ] = [
+        host.ReadPosixMetadata,
+        host.ClassifyExecutable,
+        host.ReadEffectiveUid,
+        host.SetMode,
+        host.CreateExecutable,
+        host.ReadLinkData,
+        host.CreateLink,
+    ]
+    let (
+        upper_dir,
+        lower_dir,
+        upper_file,
+        lower_file,
+    ): (String, String, String, String) = match c.layout {
+        0 => ("Q", "q", "Q/f", "q/f"),
+        1 => ("A/B", "a/b", "A/B/f", "a/b/f"),
+        2 => ("A/b", "a/B", "A/b/f", "a/B/f"),
+        _ => ("Dir", "dir", "Dir/item", "dir/item"),
+    }
+    let fold_from = string.as_bytes(
+        match c.layout {
+            0 => "q",
+            1 => "a/b",
+            2 => "a/B",
+            _ => "dir",
+        },
+    )
+    let fold_to = string.as_bytes(
+        match c.layout {
+            0 => "Q",
+            1 => "A/B",
+            2 => "A/b",
+            _ => "Dir",
+        },
+    )
+
+    let (upper_body, lower_body): (Bytes, Bytes) = match c.timing_shape {
+        2 => (b"Q-long\n", b"q\n"),
+        _ => (b"Q\n", b"q\n"),
+    }
+
+    let base_sec = 1700000000i64
+    let base_mono = 1700000000u64 * 1000000000
+    let (clk, mut hand) = provide.clock(base_mono, base_mono)
+    let (
+        backing,
+        sim_server,
+    ) = std.sim.fs.mount_with_rights(
+        tasks,
+        clk,
+        std.sim.fs.new(),
+        clone(rights),
+        65536,
+        bytes 8388608,
+    )
+        ?=> |_| "sim mount failed"
+
+    let proxy_cfg = FoldProxyConfig(
+        coarse_ctime: c.timing_shape != 1,
+        case_insensitive: c.same_inode,
+        fold_from: clone(fold_from),
+        fold_to: clone(fold_to),
+    )
+    let (
+        work,
+        proxy_port,
+    ) = provide.dir_with_rights(bytes 65536, clone(rights)) ?=> |_| "proxy dir failed"
+    let proxy_task = task.spawn(
+        tasks,
+        bytes 8388608,
+        (backing, take proxy_port, proxy_cfg),
+        fold_proxy_serve,
+    )
+
+    let mut init_repo = initialize(work, false, format, "main")?
+    let mut cfg = config_set(config_raw(init_repo), "core.ignorecase", "true", false)?
+    cfg = config_set(cfg, "core.filemode", "false", false)?
+    if c.checkstat_mode == 1 {
+        cfg = config_set(cfg, "core.trustctime", "false", false)?
+    } else if c.checkstat_mode == 2 {
+        cfg = config_set(cfg, "core.checkstat", "minimal", false)?
+    }
+    write_config(mut init_repo, cfg)?
+    drop(take init_repo)
+
+    let git_dir = host.open_dir(work, ".git") ?=> |_| "missing .git"
+    let mut repo = open(git_dir, git_dir, Verified)?
+
+    // Create canonical directory & file first (and lowercase sibling when distinct inodes).
+    let _ = std.dir.create_dir_all(work, upper_dir) ?=> |_| "mkdir upper"
+    if !c.same_inode {
+        let _ = std.dir.create_dir_all(work, lower_dir) ?=> |_| "mkdir lower"
+    }
+    std.file.write(work, upper_file, upper_body) ?=> |_| "write upper"
+    if c.timing_shape == 1 {
+        clock.advance_to(mut hand, base_mono + 20000000)
+    }
+    if !c.same_inode {
+        std.file.write(work, lower_file, lower_body) ?=> |_| "write lower"
+    }
+
+    // Advance past a whole-second boundary (or stay within the same second) before the 1st add.
+    let mut cur_sec = base_sec
+    if c.cross_second_before_first_add {
+        cur_sec = base_sec + 2
+        clock.advance_to(mut hand, base_mono + 2000000000)
+    }
+
+    let mut done1 = nothing_added()
+    if c.same_inode {
+        // On a case-insensitive FS, seed `lower_dir/seed` directly into the index while the
+        // directory on disk is spelled `upper_dir/` (aliased to the same inode). Then
+        // `add_paths(whole_tree())` discovers `upper_file` from the directory listing and folds
+        // `name = upper_file` onto `recorded = lower_file` (`recorded != name`) while
+        // `look(recorded)` resolves to the exact same inode as `name`.
+        let seed_file = "\(lower_dir)/seed"
+        std.file.write(work, seed_file, b"seed\n") ?=> |_| "write seed"
+        let seed_path = option.unwrap(object.path(string.as_bytes(seed_file)))
+        let seed_blob = write_cached(mut repo, Blob, b"seed\n")?
+        let seed_row = index.fresh(format, seed_path, File, seed_blob)?
+        let raw_idx = rows_index(repo, None, [take seed_row], true)?
+        let lock = index_lock(repo)?
+        finish_index(mut repo, take lock, Ok(Some(take raw_idx)))?
+        let mut done1b = nothing_added()
+        add_paths(
+            mut repo,
+            work,
+            whole_tree(),
+            add_request(Everything),
+            mut done1b,
+            idx_dur_no_head,
+        )?
+    } else {
+        add_paths(
+            mut repo,
+            work,
+            whole_tree(),
+            add_request(Everything),
+            mut done1,
+            idx_dur_no_head,
+        )?
+    }
+
+    let raw_after_1 = index_file_data(mut repo)?
+    let rows1 = index.read_rows(format, raw_after_1)?
+    let target_bytes = if c.same_inode {
+        clone(string.as_bytes(lower_file))
+    } else {
+        clone(string.as_bytes(upper_file))
+    }
+    let Some(row1) = case_fold_find_row(rows1, target_bytes) else {
+        let mut names_str = string.from("")
+        for r in rows1 {
+            string.push(mut names_str, string.lossy_utf8(object.path_bytes(r.path)))
+            string.push(mut names_str, ",")
+        }
+        return Error("missing recorded entry after first add (have: \(names_str))")
+    }
+
+    if !c.same_inode {
+        // Distinct inodes: `q/f` folded onto `Q/f` must NOT stamp `q/f`'s stat onto `Q/f`.
+        // `Q/f` in the index holds `lower_body` (last writer wins in queue order) while disk
+        // `Q/f` holds `upper_body`; therefore `Q/f` MUST be detected as unstaged-modified, and
+        // its recorded stat must remain zeroed/unproven.
+        if row1.id != case_fold_expected_blob(format, lower_body) {
+            return Error("unexpected blob after first add on distinct-inode fold")
+        }
+        if row1.stat.mtime != 0 || row1.stat.size != 0 || row1.stat.inode != 0 {
+            return Error("case-folded distinct-inode add stamped source stat onto target row")
+        }
+        let status1 = worktree_status(mut repo, work, whole_tree(), NoFiles, cur_sec, pass_modules)?
+        if !list.contains(idx_dur_unstaged_paths(status1), target_bytes) {
+            return Error("status missed divergence between Q/f on disk and folded q/f in index")
+        }
+    } else {
+        // Same inode: `upper_file` folded onto `lower_file`, which resolves to the exact same
+        // inode, so stat IS recorded and the entry is stat-clean.
+        if row1.id != case_fold_expected_blob(format, upper_body) {
+            return Error("unexpected blob on same-inode fold")
+        }
+        if row1.stat.inode == 0 {
+            return Error("same-inode fold failed to record stat")
+        }
+        let status1 = worktree_status(mut repo, work, whole_tree(), NoFiles, cur_sec, pass_modules)?
+        if list.contains(idx_dur_unstaged_paths(status1), target_bytes) {
+            return Error("same-inode fold falsely reported dirty")
+        }
+    }
+
+    // Advance time again and run the 2nd add (like `tests/rules.txt` line 73).
+    // On distinct inodes, `Q/f` is now tracked in the index, so the 2nd add MUST re-hash `Q/f`
+    // and stage `upper_body` (matching stock Git's `A  Q/f`, NOT stale `AM Q/f`)!
+    cur_sec += 2
+    clock.advance_to(mut hand, int.truncate(cur_sec) * 1000000000)
+    let mut done2 = nothing_added()
+    let second_spec = if c.explicit_second_add {
+        exact_path(option.unwrap(object.path(target_bytes)))
+    } else {
+        whole_tree()
+    }
+    add_paths(mut repo, work, second_spec, add_request(Everything), mut done2, idx_dur_no_head)?
+
+    let rows2 = index.read_rows(format, index_file_data(mut repo)?)?
+    let Some(row2) = case_fold_find_row(rows2, target_bytes) else {
+        return Error("missing recorded entry after second add")
+    }
+    if row2.id != case_fold_expected_blob(format, upper_body) {
+        return Error("second add skipped re-hashing canonical path due to mis-attributed stat")
+    }
+    let status2 = worktree_status(mut repo, work, whole_tree(), NoFiles, cur_sec, pass_modules)?
+    if list.contains(idx_dur_unstaged_paths(status2), target_bytes) {
+        return Error("canonical path remained dirty after second add")
+    }
+
+    // Optional later edit to the canonical path with equal size must still be detected cleanly.
+    if c.edit_canonical_later {
+        cur_sec += 2
+        clock.advance_to(mut hand, int.truncate(cur_sec) * 1000000000)
+        let edited: Bytes = if list.len(upper_body) == 2 {
+            b"Z\n"
+        } else {
+            b"Z-long\n"
+        }
+        std.file.write(work, upper_file, edited) ?=> |_| "write edited"
+        let status3 = worktree_status(mut repo, work, whole_tree(), NoFiles, cur_sec, pass_modules)?
+        if !list.contains(idx_dur_unstaged_paths(status3), target_bytes) {
+            return Error("post-restage edit to canonical path was not detected")
+        }
+        cur_sec += 2
+        clock.advance_to(mut hand, int.truncate(cur_sec) * 1000000000)
+        let mut done3 = nothing_added()
+        add_paths(
+            mut repo,
+            work,
+            whole_tree(),
+            add_request(Everything),
+            mut done3,
+            idx_dur_no_head,
+        )?
+        let rows3 = index.read_rows(format, index_file_data(mut repo)?)?
+        let Some(row3) = case_fold_find_row(rows3, target_bytes) else {
+            return Error("missing recorded entry after third add")
+        }
+        if row3.id != case_fold_expected_blob(format, edited) {
+            return Error("third add did not record edited canonical content")
+        }
+    }
+
+    drop(take repo)
+    drop(git_dir)
+    drop(work)
+    let _ = task.join(take proxy_task)
+    let _ = task.join(take sim_server)
+    Ok(())
+}
+
+@test
+fn case_folded_add_never_misattributes_stat_across_inodes(tasks: Tasks) waits {
+    // Deterministic matrix covering the exact coarse-timestamp failure mode (both hashes,
+    // all checkstat modes, distinct vs aliased inodes, across/within whole-second boundaries).
+    let fixed: List[
+        CaseFoldStatCase,
+    ] = [
+        CaseFoldStatCase(
+            sha256: false,
+            layout: 0,
+            timing_shape: 0,
+            same_inode: false,
+            cross_second_before_first_add: true,
+            checkstat_mode: 0,
+            explicit_second_add: false,
+            edit_canonical_later: true,
+        ),
+        CaseFoldStatCase(
+            sha256: true,
+            layout: 0,
+            timing_shape: 0,
+            same_inode: false,
+            cross_second_before_first_add: true,
+            checkstat_mode: 0,
+            explicit_second_add: false,
+            edit_canonical_later: true,
+        ),
+        CaseFoldStatCase(
+            sha256: true,
+            layout: 1,
+            timing_shape: 0,
+            same_inode: false,
+            cross_second_before_first_add: true,
+            checkstat_mode: 1,
+            explicit_second_add: true,
+            edit_canonical_later: false,
+        ),
+        CaseFoldStatCase(
+            sha256: false,
+            layout: 2,
+            timing_shape: 0,
+            same_inode: false,
+            cross_second_before_first_add: true,
+            checkstat_mode: 2,
+            explicit_second_add: false,
+            edit_canonical_later: false,
+        ),
+        CaseFoldStatCase(
+            sha256: true,
+            layout: 0,
+            timing_shape: 0,
+            same_inode: true,
+            cross_second_before_first_add: true,
+            checkstat_mode: 0,
+            explicit_second_add: false,
+            edit_canonical_later: true,
+        ),
+    ]
+    for c in fixed {
+        let mut cfg = std.prop.config()
+        cfg.cases = 1
+        cfg.case_steps = 100000000
+        cfg.gen_steps = 10000000
+        cfg.case_bytes = 33554432
+        let one = std.prop.make(
+            fn(mut _s: std.prop.Source) -> CaseFoldStatCase {
+                c
+            },
+            fn(v: CaseFoldStatCase, mut out: String) {
+                string.push(
+                    mut out, "sha256=\(v.sha256) layout=\(v.layout) timing=\(v.timing_shape) same_inode=\(v.same_inode) cross=\(v.cross_second_before_first_add) checkstat=\(v.checkstat_mode)",
+                )
+            },
+        )
+        let _ = std.prop.check_tasks(tasks, (), cfg, one, case_fold_check)
+    }
+
+    // Randomized property sweep across the full class of case-folded stat scenarios.
+    let mut cfg = std.prop.config()
+    cfg.cases = 48
+    cfg.case_steps = 100000000
+    cfg.gen_steps = 50000000
+    cfg.case_bytes = 33554432
+    let gen = std.prop.make(
+        fn(mut s: std.prop.Source) -> CaseFoldStatCase {
+            CaseFoldStatCase(
+                sha256: std.prop.below(mut s, 2) == 1,
+                layout: int.narrow(std.prop.below(mut s, 4)),
+                timing_shape: int.narrow(std.prop.below(mut s, 3)),
+                same_inode: std.prop.below(mut s, 3) == 0,
+                cross_second_before_first_add: std.prop.below(mut s, 4) != 0,
+                checkstat_mode: int.narrow(std.prop.below(mut s, 3)),
+                explicit_second_add: std.prop.below(mut s, 2) == 1,
+                edit_canonical_later: std.prop.below(mut s, 2) == 1,
+            )
+        },
+        fn(v: CaseFoldStatCase, mut out: String) {
+            string.push(
+                mut out, "sha256=\(v.sha256) layout=\(v.layout) timing=\(v.timing_shape) same_inode=\(v.same_inode) cross=\(v.cross_second_before_first_add) checkstat=\(v.checkstat_mode) explicit=\(v.explicit_second_add) edit=\(v.edit_canonical_later)",
+            )
+        },
+    )
+    let _ = std.prop.check_tasks(tasks, (), cfg, gen, case_fold_check)
+}
