@@ -190,6 +190,29 @@ fn missing_objects_come_when_read_and_stay_promised(parent: Dir, tasks: Tasks) w
     }
 }
 
+fn promisor_synced_before_rename(trace: List[std.sim.fs.IoEvent]) -> u64 {
+    let mut unsynced: Map[u64, ()] = map.new()
+    let mut renamed = 0u64
+    for event in trace {
+        match event {
+            FileChanged(node) => map.insert(mut unsynced, node, ()),
+            FileSynced(node) => {
+                let _ = map.remove(mut unsynced, node)
+            },
+            Renamed(_, name, _, names) if list.ends_with(name, b".promisor") => {
+                for (entry, node) in names {
+                    if entry == name {
+                        assert(!map.contains(unsynced, node))
+                    }
+                }
+                renamed += 1
+            },
+            _ => (),
+        }
+    }
+    renamed
+}
+
 @test
 fn a_cut_never_shows_a_promised_pack_without_its_mark(tasks: Tasks) waits {
     for format in [object.Sha1, object.Sha256] {
@@ -199,9 +222,26 @@ fn a_cut_never_shows_a_promised_pack_without_its_mark(tasks: Tasks) waits {
         let mut fresh = result.unwrap(initialize(folder_in(first, "dst"), true, format, "main"))
         result.unwrap(record_promise(mut fresh, "origin", "blob:none"))
         drop(take fresh)
+        reach_disk(first)
         drop(first)
-        let image = result.unwrap(task.join(take server))
+        let mut image = result.unwrap(task.join(take server))
+        let mut calm = std.sim.world.plan(1)
+        std.sim.fs.crash(mut image, mut calm)
         let tag = view items[0].1
+        let (seen, seen_port) = provide.dir(bytes 65536)
+        let observed = task.spawn(
+            tasks,
+            bytes 8388608,
+            (clone(image), c, take seen_port),
+            observe_disk,
+        )
+        let obs_src = result.unwrap(host.open_dir(seen, "src"))
+        let obs_dst = result.unwrap(host.open_dir(seen, "dst"))
+        result.unwrap(take_filtered(obs_src, obs_dst, tag, "blob:none"))
+        drop(obs_src)
+        drop(obs_dst)
+        drop(seen)
+        assert(promisor_synced_before_rename(result.unwrap(task.join(take observed))) >= 1)
         let mut stop = 0u64
         let mut finished = false
         while !finished {
@@ -231,16 +271,10 @@ fn a_cut_never_shows_a_promised_pack_without_its_mark(tasks: Tasks) waits {
             }
             drop(d)
             drop(take arm)
-            let (
-                e,
-                reopened,
-            ) = std.sim.fs.mount(
-                tasks,
-                c,
-                result.unwrap(task.join(take disk)),
-                65536,
-                bytes 8388608,
-            )
+            let mut after = result.unwrap(task.join(take disk))
+            let mut plan = std.sim.world.plan(stop * 17 + 3)
+            std.sim.fs.crash(mut after, mut plan)
+            let (e, reopened) = std.sim.fs.mount(tasks, c, take after, 65536, bytes 8388608)
             let source = result.unwrap(host.open_dir(e, "src"))
             let target = result.unwrap(host.open_dir(e, "dst"))
             let mut repo = opened(target)
@@ -264,6 +298,221 @@ fn a_cut_never_shows_a_promised_pack_without_its_mark(tasks: Tasks) waits {
         }
         assert(stop > 5)
     }
+}
+
+@test
+fn place_pack_restores_side_files_when_idx_fails_on_existing_pack(parent: Dir) waits {
+    let mut dir_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut dir_name))
+    let mut repo = result.unwrap(initialize(d, true, Sha1, "main"))
+    let blob = result.unwrap(write(repo, Blob, b"hello pack\n"))
+    let tree = result
+        .unwrap(write_entries(mut repo, [tree.Entry(name: b"f", mode: File, id: blob)]))
+    let commit = result
+        .unwrap(write_commit(
+        mut repo,
+        tree,
+        [],
+        someone(),
+        someone(),
+        "c\n",
+        scoped fn(_: Bytes) -> Result[Option[String], String] waits {
+            Ok(None)
+        },
+    ))
+    put_ref(d, "refs/heads/main", commit)
+    let mut plan = repacking(Retain)
+    plan.maps = Some(true)
+    let _ = result.unwrap(repack(mut repo, plan))
+
+    let pack_dir = result.unwrap(host.open_dir(d, "objects/pack"))
+    let stems = result.unwrap(pack_stems(repo))
+    assert(list.len(stems) == 1)
+    let stem = std.path.name(stems[0])
+    let hash = clone(option.unwrap(string.strip_prefix(stem, "pack-")))
+    let mut pack_bytes: Bytes = []
+    result.unwrap(std.file.read(pack_dir, mut pack_bytes, "\(stem).pack"))
+    let orig_rev = b"OLDREV-SENTINEL"
+    let orig_bm = b"OLDBM-SENTINEL"
+    result.unwrap(std.file.write(pack_dir, "\(stem).rev", orig_rev))
+    result.unwrap(std.file.write(pack_dir, "\(stem).bitmap", orig_bm))
+    // Corrupt `.idx` so `place_file` fails `same_file` and `open_pair` fails too, while `.pack`
+    // matches identically (`fresh == false`).
+    result.unwrap(std.file.write(pack_dir, "\(stem).idx", b"corrupt-idx"))
+    result.unwrap(std.file.write(pack_dir, "tmp_p", pack_bytes))
+    result.unwrap(std.file.write(pack_dir, "tmp_i", b"new-idx-bytes"))
+    result.unwrap(std.file.write(pack_dir, "tmp_b", b"NEWBM-OVERWRITE"))
+    let res = place_pack(
+        mut repo,
+        pack_dir,
+        "pack-",
+        "tmp_p",
+        "tmp_i",
+        Some([0u32, 1u32, 2u32]),
+        Some("tmp_b"),
+        clone(hash),
+        None,
+    )
+    assert(result.is_err(res))
+    let mut after_rev: Bytes = []
+    let mut after_bm: Bytes = []
+    result.unwrap(std.file.read(pack_dir, mut after_rev, "\(stem).rev"))
+    result.unwrap(std.file.read(pack_dir, mut after_bm, "\(stem).bitmap"))
+    assert(after_rev == orig_rev)
+    assert(after_bm == orig_bm)
+
+    // Also verify side files that did not exist before are removed on `.idx` failure.
+    result.unwrap(host.remove(pack_dir, "\(stem).rev"))
+    result.unwrap(host.remove(pack_dir, "\(stem).bitmap"))
+    result.unwrap(std.file.write(pack_dir, "tmp_p2", pack_bytes))
+    result.unwrap(std.file.write(pack_dir, "tmp_i2", b"new-idx-bytes"))
+    result.unwrap(std.file.write(pack_dir, "tmp_b2", b"NEWBM-OVERWRITE"))
+    let res2 = place_pack(
+        mut repo,
+        pack_dir,
+        "pack-",
+        "tmp_p2",
+        "tmp_i2",
+        Some([0u32, 1u32, 2u32]),
+        Some("tmp_b2"),
+        take hash,
+        None,
+    )
+    assert(result.is_err(res2))
+    let Error(NotFound) = host.stat(pack_dir, "\(stem).rev") else {
+        assert(false)
+        return
+    }
+    let Error(NotFound) = host.stat(pack_dir, "\(stem).bitmap") else {
+        assert(false)
+        return
+    }
+    result.unwrap(std.dir.remove_all(parent, dir_name))
+}
+
+@test
+fn repack_loosen_fsyncs_loosened_objects_before_unlinking_old_packs(tasks: Tasks) waits {
+    let (c, _hand) = provide.clock(1, 0)
+    let (first, server) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 8388608)
+    let mut repo = result.unwrap(initialize(first, true, Sha1, "main"))
+    let keep_blob = result.unwrap(write(repo, Blob, b"keep-me\n"))
+    let keep_tree = result
+        .unwrap(write_entries(mut repo, [tree.Entry(name: b"k", mode: File, id: keep_blob)]))
+    let keep_commit = result
+        .unwrap(write_commit(
+        mut repo,
+        keep_tree,
+        [],
+        someone(),
+        someone(),
+        "k\n",
+        scoped fn(_: Bytes) -> Result[Option[String], String] waits {
+            Ok(None)
+        },
+    ))
+    put_ref(first, "refs/heads/main", keep_commit)
+    let drop_blob = result.unwrap(write(repo, Blob, b"loosen-me\n"))
+    let drop_tree = result
+        .unwrap(write_entries(mut repo, [tree.Entry(name: b"u", mode: File, id: drop_blob)]))
+    let drop_commit = result
+        .unwrap(write_commit(
+        mut repo,
+        drop_tree,
+        [],
+        someone(),
+        someone(),
+        "u\n",
+        scoped fn(_: Bytes) -> Result[Option[String], String] waits {
+            Ok(None)
+        },
+    ))
+    let _ = result.unwrap(repack(mut repo, repacking(Retain)))
+    // Ensure the unreachable blob is only in the pack, not loose.
+    let Error(NotFound) = host.stat(first, "objects/\(loose_path(drop_blob))") else {
+        assert(false)
+        return
+    }
+    drop(take repo)
+    reach_disk(first)
+    drop(first)
+    let mut image = result.unwrap(task.join(take server))
+    let mut calm = std.sim.world.plan(1)
+    std.sim.fs.crash(mut image, mut calm)
+
+    // Verify loosened objects are FileSynced before being renamed into place under default fsync.
+    let (seen, seen_port) = provide.dir(bytes 65536)
+    let observed = task.spawn(tasks, bytes 8388608, (clone(image), c, take seen_port), observe_disk)
+    let mut obs_repo = result.unwrap(open(seen, seen, Verified))
+    let obs_plan = repacking(Loosen)
+    let _ = result.unwrap(repack(mut obs_repo, obs_plan))
+    drop(take obs_repo)
+    drop(seen)
+    let trace = result.unwrap(task.join(take observed))
+    let drop_leaf = clone(string.as_bytes(std.path.name(loose_path(drop_blob))))
+    let mut unsynced: Map[u64, ()] = map.new()
+    let mut saw_loosened = false
+    for event in trace {
+        match event {
+            FileChanged(node) => map.insert(mut unsynced, node, ()),
+            FileSynced(node) => {
+                let _ = map.remove(mut unsynced, node)
+            },
+            Renamed(_, name, _, names) if name == drop_leaf => {
+                for (entry, node) in names {
+                    if entry == name {
+                        assert(!map.contains(unsynced, node))
+                    }
+                }
+                saw_loosened = true
+            },
+            _ => (),
+        }
+    }
+    assert(saw_loosened)
+
+    // Power-loss simulation: at every write/barrier cut, neither reachable nor loosened objects vanish.
+    let mut stop = 0u64
+    let mut finished = false
+    while !finished {
+        let (d, port) = provide.dir(bytes 65536)
+        let (
+            arm,
+            gates,
+        ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+        let (fired, stopped): (Sender[bool], Receiver[bool]) = channel.new(1)
+        result
+            .unwrap(channel.send(
+            arm,
+            ArmStop(after: stop, scope: WriteOrBarrier, fired: take fired),
+        ))
+        let disk = task.spawn(
+            tasks,
+            bytes 8388608,
+            (clone(image), c, take port, take gates),
+            cut_disk,
+        )
+        if let Ok(mut run_repo) = open(d, d, Verified) {
+            let plan = repacking(Loosen)
+            let _ = repack(mut run_repo, plan)
+            drop(take run_repo)
+        }
+        drop(d)
+        drop(take arm)
+        finished = result.is_err(channel.try_receive(stopped))
+        let mut after = result.unwrap(task.join(take disk))
+        let mut crash_plan = std.sim.world.plan(stop * 29 + 7)
+        std.sim.fs.crash(mut after, mut crash_plan)
+        let (e, reopened) = std.sim.fs.mount(tasks, c, take after, 65536, bytes 8388608)
+        let mut check_repo = result.unwrap(open(e, e, Verified))
+        assert(result.unwrap(read(mut check_repo, keep_commit)).kind == Commit)
+        assert(result.unwrap(read(mut check_repo, drop_commit)).kind == Commit)
+        assert(result.unwrap(read(mut check_repo, drop_blob)).body == b"loosen-me\n")
+        drop(take check_repo)
+        drop(e)
+        let _ = result.unwrap(task.join(take reopened))
+        stop += 1
+    }
+    assert(stop > 3)
 }
 
 fn whole_fsck(mut repo: Repository) -> Result[FsckReport, settings.Failure] waits {

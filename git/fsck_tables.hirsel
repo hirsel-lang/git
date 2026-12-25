@@ -61,29 +61,117 @@ fn check_pack_table(repo: Repository, mut run: FsckRun) -> Result[(), String] wa
     Ok(())
 }
 
-// Whether a file ends in the checksum of the rest of it, or None if it can't be opened.
-fn ends_in_sum(format: object.Format, dir: Dir, path: String) -> Option[bool] waits {
-    let mut file = result.ok(host.open(dir, path, Read))?
-    let size = result.ok(host.stat_file(mut file))?.size
+type BitmapCheck =
+    BitmapMissing
+    | BitmapValid
+    | BitmapBadChecksum
+    | BitmapCorrupt(String)
+    | BitmapIoError(String)
+
+// Checks a bitmap file's trailing checksum and structural header/EWAH layout.
+fn inspect_bitmap(format: object.Format, dir: Dir, path: String) -> BitmapCheck waits {
+    let mut file = match host.open(dir, path, Read) {
+        Ok(take opened) => take opened,
+        Error(NotFound) => return BitmapMissing,
+        Error(why) => return BitmapIoError(io_reason(why)),
+    }
+    let size = match host.stat_file(mut file) {
+        Ok(meta) => meta.size,
+        Error(why) => return BitmapIoError(io_reason(why)),
+    }
     let width = object.width(format)
     if size < width {
-        return Some(false)
+        return BitmapBadChecksum
     }
     let mut out = new_out(format)
     let nowhere = scoped fn(part: Bytes) -> Result[(), String] waits {
         Ok(())
     }
     while out.sent < size - width {
-        if result.unwrap_or(host.read_at(mut file, out.sent, mut out.data), 0) == 0 {
-            return Some(false)
+        match host.read_at(mut file, out.sent, mut out.data) {
+            Ok(0) => return BitmapBadChecksum,
+            Ok(_) => (),
+            Error(why) => return BitmapIoError(io_reason(why)),
         }
         list.truncate(mut out.data, size - width - out.sent)
-        result.ok(send_out(mut out, nowhere))?
+        if result.is_err(send_out(mut out, nowhere)) {
+            return BitmapIoError("stream failure")
+        }
     }
-    let sum = result.ok(finish_out(mut out, nowhere))?
+    let Ok(sum) = finish_out(mut out, nowhere) else {
+        return BitmapIoError("stream failure")
+    }
     let mut tail: Bytes = list.with_capacity(width)
-    let _ = host.read_at(mut file, size - width, mut tail)
-    Some(tail == sum)
+    match host.read_at(mut file, size - width, mut tail) {
+        Ok(_) => (),
+        Error(why) => return BitmapIoError(io_reason(why)),
+    }
+    if tail != sum {
+        return BitmapBadChecksum
+    }
+    let mut raw: Bytes = []
+    if let Error(why) = read_whole(dir, mut raw, path) {
+        return BitmapIoError(read_error(why, path))
+    }
+    match check_bitmap_structure(format, raw) {
+        Ok(()) => BitmapValid,
+        Error(why) => BitmapCorrupt(take why),
+    }
+}
+
+fn check_bitmap_structure(format: object.Format, raw: Bytes) -> Result[(), String] {
+    let width = object.width(format)
+    let len = list.len(raw)
+    if len < 12 + 2 * width {
+        return Error("corrupted bitmap index (too small)")
+    }
+    if !list.starts_with(raw, b"BITM") {
+        return Error("corrupted bitmap index file (wrong header)")
+    }
+    let version: u16 = list.word_be(raw, 4)
+    if version != 1 {
+        return Error("unsupported version '\(version)' for bitmap index file")
+    }
+    let flags: u16 = list.word_be(raw, 6)
+    let count = be32(raw, 8)
+    let body = len - width
+    if flags & 1 == 0 {
+        return Error("corrupted bitmap index file (missing full-DAG flag)")
+    }
+    let mut at = 12 + width
+    for _ in 0u64 .. 4 {
+        if let Error(problem) = pass_ewah(raw, mut at) {
+            return Error(bitmap_problem_text(problem))
+        }
+        if at > body {
+            return Error("corrupt ewah bitmap: exceeds bitmap body")
+        }
+    }
+    for e in 0u64 .. count {
+        if at + 6 > body {
+            return Error("corrupt ewah bitmap: truncated header for entry \(e)")
+        }
+        at += 6
+        if let Error(problem) = pass_ewah(raw, mut at) {
+            return Error(bitmap_problem_text(problem))
+        }
+        if at > body {
+            return Error("corrupt ewah bitmap: exceeds bitmap body")
+        }
+    }
+    if flags & 16 != 0 && count * 16 > body - at {
+        return Error("corrupted bitmap index file (too short to fit lookup table)")
+    }
+    Ok(())
+}
+
+fn bitmap_problem_text(problem: ReachProblem) -> String {
+    match problem {
+        EndsAtBits => "corrupt ewah bitmap: eof before bit size",
+        EndsAtLength => "corrupt ewah bitmap: eof before length",
+        EndsInWords(missing) => "corrupt ewah bitmap: eof in data (\(missing) bytes short)",
+        _ => "corrupted bitmap index file",
+    }
 }
 
 // Checks the bitmaps of the multi-pack indexes and then those of the packs.
@@ -98,18 +186,33 @@ fn check_bitmaps(repo: Repository, mut run: FsckRun) -> Result[(), String] waits
             break
         }
         let (dir, path) = placed(place, "multi-pack-index")
-        let Ok(take opened) = host.open(dir, path, Read) else {
-            continue
+        if let Ok(take opened) = host.open(dir, path, Read) {
+            let mut file = take opened
+            let size = (host.stat_file(mut file) ?=> |_| "cannot inspect \(path)").size
+            let mut sum: Bytes = list.with_capacity(repo.width)
+            if size >= repo.width
+                && result.is_ok(host.read_at(mut file, size - repo.width, mut sum))
+                && list.len(sum) == repo.width {
+                let name = index_bitmap(sum)
+                let (bdir, bpath) = placed(place, name)
+                list.push(mut files, (bdir, bpath, "\(run.stores[store])/pack/\(name)"))
+            }
         }
-        let mut file = take opened
-        let size = (host.stat_file(mut file) ?=> |_| "cannot inspect \(path)").size
-        let mut sum: Bytes = list.with_capacity(repo.width)
-        if size >= repo.width
-            && result.is_ok(host.read_at(mut file, size - repo.width, mut sum))
-            && list.len(sum) == repo.width {
-            let name = index_bitmap(sum)
-            let (dir, path) = placed(place, name)
-            list.push(mut files, (dir, path, "\(run.stores[store])/pack/\(name)"))
+        let (cdir, cpath) = placed(place, "multi-pack-index.d/multi-pack-index-chain")
+        let mut chain_raw: Bytes = []
+        if result.is_ok(read_whole(cdir, mut chain_raw, cpath)) {
+            let text = string.lossy_utf8(chain_raw)
+            let mut pos = 0u64
+            while let Some((line, next)) = string.next_line(text, pos) {
+                pos = next
+                let hash = string.trim(line)
+                if string.is_empty(hash) {
+                    continue
+                }
+                let rel = "multi-pack-index.d/multi-pack-index-\(hash).bitmap"
+                let (bdir, bpath) = placed(place, rel)
+                list.push(mut files, (bdir, bpath, "\(run.stores[store])/pack/\(rel)"))
+            }
         }
     }
     for store in 0u64 .. list.len(repo.databases) {
@@ -124,8 +227,16 @@ fn check_bitmaps(repo: Repository, mut run: FsckRun) -> Result[(), String] waits
         }
     }
     for (dir, path, shown) in files {
-        if ends_in_sum(repo.format, dir, path) == Some(false) {
-            fault(mut run.log, BAD_BITMAP, "bitmap file '\(shown)' has invalid checksum")
+        match inspect_bitmap(repo.format, dir, path) {
+            BitmapMissing | BitmapValid => (),
+            BitmapBadChecksum => fault(
+                mut run.log,
+                BAD_BITMAP, "bitmap file '\(shown)' has invalid checksum",
+            ),
+            BitmapCorrupt(why) => fault(mut run.log, BAD_BITMAP, "bitmap file '\(shown)': \(why)"),
+            BitmapIoError(
+                why,
+            ) => fault(mut run.log, BAD_BITMAP, "cannot read bitmap file '\(shown)': \(why)"),
         }
     }
     Ok(())
