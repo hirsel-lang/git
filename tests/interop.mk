@@ -170,11 +170,12 @@ hooks-interop: stock-git $(if $(WORDING),,wording)
 
 .PHONY: narrow-refusal pack-reader native-tree native-interop pack-interop
 
-# A client built for one folder works in it and must not touch a repository outside it. Its build stays in target/.
+# A client built for one folder works in it and must not touch a repository outside it.
 narrow-refusal: stock-git
 	@set -eu; \
 	mkdir -p target; \
 	work=$$(cd "$$(mktemp -d target/narrow.XXXXXXXX)" && pwd -P); \
+	trap 'rm -rf -- "$$work"' EXIT; \
 	export HOME="$$work" GIT_CONFIG_NOSYSTEM=1; \
 	export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="*"; \
 	$(MAKE) --no-print-directory install WORKSPACE_ROOT="$$work/in" DEST="$$work/bin"; \
@@ -199,12 +200,12 @@ narrow-refusal: stock-git
 	echo "a narrow client works in its folder and refuses others"
 
 # The first 320 bytes of the published SHAttered file are the collision attack. They are fetched, not kept here.
-# The work folder stays in target/.
 .PHONY: collision
 collision:
 	@set -eu; \
 	mkdir -p target; \
 	work=$$(mktemp -d target/collision.XXXXXXXX); \
+	trap 'rm -rf -- "$$work"' EXIT; \
 	url=https://shattered.io/static/shattered-1.pdf; \
 	digest=2bb787a73e37352f92383abe7e2902936d1059ad9f1ba6daaa9c1e58ee6970d0; \
 	curl --proto '=https' -fsSL --retry 3 --max-time 120 "$$url" -o "$$work/file" || \
@@ -322,21 +323,67 @@ receive-crash: stock-git
 					if test "$$server" = stock; then receive='git receive-pack'; else export RECEIVER="$$client"; receive='"$$RECEIVER" receive-pack'; fi; \
 					trace='strace -qq -o "$$HOME/trace" -e trace=openat,rename,renameat2,link,unlink,unlinkat'; \
 					cp -a base dst; push "$$trace $$receive"; rm -rf dst; \
-					set -- $$(awk '/^openat\(/ {n++; if (/O_EXCL/) {a=b;b=c;c=n}} \
-						/^unlink(at)?\(/ {u++; if (/HEAD.lock/ || /^unlinkat\(/) last=u} \
-						END {print a,b,c,last}' trace); \
+					set -- $$(awk -v server="$$server" -v layout="$$layout" '\
+						/^openat\(/ { \
+							op++; \
+							if (/O_EXCL/) { \
+								l1=l2; l2=l3; l3=op; \
+								ln1=ln2; ln2=ln3; ln3=NR; \
+							} \
+						} \
+						/^link\(/ { lnk++; lnk_ln[lnk]=NR; lnk_keep[lnk]=(/\.keep"/ ? 1 : 0) } \
+						/^rename\(/ { rn++; rn_ln[rn]=NR } \
+						/^renameat2\(/ { \
+							r2++; r2_ln[r2]=NR; \
+							body=$$0; sub(/^renameat2\(/, "", body); split(body, a, ","); \
+							gsub(/^[[:space:]]+|[[:space:]]+$$/, "", a[1]); \
+							gsub(/^[[:space:]]+|[[:space:]]+$$/, "", a[3]); \
+							r2_cross[r2]=(a[1] != a[3] ? 1 : 0); \
+						} \
+						/^unlink\(/ { ul++; ul_ln[ul]=NR; ul_head[ul]=(/HEAD\.lock/ ? 1 : 0) } \
+						/^unlinkat\(/ { ua++; ua_ln[ua]=NR } \
+						END { \
+							keep=0; on=0; cl=0; refn=0; rel=0; \
+							if (server == "stock") { \
+								for (i=1; i<=lnk; i++) { \
+									if (lnk_keep[i] && keep == 0) keep=i; \
+									else if (!lnk_keep[i] && lnk_ln[i] < ln1) { on++; obj[on]=i; obj_ln[on]=lnk_ln[i] } \
+								} \
+								for (i=1; i<=ul; i++) { \
+									if (on == 3 && cl == 0 && ul_ln[i] > obj_ln[3] && ul_ln[i] < ln1) cl=i; \
+									if (ul_head[i]) rel=i; \
+								} \
+								for (i=1; i<=rn; i++) if (rn_ln[i] > ln3) { refn++; rf[refn]=i } \
+								if (layout == "packed" && keep == 0) { print "missing stock keep ordinal" > "/dev/stderr"; exit 1 } \
+							} else { \
+								for (i=1; i<=r2; i++) { \
+									if (r2_cross[i] && r2_ln[i] < ln1) { on++; obj[on]=i; obj_ln[on]=r2_ln[i] } \
+									if (r2_ln[i] > ln3) { refn++; rf[refn]=i; rf_ln[refn]=r2_ln[i] } \
+								} \
+								for (i=1; i<=ua; i++) { \
+									if (on == 3 && cl == 0 && ua_ln[i] > obj_ln[3] && ua_ln[i] < ln1) cl=i; \
+									if (refn == 2 && ua_ln[i] > rf_ln[2]) rel=i; \
+								} \
+							} \
+							if (on != 3 || cl == 0 || l1 == 0 || l2 == 0 || l3 == 0 || refn != 2 || rel == 0) { \
+								printf "incomplete ordinals for %s %s: on=%d cl=%d locks=%d,%d,%d refn=%d rel=%d\n", server, layout, on, cl, l1, l2, l3, refn, rel > "/dev/stderr"; \
+								exit 1; \
+							} \
+							print keep, obj[1], obj[2], obj[3], cl, l1, l2, l3, rf[1], rf[2], rel; \
+						}' trace); \
+					test "$$#" -eq 11 || exit 1; \
+					keep=$$1; obj1=$$2; obj2=$$3; obj3=$$4; cleanup=$$5; lock1=$$6; lock2=$$7; head=$$8; ref1=$$9; shift 9; ref2=$$1; release=$$2; \
 					if test "$$server" = stock; then \
-						move=link; ref=rename; unlock=unlink; start=1; first=1; cleanup=3; \
-						if test "$$layout" = packed; then crash keep link 1 0 OO >keep; start=2; cleanup=4; fi; \
+						move=link; ref=rename; unlock=unlink; \
+						if test "$$layout" = packed; then crash keep link "$$keep" 0 OO >keep; fi; \
 					else \
-						move=renameat2; ref=renameat2; unlock=unlinkat; start=3; first=6; cleanup=3; \
-						if test "$$layout" = packed; then cleanup=4; fi; \
+						move=renameat2; ref=renameat2; unlock=unlinkat; \
 					fi; \
 					{ \
-						crash object1 $$move $$start 0 OO; crash object2 $$move $$((start+1)) 1 OO; \
-						crash object3 $$move $$((start+2)) 2 OO; crash cleanup $$unlock $$cleanup 3 OO; \
-						crash lock1 openat "$$1" 3 OO; crash lock2 openat "$$2" 3 OO; crash head openat "$$3" 3 OO; \
-						crash ref1 $$ref $$first 3 OO; crash ref2 $$ref $$((first+1)) 3 NO; crash release $$unlock "$$4" 3 NN; \
+						crash object1 $$move "$$obj1" 0 OO; crash object2 $$move "$$obj2" 1 OO; \
+						crash object3 $$move "$$obj3" 2 OO; crash cleanup $$unlock "$$cleanup" 3 OO; \
+						crash lock1 openat "$$lock1" 3 OO; crash lock2 openat "$$lock2" 3 OO; crash head openat "$$head" 3 OO; \
+						crash ref1 $$ref "$$ref1" 3 OO; crash ref2 $$ref "$$ref2" 3 NO; crash release $$unlock "$$release" 3 NN; \
 					} >"$$server"; \
 				done; \
 				diff -u stock client; cat client; \

@@ -114,12 +114,12 @@ attempt() {
 	}; echo typed | eval "$5") >"$2/out" 2>"$2/err" || code=$?
 	{
 		echo "exit $code"
-		# A line that starts with a dollar sign begins a part that is compared by itself.
-		echo "\$ output of $5"
+		# A line that starts with RS ($ ) begins a part that is compared by itself.
+		printf '\036$ output of %s\n' "$5"
 		sed "s,$2/,,g" "$2/out"
-		echo "\$ errors of $5"
+		printf '\036$ errors of %s\n' "$5"
 		sed "s,$2/,,g" "$2/err"
-		echo "\$ hooks"
+		printf '\036$ hooks\n'
 		test ! -f "$CASE/log" || sed -E "s,$2/,,g; s/next-index-[0-9]+/next-index-N/" "$CASE/log"
 		echo "== afterwards"
 		git log --all --format='%H %T %P %an %ae %s%n%b' | cat
@@ -127,7 +127,7 @@ attempt() {
 		git --no-optional-locks status --porcelain
 		git ls-files -s
 		git reflog -n 3 | cat
-		echo "\$ message of $5"
+		printf '\036$ message of %s\n' "$5"
 		# Compare the presence and position of editor advice, including the recovery command.
 		case $name in
 		pick-edit-hooks|revert-edit-hooks)
@@ -147,10 +147,10 @@ attempt() {
 			' .git/COMMIT_EDITMSG;;
 		*) cat .git/COMMIT_EDITMSG 2>/dev/null || :;;
 		esac
-		echo "\$ files"
+		printf '\036$ files\n'
 		find .git -name '*.lock' -o -name 'next-index*' -o -name 'tmp_*' | sort
 		ls .git | grep -v -E '^(branches|gitk.cache|objects)$'
-		echo "\$ text for the editor of $5"
+		printf '\036$ text for the editor of %s\n' "$5"
 		cat "$CASE/extra" 2>/dev/null || :
 	} >"$2/report" 2>&1
 	cd "$work"
@@ -170,7 +170,11 @@ one() {
 	attempt "$client" "$at/new" "$preparation" "$hooks" "$command"
 	cmp -s "$at/git/report" "$at/new/report" || (cd "$at" && "$wording" git/report new/report) >"$at/differ" 2>&1 || {
 		echo "$name: $command"
-		head -n "${LINES_SHOWN:-12}" "$at/differ"
+		if test -n "${WORDING_FULL:-}" && test "${WORDING_FULL:-}" != 0; then
+			cat "$at/differ"
+		else
+			head -n "${LINES_SHOWN:-12}" "$at/differ"
+		fi
 	}
 	chmod -R u+rwx "$at" && rm -rf "$at"
 }

@@ -16,7 +16,7 @@ LIMIT = 10
 
 
 def stock(options, asked):
-    return subprocess.run(["git", "cat-file", *options], input=asked, stdout=subprocess.PIPE).stdout
+    return subprocess.run(["git", "cat-file", *options], input=asked, stdout=subprocess.PIPE, check=True).stdout
 
 
 def receive(source, want):

@@ -32,21 +32,32 @@ transport-interop: stock-git $(if $(WORDING),,wording) $(if $(GIT_HTTPS)$(filter
 	printf '%s\n' '#!/bin/sh' "exec sh '$$PWD/tests/stock_ssh.sh' '$$(command -v ssh)' \"\$$@\"" >"$$root/bin/ssh"; \
 	chmod +x "$$root/run" "$$root/bin/ssh"; \
 	sshd=$$(PATH="$$PATH:/usr/sbin" command -v sshd) || { echo "No sshd here: install OpenSSH's server" >&2; exit 1; }; \
+	per_source=; \
+	printf '%s\n' 'Port 2222' 'ListenAddress 127.0.0.1' "HostKey \"$$root/host\"" 'PidFile none' >"$$root/sshd_probe"; \
+	if "$$sshd" -t -f "$$root/sshd_probe" -o PerSourcePenalties=no 2>/dev/null; then per_source='PerSourcePenalties no'; fi; \
 	try=0; ready=; \
 	while test -z "$$ready"; do \
-		try=$$((try + 1)); test "$$try" -le 20 || { cat "$$root/log" >&2; echo "sshd does not start" >&2; exit 1; }; \
-		port=$$((20000 + ($$$$ + try * 997) % 12000)); \
+		try=$$((try + 1)); test "$$try" -le 5 || { cat "$$root/log" >&2; echo "sshd does not start" >&2; exit 1; }; \
+		port=$$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'); \
 		printf '%s\n' "Port $$port" 'ListenAddress 127.0.0.1' "HostKey \"$$root/host\"" "AuthorizedKeysFile \"$$root/ssh/id_ed25519.pub\"" \
 			'PidFile none' 'StrictModes no' 'UsePAM no' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' \
 			'PermitUserRC no' 'AcceptEnv GIT_PROTOCOL' "ForceCommand '$$root/run'" 'MaxStartups 100' >"$$root/sshd_config"; \
-		if "$$sshd" -t -f "$$root/sshd_config" -o PerSourcePenalties=no 2>/dev/null; then echo 'PerSourcePenalties no' >>"$$root/sshd_config"; fi; \
-		"$$sshd" -D -e -f "$$root/sshd_config" 2>"$$root/log" 8>&- & \
-		pid=$$!; polls=0; \
-		while kill -0 "$$pid" 2>/dev/null && test "$$polls" -lt 100; do \
-			if grep -q 'Server listening' "$$root/log"; then ready=yes; echo "$$pid" >>"$$root/pids"; break; fi; \
-			polls=$$((polls + 1)); sleep 0.1; \
+		test -z "$$per_source" || printf '%s\n' "$$per_source" >>"$$root/sshd_config"; \
+		rm -f "$$root/ssh-err"; mkfifo "$$root/ssh-err"; : >"$$root/log"; \
+		"$$sshd" -D -e -f "$$root/sshd_config" 2>"$$root/ssh-err" 8>&- & \
+		pid=$$!; \
+		exec 7<"$$root/ssh-err"; \
+		while IFS= read -r line <&7; do \
+			printf '%s\n' "$$line" >>"$$root/log"; \
+			case $$line in *'Server listening'*) ready=yes; echo "$$pid" >>"$$root/pids"; break;; esac; \
 		done; \
-		test -n "$$ready" || kill "$$pid" 2>/dev/null || :; \
+		if test -n "$$ready"; then \
+			(cat <&7 >>"$$root/log") 8>&- & \
+			exec 7<&-; \
+		else \
+			exec 7<&-; \
+			kill "$$pid" 2>/dev/null || :; wait "$$pid" 2>/dev/null || :; \
+		fi; \
 	done; \
 	echo "[127.0.0.1]:$$port $$(cut -d' ' -f1,2 "$$root/host.pub")" >"$$root/ssh/known_hosts"; \
 	export SERVERS="$$root" PATH="$$root/bin:$$PATH"; \

@@ -25,7 +25,7 @@ PART_CASES := $(shell echo $(CASES) | tr ' ' '\n' | awk -v part=$(PART) 'BEGIN {
 # Set WORDING to one that is already built where there is no Hirsel.
 .PHONY: wording
 wording:
-	@mkdir -p target; "$${HIRSEL:-hirsel}" build tools/wording --frozen --grant Args --dir . --grant Stdout --grant Stderr -o target/wording
+	@mkdir -p target; "$${HIRSEL:-hirsel}" build tools/wording --frozen --grant Args --grant Env=WORDING_FULL --dir . --grant Stdout --grant Stderr -o target/wording
 
 .PHONY: worktree-interop $(CASES)
 worktree-interop: stock-git $(if $(WORDING),,wording)
@@ -53,25 +53,37 @@ $(CASES): case-%:
 	run() { \
 		rm -rf "$$temp/$$1"; mkdir -p "$$temp/$$1"; cd "$$temp/$$1"; \
 		git init -q --object-format="$$format" -b main; \
+		helpers=; \
 		while IFS= read -r line; do \
 			case $$line in \
 				''|'#'*) continue;; \
 				'linux: '*) test "$$(uname -s)" = Linux || continue; line=$${line#linux: };; \
-				'helper: '*) eval "$${line#helper: }"; continue;; \
+				'helper: '*) \
+					body=$${line#helper: }; eval "$$body"; \
+					for fn in $$(printf '%s\n' "$$body" | tr ';{}' '\n' | sed -n 's/^[[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*().*/\1/p'); do \
+						case " $$helpers " in *" $$fn "*) ;; *) helpers="$$helpers $$fn";; esac; \
+					done; \
+					continue;; \
 			esac; \
-			printf '$$ %s\n' "$$line"; \
+			printf '\036$$ %s\n' "$$line"; \
 			if (set +e; eval "$$line") 2>"$$temp/$$1.errors" </dev/null >"$$temp/$$1.row"; then echo passed; else echo failed; fi >"$$temp/$$1.result"; \
 			cat "$$temp/$$1.row" "$$temp/$$1.result"; \
 			if grep -ahE "$$lost" "$$temp/$$1.errors" "$$temp/$$1.row" >"$$temp/$$1.lost"; then \
 				{ printf '%s\n' "$$line" | cut -c 1-200; head -n 3 "$$temp/$$1.lost"; } >>"$$temp/$$1.missing"; \
 			fi; \
-			case $$line in *'$$GIT '*) \
+			dump=; \
+			case $$line in *'$$GIT'*|*'$$'{GIT}*) dump=1;; esac; \
+			if test -z "$$dump"; then \
+				for fn in $$helpers; do case " $$line " in *[!A-Za-z0-9_]"$$fn"[!A-Za-z0-9_]*) dump=1; break;; esac; done; \
+			fi; \
+			if test -n "$$dump"; then \
 				git status --porcelain -uall --ignored; git ls-files -s -v; git for-each-ref; cat .git/HEAD; \
-				find . -path ./.git -prune -o -type d -print | sort; \
-				find . -path ./.git -prune -o -type l -print | sort | while IFS= read -r link; do \
+				find .git -name '*.lock' 2>/dev/null | sort; \
+				find . \( -path ./.git -o -type d -name .git \) -prune -o -type d -print | sort; \
+				find . \( -path ./.git -o -type d -name .git \) -prune -o -type l -print | sort | while IFS= read -r link; do \
 					printf '%s -> %s\n' "$$link" "$$(readlink "$$link")"; done; \
-				find . -path ./.git -prune -o -type f -exec cksum {} + | sort;; \
-			esac; \
+				find . \( -path ./.git -o -type d -name .git \) -prune -o -type f -exec cksum {} + | sort; \
+			fi; \
 		done <"$$tables/$$table.txt" >"$$temp/$$1.out"; \
 	}; \
 	check() { \
@@ -92,6 +104,9 @@ $(CASES): case-%:
 	}; \
 	table=$${case%-*}; format=$${case##*-}; \
 	if case $$table in bytes|raw|rawrefs) ;; *) false;; esac && ! mkdir "$$temp/$$(printf 'd\351')" 2>/dev/null; then \
+		if test "$${CI-}" = true && test "$$(uname -s)" = Linux; then \
+			echo "CI Linux runner refused non-UTF-8 name for $$table" >&2; exit 1; \
+		fi; \
 		echo "Skipping $$table: this file system only takes UTF-8 names"; exit 0; \
 	fi; \
 	check "$$case"

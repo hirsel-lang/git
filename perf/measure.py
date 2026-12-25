@@ -3,6 +3,7 @@
 
 measure.py FIXTURE CLIENT STOCK [ROW...]    ROUNDS=7 sets the number of pairs
 """
+import hashlib
 import os
 import shutil
 import statistics
@@ -213,16 +214,40 @@ def measure(row, case, lab):
     print(f"{row:24}{middle[0]:10.1f}{middle[1]:10.1f}{statistics.median(ratios):8.2f}{ratios[0]:8.2f}{ratios[-1]:7.2f}", flush=True)
 
 
+def pack_checksum(reply):
+    pos = reply.index(b"\n") + 1
+    body = bytearray()
+    in_pack = False
+    while pos + 4 <= len(reply):
+        head = reply[pos : pos + 4]
+        pos += 4
+        if head in (b"0000", b"0001", b"0002"):
+            continue
+        length = int(head, 16)
+        payload = reply[pos : pos + length - 4]
+        pos += length - 4
+        if not in_pack:
+            if payload == b"packfile\n":
+                in_pack = True
+        elif payload and payload[0] == 1:
+            body.extend(payload[1:])
+    if len(body) < 20 or hashlib.sha1(body[:-20]).digest() != body[-20:]:
+        raise ValueError("corrupt upload-pack reply")
+    return body[-20:].hex()
+
+
 def library(row, lab):
     reply = lab.reply()
+    wanted = len(run([STOCK, "rev-list", "--objects", "main"], lab.harbour).splitlines())
+    root = run([STOCK, "rev-parse", "main^{tree}"], lab.harbour).strip().decode()
+    expected = f"{wanted} {root} {pack_checksum(reply)}"
     spent = []
     for _ in range(ROUNDS + 1):
         start = time.perf_counter()
-        count = fixture("receive", cwd=lab.quay, data=reply)
+        got = fixture("receive", cwd=lab.quay, data=reply).decode().strip()
         spent.append((time.perf_counter() - start) * 1000)
-    wanted = len(run([STOCK, "rev-list", "--objects", "main"], lab.harbour).splitlines())
-    if int(count) != wanted:
-        raise ValueError(f"{int(count)} objects instead of {wanted}")
+        if got != expected:
+            raise ValueError(f"receive returned {got!r} instead of {expected!r}")
     print(f"{row:24}{statistics.median(spent[1:]):10.1f}{'-':>10}{'-':>8}", flush=True)
 
 
