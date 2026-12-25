@@ -20,6 +20,9 @@ type TableWriter {
     count: u64,
     since: u64,
     key: Bytes,
+    // Reusable scratch buffer for per-record encoded values and reusable log compressor.
+    scratch: Bytes,
+    coder: Option[std.flate.Encoder],
     // The last key and the place of each finished block of this kind.
     ends: List[(Bytes, u64)],
     refs_index: u64,
@@ -48,13 +51,20 @@ const TABLE_INDEXED: u64 = 4
 const TABLE_RESTARTS: u64 = 65535
 
 fn put_table_number(mut out: Bytes, value: u64) {
-    let start = list.len(out)
-    list.push(mut out, int.narrow(value & 127))
+    if value < 128 {
+        list.push(mut out, int.narrow(value))
+        return
+    }
+    let mut buf: Inline[u8, 10] = [0; 10]
+    let mut i = 9u64
+    buf[i] = int.narrow(value & 127)
     let mut left = value
     while left >= 128 {
         left = (left >> 7) - 1
-        list.insert(mut out, start, int.narrow(128 | left & 127))
+        i -= 1
+        buf[i] = int.narrow(128 | (left & 127))
     }
+    list.append(mut out, list.slice(inline.as_list(buf), i, 10))
 }
 
 fn put_big_endian(mut out: Bytes, value: u64, n: u64) {
@@ -101,6 +111,8 @@ fn table_writer(
         count: 0,
         since: 0,
         key: [],
+        scratch: [],
+        coder: None,
         ends: [],
         refs_index: 0,
         logs_from: 0,
@@ -141,10 +153,13 @@ fn start_table_block(mut w: TableWriter, kind: u8) {
 fn fit_table_record(mut w: TableWriter, key: Bytes, low: u64, value: Bytes, limit: u64) -> bool {
     let size = list.len(w.block)
     let mut shared = 0u64
-    if !list.is_empty(w.restarts) && w.since < w.every {
-        let most = order.min(list.len(key), list.len(w.key))
-        while shared < most && key[shared] == w.key[shared] {
-            shared += 1
+    if !list.is_empty(w.restarts) {
+        assert(list.compare_bytes(w.key, key) == Less)
+        if w.since < w.every {
+            let most = order.min(list.len(key), list.len(w.key))
+            while shared < most && key[shared] == w.key[shared] {
+                shared += 1
+            }
         }
     }
     let whole = shared == 0 && list.len(w.restarts) < TABLE_RESTARTS
@@ -194,10 +209,30 @@ fn end_table_block(mut w: TableWriter) -> Result[(), String] waits {
     }
     if w.kind == b'g' {
         list.append(mut w.raw, list.slice(w.block, 0, base + 4))
-        let level = option.unwrap(std.flate.checked_level(9))
-        std.flate.encode(mut w.raw, Zlib, list.slice(w.block, base + 4, size), level)
+        let level = option.unwrap(std.flate.checked_level(6))
+        if option.is_none(w.coder) {
+            w.coder = Some(std.flate.encoder(Zlib, level))
+        } else if let Some(mut coder) = w.coder {
+            std.flate.reset(mut coder, Zlib, level)
+        }
+        if let Some(mut coder) = w.coder {
+            let mut at = base + 4
+            while at < size {
+                list.reserve(mut w.raw, 4096)
+                at += std.flate.encode_step(mut coder, mut w.raw, w.block, at, size).consumed
+            }
+            loop {
+                list.reserve(mut w.raw, 4096)
+                if let Done = std.flate.finish_step(mut coder, mut w.raw).stop {
+                    break
+                }
+            }
+        }
     } else {
         list.append(mut w.raw, w.block)
+    }
+    if let Some((prev_key, _)) = list.last(w.ends) {
+        assert(list.compare_bytes(prev_key, w.key) == Less)
     }
     list.push(mut w.ends, (clone(w.key), place))
     list.clear(mut w.restarts)
@@ -223,8 +258,9 @@ fn end_table_part(mut w: TableWriter) -> Result[u64, String] waits {
     while list.len(ends) > 1 {
         start_table_block(mut w, b'i')
         let part = w.kind
+        let mut value = replace(mut w.scratch, [])
         for (key, place) in ends {
-            let mut value: Bytes = []
+            list.clear(mut value)
             put_table_number(mut value, place)
             // Two records at least, so that every level is shorter than the one below.
             if w.count < 2 {
@@ -237,6 +273,7 @@ fn end_table_part(mut w: TableWriter) -> Result[u64, String] waits {
                 let _ = fit_table_record(mut w, key, 0, value, TABLE_BLOCK_LIMIT)
             }
         }
+        w.scratch = take value
         w.kind = b'i'
         end_table_block(mut w)?
         w.kind = part
@@ -272,10 +309,14 @@ fn add_table_record(
 }
 
 fn add_ref_record(mut w: TableWriter, record: TableRecord) -> Result[(), String] waits {
-    let mut value: Bytes = []
+    assert(record.index >= w.least)
+    let mut value = replace(mut w.scratch, [])
+    list.clear(mut value)
     put_table_number(mut value, record.index - w.least)
     list.append(mut value, record.value)
-    add_table_record(mut w, b'r', record.key, record.low, value)
+    let res = add_table_record(mut w, b'r', record.key, record.low, value)
+    w.scratch = take value
+    res
 }
 
 fn end_table(mut w: TableWriter) -> Result[(), String] waits {

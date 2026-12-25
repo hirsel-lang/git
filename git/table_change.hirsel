@@ -23,7 +23,7 @@ type HeldStack {
     names: TableWalk,
     deletions: TableWalk,
     unpeeled: Option[object.Id],
-    rows: Option[TableRows],
+    rows: Option[TableIndex],
 }
 
 type TableWalk {
@@ -216,11 +216,11 @@ fn checkout_place(repo: Repository, name: String) -> RefPlace {
     }
 }
 
-// Retain the position between lookups, switching to a full scan for random access.
+// Retain the position between lookups, switching to a compact binary scan for random access.
 fn expect_names(repo: Repository, mut held: HeldStack, count: u64) -> Result[(), String] waits {
     held.bulk = held.bulk || count >= TABLE_MANY
     if held.bulk && held.names.seeks >= TABLE_MANY && option.is_none(held.rows) {
-        held.rows = Some(read_table_rows(repo, mut held.stack, "refs/")?)
+        held.rows = Some(read_table_index(repo, mut held.stack, "refs/")?)
     }
     Ok(())
 }
@@ -247,16 +247,7 @@ fn held_value(
         expect_names(repo, mut held, TABLE_MANY)?
     }
     if let Some(rows) = view held.rows && string.starts_with(name, "refs/") {
-        let mut near = 0u64
-        if let Some(take found) = indexed_value(rows.direct, repo.width, name, mut near) {
-            return Ok(Some(take found))
-        }
-        for (link, target) in rows.links {
-            if link == name {
-                return Ok(Some("ref: \(target)"))
-            }
-        }
-        return Ok(None)
+        return Ok(index_lookup(rows, name))
     }
     stack_value(mut held.stack, name)
 }
@@ -282,26 +273,21 @@ fn held_ways(
         return Ok((take above, take below))
     }
     let prefix = "\(name)/"
+    let start = raw_bytes(prefix)
     if let Some(rows) = view held.rows && string.starts_with(name, "refs/") {
-        for i in packed_start(rows.direct, prefix) .. list.len(rows.direct.entries) {
-            let row = packed_name(rows.direct, i)
-            if !string.starts_with(row, prefix) {
+        let first = index_lower_bound(rows, start)
+        for i in first .. list.len(rows.name_ends) {
+            let row = index_name_at(rows, i)
+            if !list.starts_with(row, start) {
                 break
             }
-            list.push(mut below, clone(row))
+            list.push(mut below, raw_text(row))
             if !all {
                 break
             }
         }
-        for (link, _) in rows.links {
-            if string.starts_with(link, prefix) {
-                list.push(mut below, clone(link))
-            }
-        }
-        list.sort_ordered(mut below)
         return Ok((take above, take below))
     }
-    let start = raw_bytes(prefix)
     let mut merged = merge_tables(mut held.stack, false, start)?
     while (all || list.is_empty(below)) && next_merged(mut merged, mut held.stack)? {
         let (_, c) = view merged.cursors[merged.best]
@@ -331,63 +317,163 @@ fn held_in_way(
     }
 }
 
-// Siblings cannot block one another. If the stack has no entries in the
-// range of their names and children, only their common ancestors can block them.
+// Checks in one sorted multi-prefix merge sweep whether a bulk shared batch is completely free
+// of D/F clashes (both within the batch and against existing refs in the stack). Handles batches
+// spanning multiple directories (e.g. `refs/heads/*` + `refs/tags/*`) without per-ref seeks.
 fn free_siblings(mut repo: Repository, group: HeldEdits) -> Result[bool, String] waits {
     if list.len(group.staged) < TABLE_MANY {
         return Ok(false)
     }
     let first = view group.held[group.staged[0].last].place
-    let Some(parent) = std.path.parent(first.path) else {
-        return Ok(false)
-    }
-    let mut lower = raw_bytes(first.path)
-    let mut upper: Bytes = []
-    let mut key: Bytes = []
+    let mut fresh_slash: List[Bytes] = []
+    let mut all_keys: List[Bytes] = list.with_capacity(list.len(group.staged))
+    let mut ancestors: Map[Bytes, ()] = map.new()
     for one in group.staged {
         let place = view group.held[one.last].place
         if !is_shared(place) || group.edits[one.edit].name != place.path {
             return Ok(false)
         }
-        let Some(dir) = std.path.parent(place.path) else {
-            return Ok(false)
+        let key = raw_bytes(place.path)
+        if one.raw == None {
+            // Collect strict ancestor paths (excluding `"refs"`) for fresh names.
+            let mut start = 0u64
+            while let Some(end) = next_slash(key, start) {
+                let anc = list.slice(key, 0, end)
+                if anc != b"refs" && !map.contains(ancestors, anc) {
+                    map.insert(mut ancestors, clone(anc), ())
+                }
+                start = end + 1
+            }
+            let mut slash: Bytes = list.with_capacity(list.len(key) + 1)
+            list.append(mut slash, key)
+            list.push(mut slash, b'/')
+            list.push(mut fresh_slash, take slash)
         }
-        if dir != parent {
-            return Ok(false)
+        list.push(mut all_keys, take key)
+    }
+    if list.is_empty(fresh_slash) {
+        return Ok(true)
+    }
+    list.sort_stable(mut all_keys, list.compare_bytes)
+    // Reject if any two batch keys have a D/F clash (`a + "/"` prefixes `b`).
+    // Use a stack of active ancestor lengths so nested paths like `refs/a`, `refs/a-b`, `refs/a/c`
+    // are caught in one O(N) pass.
+    let mut anc_stack: List[u64] = []
+    for i in 0u64 .. list.len(all_keys) {
+        let cur = view all_keys[i]
+        while !list.is_empty(anc_stack) {
+            let top = anc_stack[list.len(anc_stack) - 1]
+            let prev = view all_keys[top]
+            let plen = list.len(prev)
+            if list.len(cur) > plen && cur[plen] == b'/' && list.starts_with(cur, prev) {
+                return Ok(false)
+            }
+            if list.starts_with(cur, prev) {
+                break
+            }
+            let _ = list.pop(mut anc_stack)
         }
-        list.clear(mut key)
-        append_raw_bytes(mut key, place.path)
-        if list.compare_bytes(key, lower) == Less {
-            lower = clone(key)
-        }
-        list.push(mut key, b'/')
-        if list.compare_bytes(key, upper) == Greater {
-            list.clear(mut upper)
-            list.append(mut upper, key)
+        list.push(mut anc_stack, i)
+    }
+    // Sort `k + "/"` directly in byte order so prefix bounds stay monotonic even when
+    // one key prefixes another with a byte below `'/'` (e.g. `refs/a-b/` < `refs/a/`).
+    list.sort_stable(mut fresh_slash, list.compare_bytes)
+    // Group consecutive sorted `k + "/"` entries in the same parent directory into `(low, high)`.
+    let mut ranges: List[(Bytes, Bytes)] = []
+    let mut r_lo = clone(fresh_slash[0])
+    let mut r_dir_end = parent_slash(list.slice(r_lo, 0, list.len(r_lo) - 1))
+    let mut r_hi = clone(r_lo)
+    for i in 1u64 .. list.len(fresh_slash) {
+        let s = view fresh_slash[i]
+        let d_end = parent_slash(list.slice(s, 0, list.len(s) - 1))
+        if d_end == r_dir_end && list.slice(s, 0, d_end) == list.slice(r_lo, 0, r_dir_end) {
+            r_hi = clone(s)
+        } else {
+            list.push(mut ranges, (take r_lo, take r_hi))
+            r_lo = clone(s)
+            r_dir_end = d_end
+            r_hi = clone(s)
         }
     }
+    list.push(mut ranges, (take r_lo, take r_hi))
+
+    let mut anc_list: List[Bytes] = list.with_capacity(map.len(ancestors))
+    for (anc, _) in ancestors {
+        list.push(mut anc_list, clone(anc))
+    }
+    list.sort_stable(mut anc_list, list.compare_bytes)
+
     with_place(
         mut repo,
         first,
         scoped fn(mut repo: Repository, mut held: HeldStack) -> Result[bool, String] waits {
-            let mut merged = merge_tables(mut held.stack, false, lower)?
-            if next_merged(mut merged, mut held.stack)? {
-                let next = view merged.cursors[merged.best].1.key
-                if list.compare_bytes(next, upper) != Greater || list.starts_with(next, upper) {
+            // 1. Check all unique strict ancestors of fresh names (typically a tiny set like
+            //    `refs/heads`, `refs/tags`, etc.).
+            for anc in anc_list {
+                if held_value(repo, mut held, raw_text(anc))? != None {
                     return Ok(false)
                 }
             }
-            let mut at = 0u64
-            while let Some(end) = string.find(first.path, at, "/") {
-                let path = string.slice(first.path, 0, end)
-                if path != "refs" && held_value(repo, mut held, path)? != None {
-                    return Ok(false)
+            // 2. For each sorted directory range `(low, high)`, sweep live stack entries in
+            //    order and verify none starts with any `fresh_slash[fi]`. Because no batch key
+            //    prefixes another with `'/'`, any live key matching `s` in `[low, high]` satisfies
+            //    `low <= key <= high` or `starts_with(key, high)`.
+            let mut merged = merge_tables(mut held.stack, false, ranges[0].0)?
+            let mut live = next_merged(mut merged, mut held.stack)?
+            let mut fi = 0u64
+            let n_fresh = list.len(fresh_slash)
+            for (low, high) in ranges {
+                if live && list.compare_bytes(merged.cursors[merged.best].1.key, low) == Less {
+                    let mut steps = 0u64
+                    while live
+                        && steps < 16
+                        && list.compare_bytes(merged.cursors[merged.best].1.key, low) == Less {
+                        live = next_merged(mut merged, mut held.stack)?
+                        steps += 1
+                    }
+                    if live && list.compare_bytes(merged.cursors[merged.best].1.key, low) == Less {
+                        merged = merge_tables(mut held.stack, false, low)?
+                        live = next_merged(mut merged, mut held.stack)?
+                    }
                 }
-                at = end + 1
+                while live {
+                    let key = view merged.cursors[merged.best].1.key
+                    let cmp_hi = list.compare_bytes(key, high)
+                    if cmp_hi == Greater && !list.starts_with(key, high) {
+                        break
+                    }
+                    if merged.cursors[merged.best].1.low != 0 {
+                        while fi < n_fresh {
+                            let fs = view fresh_slash[fi]
+                            if list.starts_with(key, fs) {
+                                return Ok(false)
+                            }
+                            if list.compare_bytes(fs, key) != Less {
+                                break
+                            }
+                            fi += 1
+                        }
+                    }
+                    live = next_merged(mut merged, mut held.stack)?
+                }
+                while fi < n_fresh && list.compare_bytes(fresh_slash[fi], high) != Greater {
+                    fi += 1
+                }
             }
             Ok(true)
         },
     )
+}
+
+fn parent_slash(path: Bytes) -> u64 noalloc {
+    let mut i = list.len(path)
+    while i > 0 {
+        i -= 1
+        if path[i] == b'/' {
+            return i
+        }
+    }
+    0
 }
 
 // Finds new names that have no room beside what is there, even if that goes, or beside another
