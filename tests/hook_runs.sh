@@ -4,14 +4,18 @@
 # `hook_runs.sh CLIENT TABLE FORMAT WORDING` prints what differs and fails if anything does. The
 # program WORDING, built from tools/wording, leaves out how advice is worded. With `git` as the
 # client and SHOW=1 it prints what stock Git does.
-# Stock Git hands its hooks every stream it was started with, so none but the first three may be open.
+# Stock Git hands its hooks every stream it was started with, so none but the first three may be open,
+# and Hirsel preserves signals that were SIG_IGN when it started, so reset them to SIG_DFL.
 if test -z "${STREAMS_CLOSED-}"; then
 	STREAMS_CLOSED=yes exec bash -c '
 		for stream in /proc/$$/fd/*; do
 			stream=${stream##*/}
 			if test "$stream" -gt 2; then eval "exec $stream>&-"; fi
 		done
-		exec sh "$@"' bash "$0" "$@"
+		exec python3 -c "import os, signal, sys
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGPIPE):
+    signal.signal(sig, signal.SIG_DFL)
+os.execvp(\"sh\", [\"sh\"] + sys.argv[1:])" "$@"' bash "$0" "$@"
 fi
 set -eu
 client=$1 table=$2 format=$3 wording=${4:-}
@@ -50,6 +54,15 @@ cat >"$work/bin/saw" <<'END'
 END
 chmod +x "$work/bin/saw"
 export PATH="$work/bin:$PATH"
+# Backgrounding `one` in `/bin/sh` sets SIGINT and SIGQUIT to SIG_IGN; restore SIG_DFL before exec.
+cat >"$work/dfl" <<'END'
+#!/usr/bin/env python3
+import os, signal, sys
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGPIPE):
+    signal.signal(sig, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])
+END
+chmod +x "$work/dfl"
 
 cd "$work/base"
 git init -q --bare --object-format="$format" -b main o.git
@@ -109,8 +122,8 @@ attempt() {
 	# The client reaches what is below the folder it is started in.
 	(client=$1; me() {
 		test ! -f "$CASE/trust" || export GIT_CONFIG_GLOBAL=../trust
-		if test "$client" = git; then git "$@"; return; fi
-		(from=${PWD#"$CASE"} && cd "$CASE" && HIRSEL_GIT_ROOT=$CASE exec "$client" -C "./${from#/}" "$@")
+		if test "$client" = git; then "$work/dfl" git "$@"; return; fi
+		(from=${PWD#"$CASE"} && cd "$CASE" && HIRSEL_GIT_ROOT=$CASE exec "$work/dfl" "$client" -C "./${from#/}" "$@")
 	}; echo typed | eval "$5") >"$2/out" 2>"$2/err" || code=$?
 	{
 		echo "exit $code"

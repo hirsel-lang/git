@@ -30,10 +30,16 @@ wording:
 .PHONY: worktree-interop $(CASES)
 worktree-interop: stock-git $(if $(WORDING),,wording)
 	@test -n "$(PART_CASES)" || { echo "PART=$(PART) selects no case" >&2; exit 1; }
-	@printf '%s\n' $(PART_CASES) | xargs -n 1 -P $(INTEROP_JOBS) $(MAKE) -f $(firstword $(MAKEFILE_LIST)) --no-print-directory
+	@python3 -c 'import os, signal, sys; [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGPIPE)]; os.environ["SIGNALS_DEFAULT"] = "yes"; os.execvp(sys.argv[1], sys.argv[1:])' \
+		sh -c 'printf "%s\n" "$$@" | xargs -n 1 -P $(INTEROP_JOBS) $(MAKE) -f $(firstword $(MAKEFILE_LIST)) --no-print-directory' sh $(PART_CASES)
 
 $(CASES): case-%:
-	@set -eu; case=$*; \
+	@set -eu; \
+	if test -z "$${SIGNALS_DEFAULT-}"; then \
+		exec python3 -c 'import os, signal, sys; [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGPIPE)]; os.environ["SIGNALS_DEFAULT"] = "yes"; os.execvp(sys.argv[1], sys.argv[1:])' \
+			"$(MAKE)" -f "$(firstword $(MAKEFILE_LIST))" --no-print-directory "$@"; \
+	fi; \
+	case=$*; \
 	test -x "$$CLIENT" || { echo "No client at $$CLIENT: run make install or set CLIENT" >&2; exit 1; }; \
 	client=$$(cd "$$(dirname "$$CLIENT")" && pwd)/$$(basename "$$CLIENT"); \
 	tables=$$PWD/tests; \
