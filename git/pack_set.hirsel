@@ -286,8 +286,18 @@ fn file_span(
     if at >= span.start && at - span.start + need <= list.len(span.data) {
         return Ok(at - span.start)
     }
+    if at > span.start && at - span.start < list.len(span.data) {
+        let skip = at - span.start
+        let keep = list.len(span.data) - skip
+        list.copy_within(mut span.data, skip, 0, keep)
+        list.truncate(mut span.data, keep)
+    } else {
+        list.clear(mut span.data)
+    }
     span.start = at
-    list.clear(mut span.data)
+    if list.capacity(span.data) < need {
+        list.reserve(mut span.data, need - list.len(span.data))
+    }
     while list.len(span.data) < need {
         let n = host.read_at(mut file, at + list.len(span.data), mut span.data)
             ?=> |_| "cannot read Git pack"
@@ -388,6 +398,7 @@ fn claim_entry(
 type Source {
     reader: PackReader,
     v1: bool,
+    near: FileSpan,
 }
 
 // Points each entry at the first pack that holds it. Returns the entries by pack, each as its
@@ -491,7 +502,7 @@ fn scan_source(
     let v1 = available[pack].v1
     repo.indexes = Some(take available)
     scanned?
-    Ok(Source(reader: take reader, v1))
+    Ok(Source(reader: take reader, v1, near: FileSpan(data: [], start: 0)))
 }
 
 // Finds the record that starts at `target` among the positions from `start` up to `limit`. Most
@@ -505,6 +516,28 @@ fn rev_find(
     target: u64,
     start: u64,
     limit: u64,
+) -> Result[Option[(u64, u64)], LoadFault] waits {
+    probe_reverse(
+        mut idx,
+        mut index_file,
+        width,
+        target,
+        start,
+        limit,
+        scoped fn(mid: u64) -> Option[u64] waits {
+            Some(int.widen(list.word_be::[u32](raw, 12 + mid * 4)))
+        },
+    )
+}
+
+fn probe_reverse(
+    mut idx: Index,
+    mut index_file: Option[HostFile],
+    width: u64,
+    target: u64,
+    start: u64,
+    limit: u64,
+    probe: scoped fn(u64) -> Option[u64] waits,
 ) -> Result[Option[(u64, u64)], LoadFault] waits {
     let mut low = start
     let mut high = limit
@@ -525,7 +558,9 @@ fn rev_find(
             }
         }
         guess = !guess
-        let place: u64 = int.widen(list.word_be::[u32](raw, 12 + mid * 4))
+        let Some(place) = probe(mid) else {
+            return Ok(None)
+        }
         if place >= idx.count {
             return Ok(None)
         }
@@ -542,6 +577,11 @@ fn rev_find(
         }
     }
     Ok(None)
+}
+
+fn reverse_place(mut file: HostFile, mut page: FileSpan, mid: u64) -> Option[u64] waits {
+    let at = result.ok(file_span(mut file, mut page, 12 + mid * 4, 4))?
+    Some(int.widen(list.word_be::[u32](page.data, at)))
 }
 
 // Fast path for scanning a small subset of a large pack using its .rev file without reading all
@@ -562,13 +602,19 @@ fn scan_rows_rev_small(
     mut head: Bytes,
 ) -> Result[bool, String] waits {
     let (rev_dir, rev_path) = side_file(idx, "rev")
-    let mut raw: Bytes = []
-    if result.is_err(read_whole(rev_dir, mut raw, rev_path)) {
+    let Ok(mut file) = host.open(rev_dir, rev_path, Read) else {
+        return Ok(false)
+    }
+    let Ok(info) = host.stat_file(mut file) else {
         return Ok(false)
     }
     let count = idx.count
     let width = set.width
-    if list.len(raw) != 12 + count * 4 + 2 * width
+    let Ok(raw) = read_exact(mut file, 0, 12) else {
+        return Ok(false)
+    }
+    let mut page = FileSpan(data: list.with_capacity(4096), start: 0)
+    if info.size != 12 + count * 4 + 2 * width
         || !list.starts_with(raw, b"RIDX\0\0\0\x01")
         || list.word_be::[u32](raw, 8) != hash_code(format) {
         return Ok(false)
@@ -580,13 +626,25 @@ fn scan_rows_rev_small(
         let from = rows[i] >> bits
         let Some(
             (pos, idx_row),
-        ) = rev_find(raw, mut idx, mut index_file, width, from, last_pos, count)
+        ) = probe_reverse(
+            mut idx,
+            mut index_file,
+            width,
+            from,
+            last_pos,
+            count,
+            scoped fn(mid: u64) -> Option[u64] waits {
+                reverse_place(mut file, mut page, mid)
+            },
+        )
             ?=> |fault| load_error(fault) else {
             return Ok(false)
         }
         last_pos = pos
         let next = if pos + 1 < count {
-            let next_place: u64 = int.widen(list.word_be::[u32](raw, 12 + (pos + 1) * 4))
+            let Some(next_place) = reverse_place(mut file, mut page, pos + 1) else {
+                return Ok(false)
+            }
             if next_place >= count {
                 return Ok(false)
             }
@@ -629,7 +687,17 @@ fn scan_rows_rev_small(
                 }
                 let Some(
                     (_, base_place),
-                ) = rev_find(raw, mut idx, mut index_file, width, from - distance, 0, pos)
+                ) = probe_reverse(
+                    mut idx,
+                    mut index_file,
+                    width,
+                    from - distance,
+                    0,
+                    pos,
+                    scoped fn(mid: u64) -> Option[u64] waits {
+                        reverse_place(mut file, mut page, mid)
+                    },
+                )
                     ?=> |fault| load_error(fault) else {
                     return Ok(false)
                 }
@@ -901,28 +969,33 @@ fn scan_rows(
     Ok(())
 }
 
-// Notes only the kind of each entry, reading each pack in order.
 fn note_kinds(mut repo: Repository, mut set: PackSet) -> Result[(), String] waits {
-    let unknown = list.filled(list.len(set.entries), 0u8)
-    let _ = find_records(mut repo, mut set, unknown, false)?
     for row in 0u64 .. list.len(set.entries) {
-        let mut at = row
-        let mut steps = 0u64
-        while kind_of(set, at) == 0 && base_of(set, at) != NO_ROW && steps < 65536 {
-            at = int.widen(base_of(set, at))
-            steps += 1
+        let id = entry_oid(set, row)
+        let mut found: Option[u8] = None
+        if let Ok((pack, pos)) = locate(mut repo, id) {
+            if let Ok(slot) = ensure_held(mut repo, pack) {
+                if let Some(mut available) = repo.indexes {
+                    if let Ok(
+                        Some((kind, _)),
+                    ) = header_chain(
+                        mut repo.held[slot],
+                        mut available[pack],
+                        repo.width,
+                        pos,
+                        false,
+                    ) {
+                        found = Some(kind_number(kind))
+                    }
+                }
+            }
         }
-        let mut e = entry(set, row)
-        e.kind = kind_of(set, at)
-        if e.kind == 0 {
-            let (found, _) = unverified_header(mut repo, entry_oid(set, row))?
-            e.kind = kind_number(found)
-        }
-        put_entry(mut set, row, e)
-    }
-    for row in 0u64 .. list.len(set.entries) {
         let mut e = blank_entry(0)
-        e.kind = kind_of(set, row)
+        e.kind = if let Some(code) = found {
+            code
+        } else {
+            kind_number(unverified_header(mut repo, id)?.0)
+        }
         put_entry(mut set, row, e)
     }
     Ok(())
@@ -1026,7 +1099,7 @@ fn settle_chains(
                 continue
             }
             if base != NO_ROW && rules.deltas {
-                e.size = list.len(load_entry(mut repo, set, at)?.body)
+                e.size = unverified_header(mut repo, entry_oid(set, at))?.1
             }
             e.base = NO_ROW
             e.depth = 0

@@ -7,6 +7,7 @@ type PackOut {
     data: Bytes,
     sent: u64,
     sum: PackSum,
+    stage: Option[HostFile],
 }
 
 fn new_out(format: object.Format) -> PackOut {
@@ -14,7 +15,7 @@ fn new_out(format: object.Format) -> PackOut {
         Sha1 => Short(std.sha1.start()),
         Sha256 => Long(std.sha256.start()),
     }
-    PackOut(data: list.with_capacity(PACK_CHUNK + 65536), sent: 0, sum)
+    PackOut(data: list.with_capacity(PACK_CHUNK + 65536), sent: 0, sum, stage: None)
 }
 
 fn send_out(
@@ -26,7 +27,11 @@ fn send_out(
         Short(mut sum) => std.sha1.add(mut sum, out.data, 0, n),
         Long(mut sum) => std.sha256.add(mut sum, out.data, 0, n),
     }
-    put(out.data)?
+    if let Some(mut file) = out.stage {
+        host.write_at(mut file, out.sent, out.data) ?=> |e| pack_file_error(e.error)
+    } else {
+        put(out.data)?
+    }
     out.sent += n
     list.clear(mut out.data)
     Ok(())
@@ -57,7 +62,11 @@ fn finish_out(
             list.append(mut sum, inline.as_list(digest))
         },
     }
-    put(sum)?
+    if let Some(mut file) = out.stage {
+        host.write_at(mut file, out.sent, sum) ?=> |e| pack_file_error(e.error)
+    } else {
+        put(sum)?
+    }
     Ok(take sum)
 }
 
@@ -583,8 +592,7 @@ type Writing {
     sources: List[Source],
     source: u64,
     span: FileSpan,
-    // For single records away from the span.
-    near: FileSpan,
+    span_pack: u64,
     rows: List[u32],
     next: u64,
     // Entries to write before the next of `rows`, the last one first.
@@ -623,8 +631,8 @@ fn start_writing(
         coder: take coder,
         sources: take sources,
         source: 0,
-        span: FileSpan(data: list.with_capacity(PACK_CHUNK), start: 0),
-        near: FileSpan(data: list.with_capacity(NEAR), start: 0),
+        span: FileSpan(data: [], start: 0),
+        span_pack: NO_PLACE,
         rows: write_order(set, take members),
         next: 0,
         chain: [],
@@ -642,6 +650,8 @@ type Emitted {
     count: u64,
     size: u64,
     cut: bool,
+    stage: Option[HostFile],
+    rewound: bool,
 }
 
 // Packs with a limit take records in another order than the old pack has them. Reading a whole span
@@ -673,6 +683,7 @@ fn emit_next(
         Some(take begun) => take begun,
         None => begin_pack(repo.format, w.left),
     }
+    let mut rewound = false
     let mut meter = if set.sending && w.left > 0 {
         Some(wire.meter(repo.measure, Receiving, w.left))
     } else {
@@ -713,7 +724,7 @@ fn emit_next(
             if count > 0
                 && reuse_of(set, row)
                 && at + set.entries[row].length + repo.width > limit {
-                return cut_pack(mut w, mut out, row, count, at, put)
+                return cut_pack(mut w, mut out, row, count, at, rewound, put)
             }
             w.parts[row] = w.part
         }
@@ -723,37 +734,46 @@ fn emit_next(
             let pack: u64 = int.widen(pack_of(set, row))
             while w.sources[w.source].reader.pack != pack {
                 w.source = (w.source + 1) % list.len(w.sources)
-                list.clear(mut w.span.data)
-                list.clear(mut w.near.data)
             }
             let e = entry(set, row)
-            let alone = e.length <= NEAR && !goes_on(w.span, e.from) && !goes_on(w.near, e.from)
-            copied = if alone || holds_record(w.near, e) {
-                copy_record(
-                    mut repo,
-                    mut set,
-                    row,
-                    mut w.sources[w.source],
-                    mut w.near,
-                    check,
-                    rules.offsets,
-                    mut out,
-                    put,
-                )?
+            let near = view w.sources[w.source].near
+            let alone = e.length <= NEAR
+                && (w.span_pack != pack || !goes_on(w.span, e.from))
+                && !goes_on(near, e.from)
+            let small = alone || holds_record(near, e)
+            if !small && w.span_pack != pack {
+                w.span_pack = pack
+                list.clear(mut w.span.data)
+            }
+            if small && list.capacity(w.sources[w.source].near.data) == 0 {
+                list.reserve(mut w.sources[w.source].near.data, NEAR)
+            }
+            if !small && list.capacity(w.span.data) == 0 {
+                list.reserve(mut w.span.data, PACK_CHUNK)
+            }
+            let mut span = if small {
+                replace(mut w.sources[w.source].near, FileSpan(data: [], start: 0))
             } else {
-                copy_record(
-                    mut repo,
-                    mut set,
-                    row,
-                    mut w.sources[w.source],
-                    mut w.span,
-                    check,
-                    rules.offsets,
-                    mut out,
-                    put,
-                )?
+                replace(mut w.span, FileSpan(data: [], start: 0))
+            }
+            copied = copy_record(
+                mut repo,
+                mut set,
+                row,
+                mut w.sources[w.source],
+                mut span,
+                check,
+                rules.offsets,
+                mut out,
+                put,
+            )?
+            if small {
+                w.sources[w.source].near = take span
+            } else {
+                w.span = take span
             }
             if !copied {
+                rewound = true
                 // The stored record is damaged. Reading the object finds another copy or fails.
                 let mut e = entry(set, row)
                 e.base = NO_ROW
@@ -761,10 +781,30 @@ fn emit_next(
             }
         }
         if !copied {
-            write_record(mut repo, mut set, row, w.kept, mut w.coder, rules.offsets, mut out, put)?
-            if limit > 0 && count > 0 && out.sent + list.len(out.data) + repo.width > limit {
+            if limit > 0 && count > 0 && at + repo.width >= limit {
                 set.entries[row].out = 0
-                return cut_pack(mut w, mut out, row, count, at, put)
+                return cut_pack(mut w, mut out, row, count, at, rewound, put)
+            }
+            let remaining = if limit > 0 && count > 0 {
+                limit - at - repo.width
+            } else {
+                NO_LIMIT
+            }
+            let fits = write_record(
+                mut repo,
+                mut set,
+                row,
+                w.kept,
+                mut w.coder,
+                rules.offsets,
+                remaining,
+                mut out,
+                put,
+            )?
+            if !fits
+                || limit > 0 && count > 0 && out.sent + list.len(out.data) + repo.width > limit {
+                set.entries[row].out = 0
+                return cut_pack(mut w, mut out, row, count, at, rewound, put)
             }
         }
         if record_order {
@@ -781,7 +821,14 @@ fn emit_next(
         wire.finish_meter(progress, size + list.len(sum))
     }
     pack_totals(set, count)
-    Ok(Emitted(sum: take sum, count, size, cut: false))
+    Ok(Emitted(
+        sum: take sum,
+        count,
+        size,
+        cut: false,
+        stage: replace(mut out.stage, None),
+        rewound,
+    ))
 }
 
 // Ends a pack at `size`, which leaves `row` to the next one.
@@ -791,6 +838,7 @@ fn cut_pack(
     row: u64,
     count: u64,
     size: u64,
+    rewound: bool,
     put: scoped fn(Bytes) -> Result[(), String] waits,
 ) -> Result[Emitted, String] waits {
     list.push(mut w.chain, row)
@@ -798,9 +846,9 @@ fn cut_pack(
     w.part += 1
     if size > out.sent {
         list.truncate(mut out.data, size - out.sent)
-        put(out.data)?
+        send_out(mut out, put)?
     }
-    Ok(Emitted(sum: [], count, size, cut: true))
+    Ok(Emitted(sum: [], count, size, cut: true, stage: replace(mut out.stage, None), rewound))
 }
 
 fn set_crc(mut set: PackSet, row: u64, crc: u32) noalloc {
@@ -832,14 +880,38 @@ fn write_record(
     kept: List[Bytes],
     mut coder: Coder,
     offsets: bool,
+    remaining: u64,
     mut out: PackOut,
     put: scoped fn(Bytes) -> Result[(), String] waits,
-) -> Result[(), String] waits {
+) -> Result[bool, String] waits {
     let e = entry(set, row)
     if !e.ready && e.base == NO_ROW && e.kind == 3 && e.size > SHORT {
         match open_content(mut repo, entry_oid(set, row))? {
             Long(take blob) => {
-                return write_long(mut set, row, take blob, mut coder, mut out, put)
+                if remaining < blob.size + blob.size / 8 + 65536 {
+                    let mut probe = new_out(repo.format)
+                    write_long(
+                        mut set,
+                        row,
+                        take blob,
+                        mut coder,
+                        mut probe,
+                        scoped fn(_: Bytes) -> Result[(), String] waits {
+                            Ok(())
+                        },
+                    )?
+                    let size = probe.sent + list.len(probe.data)
+                    if size > remaining {
+                        return Ok(false)
+                    }
+                    let Long(take again) = open_content(mut repo, entry_oid(set, row))? else {
+                        return Error("Git object changed during packing")
+                    }
+                    write_long(mut set, row, take again, mut coder, mut out, put)?
+                } else {
+                    write_long(mut set, row, take blob, mut coder, mut out, put)?
+                }
+                return Ok(true)
             },
             Held(_) => (),
         }
@@ -886,7 +958,7 @@ fn write_record(
         compress_into(mut out.data, program, mut coder)
     }
     set_crc(mut set, row, std.crc32.update(0, out.data, start, list.len(out.data)))
-    Ok(())
+    Ok(true)
 }
 
 fn write_long(
@@ -953,7 +1025,8 @@ fn copy_record(
         e.from,
         order.min(e.length, PACK_CHUNK),
     )?
-    if check && !source.v1 {
+    let streaming = check && !source.v1 && !whole && option.is_some(out.stage)
+    if check && !source.v1 && !streaming {
         let mut crc = std.crc32.update(0, span.data, first, first + order.min(e.length, PACK_CHUNK))
         let mut done = PACK_CHUNK
         while done < e.length {
@@ -966,11 +1039,17 @@ fn copy_record(
             return Ok(false)
         }
     }
-    let mut at = if whole {
+    let mut at = if whole || streaming || !check || source.v1 {
         first
     } else {
         file_span(mut source.reader.file, mut span, e.from, PACK_CHUNK)?
     }
+    let mut saved: Option[PackSum] = None
+    if streaming {
+        send_out(mut out, put)?
+        saved = Some(clone(out.sum))
+    }
+    let prior = out.sent
     let start = list.len(out.data)
     let mut skip = 0u64
     if e.code > 4 {
@@ -985,15 +1064,23 @@ fn copy_record(
         put_base(mut out.data, set, e, offsets)
         skip = int.widen(e.head)
     }
-    let mut same = !source.v1
+    let same = !source.v1
         && start + skip == list.len(out.data)
         && list.slice(out.data, start, list.len(out.data)) == list.slice(span.data, at, at + skip)
+    let mut original = if streaming {
+        std.crc32.update(0, span.data, at, at + skip)
+    } else {
+        0u32
+    }
     let mut crc = 0u32
     let mut counted = start
     let mut done = skip
     loop {
         let need = order.min(e.length - done, PACK_CHUNK - 512)
         at = file_span(mut source.reader.file, mut span, e.from + done, need)?
+        if streaming {
+            original = std.crc32.update(original, span.data, at, at + need)
+        }
         list.append(mut out.data, list.slice(span.data, at, at + need))
         done += need
         if !same {
@@ -1004,6 +1091,12 @@ fn copy_record(
         }
         send_out(mut out, put)?
         counted = 0
+    }
+    if streaming && original != e.crc {
+        out.sum = option.unwrap(take saved)
+        out.sent = prior
+        list.clear(mut out.data)
+        return Ok(false)
     }
     if !same {
         set_crc(mut set, row, crc)
@@ -1374,8 +1467,11 @@ fn stage_packs(
     list.reserve(mut set.order, list.len(w.rows))
     let mut packs: List[StagedPack] = []
     loop {
-        let (take path, mut file) = open_staged(dir, mut staged, "tmp_pack_")?
-        let part = emit_next(
+        let (take path, take file) = open_staged(dir, mut staged, "tmp_pack_")?
+        let mut out = begin_pack(repo.format, w.left)
+        out.stage = Some(take file)
+        w.begun = Some(take out)
+        let mut part = emit_next(
             mut repo,
             mut set,
             mut w,
@@ -1383,12 +1479,12 @@ fn stage_packs(
             rules.size,
             true,
             true,
-            scoped fn(part: Bytes) -> Result[(), String] waits {
-                host.write(mut file, part) ?=> |e| pack_file_error(e.error)
-                Ok(())
+            scoped fn(_: Bytes) -> Result[(), String] waits {
+                return Error("missing staged pack")
             },
         )?
-        let mut pack = if part.cut {
+        let file = option.unwrap(replace(mut part.stage, None))
+        let mut pack = if part.cut || part.rewound {
             finish_cut(dir, mut staged, take path, take file, part, repo.format)?
         } else {
             StagedPack(
