@@ -89,4 +89,7 @@ size overflow, and exact output at one instruction per byte.
 make verification
 ```
 
+`make verification` runs these filesystem replay laws together with the wording
+and performance checks; it does not run the Lean or TLC proofs above.
+
 The [subtree integration law](https://github.com/hirsel-lang/hirsel/tree/main/compiler/hirsel-git-workspace) exercises the separate workspace overlay package.

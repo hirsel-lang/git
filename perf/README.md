@@ -4,10 +4,6 @@
 and checks every answer. `main.hirsel` makes the input and holds the checks that
 need no Git. The names of the rows are in [`../suites/git.hirsel`](../suites/git.hirsel).
 
-These rows replaced an earlier set on 23 December 2026. They use other
-histories, sizes and commands, so **numbers from before that day can't be
-compared with numbers from these rows.**
-
 ## The harbour
 
 `git-fixture graph` prints a history for `git fast-import`: 7200 trips of five
