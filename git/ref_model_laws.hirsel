@@ -1,0 +1,565 @@
+type ModelRef: send + key = DirectRef(object.Id) | SymRef(String)
+
+type ModelStep: send =
+    CreateRef(u64, u64)
+    | UpdateRef(u64, u8, u64)
+    | DeleteRef(u64, u8)
+    | LinkRef(u64, u64, bool)
+    | UpdateThroughRef(u64, u64)
+    | BatchSwap(u64, u64, u64, bool)
+    | PackOrCompact(bool)
+
+type RefModelCase: send {
+    sha256: bool,
+    steps: List[ModelStep],
+}
+
+fn ref_model_names() -> List[String] {
+    [
+        "refs/heads/a",
+        "refs/heads/a/b",
+        "refs/heads/a/c",
+        "refs/heads/a/b/d",
+        "refs/heads/x",
+        "refs/heads/x/y",
+        "refs/heads/main",
+        "refs/tags/t",
+        "refs/tags/t/u",
+        "refs/remotes/o/m",
+    ]
+}
+
+fn ref_model_df_clash(a: String, b: String) -> bool {
+    if a == b {
+        return false
+    }
+    string.starts_with(b, "\(a)/") || string.starts_with(a, "\(b)/")
+}
+
+fn ref_model_resolve(model: Map[String, ModelRef], start: String) -> (Option[object.Id], bool) {
+    let mut cur = clone(start)
+    for _ in 0u64 .. 16 {
+        match map.get(model, cur) {
+            Some(DirectRef(id)) => return (Some(clone(id)), false),
+            Some(SymRef(next)) => {
+                cur = clone(next)
+            },
+            None => return (None, false),
+        }
+    }
+    (None, true)
+}
+
+// Follows symrefs for `through: true`. Returns None if a cycle is detected.
+fn ref_model_follow(model: Map[String, ModelRef], start: String) -> Option[String] {
+    let mut cur = clone(start)
+    let mut seen: List[String] = []
+    for _ in 0u64 .. 16 {
+        if list.contains(seen, cur) {
+            return None
+        }
+        list.push(mut seen, clone(cur))
+        match map.get(model, cur) {
+            Some(SymRef(next)) => {
+                cur = clone(next)
+            },
+            _ => return Some(take cur),
+        }
+    }
+    None
+}
+
+fn ref_model_raw(model: Map[String, ModelRef], name: String) -> Option[String] {
+    match map.get(model, name) {
+        Some(DirectRef(id)) => Some(object.hex(id)),
+        Some(SymRef(target)) => Some("ref: \(target)"),
+        None => None,
+    }
+}
+
+fn ref_model_init_repo(d: Dir, format: object.Format, tables: bool) -> Repository waits {
+    result
+        .unwrap(set_up(
+        d,
+        d,
+        Setup(
+            apart: false,
+            bare: true,
+            asked: Some(clone(format)),
+            format: clone(format),
+            asked_tables: Some(tables),
+            tables,
+            branch: "main",
+            logs: false,
+            names: true,
+            composed: true,
+            guarded: true,
+            worktree: None,
+        ),
+    ))
+    result.unwrap(open(d, d, Verified))
+}
+
+fn ref_model_apply_edits(mut repo: Repository, edits: List[RefEdit]) -> Result[bool, String] waits {
+    let mut none: Option[List[RefRejection]] = None
+    match hold_edits(mut repo, clone(edits), mut none)? {
+        Ok(take held) => {
+            let fault = commit_edits(mut repo, take held, someone())?
+            Ok(option.is_none(fault))
+        },
+        Error(_) => Ok(false),
+    }
+}
+
+// Applies a list of edits to the pure in-memory Map model with Git's transaction rules.
+fn ref_model_step(mut model: Map[String, ModelRef], edits: List[RefEdit]) -> bool {
+    let mut resolved_targets: List[(String, RefEdit)] = []
+    let mut deleting: List[String] = []
+    let mut writing: List[String] = []
+    let mut absent_deleting: List[String] = []
+    for edit in edits {
+        let target = if edit.through {
+            let Some(leaf) = ref_model_follow(model, edit.name) else {
+                return false
+            }
+            take leaf
+        } else {
+            clone(edit.name)
+        }
+        if list.contains(deleting, target) || list.contains(writing, target) {
+            return false
+        }
+        // Check `old` expectation against current model state.
+        let current = map.get(model, target)
+        let (current_oid, _) = ref_model_resolve(model, target)
+        let current_link = match current {
+            Some(SymRef(to)) => Some(clone(to)),
+            _ => None,
+        }
+        match edit.old {
+            Unconditional => (),
+            Absent => {
+                if option.is_some(current) {
+                    return false
+                }
+            },
+            At(want) => {
+                if current_oid != Some(clone(want)) {
+                    return false
+                }
+            },
+            LinkTo(want) => {
+                if current_link != Some(clone(want)) {
+                    return false
+                }
+            },
+        }
+        match edit.next {
+            Gone => {
+                list.push(mut deleting, clone(target))
+                if option.is_none(current) {
+                    list.push(mut absent_deleting, clone(target))
+                }
+            },
+            Object(_) | Link(_) => list.push(mut writing, clone(target)),
+            Kept => (),
+        }
+        list.push(mut resolved_targets, (take target, clone(edit)))
+    }
+    // Check D/F clashes: in both files and reftable backends, no newly created/absent target
+    // may D/F-clash with any currently existing ref or with any other target in the same batch.
+    let mut need_free: List[String] = clone(writing)
+    for name in absent_deleting {
+        list.push(mut need_free, clone(name))
+    }
+    for i in 0u64 .. list.len(need_free) {
+        for (other, _) in resolved_targets {
+            if ref_model_df_clash(need_free[i], other) {
+                return false
+            }
+        }
+        for (existing, _) in model {
+            if ref_model_df_clash(need_free[i], existing) {
+                return false
+            }
+        }
+    }
+    // Apply all mutations atomically.
+    for (target, edit) in resolved_targets {
+        match edit.next {
+            Object(id) => map.insert(mut model, clone(target), DirectRef(clone(id))),
+            Link(to) => map.insert(mut model, clone(target), SymRef(clone(to))),
+            Gone => {
+                let _ = map.remove(mut model, target)
+            },
+            Kept => (),
+        }
+    }
+    true
+}
+
+fn ref_model_read_state(
+    mut repo: Repository,
+    name: String,
+) -> Result[(Option[String], Option[object.Id], bool), String] waits {
+    let mut packed = cached_refs(mut repo)
+    let raw = ref_value(repo, name, mut packed)?
+    let (resolved, cycle) = match follow_ref(repo, repo.head, name, true, mut packed) {
+        Ok((_, Some(hex))) => (object.parse(repo.format, hex), false),
+        Ok((_, None)) => (None, false),
+        Error(why) if string.contains(why, "too many symbolic") => (None, true),
+        Error(take why) => {
+            repo.packed = take packed
+            return Error(take why)
+        },
+    }
+    repo.packed = take packed
+    Ok((take raw, take resolved, cycle))
+}
+
+fn ref_model_compare_all(
+    mut files_repo: Repository,
+    mut table_repo: Repository,
+    model: Map[String, ModelRef],
+    names: List[String],
+    label: String,
+) -> Result[(), String] waits {
+    for name in names {
+        let (f_raw, f_id, f_cyc) = ref_model_read_state(mut files_repo, name)?
+        let (t_raw, t_id, t_cyc) = ref_model_read_state(mut table_repo, name)?
+        let m_raw = ref_model_raw(model, name)
+        let (m_id, m_cyc) = ref_model_resolve(model, name)
+        if f_raw != t_raw {
+            return Error("\(label): files vs reftable raw mismatch on \(name)")
+        }
+        if f_id != t_id || f_cyc != t_cyc {
+            return Error("\(label): files vs reftable resolved mismatch on \(name)")
+        }
+        if f_raw != m_raw {
+            return Error("\(label): backend vs model raw mismatch on \(name)")
+        }
+        if f_id != m_id || f_cyc != m_cyc {
+            return Error("\(label): backend vs model resolved mismatch on \(name)")
+        }
+    }
+    Ok(())
+}
+
+fn ref_model_check(take item: std.prop.Case[RefModelCase, ()]) -> Result[(), String] waits {
+    let std.prop.Case(value: take c, tasks, ..) = take item
+    let format: object.Format = if c.sha256 {
+        Sha256
+    } else {
+        Sha1
+    }
+    let (clock, _hand) = provide.clock(1, 0)
+    let (df, sf) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    let (dt, st) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    let mut files_repo = ref_model_init_repo(df, format, false)
+    let mut table_repo = ref_model_init_repo(dt, format, true)
+    let commits_f = [
+        commit_of(files_repo, "c0"),
+        commit_of(files_repo, "c1"),
+        commit_of(files_repo, "c2"),
+    ]
+    let commits_t = [
+        commit_of(table_repo, "c0"),
+        commit_of(table_repo, "c1"),
+        commit_of(table_repo, "c2"),
+    ]
+    assert(commits_f == commits_t)
+    let names = ref_model_names()
+    let mut model: Map[String, ModelRef] = map.new()
+    let mut step_num = 0u64
+    for step in c.steps {
+        step_num += 1
+        match step {
+            PackOrCompact(automatic) => {
+                let f_res = pack_refs(mut files_repo, [b"*"], [], true, automatic)
+                let t_res = pack_refs(mut table_repo, [b"*"], [], true, automatic)
+                if result.is_err(f_res) || result.is_err(t_res) {
+                    drop(take files_repo)
+                    drop(take table_repo)
+                    drop(df)
+                    drop(dt)
+                    let _ = result.unwrap(task.join(take sf))
+                    let _ = result.unwrap(task.join(take st))
+                    return Error("step \(step_num): pack_refs/compact failed")
+                }
+            },
+            _ => {
+                let edits: List[RefEdit] = match step {
+                    CreateRef(
+                        ni,
+                        ci,
+                    ) => [
+                        RefEdit(
+                            name: clone(names[ni]),
+                            through: false,
+                            old: Absent,
+                            next: Object(clone(commits_f[ci])),
+                            note: "create",
+                            log: false,
+                        ),
+                    ],
+                    UpdateRef(ni, old_mode, ci) => {
+                        let old_exp: RefExpectation = match old_mode {
+                            0 => Unconditional,
+                            1 => match ref_model_resolve(model, names[ni]).0 {
+                                Some(id) => At(take id),
+                                None => Absent,
+                            },
+                            _ => At(clone(commits_f[(ci + 1) % 3])),
+                        }
+                        [
+                            RefEdit(
+                                name: clone(names[ni]),
+                                through: false,
+                                old: take old_exp,
+                                next: Object(clone(commits_f[ci])),
+                                note: "update",
+                                log: false,
+                            ),
+                        ]
+                    },
+                    DeleteRef(ni, old_mode) => {
+                        let old_exp: RefExpectation = match old_mode {
+                            0 => Unconditional,
+                            1 => match ref_model_resolve(model, names[ni]).0 {
+                                Some(id) => At(take id),
+                                None => Unconditional,
+                            },
+                            _ => At(clone(commits_f[0])),
+                        }
+                        [
+                            RefEdit(
+                                name: clone(names[ni]),
+                                through: false,
+                                old: take old_exp,
+                                next: Gone,
+                                note: "delete",
+                                log: false,
+                            ),
+                        ]
+                    },
+                    LinkRef(ni, ti, check_absent) => {
+                        let target = if ni == ti {
+                            clone(names[(ti + 1) % list.len(names)])
+                        } else {
+                            clone(names[ti])
+                        }
+                        [
+                            RefEdit(
+                                name: clone(names[ni]),
+                                through: false,
+                                old: if check_absent {
+                                    Absent
+                                } else {
+                                    Unconditional
+                                },
+                                next: Link(take target),
+                                note: "symref",
+                                log: false,
+                            ),
+                        ]
+                    },
+                    UpdateThroughRef(
+                        ni,
+                        ci,
+                    ) => [
+                        RefEdit(
+                            name: clone(names[ni]),
+                            through: true,
+                            old: Unconditional,
+                            next: Object(clone(commits_f[ci])),
+                            note: "through",
+                            log: false,
+                        ),
+                    ],
+                    BatchSwap(
+                        n1,
+                        n2,
+                        ci,
+                        delete_first,
+                    ) => [
+                        RefEdit(
+                            name: clone(names[n1]),
+                            through: false,
+                            old: Unconditional,
+                            next: if delete_first {
+                                Gone
+                            } else {
+                                Object(clone(commits_f[ci]))
+                            },
+                            note: "batch1",
+                            log: false,
+                        ),
+                        RefEdit(
+                            name: clone(names[n2]),
+                            through: false,
+                            old: Unconditional,
+                            next: Object(clone(commits_f[(ci + 1) % 3])),
+                            note: "batch2",
+                            log: false,
+                        ),
+                    ],
+                    PackOrCompact(_) => [],
+                }
+                let f_ok = ref_model_apply_edits(mut files_repo, edits)?
+                let t_ok = ref_model_apply_edits(mut table_repo, edits)?
+                if f_ok != t_ok {
+                    drop(take files_repo)
+                    drop(take table_repo)
+                    drop(df)
+                    drop(dt)
+                    let _ = result.unwrap(task.join(take sf))
+                    let _ = result.unwrap(task.join(take st))
+                    return Error(
+                        "step \(step_num): files accepted=\(f_ok) != reftable accepted=\(t_ok)",
+                    )
+                }
+                let m_ok = ref_model_step(mut model, edits)
+                if m_ok != f_ok {
+                    drop(take files_repo)
+                    drop(take table_repo)
+                    drop(df)
+                    drop(dt)
+                    let _ = result.unwrap(task.join(take sf))
+                    let _ = result.unwrap(task.join(take st))
+                    let first_name = if list.is_empty(edits) {
+                        ""
+                    } else {
+                        clone(edits[0].name)
+                    }
+                    let first_note = if list.is_empty(edits) {
+                        ""
+                    } else {
+                        clone(edits[0].note)
+                    }
+                    return Error(
+                        "step \(step_num) (\(first_note) \(first_name) len=\(list.len(edits))): model accepted=\(m_ok) != backends accepted=\(f_ok)",
+                    )
+                }
+            },
+        }
+        let cmp = ref_model_compare_all(
+            mut files_repo,
+            mut table_repo,
+            model,
+            names, "step \(step_num)",
+        )
+        if let Error(take why) = cmp {
+            drop(take files_repo)
+            drop(take table_repo)
+            drop(df)
+            drop(dt)
+            let _ = result.unwrap(task.join(take sf))
+            let _ = result.unwrap(task.join(take st))
+            return Error(take why)
+        }
+        // Reopen both repositories after operations that prune loose ref directories
+        // so each step also verifies on-disk reload cleanly across both backends.
+        match step {
+            DeleteRef(..) | BatchSwap(..) | PackOrCompact(..) => {
+                drop(take files_repo)
+                drop(take table_repo)
+                files_repo = result.unwrap(open(df, df, Verified))
+                table_repo = result.unwrap(open(dt, dt, Verified))
+            },
+            _ => (),
+        }
+    }
+    // Reopen fresh from virtual disk and run verify_refs on both backends.
+    drop(take files_repo)
+    drop(take table_repo)
+    let mut reopened_f = result.unwrap(open(df, df, Verified))
+    let mut reopened_t = result.unwrap(open(dt, dt, Verified))
+    let final_cmp = ref_model_compare_all(mut reopened_f, mut reopened_t, model, names, "reopened")
+    let vr_f = verify_refs(mut reopened_f, true, false, ".")
+    let vr_t = verify_refs(mut reopened_t, true, false, ".")
+    drop(take reopened_f)
+    drop(take reopened_t)
+    drop(df)
+    drop(dt)
+    let _ = result.unwrap(task.join(take sf))
+    let _ = result.unwrap(task.join(take st))
+    final_cmp?
+    match vr_f {
+        Ok(report) if report.status == 0 && option.is_none(report.fatal) => (),
+        _ => return Error("files backend failed verify_refs after sequence"),
+    }
+    match vr_t {
+        Ok(report) if report.status == 0 && option.is_none(report.fatal) => (),
+        _ => return Error("reftable backend failed verify_refs after sequence"),
+    }
+    Ok(())
+}
+
+@test
+fn ref_store_backends_match_model_across_random_sequences(tasks: Tasks) waits {
+    let mut cfg = std.prop.config()
+    cfg.cases = 80
+    cfg.case_steps = 100000000
+    cfg.gen_steps = 50000000
+    cfg.case_bytes = 33554432
+    let gen = std.prop.make(
+        fn(mut s: std.prop.Source) -> RefModelCase {
+            let sha256 = std.prop.below(mut s, 2) == 1
+            let count = 6 + std.prop.below(mut s, 12)
+            let mut steps: List[ModelStep] = list.with_capacity(count)
+            for _ in 0u64 .. count {
+                let step: ModelStep = match std.prop.below(mut s, 7) {
+                    0 => CreateRef(std.prop.below(mut s, 10), std.prop.below(mut s, 3)),
+                    1 => UpdateRef(
+                        std.prop.below(mut s, 10),
+                        int.narrow(std.prop.below(mut s, 3)),
+                        std.prop.below(mut s, 3),
+                    ),
+                    2 => DeleteRef(std.prop.below(mut s, 10), int.narrow(std.prop.below(mut s, 3))),
+                    3 => LinkRef(
+                        std.prop.below(mut s, 10),
+                        std.prop.below(mut s, 10),
+                        std.prop.below(mut s, 2) == 1,
+                    ),
+                    4 => UpdateThroughRef(std.prop.below(mut s, 10), std.prop.below(mut s, 3)),
+                    5 => BatchSwap(
+                        std.prop.below(mut s, 10),
+                        std.prop.below(mut s, 10),
+                        std.prop.below(mut s, 3),
+                        std.prop.below(mut s, 2) == 1,
+                    ),
+                    _ => PackOrCompact(std.prop.below(mut s, 2) == 1),
+                }
+                list.push(mut steps, take step)
+            }
+            RefModelCase(sha256, steps: take steps)
+        },
+        fn(c: RefModelCase, mut out: String) {
+            let names = ref_model_names()
+            string.push(mut out, "sha256=\(c.sha256) [")
+            let mut first = true
+            for step in c.steps {
+                if !first {
+                    string.push(mut out, "; ")
+                }
+                first = false
+                match step {
+                    CreateRef(n, ci) => string.push(mut out, "create \(names[n])=c\(ci)"),
+                    UpdateRef(n, m, ci) => string.push(mut out, "upd(\(m)) \(names[n])=c\(ci)"),
+                    DeleteRef(n, m) => string.push(mut out, "del(\(m)) \(names[n])"),
+                    LinkRef(n, t, a) => string.push(mut out, "link(\(a)) \(names[n])->\(names[t])"),
+                    UpdateThroughRef(n, ci) => string.push(mut out, "thru \(names[n])=c\(ci)"),
+                    BatchSwap(
+                        n1,
+                        n2,
+                        ci,
+                        d,
+                    ) => string.push(mut out, "batch(del=\(d)) \(names[n1]),\(names[n2])=c\(ci)"),
+                    PackOrCompact(a) => string.push(mut out, "pack(\(a))"),
+                }
+            }
+            string.push(mut out, "]")
+        },
+    )
+    let _ = std.prop.check_tasks(tasks, (), cfg, gen, ref_model_check)
+}
