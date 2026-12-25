@@ -1849,7 +1849,34 @@ fn steps_alone(repo: Repository, state: Replaying) -> Result[bool, String] waits
     starts_hooks(repo, "rebase", step_hooks(true))
 }
 
-// Takes a rebase as far as it goes, from where it starts step by step if hooks run.
+fn replay_rows(
+    repo: Repository,
+    input: Option[(Bytes, i64)],
+    mut rows: List[index.Entry],
+) -> Result[bool, String] {
+    let Some((raw, stamp)) = view input else {
+        return Ok(false)
+    }
+    let mut scan = index.scan(repo.format, raw, stamp)?
+    let mut at = 0u64
+    while index.scan_step(mut scan, raw)? {
+        if at == list.len(rows)
+            || index.scan_name(scan, raw) != object.path_bytes(rows[at].path)
+            || index.scan_mode(scan) != rows[at].mode
+            || index.scan_stage(scan) != 0
+            || index.scan_intent_to_add(scan)
+            || index.scan_skip_worktree(scan)
+            || index.scan_assume_valid(scan) != rows[at].assume_valid
+            || index.scan_id(scan, raw) != rows[at].id {
+            return Ok(false)
+        }
+        rows[at].stat = index.scan_raw_stat(scan, raw)
+        at += 1
+    }
+    let _ = index.distrust(mut rows, stamp)
+    Ok(at == list.len(rows))
+}
+
 fn run_replay(
     mut repo: Repository,
     mut index_file: Option[lockfile.Lock],
@@ -1869,6 +1896,7 @@ fn run_replay(
     tell: scoped fn(List[ReplayNote]) -> Result[(), String] waits,
 ) -> Result[ReplayOutcome, String] waits {
     let single = first.defers
+    let mut reusable: Option[List[index.Entry]] = None
     let (
         take outcome,
         take trip,
@@ -1886,6 +1914,7 @@ fn run_replay(
         opening,
         done,
         discard,
+        mut reusable,
         if single {
             Some(0)
         } else {
@@ -1896,13 +1925,12 @@ fn run_replay(
     )?
     let mut outcome = take outcome
     let mut trip = take trip
-    let mut left = clone(steps)
-    let mut past = clone(done)
+    let mut offset = 0u64
     let mut resumed = true
     let mut opened = opening != None
     while single && outcome.tip == None && has_arrived(outcome.end) {
-        string.push(mut past, todo_lines(clone(list.slice(left, 0, trip.next))))
-        left = clone(list.slice(left, trip.next, list.len(left)))
+        offset += trip.next
+        let left = list.slice(steps, offset, list.len(steps))
         // The programs that a step runs speak for themselves, so all that comes before is said now.
         let mut waiting = replace(mut outcome.notes, [])
         let announced = !list.is_empty(left)
@@ -1927,18 +1955,40 @@ fn run_replay(
         trip.spent = false
         trip.due = []
         trip.hooked = None
+        let mut now = index_data(mut repo)?
         if let Some(raw) = view trip.own && (resumed || !list.is_empty(left)) {
-            // As in Git, not after the patch that the user resolved.
-            if !resumed {
-                trip.hooked = index_unlike(mut repo, raw)?
+            let same = if let Some((current, _)) = view now {
+                current == raw
+            } else {
+                false
             }
-            put_back_index(mut repo, mut index_file, raw)?
+            if !same {
+                if !resumed {
+                    if let Some((take changed, _)) = replace(mut now, None) {
+                        trip.hooked = Some(take changed)
+                    }
+                }
+                write_back_index(mut repo, mut index_file, raw)?
+                now = index_data(mut repo)?
+            }
         }
         let first_round = resumed
         resumed = false
-        let now = index_data(mut repo)?
-        let held = rows_to_edit(repo, now)?
-        trip.root = staged_tree(mut repo)?
+        let mut cached = replace(mut reusable, None)
+        let mut valid = false
+        if let Some(mut rows) = cached {
+            valid = replay_rows(repo, now, mut rows)?
+        }
+        let held = if valid {
+            option.unwrap(take cached)
+        } else {
+            trip.root = if let Some((raw, _)) = view now {
+                write_index_tree(mut repo, raw, false)?
+            } else {
+                staged_tree(mut repo)?
+            }
+            rows_to_edit(repo, now)?
+        }
         let tree = clone(pinned(mut repo, trip.head)?.tree)
         trip.staged = trip.root != tree
         trip.unclean = []
@@ -1971,8 +2021,9 @@ fn run_replay(
             at,
             trip,
             None,
-            past,
+            "",
             false,
+            mut reusable,
             Some(1),
             clean,
             sign,
@@ -2037,7 +2088,7 @@ fn finish_replay(
     opening: Option[String],
     done: String,
     discard: bool,
-    // How many steps to take at most.
+    mut reusable: Option[List[index.Entry]],
     pace: Option[u64],
     clean: scoped fn(String) -> String,
     sign: scoped fn(Bytes) -> Result[Option[String], String] waits,
@@ -2151,10 +2202,11 @@ fn finish_replay(
                         Some(_),
                         Some((raw, _)),
                     ) = (view to, view now.input) && state.options.patches != None {
-                        if let Some(take changed) = index_unlike(mut repo, raw)? {
+                        if let Some(
+                            take changed,
+                        ) = restore_hook_index(mut repo, mut index_file, raw)? {
                             hooked = Some(take changed)
                         }
-                        put_back_index(mut repo, mut index_file, raw)?
                     }
                     if let Some(root) = to && patches {
                         if option.is_some(repo.sparse) || has_marks(now.rows) {
@@ -2221,10 +2273,9 @@ fn finish_replay(
                 work = work_files(repo, worktree, "", now.rows)
             }
             if let Some((raw, _)) = input && state.options.patches != None && trip.defers {
-                if let Some(take changed) = index_unlike(mut repo, raw)? {
+                if let Some(take changed) = restore_hook_index(mut repo, mut index_file, raw)? {
                     hooked = Some(take changed)
                 }
-                put_back_index(mut repo, mut index_file, raw)?
             }
             if let Some(stop) = stuck && trip.next == stop {
                 trip.next += 1
@@ -2323,7 +2374,16 @@ fn finish_replay(
                     trip.end = InTheWay(clone(start.blocked), None)
                     return Ok((Travelled(trip: take trip, over: false), Stay))
                 }
-                for i in 0u64 .. list.len(trip.roots) {
+                let begin = if !patches
+                    && !discard
+                    && !first.staged
+                    && option.is_none(standing)
+                    && place == Some(clone(first.root)) {
+                    safe_prefix(mut work, mut repo, held, place, trip.roots)?
+                } else {
+                    0u64
+                }
+                for i in begin .. list.len(trip.roots) {
                     let to = Some(clone(trip.roots[i]))
                     // Only the last step can have stopped with conflicts.
                     let contested = if i + 1 == list.len(trip.roots) {
@@ -2565,6 +2625,17 @@ fn finish_replay(
                 let now = index_data(mut repo)?
                 record_folders(mut repo, mut index_file, now, Silent)?
             }
+            if first.defers
+                && !over
+                && has_arrived(trip.end)
+                && !trip.loose
+                && !first.staged
+                && !discard
+                && opening == None
+                && option.is_none(repo.sparse)
+                && list.is_empty(trip.conflicts) {
+                reusable = Some(replace(mut plan.rows, []))
+            }
             let move = if over && state.branch != None {
                 Attach(clone(option.unwrap(clone(state.branch))), clone(trip.head))
             } else {
@@ -2650,7 +2721,15 @@ fn finish_replay(
         if let Some(id) = trip.nothing && state.squash_onto == None && !went.over {
             put_state(repo, "rebase-merge/squash-onto", object.hex(id))?
         }
-        save_replay(mut repo, steps, trip, done, went.over)?
+        let continuing = pace == Some(1)
+        let cleanup = !continuing
+            || went.over
+            || !has_arrived(trip.end)
+            || !list.is_empty(first.chain.members)
+            || !list.is_empty(first.pending)
+            || first.marked != None
+            || first.merged != None
+        save_replay(mut repo, steps, trip, done, went.over, continuing, cleanup, first.count)?
     }
     if let Some(id) = view trip.original {
         let _ = note_original(mut repo, object.hex(id))?
@@ -3001,34 +3080,54 @@ fn save_labels(
     Ok(())
 }
 
-// Records where a rebase stopped. Steps enter `done` before they leave the list.
+fn append_state(repo: Repository, name: String, body: String) -> Result[(), String] waits {
+    if string.is_empty(body) {
+        return Ok(())
+    }
+    let mut file = host.open(repo.head, name, Append) ?=> |_| "cannot open Git \(name)"
+    let written = host.write(mut file, raw_bytes(body))
+    let closed = host.close(take file)
+    written ?=> |_| "cannot write Git \(name)"
+    closed ?=> |_| "cannot close Git \(name)"
+    Ok(())
+}
+
 fn save_replay(
     mut repo: Repository,
     steps: List[TodoStep],
     trip: Trip,
     done: String,
     over: bool,
+    continuing: bool,
+    cleanup: bool,
+    previous: u64,
 ) -> Result[(), String] waits {
-    let mut old: List[String] = []
-    for name in [
-        "message",
-        "author-script",
-        "stopped-sha",
-        "amend",
-        "current-fixups",
-        "message-squash",
-        "message-fixup",
-        "rewritten-pending",
-        "patch",
-    ] {
-        list.push(mut old, "rebase-merge/\(name)")
+    let taken = todo_lines(list.slice(steps, 0, trip.next))
+    if continuing {
+        append_state(repo, "rebase-merge/done", taken)?
+    } else {
+        put_state(repo, "rebase-merge/done", "\(done)\(taken)")?
+        put_state(repo, "rebase-merge/end", "\(trip.total)\n")?
     }
-    let taken = todo_lines(clone(list.slice(steps, 0, trip.next)))
-    put_state(repo, "rebase-merge/done", "\(done)\(taken)")?
     put_state(repo, "rebase-merge/msgnum", "\(trip.count)\n")?
-    put_state(repo, "rebase-merge/end", "\(trip.total)\n")?
-    remove_state(mut repo, old)?
-    remove_state(mut repo, ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "SQUASH_MSG"])?
+    if cleanup {
+        let mut old: List[String] = []
+        for name in [
+            "message",
+            "author-script",
+            "stopped-sha",
+            "amend",
+            "current-fixups",
+            "message-squash",
+            "message-fixup",
+            "rewritten-pending",
+            "patch",
+        ] {
+            list.push(mut old, "rebase-merge/\(name)")
+        }
+        remove_state(mut repo, old)?
+        remove_state(mut repo, ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "SQUASH_MSG"])?
+    }
     let clashed = match trip.end {
         Clashed(_) => true,
         _ => false,
@@ -3053,7 +3152,14 @@ fn save_replay(
             remove_state(mut repo, ["AUTO_MERGE"])?
         }
         // One that stopped at its last step keeps the name.
-        if trip.count > done_count(done) {
+        if trip.count
+            > (
+                if continuing {
+                    previous
+                } else {
+                    done_count(done)
+                }
+            ) {
             remove_state(mut repo, ["REBASE_HEAD"])?
         }
     } else if clashed || squashing {
@@ -3064,7 +3170,7 @@ fn save_replay(
                 index_changed(mut repo, Files)?
             }
         }
-    } else {
+    } else if cleanup || trip.marked != None || trip.merged != None {
         remove_state(mut repo, ["CHERRY_PICK_HEAD", "AUTO_MERGE"])?
         if let Some(root) = trip.merged {
             write_pseudoref(mut repo, "AUTO_MERGE", object.hex(root))?
@@ -3176,13 +3282,11 @@ fn save_replay(
             put_state(repo, "rebase-merge/message-fixup", kept)?
         }
     }
-    let mut pairs = option.unwrap_or(replay_file(repo, "rewritten-list")?, "")
+    let mut pairs = string.new()
     for (from, to) in trip.rewritten {
         string.push(mut pairs, "\(object.hex(from)) \(object.hex(to))\n")
     }
-    if !string.is_empty(pairs) {
-        put_state(repo, "rebase-merge/rewritten-list", pairs)?
-    }
+    append_state(repo, "rebase-merge/rewritten-list", pairs)?
     if !map.is_empty(trip.followed) {
         let mut along = followers(repo)?
         for i in 0u64 .. list.len(along) {
@@ -3209,7 +3313,7 @@ fn save_replay(
     put_state(
         repo,
         "rebase-merge/git-rebase-todo",
-        todo_lines(clone(list.slice(steps, left, list.len(steps)))),
+        todo_lines(list.slice(steps, left, list.len(steps))),
     )?
     if over
         && !replay_flag(repo, "refs-to-delete")

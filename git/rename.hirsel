@@ -182,7 +182,14 @@ type PieceKey {
     link: u64,
 }
 
+type PieceSource {
+    first: u64,
+    id: object.Id,
+    live: Option[object.Path],
+}
+
 type PieceBook {
+    sources: List[PieceSource],
     heads: List[u64],
     keys: List[PieceKey],
     // A piece needs a slot while counting, then a row and weight while comparing.
@@ -192,7 +199,7 @@ type PieceBook {
 }
 
 fn empty_book() -> PieceBook {
-    PieceBook(heads: [], keys: [], amounts: [], target: None, saved: map.new())
+    PieceBook(sources: [], heads: [], keys: [], amounts: [], target: None, saved: map.new())
 }
 
 fn piece_hash(key: Bytes) -> u64 noalloc {
@@ -227,6 +234,9 @@ fn grow_book(mut book: PieceBook) {
 }
 
 fn release_keys(mut book: PieceBook, keep: u64) {
+    while !list.is_empty(book.sources) && book.sources[list.len(book.sources) - 1].first >= keep {
+        let _ = list.pop(mut book.sources)
+    }
     while list.len(book.keys) > keep {
         let Some(k) = list.pop(mut book.keys) else {
             break
@@ -236,18 +246,112 @@ fn release_keys(mut book: PieceBook, keep: u64) {
     list.truncate(mut book.amounts, keep)
 }
 
-fn piece_id(mut book: PieceBook, key: Bytes) -> u64 {
+type PieceCheck {
+    source: u64,
+    body: Bytes,
+}
+
+fn piece_source(sources: List[PieceSource], id: u64) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(sources)
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if sources[mid].first <= id {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn same_piece(data: Bytes, mark: u64, key: Bytes) -> bool {
+    let start = mark >> 8
+    let width = mark & 127
+    if width != list.len(key) || start > list.len(data) || width > list.len(data) - start {
+        return false
+    }
+    if mark & 128 == 0 {
+        return list.slice(data, start, start + width) == key
+    }
+    key[width - 1] == b'\n'
+        && list.slice(data, start, start + width - 1) == list.slice(key, 0, width - 1)
+}
+
+fn piece_id(
+    mut book: PieceBook,
+    mut repo: Repository,
+    bodies: Map[object.Path, Bytes],
+    mut cached: PieceCheck,
+    data: Bytes,
+    key: Bytes,
+    start: u64,
+    crlf: bool,
+) -> Result[u64, String] waits {
     if list.len(book.keys) == list.len(book.heads) {
         grow_book(mut book)
     }
-    let hash = piece_hash(key)
-    let check = line_hash(key, 0, list.len(key))
+    let n = list.len(key)
+    let mut hash = 0u64
+    let mut check = n
+    if n <= 15 {
+        // A reversible fingerprint for short pieces. The length separates leading zero bytes.
+        let split = order.min(8, n)
+        if split == 8 {
+            hash = list.word_le(key, 0)
+        } else {
+            for j in 0u64 .. split {
+                hash = hash << 8 | int.widen(key[j])
+            }
+        }
+        let mut tail = 0u64
+        for j in split .. n {
+            tail = tail << 8 | int.widen(key[j])
+        }
+        check = tail << 8 | n
+        let v = int.wrapping_mul(hash ^ check, ODD)
+        hash = v ^ (v >> 32)
+    } else {
+        hash = piece_hash(key)
+        check = start << 8 | n
+        if crlf {
+            check |= 128
+        }
+    }
     let slot = hash & (list.len(book.heads) - 1)
     let mut link = book.heads[slot]
     while link != 0 {
         let k = view book.keys[link - 1]
-        if k.hash == hash && k.check == check {
-            return link - 1
+        if k.hash == hash && (k.check & 127) == n {
+            if n <= 15 {
+                if k.check == check {
+                    return Ok(link - 1)
+                }
+            } else {
+                let origin = piece_source(book.sources, link - 1)
+                let source = view book.sources[origin]
+                if origin + 1 == list.len(book.sources) {
+                    if same_piece(data, k.check, key) {
+                        return Ok(link - 1)
+                    }
+                } else if let Some(path) = view source.live {
+                    let Some(raw) = map.get(bodies, path) else {
+                        return Error("missing rename source")
+                    }
+                    if same_piece(raw, k.check, key) {
+                        return Ok(link - 1)
+                    }
+                } else {
+                    if cached.source != origin {
+                        let Object(body: take raw, ..) = load_as(mut repo, source.id, Unverified)?
+                        cached.body = take raw
+                        cached.source = origin
+                    }
+                    if same_piece(cached.body, k.check, key) {
+                        return Ok(link - 1)
+                    }
+                }
+            }
         }
         link = k.link
     }
@@ -255,14 +359,12 @@ fn piece_id(mut book: PieceBook, key: Bytes) -> u64 {
     list.push(mut book.keys, PieceKey(hash, check, link: book.heads[slot]))
     list.push(mut book.amounts, (0, 0))
     book.heads[slot] = id + 1
-    id
+    Ok(id)
 }
 
-fn count_piece(mut book: PieceBook, mut out: Pieces, key: Bytes, times: u64) {
+fn count_piece(mut book: PieceBook, mut out: Pieces, id: u64, weight: u64) {
     let n = list.len(out.totals)
-    let id = piece_id(mut book, key)
     let (_, at) = book.amounts[id]
-    let weight = list.len(key) * times
     out.normalized += weight
     if at < n {
         let (other, was) = out.totals[at]
@@ -275,11 +377,37 @@ fn count_piece(mut book: PieceBook, mut out: Pieces, key: Bytes, times: u64) {
     list.push(mut out.totals, (id, weight))
 }
 
-fn measure_bytes(mut book: PieceBook, data: Bytes, binary: bool) -> Pieces {
+fn measure_bytes(
+    mut book: PieceBook,
+    mut repo: Repository,
+    bodies: Map[object.Path, Bytes],
+    id: object.Id,
+    live: Option[object.Path],
+    data: Bytes,
+    binary: bool,
+) -> Result[Pieces, String] waits {
     let mut out = Pieces(size: list.len(data), normalized: 0, binary, totals: [])
     book.target = None
-    scan_pieces(data, binary, mut book, mut out, count_piece)
-    take out
+    let first = list.len(book.keys)
+    let mut cached = PieceCheck(source: list.len(book.sources), body: [])
+    list.push(mut book.sources, PieceSource(first, id: clone(id), live: clone(live)))
+    let mut start = 0u64
+    let mut line: Bytes = []
+    while start < list.len(data) {
+        let (end, next, crlf) = piece_span(data, start, binary, mut line)
+        let key = if crlf {
+            view line
+        } else {
+            list.slice(data, start, end)
+        }
+        let at = piece_id(mut book, mut repo, bodies, mut cached, data, key, start, crlf)?
+        count_piece(mut book, mut out, at, list.len(key) * ((next - start) / (end - start)))
+        start = next
+    }
+    if list.len(book.keys) == first {
+        let _ = list.pop(mut book.sources)
+    }
+    Ok(take out)
 }
 
 fn scan_pieces[A, B](
@@ -293,43 +421,52 @@ fn scan_pieces[A, B](
     let mut line: Bytes = []
     let mut start = 0u64
     while start < size {
-        let tip = order.min(start + 64, size)
-        let mut end = tip
-        if let Some(at) = std.list.find_byte(data, start, tip, b'\n') {
-            end = at + 1
-        } else if !binary && tip < size && data[tip - 1] == b'\r' && data[tip] == b'\n' {
-            end += 1
-        }
-        let piece = list.slice(data, start, end)
-        let width = end - start
-        let mut next = end
-        let mut step = width
-        while step <= size - next
-            && list.slice(data, start, start + step) == list.slice(data, next, next + step) {
-            next += step
-            step += step
-        }
-        while step > width {
-            step /= 2
-            if step <= size - next
-                && list.slice(data, start, start + step) == list.slice(data, next, next + step) {
-                next += step
-            }
-        }
-        if !binary && next > end && next < size && data[next - 1] == b'\r' && data[next] == b'\n' {
-            next -= width
-        }
-        let times = (next - start) / width
-        if !binary && list.ends_with(piece, b"\r\n") {
-            list.clear(mut line)
-            list.append(mut line, list.slice(piece, 0, width - 2))
-            list.push(mut line, b'\n')
-            visit(mut state, mut totals, line, times)
+        let (end, next, crlf) = piece_span(data, start, binary, mut line)
+        let key = if crlf {
+            view line
         } else {
-            visit(mut state, mut totals, piece, times)
+            list.slice(data, start, end)
         }
+        visit(mut state, mut totals, key, (next - start) / (end - start))
         start = next
     }
+}
+
+fn piece_span(data: Bytes, start: u64, binary: bool, mut line: Bytes) -> (u64, u64, bool) {
+    let size = list.len(data)
+    let tip = order.min(start + 64, size)
+    let mut end = tip
+    if let Some(at) = std.list.find_byte(data, start, tip, b'\n') {
+        end = at + 1
+    } else if !binary && tip < size && data[tip - 1] == b'\r' && data[tip] == b'\n' {
+        end += 1
+    }
+    let piece = list.slice(data, start, end)
+    let width = end - start
+    let mut next = end
+    let mut step = width
+    while step <= size - next
+        && list.slice(data, start, start + step) == list.slice(data, next, next + step) {
+        next += step
+        step += step
+    }
+    while step > width {
+        step /= 2
+        if step <= size - next
+            && list.slice(data, start, start + step) == list.slice(data, next, next + step) {
+            next += step
+        }
+    }
+    if !binary && next > end && next < size && data[next - 1] == b'\r' && data[next] == b'\n' {
+        next -= width
+    }
+    let crlf = !binary && list.ends_with(piece, b"\r\n")
+    if crlf {
+        list.clear(mut line)
+        list.append(mut line, list.slice(piece, 0, width - 2))
+        list.push(mut line, b'\n')
+    }
+    (end, next, crlf)
 }
 
 fn shared_bytes(mut book: PieceBook, a: Pieces, b: Pieces, target: u64) -> u64 {
@@ -494,7 +631,9 @@ fn load_pieces(
     let path = view changes[side.row].path
     let driver = diff_driver(mut repo, object.path_bytes(path))?
     let mut owned: Bytes = []
+    let mut live: Option[object.Path] = None
     let data = if let Some(raw) = working_body(changes[side.row], side.id, bodies) {
+        live = Some(clone(path))
         view raw
     } else {
         // Git compares whatever the object holds.
@@ -506,7 +645,7 @@ fn load_pieces(
     if !binary && list.len(data) > big_file_threshold(repo)? {
         note_compared(mut repo, path, side.id)
     }
-    side.parts = Some(measure_bytes(mut book, data, binary))
+    side.parts = Some(measure_bytes(mut book, mut repo, bodies, side.id, live, data, binary)?)
     Ok(())
 }
 
@@ -906,6 +1045,8 @@ fn rewrite_parts(
     mut repo: Repository,
     mut book: PieceBook,
     id: object.Id,
+    bodies: Map[object.Path, Bytes],
+    path: object.Path,
     live: Option[View[Bytes]],
     binary: Option[bool],
 ) -> Result[Pieces, String] waits {
@@ -922,7 +1063,12 @@ fn rewrite_parts(
     } else {
         is_binary(data)
     }
-    Ok(measure_bytes(mut book, data, raw))
+    let from = if option.is_some(live) {
+        Some(clone(path))
+    } else {
+        None
+    }
+    measure_bytes(mut book, mut repo, bodies, id, from, data, raw)
 }
 
 fn rewrite_score(
@@ -959,6 +1105,8 @@ fn rewrite_score(
         mut repo,
         mut book,
         first,
+        bodies,
+        row.path,
         if before {
             live
         } else {
@@ -973,6 +1121,8 @@ fn rewrite_score(
         mut repo,
         mut book,
         last,
+        bodies,
+        row.path,
         if before {
             None
         } else {
