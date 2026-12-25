@@ -14,6 +14,7 @@ type AttributeRule {
 type AttributeFile {
     base: u64,
     rules: List[AttributeRule],
+    bins: RuleBuckets,
     // Whether some rule may convert a file, once a path has asked.
     converts: Option[bool],
 }
@@ -62,10 +63,7 @@ type AttributeSet {
     root_quiet: bool,
     // The rules that match the last path asked about, by file and position, strongest first.
     matched: List[(u64, u64)],
-    // Every attribute's state by number where the rules in `resolved_by` match, as long as there are
-    // no more files than then.
-    resolved: List[Option[AttributeState]],
-    resolved_by: List[(u64, u64)],
+    resolved: Map[List[(u64, u64)], List[Option[AttributeState]]],
     resolved_files: u64,
     // The conversion that each combination of matching rules came to.
     conversions: Map[List[(u64, u64)], Conversion],
@@ -270,17 +268,19 @@ fn all_rules(take files: Map[Bytes, object.Id]) -> StagedRules {
 }
 
 fn staged_attributes(mut repo: Repository) -> Result[StagedRules, String] waits {
-    if let Some((raw, _)) = index_bytes(repo)? {
-        if let Some((take found, tail)) = index.rows_named(repo.format, raw, b".gitattributes") {
-            if index.stands_alone(repo.format, raw, tail) {
-                repo.shared_index = None
-                return Ok(all_rules(named_attributes(take found)))
-            }
-        }
-    }
-    let Some((raw, _, tail)) = index_file_layout(mut repo)? else {
+    let Some((take input, _)) = index_bytes(repo)? else {
+        repo.shared_index = None
         return Ok(all_rules(map.new()))
     }
+    if let Some((take found, tail)) = index.rows_named(repo.format, input, b".gitattributes") {
+        if index.stands_alone(repo.format, input, tail) {
+            repo.shared_index = None
+            return Ok(all_rules(named_attributes(take found)))
+        }
+    }
+    let (take raw, take id) = whole_index(repo, repo.head, "", take input, false)?
+    repo.shared_index = take id
+    let tail = index.extensions_start(repo.format, raw)
     if let Some(take rows) = index.folders_at(repo.format, raw, tail)? {
         let mut folded: Map[Bytes, object.Id] = map.new()
         for row in rows {
@@ -356,8 +356,7 @@ fn attribute_set(writing: bool) -> AttributeSet {
         root_quiet: false,
         info: [],
         matched: [],
-        resolved: [],
-        resolved_by: [],
+        resolved: map.new(),
         resolved_files: 0,
         conversions: map.new(),
     )
@@ -491,7 +490,11 @@ fn push_attributes(
             list.push(mut out, AttributeRule(pattern: rules.pattern(word), given: take given))
         }
     }
-    list.push(mut set.files, AttributeFile(base, rules: take out, converts: None))
+    let mut bins = empty_buckets()
+    for i in 0u64 .. list.len(out) {
+        add_pattern(mut bins, out[i].pattern, i)
+    }
+    list.push(mut set.files, AttributeFile(base, bins: take bins, rules: take out, converts: None))
     list.len(set.files) - 1
 }
 
@@ -874,9 +877,16 @@ fn note_entered(mut set: AttributeSet, mut repo: Repository, dir: Bytes) {
     set
         .quiet = !has_rules(set, set.info)
         && !has_rules(set, option.unwrap(map.get(set.scopes, dir)))
-    let mut near = clone(set.info)
-    list.append(mut near, option.unwrap(map.get(set.scopes, dir)))
-    let plain = set.quiet || !any_converts(mut set, near)
+    let plain = set.quiet
+        || !(
+            any_converts(mut set.files, set.names, set.macros, set.info)
+                || any_converts(
+                    mut set.files,
+                    set.names,
+                    set.macros,
+                    option.unwrap(map.get(set.scopes, dir)),
+                )
+        )
     set.plain = plain
     if map.is_empty(set.notes) {
         if let Some(mut held) = set.last {
@@ -911,15 +921,20 @@ fn has_rules(set: AttributeSet, files: List[u64]) -> bool {
 
 // Whether some rule in these files may convert a file. All macros are known by now, since only files
 // that apply everywhere define any.
-fn any_converts(mut set: AttributeSet, files: List[u64]) -> bool {
+fn any_converts(
+    mut held: List[AttributeFile],
+    names: List[String],
+    macros: Map[u64, List[Assignment]],
+    files: List[u64],
+) -> bool {
     for at in files {
-        let mut found = set.files[at].converts
+        let mut found = held[at].converts
         if found == None {
             let mut some = false
-            for rule in set.files[at].rules {
-                some = some || gives_conversion(set, rule.given, 0)
+            for rule in held[at].rules {
+                some = some || gives_conversion(names, macros, rule.given, 0)
             }
-            set.files[at].converts = Some(some)
+            held[at].converts = Some(some)
             found = Some(some)
         }
         if found == Some(true) {
@@ -929,18 +944,23 @@ fn any_converts(mut set: AttributeSet, files: List[u64]) -> bool {
     false
 }
 
-fn gives_conversion(set: AttributeSet, given: List[Assignment], depth: u64) -> bool {
+fn gives_conversion(
+    names: List[String],
+    macros: Map[u64, List[Assignment]],
+    given: List[Assignment],
+    depth: u64,
+) -> bool {
     for one in given {
         if one.state == Unset || one.state == Unspecified {
             continue
         }
-        match set.names[one.name] {
+        match names[one.name] {
             "text" | "crlf" | "eol" | "ident" | "working-tree-encoding" | "filter" => return true,
             _ => (),
         }
         if one.state == Set {
-            if let Some(more) = map.get(set.macros, one.name) {
-                if depth == 8 || gives_conversion(set, more, depth + 1) {
+            if let Some(more) = map.get(macros, one.name) {
+                if depth == 8 || gives_conversion(names, macros, more, depth + 1) {
                     return true
                 }
             }
@@ -1045,9 +1065,11 @@ fn match_rules(
         }
         for at in files {
             let file = view set.files[at]
-            let mut i = list.len(file.rules)
-            while i > 0 {
-                i -= 1
+            let selected = candidates(file.bins, whole, file.base, start)
+            let mut left = list.len(selected)
+            while left > 0 {
+                left -= 1
+                let i = selected[left]
                 if rules.matches(
                     file.rules[i].pattern,
                     whole,
@@ -1072,10 +1094,17 @@ fn resolve_attributes(
     path: Bytes,
 ) -> Result[(), String] waits {
     match_rules(mut set, mut repo, path)?
-    if set.resolved_files == list.len(set.files)
-        && list.len(set.resolved) == list.len(set.names)
-        && set.resolved_by == set.matched {
+    if set.resolved_files != list.len(set.files) {
+        map.clear(mut set.resolved)
+        set.resolved_files = list.len(set.files)
+    }
+    if let Some(
+        saved,
+    ) = map.get(set.resolved, set.matched) && list.len(saved) == list.len(set.names) {
         return Ok(())
+    }
+    if map.len(set.resolved) >= 64 {
+        map.clear(mut set.resolved)
     }
     let mut found: List[Option[AttributeState]] = []
     for _ in set.names {
@@ -1084,9 +1113,7 @@ fn resolve_attributes(
     for (file, rule) in set.matched {
         assign(set, set.files[file].rules[rule].given, mut found)
     }
-    set.resolved = take found
-    set.resolved_by = clone(set.matched)
-    set.resolved_files = list.len(set.files)
+    map.insert(mut set.resolved, clone(set.matched), take found)
     Ok(())
 }
 
@@ -1185,7 +1212,7 @@ fn attributes(
             mut repo: Repository,
         ) -> Result[List[AttributeState], String] waits {
             resolve_attributes(mut set, mut repo, path)?
-            let found = view set.resolved
+            let found = option.unwrap(map.get(set.resolved, set.matched))
             let mut out: List[AttributeState] = list.with_capacity(list.len(wanted))
             for name in wanted {
                 let mut state: AttributeState = Unspecified
@@ -1239,7 +1266,7 @@ fn path_attribute(
             mut repo: Repository,
         ) -> Result[AttributeState, String] waits {
             resolve_attributes(mut set, mut repo, path)?
-            let found = view set.resolved
+            let found = option.unwrap(map.get(set.resolved, set.matched))
             if let Some(id) = map.get(set.ids, name) {
                 if let Some(held) = view found[id] {
                     return Ok(clone(held))
@@ -1370,7 +1397,7 @@ pub fn all_attributes(
             mut repo: Repository,
         ) -> Result[List[(String, AttributeState)], String] waits {
             resolve_attributes(mut set, mut repo, path)?
-            let found = view set.resolved
+            let found = option.unwrap(map.get(set.resolved, set.matched))
             let mut out: List[(String, AttributeState)] = []
             for i in 0u64 .. list.len(found) {
                 if let Some(state) = view found[i] && state != Unspecified {
