@@ -1,0 +1,355 @@
+fn idx_dur_no_head(_folder: String) -> Result[Option[object.Id], String] waits {
+    Ok(None)
+}
+
+fn idx_dur_pairs(mut repo: Repository) -> Result[List[(Bytes, object.Id)], String] waits {
+    let rows = staged(mut repo)?
+    let mut out: List[(Bytes, object.Id)] = list.with_capacity(list.len(rows))
+    for row in rows {
+        list.push(mut out, (clone(object.path_bytes(row.path)), clone(row.id)))
+    }
+    Ok(take out)
+}
+
+fn idx_dur_verify_strict(repo: Repository) -> Result[(Option[object.Id], u64), String] waits {
+    let Some((take raw, _)) = index_bytes(repo)? else {
+        return Error("missing index file")
+    }
+    let (whole, shared) = whole_index(repo, repo.head, "", take raw, true)?
+    if option.is_none(shared) {
+        index.check_trailer(repo.format, whole)?
+    }
+    let rows = index.decode(repo.format, whole)?
+    Ok((take shared, list.len(rows)))
+}
+
+fn idx_dur_stage_all(work: Dir) -> Result[(), String] waits {
+    let git_dir = host.open_dir(work, ".git") ?=> |_| "missing .git"
+    let mut repo = open(git_dir, git_dir, Verified)?
+    let mut done = nothing_added()
+    let outcome = add_paths(
+        mut repo,
+        work,
+        whole_tree(),
+        add_request(Everything),
+        mut done,
+        idx_dur_no_head,
+    )
+    drop(take repo)
+    drop(git_dir)
+    outcome
+}
+
+fn idx_dur_synced_renames(trace: List[std.sim.fs.IoEvent]) -> (u64, u64) {
+    let mut unsynced: Map[u64, ()] = map.new()
+    let mut index_renames = 0u64
+    let mut shared_renames = 0u64
+    for event in trace {
+        match event {
+            FileChanged(node) => map.insert(mut unsynced, node, ()),
+            FileSynced(node) => {
+                let _ = map.remove(mut unsynced, node)
+            },
+            Renamed(_, name, _, names) => {
+                let is_index = name == b"index"
+                let is_shared = list.len(name) > 12 && list.slice(name, 0, 12) == b"sharedindex."
+                if is_index || is_shared {
+                    for (entry, node) in names {
+                        if entry == name {
+                            assert(!map.contains(unsynced, node))
+                        }
+                    }
+                    if is_index {
+                        index_renames += 1
+                    } else {
+                        shared_renames += 1
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    (index_renames, shared_renames)
+}
+
+fn idx_dur_has_temp_or_lock(git_dir: Dir) -> bool waits {
+    let mut entries: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(git_dir, mut entries, None))
+    for entry in entries {
+        if entry.name == "index.lock" || string.starts_with(entry.name, ".hirsel-tmp-") {
+            return true
+        }
+    }
+    false
+}
+
+fn idx_dur_check_mode(tasks: Tasks, format: object.Format, split: bool) waits {
+    let (c, _hand) = provide.clock(1, 0)
+    let (first, server) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 8388608)
+    let mut repo = result.unwrap(initialize(first, false, format, "main"))
+    let mut cfg = result
+        .unwrap(config_set(config_raw(repo), "core.fsync", "index,loose-object", false))
+    cfg = result.unwrap(config_set(cfg, "core.filemode", "false", false))
+    if split {
+        cfg = result.unwrap(config_set(cfg, "core.splitindex", "true", false))
+        cfg = result.unwrap(config_set(cfg, "splitindex.maxpercentchange", "0", false))
+        cfg = result.unwrap(config_set(cfg, "splitindex.sharedindexexpire", "now", false))
+    }
+    result.unwrap(write_config(mut repo, cfg))
+    result.unwrap(std.file.write(first, "a.txt", b"alpha-v1\n"))
+    result.unwrap(std.file.write(first, "b.txt", b"beta-v1\n"))
+    let mut done0 = nothing_added()
+    result
+        .unwrap(add_paths(
+        mut repo,
+        first,
+        whole_tree(),
+        add_request(Everything),
+        mut done0,
+        idx_dur_no_head,
+    ))
+    let old_pairs = result.unwrap(idx_dur_pairs(mut repo))
+    assert(list.len(old_pairs) == 2)
+    let (old_shared, old_count) = result.unwrap(idx_dur_verify_strict(repo))
+    assert(old_count == 2)
+    assert(option.is_some(old_shared) == split)
+    // Make worktree modifications durable before crash-testing the index update itself.
+    result.unwrap(std.file.write(first, "a.txt", b"alpha-v2-longer\n"))
+    result.unwrap(std.file.write(first, "c.txt", b"gamma-v2\n"))
+    drop(take repo)
+    reach_disk(first)
+    drop(first)
+    let mut image = result.unwrap(task.join(take server))
+    let mut calm = std.sim.world.plan(1)
+    std.sim.fs.crash(mut image, mut calm)
+
+    // 1. Verify FileSynced precedes Renamed for index and sharedindex.<oid>.
+    let (seen, seen_port) = provide.dir(bytes 65536)
+    let observed = task.spawn(tasks, bytes 8388608, (clone(image), c, take seen_port), observe_disk)
+    result.unwrap(idx_dur_stage_all(seen))
+    let seen_git = result.unwrap(host.open_dir(seen, ".git"))
+    assert(!idx_dur_has_temp_or_lock(seen_git))
+    let mut seen_repo = result.unwrap(open(seen_git, seen_git, Structural))
+    let new_pairs = result.unwrap(idx_dur_pairs(mut seen_repo))
+    assert(list.len(new_pairs) == 3 && new_pairs != old_pairs)
+    let (new_shared, new_count) = result.unwrap(idx_dur_verify_strict(seen_repo))
+    assert(new_count == 3)
+    assert(option.is_some(new_shared) == split)
+    if split {
+        assert(new_shared != old_shared)
+    }
+    drop(take seen_repo)
+    drop(seen_git)
+    drop(seen)
+    let (
+        idx_renames,
+        shared_renames,
+    ) = idx_dur_synced_renames(result.unwrap(task.join(take observed)))
+    assert(idx_renames == 1)
+    if split {
+        assert(shared_renames == 1)
+    }
+
+    // 2. Crash-test every write/barrier prefix under both process kill and power-loss reordering.
+    let mut stop = 0u64
+    let mut finished = false
+    while !finished {
+        let (d, port) = provide.dir(bytes 65536)
+        let (
+            arm,
+            gates,
+        ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+        let (fired, _stopped): (Sender[bool], Receiver[bool]) = channel.new(1)
+        result
+            .unwrap(channel.send(
+            arm,
+            ArmStop(after: stop, scope: WriteOrBarrier, fired: take fired),
+        ))
+        let disk = task.spawn(
+            tasks,
+            bytes 8388608,
+            (clone(image), c, take port, take gates),
+            cut_disk,
+        )
+        finished = result.is_ok(idx_dur_stage_all(d))
+        drop(d)
+        drop(take arm)
+        let left = result.unwrap(task.join(take disk))
+        for loss in 0u64 .. 12 {
+            let mut after = clone(left)
+            if loss > 0 {
+                let mut plan = std.sim.world.plan(stop * 41 + loss)
+                std.sim.fs.crash(mut after, mut plan)
+            }
+            let (e, reopened) = std.sim.fs.mount(tasks, c, take after, 65536, bytes 8388608)
+            let eg = result.unwrap(host.open_dir(e, ".git"))
+            let mut er = result.unwrap(open(eg, eg, Structural))
+            let (shared_id, row_count) = result.unwrap(idx_dur_verify_strict(er))
+            assert(option.is_some(shared_id) == split)
+            let pairs = result.unwrap(idx_dur_pairs(mut er))
+            assert(row_count == list.len(pairs))
+            if finished && loss == 0 {
+                assert(pairs == new_pairs)
+                assert(!idx_dur_has_temp_or_lock(eg))
+            } else {
+                assert(pairs == old_pairs || pairs == new_pairs)
+            }
+            drop(take er)
+            // After removing any interrupted lock, a follow-up index update must succeed cleanly.
+            match host.remove(eg, "index.lock") {
+                Ok(()) | Error(NotFound) => (),
+                Error(_) => assert(false),
+            }
+            result.unwrap(idx_dur_stage_all(e))
+            let mut after_retry = result.unwrap(open(eg, eg, Structural))
+            assert(result.unwrap(idx_dur_pairs(mut after_retry)) == new_pairs)
+            assert(result.is_err(host.stat(eg, "index.lock")))
+            drop(take after_retry)
+            drop(eg)
+            drop(e)
+            let _ = result.unwrap(task.join(take reopened))
+        }
+        stop += 1
+    }
+    assert(stop > 3)
+}
+
+@test
+fn index_and_split_index_writes_are_crash_atomic(tasks: Tasks) waits {
+    idx_dur_check_mode(tasks, object.Sha1, false)
+    idx_dur_check_mode(tasks, object.Sha1, true)
+    idx_dur_check_mode(tasks, object.Sha256, true)
+}
+
+fn idx_dur_row_unproven(rows: List[index.Entry], path: Bytes) -> bool {
+    for row in rows {
+        if object.path_bytes(row.path) == path {
+            return index.unproven(row.stat)
+        }
+    }
+    assert(false)
+    false
+}
+
+fn idx_dur_unstaged_paths(status: WorkStatus) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    for row in status.tracked {
+        if option.is_some(row.unstaged) {
+            list.push(mut out, clone(object.path_bytes(row.path)))
+        }
+    }
+    take out
+}
+
+@test
+fn virtual_clock_racy_stat_detects_same_second_equal_size_edits(tasks: Tasks) waits {
+    for format in [object.Sha1, object.Sha256] {
+        let base_sec = 1700000000i64
+        let base_mono = 1700000000u64 * 1000000000
+        let (c, mut hand) = provide.clock(base_mono, base_mono)
+        let (work, server) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 8388608)
+        let mut init_repo = result.unwrap(initialize(work, false, format, "main"))
+        let cfg = result.unwrap(config_set(config_raw(init_repo), "core.filemode", "false", false))
+        result.unwrap(write_config(mut init_repo, cfg))
+        drop(take init_repo)
+        let git_dir = result.unwrap(host.open_dir(work, ".git"))
+        let mut repo = result.unwrap(open(git_dir, git_dir, Verified))
+
+        // 1. Write and stage files at the exact same second as the index (mtime == index_mtime).
+        result.unwrap(std.file.write(work, "a.txt", b"hello1"))
+        result.unwrap(std.file.write(work, "b.txt", b"world1"))
+        result.unwrap(std.file.write(work, "empty.txt", b""))
+        let mut done1 = nothing_added()
+        result
+            .unwrap(add_paths(
+            mut repo,
+            work,
+            whole_tree(),
+            add_request(Everything),
+            mut done1,
+            idx_dur_no_head,
+        ))
+        let (_, idx_mtime_ns) = option.unwrap(result.unwrap(index_file_data(mut repo)))
+        assert(idx_mtime_ns / 1000000000 == base_sec)
+        let rows1 = result.unwrap(index.read_rows(format, result.unwrap(index_file_data(mut repo))))
+        assert(idx_dur_row_unproven(rows1, b"a.txt"))
+        assert(idx_dur_row_unproven(rows1, b"b.txt"))
+        // Zero-byte files already force content verification and are not marked unproven.
+        assert(!idx_dur_row_unproven(rows1, b"empty.txt"))
+
+        // 2. Same-second equal-size overwrite (+250ms, still within base_sec): must be detected dirty.
+        clock.advance_to(mut hand, base_mono + 250000000)
+        result.unwrap(std.file.write(work, "a.txt", b"hello2"))
+        let status_racy = result
+            .unwrap(worktree_status(mut repo, work, whole_tree(), NoFiles, base_sec, pass_modules))
+        assert(idx_dur_unstaged_paths(status_racy) == [b"a.txt"])
+        let stale = result.unwrap(refresh_paths(mut repo, work, whole_tree(), pass_modules))
+        assert(list.len(stale) == 1 && object.path_bytes(stale[0].path) == b"a.txt")
+
+        // 3. Advance clock by +2s and restage: now mtime < index_mtime, so entries are trusted & clean.
+        let t2_sec = base_sec + 2
+        clock.advance_to(mut hand, base_mono + 2000000000)
+        let mut done2 = nothing_added()
+        result
+            .unwrap(add_paths(
+            mut repo,
+            work,
+            whole_tree(),
+            add_request(Everything),
+            mut done2,
+            idx_dur_no_head,
+        ))
+        let rows2 = result.unwrap(index.read_rows(format, result.unwrap(index_file_data(mut repo))))
+        assert(!idx_dur_row_unproven(rows2, b"a.txt"))
+        assert(!idx_dur_row_unproven(rows2, b"b.txt"))
+        let status_clean = result
+            .unwrap(worktree_status(mut repo, work, whole_tree(), NoFiles, t2_sec, pass_modules))
+        assert(list.is_empty(idx_dur_unstaged_paths(status_clean)))
+
+        // 4. Verify exact 1-second boundary: mtime == index_mtime (racy) vs index_mtime == mtime + 1s (clean).
+        let t5_sec = base_sec + 5
+        clock.advance_to(mut hand, base_mono + 5000000000)
+        result.unwrap(std.file.write(work, "c.txt", b"123456"))
+        let mut done3 = nothing_added()
+        result
+            .unwrap(add_paths(
+            mut repo,
+            work,
+            whole_tree(),
+            add_request(Everything),
+            mut done3,
+            idx_dur_no_head,
+        ))
+        let rows3 = result.unwrap(index.read_rows(format, result.unwrap(index_file_data(mut repo))))
+        assert(idx_dur_row_unproven(rows3, b"c.txt"))
+        // Overwrite at +999ms (still same second t5_sec) with equal size: still caught dirty.
+        clock.advance_to(mut hand, base_mono + 5999000000)
+        result.unwrap(std.file.write(work, "c.txt", b"654321"))
+        let status_edge = result
+            .unwrap(worktree_status(mut repo, work, whole_tree(), NoFiles, t5_sec, pass_modules))
+        assert(idx_dur_unstaged_paths(status_edge) == [b"c.txt"])
+        // Advance 1ms into t5_sec + 1 and restage: now c.txt mtime (t5_sec) < index_mtime (t5_sec + 1).
+        let t6_sec = base_sec + 6
+        clock.advance_to(mut hand, base_mono + 6000000000)
+        let mut done4 = nothing_added()
+        result
+            .unwrap(add_paths(
+            mut repo,
+            work,
+            whole_tree(),
+            add_request(Everything),
+            mut done4,
+            idx_dur_no_head,
+        ))
+        let rows4 = result.unwrap(index.read_rows(format, result.unwrap(index_file_data(mut repo))))
+        assert(!idx_dur_row_unproven(rows4, b"c.txt"))
+        let status_after = result
+            .unwrap(worktree_status(mut repo, work, whole_tree(), NoFiles, t6_sec, pass_modules))
+        assert(list.is_empty(idx_dur_unstaged_paths(status_after)))
+
+        drop(take repo)
+        drop(git_dir)
+        drop(work)
+        let _ = result.unwrap(task.join(take server))
+    }
+}

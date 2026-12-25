@@ -1,0 +1,783 @@
+fn conc_write_commit(
+    repo: Repository,
+    tree_id: object.Id,
+    parents: List[object.Id],
+    msg: String,
+) -> object.Id waits {
+    let mut body = "tree \(object.hex(tree_id))\n"
+    for p in parents {
+        string.push(mut body, "parent \(object.hex(p))\n")
+    }
+    string.push(
+        mut body, "author A <a@example.org> 1000 +0000\ncommitter A <a@example.org> 1000 +0000\n\n\(msg)\n",
+    )
+    result.unwrap(write(repo, Commit, string.as_bytes(body)))
+}
+
+fn conc_single_file_commit(
+    mut repo: Repository,
+    name: Bytes,
+    content: Bytes,
+    msg: String,
+) -> (object.Id, object.Id, object.Id) waits {
+    let blob = result.unwrap(write(repo, Blob, content))
+    let tree_id = result
+        .unwrap(write_entries(
+        mut repo,
+        [tree.Entry(mode: File, name: clone(name), id: clone(blob))],
+    ))
+    let commit = conc_write_commit(repo, tree_id, [], msg)
+    (take commit, take tree_id, take blob)
+}
+
+fn conc_hook_writer(
+    take job: (Dir, Receiver[DriverRequest], object.Id, String, Bytes),
+) -> (object.Id, object.Id, object.Id) waits {
+    let (d, take asked, packed_hooked_c, loose_hooked_hex, payload) = take job
+    let req = result.unwrap(channel.receive(asked))
+    // While prune is paused in gc.recentObjectsHook, concurrently:
+    // 1. Write new loose objects and publish refs/heads/concurrent via change_refs.
+    // 2. Temporarily point a ref at packed_hooked_c, run Incremental repack (which packs
+    //    live_c and packed_hooked_c and removes their loose copies, leaving unreachable
+    //    old_garbage loose), and delete the temp ref so packed_hooked_c exists ONLY in
+    //    the brand-new packfile (forcing mark_named's second-pass pack reload).
+    let mut wrepo = result.unwrap(open(d, d, Verified))
+    let (
+        live_c,
+        live_t,
+        live_b,
+    ) = conc_single_file_commit(mut wrepo, b"live.txt", payload, "concurrent-live")
+    let faults1 = result
+        .unwrap(change_refs(
+        mut wrepo,
+        [
+            RefChange(
+                name: "refs/heads/concurrent",
+                old: None,
+                next: Some(clone(live_c)),
+                note: "link concurrent",
+                log: false,
+                told: false,
+            ),
+            RefChange(
+                name: "refs/heads/tmp-pack-hooked",
+                old: None,
+                next: Some(clone(packed_hooked_c)),
+                note: "temp link for repack",
+                log: false,
+                told: false,
+            ),
+        ],
+        someone(),
+        true,
+    ))
+    assert(faults1 == [None, None])
+    let _ = result.unwrap(repack(mut wrepo, repacking(Incremental)))
+    let faults2 = result
+        .unwrap(change_refs(
+        mut wrepo,
+        [
+            RefChange(
+                name: "refs/heads/tmp-pack-hooked",
+                old: Some(clone(packed_hooked_c)),
+                next: None,
+                note: "drop temp link",
+                log: false,
+                told: false,
+            ),
+        ],
+        someone(),
+        true,
+    ))
+    assert(faults2 == [None])
+    drop(take wrepo)
+    let answer = "\(object.hex(packed_hooked_c))\n\(loose_hooked_hex)\n"
+    result.unwrap(channel.send(req.answer, Ok(Filtered(string.into_bytes(take answer)))))
+    (take live_c, take live_t, take live_b)
+}
+
+fn conc_parallel_writer(
+    take job: (Dir, u64),
+) -> List[(String, object.Id, object.Id, object.Id)] waits {
+    let (d, count) = take job
+    let mut repo = result.unwrap(open(d, d, Verified))
+    let mut out: List[(String, object.Id, object.Id, object.Id)] = []
+    for i in 0u64 .. count {
+        let content = string.into_bytes("concurrent-payload-\(i)\n")
+        let (c, t, b) = conc_single_file_commit(mut repo, b"item.txt", content, "parallel-\(i)")
+        let ref_name = "refs/heads/live-\(i)"
+        let faults = result
+            .unwrap(change_refs(
+            mut repo,
+            [
+                RefChange(
+                    name: clone(ref_name),
+                    old: None,
+                    next: Some(clone(c)),
+                    note: "parallel link",
+                    log: false,
+                    told: false,
+                ),
+            ],
+            someone(),
+            true,
+        ))
+        assert(faults == [None])
+        if i == count / 2 {
+            let _ = result.unwrap(repack(mut repo, repacking(Incremental)))
+        }
+        list.push(mut out, (take ref_name, take c, take t, take b))
+    }
+    drop(take repo)
+    take out
+}
+
+fn conc_parallel_pruner(take job: (Dir, i64)) -> List[object.Id] waits {
+    let (d, expire) = take job
+    let mut repo = result.unwrap(open(d, d, Verified))
+    let pruned = result.unwrap(prune(mut repo, expire, false, true, []))
+    let mut dropped: List[object.Id] = []
+    for item in pruned.dropped {
+        if let Unreachable(id, _) = item {
+            list.push(mut dropped, clone(id))
+        }
+    }
+    drop(take repo)
+    take dropped
+}
+
+@test
+fn prune_concurrency_preserves_linked_and_repacked_objects(tasks: Tasks) waits {
+    for format in [object.Sha1, object.Sha256] {
+        // Part 1: Deterministic gated interleaving exercising mark_named two-pass reload
+        // and concurrent change_refs + Incremental repack while prune is active.
+        let (c1, mut hand1) = provide.clock(1, 0)
+        let (d1, s1) = std.sim.fs.mount(tasks, c1, std.sim.fs.new(), 65536, bytes 8388608)
+        let mut init1 = result.unwrap(initialize(d1, true, format, "main"))
+        let (
+            kept_c,
+            kept_t,
+            kept_b,
+        ) = conc_single_file_commit(mut init1, b"kept.txt", b"kept-v1\n", "kept")
+        put_ref(d1, "refs/heads/main", kept_c)
+        let (
+            hooked_p_c,
+            hooked_p_t,
+            hooked_p_b,
+        ) = conc_single_file_commit(
+            mut init1,
+            b"hooked-packed.txt",
+            b"hooked-packed-v1\n",
+            "hooked-packed",
+        )
+        let (
+            hooked_l_c,
+            hooked_l_t,
+            hooked_l_b,
+        ) = conc_single_file_commit(
+            mut init1,
+            b"hooked-loose.txt",
+            b"hooked-loose-v1\n",
+            "hooked-loose",
+        )
+        let old_garbage = result.unwrap(write(init1, Blob, b"expired-garbage-1\n"))
+        let cfg1 = result
+            .unwrap(config_set(config_raw(init1), "gc.recentobjectshook", "gate", false))
+        result.unwrap(write_config(mut init1, cfg1))
+        drop(take init1)
+
+        // Advance clock past expire=50s so old objects (written at t=0s) are eligible for pruning.
+        clock.advance_to(mut hand1, 100000000000)
+        let (ask, asked): (Sender[DriverRequest], Receiver[DriverRequest]) = channel.new(1)
+        let writer1 = task.spawn(
+            tasks,
+            bytes 8388608,
+            (d1, take asked, clone(hooked_p_c), object.hex(hooked_l_c), b"concurrent-live-body\n"),
+            conc_hook_writer,
+        )
+        let mut prepo1 = result.unwrap(open(d1, d1, Verified))
+        // Prime prepo1's pack-index cache before the concurrent repack runs so mark_named
+        // must execute its second-pass reload (`repo.indexes = None`) to find hooked_p_c.
+        let _ = result.unwrap(read(mut prepo1, kept_c))
+        use_drivers(mut prepo1, "/", ask)
+        let pruned1 = result.unwrap(prune(mut prepo1, 50, false, true, []))
+        drop(take prepo1)
+        let (live_c, live_t, live_b) = result.unwrap(task.join(take writer1))
+        let mut dropped_old = false
+        for item in pruned1.dropped {
+            if let Unreachable(id, _) = item && id == old_garbage {
+                dropped_old = true
+            }
+        }
+        assert(dropped_old)
+        let mut check1 = result.unwrap(open(d1, d1, Verified))
+        assert(result.is_err(read(mut check1, old_garbage)))
+        for id in [
+            kept_c,
+            kept_t,
+            kept_b,
+            hooked_p_c,
+            hooked_p_t,
+            hooked_p_b,
+            hooked_l_c,
+            hooked_l_t,
+            hooked_l_b,
+            live_c,
+            live_t,
+            live_b,
+        ] {
+            assert(result.is_ok(read(mut check1, id)))
+        }
+        assert(result.unwrap(direct(check1, "refs/heads/concurrent")) == Some(clone(live_c)))
+        let vr1 = result.unwrap(verify_refs(mut check1, true, false, "."))
+        assert(vr1.status == 0 && option.is_none(vr1.fatal))
+        drop(take check1)
+        drop(d1)
+        let _ = result.unwrap(task.join(take s1))
+
+        // Part 2: Parallel Tasks interleaving concurrent loose writes + change_refs + Incremental
+        // repack against prune on the same std.sim.fs mount.
+        let (c2, mut hand2) = provide.clock(1, 0)
+        let (d2, s2) = std.sim.fs.mount(tasks, c2, std.sim.fs.new(), 65536, bytes 8388608)
+        let mut init2 = result.unwrap(initialize(d2, true, format, "main"))
+        let (
+            base_c,
+            base_t,
+            base_b,
+        ) = conc_single_file_commit(mut init2, b"base.txt", b"base-v1\n", "base")
+        put_ref(d2, "refs/heads/main", base_c)
+        let garb0 = result.unwrap(write(init2, Blob, b"garbage-0\n"))
+        let garb1 = result.unwrap(write(init2, Blob, b"garbage-1\n"))
+        let garb2 = result.unwrap(write(init2, Blob, b"garbage-2\n"))
+        drop(take init2)
+
+        clock.advance_to(mut hand2, 100000000000)
+        let writer2 = task.spawn(tasks, bytes 8388608, (d2, 6u64), conc_parallel_writer)
+        let pruner2 = task.spawn(tasks, bytes 8388608, (d2, 50i64), conc_parallel_pruner)
+        let created = result.unwrap(task.join(take writer2))
+        let dropped2 = result.unwrap(task.join(take pruner2))
+        assert(list.len(created) == 6)
+        for g in [garb0, garb1, garb2] {
+            assert(list.contains(dropped2, g))
+        }
+        let mut check2 = result.unwrap(open(d2, d2, Verified))
+        for g in [garb0, garb1, garb2] {
+            assert(result.is_err(read(mut check2, g)))
+        }
+        for id in [base_c, base_t, base_b] {
+            assert(result.is_ok(read(mut check2, id)))
+        }
+        for (ref_name, cid, tid, bid) in created {
+            assert(result.unwrap(direct(check2, ref_name)) == Some(clone(cid)))
+            assert(result.is_ok(read(mut check2, cid)))
+            assert(result.is_ok(read(mut check2, tid)))
+            assert(result.is_ok(read(mut check2, bid)))
+        }
+        let vr2 = result.unwrap(verify_refs(mut check2, true, false, "."))
+        assert(vr2.status == 0 && option.is_none(vr2.fatal))
+        drop(take check2)
+        drop(d2)
+        let _ = result.unwrap(task.join(take s2))
+    }
+}
+
+// ============================================================================
+// Approach #10b: merge_tree metamorphic symmetry + stash save/apply round-trip
+// ============================================================================
+
+// Represents one path's state in a generated tree:
+// 0 = absent, 1..=6 = 5-line text content variant.
+type MergeTreeCase: send {
+    sha256: bool,
+    base: List[u8],
+    left: List[u8],
+    right: List[u8],
+}
+
+fn merge_blob_bytes(variant: u8) -> Bytes {
+    match variant {
+        1 => b"line0\nline1\nline2\nline3\nline4\n",
+        2 => b"LEFT0\nline1\nline2\nline3\nline4\n",
+        3 => b"line0\nline1\nline2\nline3\nRIGHT4\n",
+        4 => b"line0\nline1\nMID_A\nline3\nline4\n",
+        5 => b"line0\nline1\nMID_B\nline3\nline4\n",
+        _ => b"ALT0\nline1\nMID_C\nline3\nALT4\n",
+    }
+}
+
+// Builds a Git tree from 6 slot states:
+// 0: "a.txt", 1: "b.txt", 2: "sub/c.txt", 3: "sub/d.txt", 4: "df", 5: "df/leaf.txt"
+// If both slot 4 ("df") and slot 5 ("df/leaf.txt") are non-zero, slot 4 wins to keep the tree valid.
+fn merge_build_tree(mut repo: Repository, spec: List[u8]) -> object.Id waits {
+    let mut root_entries: List[tree.Entry] = []
+    if spec[0] != 0 {
+        let id = result.unwrap(write(repo, Blob, merge_blob_bytes(spec[0])))
+        list.push(mut root_entries, tree.Entry(mode: File, name: b"a.txt", id: take id))
+    }
+    if spec[1] != 0 {
+        let id = result.unwrap(write(repo, Blob, merge_blob_bytes(spec[1])))
+        list.push(mut root_entries, tree.Entry(mode: File, name: b"b.txt", id: take id))
+    }
+    if spec[4] != 0 {
+        let id = result.unwrap(write(repo, Blob, merge_blob_bytes(spec[4])))
+        list.push(mut root_entries, tree.Entry(mode: File, name: b"df", id: take id))
+    } else if spec[5] != 0 {
+        let id = result.unwrap(write(repo, Blob, merge_blob_bytes(spec[5])))
+        let df_tree = result
+            .unwrap(write_entries(
+            mut repo,
+            [tree.Entry(mode: File, name: b"leaf.txt", id: take id)],
+        ))
+        list.push(mut root_entries, tree.Entry(mode: Directory, name: b"df", id: take df_tree))
+    }
+    let mut sub_entries: List[tree.Entry] = []
+    if spec[2] != 0 {
+        let id = result.unwrap(write(repo, Blob, merge_blob_bytes(spec[2])))
+        list.push(mut sub_entries, tree.Entry(mode: File, name: b"c.txt", id: take id))
+    }
+    if spec[3] != 0 {
+        let id = result.unwrap(write(repo, Blob, merge_blob_bytes(spec[3])))
+        list.push(mut sub_entries, tree.Entry(mode: File, name: b"d.txt", id: take id))
+    }
+    if !list.is_empty(sub_entries) {
+        let sub_tree = result.unwrap(write_entries(mut repo, sub_entries))
+        list.push(mut root_entries, tree.Entry(mode: Directory, name: b"sub", id: take sub_tree))
+    }
+    result.unwrap(write_entries(mut repo, root_entries))
+}
+
+fn merge_conflict_paths(entries: List[index.Entry]) -> List[Bytes] {
+    let mut seen: Map[Bytes, ()] = map.new()
+    let mut paths: List[Bytes] = []
+    for entry in entries {
+        let p = clone(object.path_bytes(entry.path))
+        if !map.contains(seen, p) {
+            map.insert(mut seen, clone(p), ())
+            list.push(mut paths, take p)
+        }
+    }
+    list.sort_stable(
+        mut paths,
+        scoped fn(a: Bytes, b: Bytes) -> Order {
+            list.compare_bytes(a, b)
+        },
+    )
+    take paths
+}
+
+fn merge_tree_prop_check(take item: std.prop.Case[MergeTreeCase, ()]) -> Result[(), String] waits {
+    let std.prop.Case(value: take c, tasks, ..) = take item
+    let format: object.Format = if c.sha256 {
+        object.Sha256
+    } else {
+        object.Sha1
+    }
+    let (clock, _hand) = provide.clock(1, 0)
+    let (work, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 8388608)
+    let mut repo = result.unwrap(initialize(work, false, format, "main"))
+    let base_tree = merge_build_tree(mut repo, c.base)
+    let left_tree = merge_build_tree(mut repo, c.left)
+    let right_tree = merge_build_tree(mut repo, c.right)
+    let base_commit = conc_write_commit(repo, base_tree, [], "base")
+    let left_commit = conc_write_commit(repo, left_tree, [clone(base_commit)], "left")
+    let right_commit = conc_write_commit(repo, right_tree, [clone(base_commit)], "right")
+    let names_ab = SideNames(base: "base", ours: "sideA", theirs: "sideB")
+    let names_ba = SideNames(base: "base", ours: "sideB", theirs: "sideA")
+    let rules = merge_rules()
+
+    let ab = merge_tree(
+        mut repo,
+        work,
+        left_commit,
+        right_commit,
+        clone(names_ab),
+        clone(rules),
+        false,
+    )?
+    let ba = merge_tree(
+        mut repo,
+        work,
+        right_commit,
+        left_commit,
+        clone(names_ba),
+        clone(rules),
+        false,
+    )?
+    let wb = merge_with_base(
+        mut repo,
+        work,
+        base_tree,
+        left_tree,
+        right_tree,
+        clone(names_ab),
+        clone(rules),
+    )?
+    let idem = merge_with_base(
+        mut repo,
+        work,
+        base_tree,
+        left_tree,
+        left_tree,
+        clone(names_ab),
+        clone(rules),
+    )?
+    let id_l = merge_with_base(
+        mut repo,
+        work,
+        base_tree,
+        left_tree,
+        base_tree,
+        clone(names_ab),
+        clone(rules),
+    )?
+    let id_r = merge_with_base(
+        mut repo,
+        work,
+        base_tree,
+        base_tree,
+        right_tree,
+        clone(names_ab),
+        clone(rules),
+    )?
+
+    drop(take repo)
+    drop(work)
+    let _ = result.unwrap(task.join(take server))
+
+    if ab.clean != ba.clean {
+        return Error("clean symmetry failed: ab.clean=\(ab.clean) != ba.clean=\(ba.clean)")
+    }
+    if ab.clean != wb.clean {
+        return Error("merge_tree vs merge_with_base clean mismatch")
+    }
+    if ab.clean {
+        if ab.root != ba.root {
+            return Error("clean symmetry failed: merge_tree(A, B) root != merge_tree(B, A) root")
+        }
+        if ab.root != wb.root {
+            return Error("merge_tree vs merge_with_base root mismatch")
+        }
+        if !list.is_empty(ab.conflicts) || !list.is_empty(ba.conflicts) {
+            return Error("clean merge reported conflicts")
+        }
+    } else {
+        let cp_ab = merge_conflict_paths(ab.conflicts)
+        let cp_ba = merge_conflict_paths(ba.conflicts)
+        if list.is_empty(cp_ab) {
+            return Error("conflicting merge reported zero conflict paths")
+        }
+        if cp_ab != cp_ba {
+            return Error("conflict path set asymmetric between (A,B) and (B,A)")
+        }
+    }
+    if !idem.clean || idem.root != left_tree {
+        return Error("merge_with_base(base, A, A) failed idempotence")
+    }
+    if !id_l.clean || id_l.root != left_tree {
+        return Error("merge_with_base(base, A, base) failed right-identity")
+    }
+    if !id_r.clean || id_r.root != right_tree {
+        return Error("merge_with_base(base, base, B) failed left-identity")
+    }
+    Ok(())
+}
+
+fn conc_fmt_u8s(xs: List[u8], mut out: String) {
+    string.push(mut out, "[")
+    for i in 0u64 .. list.len(xs) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\(xs[i])")
+    }
+    string.push(mut out, "]")
+}
+
+@test
+fn merge_tree_is_symmetric_across_random_three_way_edits(tasks: Tasks) waits {
+    let mut cfg = std.prop.config()
+    cfg.cases = 60
+    cfg.case_steps = 100000000
+    cfg.gen_steps = 50000000
+    cfg.case_bytes = 33554432
+    let gen = std.prop.make(
+        fn(mut s: std.prop.Source) -> MergeTreeCase {
+            let sha256 = std.prop.below(mut s, 2) == 1
+            let mut base: List[u8] = list.with_capacity(6)
+            let mut left: List[u8] = list.with_capacity(6)
+            let mut right: List[u8] = list.with_capacity(6)
+            for _ in 0u64 .. 6 {
+                let b: u8 = int.narrow(std.prop.below(mut s, 3))
+                // Each side either keeps base or picks a new state (0..=6).
+                let l: u8 = if std.prop.below(mut s, 2) == 0 {
+                    b
+                } else {
+                    int.narrow(std.prop.below(mut s, 7))
+                }
+                let r: u8 = if std.prop.below(mut s, 2) == 0 {
+                    b
+                } else {
+                    int.narrow(std.prop.below(mut s, 7))
+                }
+                list.push(mut base, b)
+                list.push(mut left, l)
+                list.push(mut right, r)
+            }
+            MergeTreeCase(sha256, base: take base, left: take left, right: take right)
+        },
+        fn(c: MergeTreeCase, mut out: String) {
+            string.push(mut out, "sha256=\(c.sha256) base=")
+            conc_fmt_u8s(c.base, mut out)
+            string.push(mut out, " left=")
+            conc_fmt_u8s(c.left, mut out)
+            string.push(mut out, " right=")
+            conc_fmt_u8s(c.right, mut out)
+        },
+    )
+    let _ = std.prop.check_tasks(tasks, (), cfg, gen, merge_tree_prop_check)
+}
+
+type StashCase: send {
+    sha256: bool,
+    // For each of ["a.txt", "b.txt", "sub/c.txt"]: 0=keep, 1=modify-v1, 2=modify-v2, 3=delete
+    staged_ops: List[u8],
+    work_ops: List[u8],
+    add_new_staged: bool,
+    include_untracked: bool,
+    with_index: bool,
+}
+
+fn stash_prop_read_tree_files(
+    work: Dir,
+    names: List[String],
+) -> List[(String, Option[Bytes])] waits {
+    let mut out: List[(String, Option[Bytes])] = list.with_capacity(list.len(names))
+    for name in names {
+        let mut raw: Bytes = []
+        let entry: Option[Bytes] = match read_whole(work, mut raw, name) {
+            Ok(()) => Some(take raw),
+            Error(Missing) => None,
+            Error(_) => {
+                assert(false)
+                None
+            },
+        }
+        list.push(mut out, (clone(name), take entry))
+    }
+    take out
+}
+
+fn stash_prop_apply_op(work: Dir, name: String, op: u8, tag: String) waits {
+    match op {
+        0 => (),
+        1 => {
+            if let Some(parent) = std.path.parent(name) {
+                let _ = result.unwrap(std.dir.create_dir_all(work, parent))
+            }
+            result.unwrap(std.file.write(work, name, string.into_bytes("\(tag)-v1-\(name)\n")))
+        },
+        2 => {
+            if let Some(parent) = std.path.parent(name) {
+                let _ = result.unwrap(std.dir.create_dir_all(work, parent))
+            }
+            result.unwrap(std.file.write(work, name, string.into_bytes("\(tag)-v2-\(name)\n")))
+        },
+        _ => {
+            match host.remove(work, name) {
+                Ok(()) | Error(NotFound) => (),
+                Error(_) => assert(false),
+            }
+        },
+    }
+}
+
+fn stash_prop_check(take item: std.prop.Case[StashCase, ()]) -> Result[(), String] waits {
+    let std.prop.Case(value: take c, tasks, ..) = take item
+    let format: object.Format = if c.sha256 {
+        object.Sha256
+    } else {
+        object.Sha1
+    }
+    let (clk, mut hand) = provide.clock(10000000000, 10000000000)
+    let (work, server) = std.sim.fs.mount(tasks, clk, std.sim.fs.new(), 65536, bytes 8388608)
+    let mut init_repo = result.unwrap(initialize(work, false, format, "main"))
+    let cfg = result.unwrap(config_set(config_raw(init_repo), "core.filemode", "false", false))
+    result.unwrap(write_config(mut init_repo, cfg))
+    drop(take init_repo)
+    let git_dir = result.unwrap(host.open_dir(work, ".git"))
+    let mut repo = result.unwrap(open(git_dir, git_dir, Verified))
+
+    let tracked: List[String] = ["a.txt", "b.txt", "sub/c.txt"]
+    let all_check: List[String] = ["a.txt", "b.txt", "sub/c.txt", "new.txt", "untracked.txt"]
+    result.unwrap(std.dir.create_dir_all(work, "sub"))
+    result.unwrap(std.file.write(work, "a.txt", b"base-a\n"))
+    result.unwrap(std.file.write(work, "b.txt", b"base-b\n"))
+    result.unwrap(std.file.write(work, "sub/c.txt", b"base-c\n"))
+    let mut done0 = nothing_added()
+    result
+        .unwrap(add_paths(
+        mut repo,
+        work,
+        whole_tree(),
+        add_request(Everything),
+        mut done0,
+        idx_dur_no_head,
+    ))
+    let head_tree = result.unwrap(staged_tree(mut repo))
+    let head_commit = conc_write_commit(repo, head_tree, [], "initial")
+    put_ref(git_dir, "refs/heads/main", head_commit)
+    let head_snapshot = stash_prop_read_tree_files(work, all_check)
+
+    // Advance virtual clock past initial commit/index timestamp.
+    clock.advance_to(mut hand, 20000000000)
+
+    // Apply staged edits.
+    for i in 0u64 .. 3 {
+        stash_prop_apply_op(work, tracked[i], c.staged_ops[i], "staged")
+    }
+    if c.add_new_staged {
+        result.unwrap(std.file.write(work, "new.txt", b"new-staged-file\n"))
+    }
+    let mut done1 = nothing_added()
+    result
+        .unwrap(add_paths(
+        mut repo,
+        work,
+        whole_tree(),
+        add_request(Everything),
+        mut done1,
+        idx_dur_no_head,
+    ))
+    let staged_before = result.unwrap(idx_dur_pairs(mut repo))
+
+    // Apply unstaged edits (and optional untracked file).
+    clock.advance_to(mut hand, 30000000000)
+    for i in 0u64 .. 3 {
+        stash_prop_apply_op(work, tracked[i], c.work_ops[i], "work")
+    }
+    if c.include_untracked {
+        result.unwrap(std.file.write(work, "untracked.txt", b"untracked-body\n"))
+    }
+    let work_before = stash_prop_read_tree_files(work, all_check)
+
+    let saved = save_stash(
+        mut repo,
+        work,
+        StashRequest(
+            spec: whole_tree(),
+            files: if c.include_untracked {
+                Untracked
+            } else {
+                Tracked
+            },
+            keep_index: false,
+            staged_only: false,
+            message: Some("prop stash"),
+            place: Listed,
+            here: "",
+        ),
+        someone(),
+        someone(),
+        pass_modules,
+    )?
+
+    let outcome: Result[(), String] = match take saved {
+        NothingToSave => {
+            if work_before != head_snapshot {
+                Error("save_stash returned NothingToSave despite worktree changes")
+            } else {
+                Ok(())
+            }
+        },
+        Saved(new_stash) => {
+            let work_clean = stash_prop_read_tree_files(work, all_check)
+            if work_clean != head_snapshot {
+                Error("worktree did not return to HEAD after save_stash")
+            } else {
+                let found = match find_stash(mut repo, None)? {
+                    Ok(take st) => take st,
+                    Error(_) => {
+                        drop(take repo)
+                        drop(git_dir)
+                        drop(work)
+                        let _ = result.unwrap(task.join(take server))
+                        return Error("find_stash failed right after save_stash")
+                    },
+                }
+                if found.id != new_stash.id {
+                    Error("find_stash returned different OID than save_stash")
+                } else {
+                    let applied = apply_stash(mut repo, work, found, c.with_index, "", someone())?
+                    match applied.end {
+                        Restored => {
+                            let work_after = stash_prop_read_tree_files(work, all_check)
+                            if work_after != work_before {
+                                Error("worktree after stash apply did not match pre-stash worktree")
+                            } else if c.with_index {
+                                let staged_after = idx_dur_pairs(mut repo)?
+                                if staged_after != staged_before {
+                                    Error(
+                                        "staged index after stash apply --index did not match pre-stash index",
+                                    )
+                                } else {
+                                    Ok(())
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        _ => Error("apply_stash did not restore cleanly onto clean HEAD"),
+                    }
+                }
+            }
+        },
+        _ => Error("unexpected StashEnd variant from save_stash"),
+    }
+
+    drop(take repo)
+    drop(git_dir)
+    drop(work)
+    let _ = result.unwrap(task.join(take server))
+    outcome
+}
+
+@test
+fn stash_save_and_apply_round_trips_random_worktree_edits(tasks: Tasks) waits {
+    let mut cfg = std.prop.config()
+    cfg.cases = 40
+    cfg.case_steps = 100000000
+    cfg.gen_steps = 50000000
+    cfg.case_bytes = 33554432
+    let gen = std.prop.make(
+        fn(mut s: std.prop.Source) -> StashCase {
+            let sha256 = std.prop.below(mut s, 2) == 1
+            let mut staged_ops: List[u8] = list.with_capacity(3)
+            let mut work_ops: List[u8] = list.with_capacity(3)
+            for _ in 0u64 .. 3 {
+                list.push(mut staged_ops, int.narrow(std.prop.below(mut s, 4)))
+                list.push(mut work_ops, int.narrow(std.prop.below(mut s, 4)))
+            }
+            let add_new_staged = std.prop.below(mut s, 2) == 1
+            let include_untracked = std.prop.below(mut s, 2) == 1
+            let with_index = std.prop.below(mut s, 2) == 1
+            StashCase(
+                sha256,
+                staged_ops: take staged_ops,
+                work_ops: take work_ops,
+                add_new_staged,
+                include_untracked,
+                with_index,
+            )
+        },
+        fn(c: StashCase, mut out: String) {
+            string.push(mut out, "sha256=\(c.sha256) staged=")
+            conc_fmt_u8s(c.staged_ops, mut out)
+            string.push(mut out, " work=")
+            conc_fmt_u8s(c.work_ops, mut out)
+            string.push(
+                mut out, " new=\(c.add_new_staged) untracked=\(c.include_untracked) with_index=\(c.with_index)",
+            )
+        },
+    )
+    let _ = std.prop.check_tasks(tasks, (), cfg, gen, stash_prop_check)
+}
