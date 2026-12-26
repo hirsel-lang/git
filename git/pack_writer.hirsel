@@ -500,13 +500,25 @@ fn plan_pack(
 // island before the others.
 fn write_order(set: PackSet, take members: List[List[u64]]) -> List[u32] {
     let mut fresh: List[u32] = list.with_capacity(list.len(set.entries))
-    for kind in [1u8, 4u8, 2u8, 3u8] {
-        for row in 0u64 .. list.len(set.entries) {
-            if kind_of(set, row) == kind && !reuse_of(set, row) && !outside_of(set, row) {
-                list.push(mut fresh, int.narrow(row))
-            }
+    let mut tags: List[u32] = []
+    let mut trees: List[u32] = []
+    let mut blobs: List[u32] = []
+    for row in 0u64 .. list.len(set.entries) {
+        if reuse_of(set, row) || outside_of(set, row) {
+            continue
+        }
+        let name: u32 = int.narrow(row)
+        match kind_of(set, row) {
+            1 => list.push(mut fresh, name),
+            4 => list.push(mut tags, name),
+            2 => list.push(mut trees, name),
+            3 => list.push(mut blobs, name),
+            _ => (),
         }
     }
+    list.append(mut fresh, tags)
+    list.append(mut fresh, trees)
+    list.append(mut fresh, blobs)
     for held in members {
         for row in held {
             if reuse_of(set, row) && !outside_of(set, row) {
@@ -683,6 +695,13 @@ fn emit_next(
         Some(take begun) => take begun,
         None => begin_pack(repo.format, w.left),
     }
+    let mut delta = RecordDelta(
+        base: NO_ROW,
+        body: [],
+        index: DeltaIndex(marks: [], heads: [], next: [], mask: 0),
+        hashes: no_hashes(),
+        program: [],
+    )
     let mut rewound = false
     let mut meter = if set.sending && w.left > 0 {
         Some(wire.meter(repo.measure, Receiving, w.left))
@@ -795,6 +814,7 @@ fn emit_next(
                 mut set,
                 row,
                 w.kept,
+                mut delta,
                 mut w.coder,
                 rules.offsets,
                 remaining,
@@ -873,11 +893,20 @@ fn put_base(mut raw: Bytes, set: PackSet, e: PackEntry, offsets: bool) {
     }
 }
 
+type RecordDelta {
+    base: u32,
+    body: Bytes,
+    index: DeltaIndex,
+    hashes: PlaceHashes,
+    program: Bytes,
+}
+
 fn write_record(
     mut repo: Repository,
     mut set: PackSet,
     row: u64,
     kept: List[Bytes],
+    mut delta: RecordDelta,
     mut coder: Coder,
     offsets: bool,
     remaining: u64,
@@ -917,7 +946,7 @@ fn write_record(
         }
     }
     let start = list.len(out.data)
-    let mut program: Bytes = []
+    let mut whole: Bytes = []
     let mut length = 0u64
     if e.ready {
         length = set.kept_spans[e.length].0
@@ -927,22 +956,26 @@ fn write_record(
             return Error("wrong Git object type")
         }
         if e.base != NO_ROW {
-            let base = load_entry(mut repo, set, int.widen(e.base))?
-            let index = index_blocks(base.body)
-            let mut hashes = no_hashes()
-            start_hashes(mut hashes, obj.body)
+            if delta.base != e.base {
+                let mut base = load_entry(mut repo, set, int.widen(e.base))?
+                delta.body = replace(mut base.body, [])
+                delta.index = index_blocks(delta.body)
+                delta.base = e.base
+            }
+            start_hashes(mut delta.hashes, obj.body)
             let _ = encode_delta(
-                mut program,
-                base.body,
-                index,
+                mut delta.program,
+                delta.body,
+                delta.index,
                 obj.body,
-                mut hashes,
+                mut delta.hashes,
                 list.len(obj.body) * 2 + 64,
             )
+            length = list.len(delta.program)
         } else {
-            program = replace(mut obj.body, [])
+            whole = replace(mut obj.body, [])
+            length = list.len(whole)
         }
-        length = list.len(program)
     }
     if e.base == NO_ROW {
         put_record_head(mut out.data, e.kind, length)
@@ -954,8 +987,10 @@ fn write_record(
         let (_, kept_at, kept_len) = set.kept_spans[e.length]
         let at = kept_at & ((1 << KEPT_BITS) - 1)
         list.append(mut out.data, list.slice(kept[kept_at >> KEPT_BITS], at, at + kept_len))
+    } else if e.base != NO_ROW {
+        compress_into(mut out.data, delta.program, mut coder)
     } else {
-        compress_into(mut out.data, program, mut coder)
+        compress_into(mut out.data, whole, mut coder)
     }
     set_crc(mut set, row, std.crc32.update(0, out.data, start, list.len(out.data)))
     Ok(true)
@@ -1144,26 +1179,50 @@ fn name_order(set: PackSet) -> List[Candidate] {
     }
     list.sort_ordered(mut keys)
     let mut rows: List[Candidate] = list.with_capacity(list.len(keys))
+    let mut first = 0u64
     for key in keys {
-        let row = key & 0xffffffff
-        list.push(mut rows, Candidate(group: list.word_be(entry_name(set, row), 0), rank: row))
+        let group = key & 0xffffffff00000000
+        let at = list.len(rows)
+        if at > 0 && rows[first].group != group {
+            if at - first > 1 {
+                sort_name_ties(set, mut rows, first)
+            }
+            first = at
+        }
+        list.push(mut rows, Candidate(group, rank: key & 0xffffffff))
     }
-    for i in 1u64 .. list.len(rows) {
+    if list.len(rows) - first > 1 {
+        sort_name_ties(set, mut rows, first)
+    }
+    take rows
+}
+
+fn sort_name_ties(set: PackSet, mut rows: List[Candidate], first: u64) {
+    let end = list.len(rows)
+    if end - first > 16 {
+        let mut tied = clone(list.slice(rows, first, end))
+        list.sort_stable(
+            mut tied,
+            fn(a: Candidate, b: Candidate) -> Order {
+                list.compare_bytes(entry_name(set, a.rank), entry_name(set, b.rank))
+            },
+        )
+        list.truncate(mut rows, first)
+        list.append(mut rows, tied)
+        return
+    }
+    for i in first + 1 .. end {
         let mut at = i
-        while at > 0
-            && rows[at].group >> 32 == rows[at - 1].group >> 32
+        while at > first
             && list.compare_bytes(
                 entry_name(set, rows[at].rank),
                 entry_name(set, rows[at - 1].rank),
             )
                 == Less {
-            let above = rows[at - 1]
-            rows[at - 1] = rows[at]
-            rows[at] = above
+            list.swap(mut rows, at, at - 1)
             at -= 1
         }
     }
-    take rows
 }
 
 fn emit_index(
