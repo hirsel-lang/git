@@ -292,6 +292,10 @@ fn find_above(root: Dir, mut real: Folders, name: Bytes) -> Result[Above, Unseen
         list.append(mut real.last, parent)
         return Ok(Real)
     }
+    if option.is_some(near_folder(root, mut real, name)) {
+        real.last = clone(parent)
+        return Ok(Real)
+    }
     let mut start = 0u64
     while let Some(end) = next_slash(name, start) {
         let dir = list.slice(name, 0, end)
@@ -1779,65 +1783,88 @@ fn precheck_rows(
     run_prechecks(tasks, parts, take work, list.len(rows))
 }
 
-// A contiguous run of v2/v3 records, cut at row boundaries found by scan_meta.
-type IndexSlice: cross {
+// For each record whether its file has the recorded metadata: 0 where that is not shown, and 2 where
+// it is but the record lacks a stat field. The folders opened for this stay in `real` for later steps.
+// `spare` keeps enough descriptors back for those, and more once a tree turns out to have many
+// folders.
+fn verify_records(
+    repo: Repository,
     worktree: Dir,
-    filemode: bool,
     mixed: bool,
-    width: u64,
     written: i64,
-    room: u64,
     data: Bytes,
-}
-
-fn verify_slice(take part: IndexSlice) -> Bytes waits {
-    let mut real = folders()
-    real.near_room = part.room
+    mut real: Folders,
+    mut spare: List[HostFile],
+) -> Bytes waits {
+    let filemode = repo.trust_filemode
+    let width = object.width(repo.format)
+    let keeps = !list.is_empty(spare)
     let mut out: Bytes = []
     let mut at = 0u64
-    let data = view part.data
     while at < list.len(data) {
         let start = at
-        let name = start + 42 + part.width
-        let size: u64 = int.widen(list.word_be::[u16](data, name - 2))
-        if size >= 4095 {
+        let header = start + 42 + width
+        if header > list.len(data) {
             return []
         }
+        let flags = list.word_be::[u16](data, header - 2)
+        let marked = flags & 0xf000u16 != 0u16
+        let size: u64 = int.widen(flags & 0xfffu16)
+        if size == 4095 || marked && !mixed {
+            return []
+        }
+        let name = if flags & 0x4000u16 != 0u16 {
+            header + 2
+        } else {
+            header
+        }
         let end = name + size
+        if end > list.len(data) {
+            return []
+        }
         at = start + (end - start) / 8 * 8 + 8
         let mode = list.word_be::[u32](data, start + 24)
-        if mode != 0x81a4 && mode != 0x81ed {
-            if !part.mixed {
+        if marked || mode != 0x81a4 && mode != 0x81ed {
+            if !mixed {
                 return []
             }
-            list.push(mut out, 0u8)
-            continue
-        }
-        let mtime: i64 = int.widen(list.word_be::[u32](data, start + 8))
-        if mtime >= part.written {
             list.push(mut out, 0u8)
             continue
         }
         let path = list.slice(data, name, end)
-        let meta = if let Some(dir) = real.nearest && directly_in(real.near_at, path) {
-            let from = name + list.len(real.near_at) + 1
-            let Some(leaf) = string.view_utf8(list.slice(data, from, end)) else {
-                return []
-            }
-            let Ok(found) = host.posix_metadata(dir, leaf) else {
-                list.push(mut out, 0u8)
-                continue
-            }
-            found
+        let mtime: i64 = int.widen(list.word_be::[u32](data, start + 8))
+        let near = if keeps || mtime < written {
+            near_folder(worktree, mut real, path)
         } else {
-            if string.view_utf8(path) == None {
+            None
+        }
+        if real.near_room == 0 && !list.is_empty(spare) {
+            real.near_room = hold_more(repo, mut spare)
+        }
+        if mtime >= written {
+            list.push(mut out, 0u8)
+            continue
+        }
+        let (dir, from) = match near {
+            Some((dir, skip)) => (dir, name + skip),
+            None => {
+                let Ok(Real) = find_above(worktree, mut real, path) else {
+                    list.push(mut out, 0u8)
+                    continue
+                }
+                (worktree, name)
+            },
+        }
+        let Some(leaf) = string.view_utf8(list.slice(data, from, end)) else {
+            if !mixed {
                 return []
             }
-            let Ok(Some(found)) = look_posix_at(part.worktree, mut real, path) else {
-                list.push(mut out, 0u8)
-                continue
-            }
-            found
+            list.push(mut out, 0u8)
+            continue
+        }
+        let Ok(meta) = host.posix_metadata(dir, leaf) else {
+            list.push(mut out, 0u8)
+            continue
         }
         let File = meta.kind else {
             list.push(mut out, 0u8)
@@ -1848,7 +1875,7 @@ fn verify_slice(take part: IndexSlice) -> Bytes waits {
         let mns = list.word_be::[u32](data, start + 12)
         let verified = meta.size != 0
             && meta.size == int.widen::[u32, u64](list.word_be(data, start + 36))
-            && (!part.filemode || (mode == 0x81ed) == (meta.mode & 64u16 != 0u16))
+            && (!filemode || (mode == 0x81ed) == (meta.mode & 64u16 != 0u16))
             && mns < 1000000000
             && cns < 1000000000
             && meta.modified_ns == mtime * 1000000000 + int.widen(mns)
@@ -1869,6 +1896,19 @@ fn verify_slice(take part: IndexSlice) -> Bytes waits {
     take out
 }
 
+// How many more folders to open once the first ones are used up: many if the later steps can still
+// have their full share. Otherwise, or the second time, none, and `spare` is let go.
+fn hold_more(repo: Repository, mut spare: List[HostFile]) -> u64 waits {
+    if list.len(spare) < 2 * SPARE_FILES {
+        hold_files(repo, mut spare, 2 * SPARE_FILES)
+        if list.len(spare) == 2 * SPARE_FILES {
+            return 2048
+        }
+    }
+    list.clear(mut spare)
+    0
+}
+
 fn verify_index(
     repo: Repository,
     worktree: Dir,
@@ -1877,7 +1917,8 @@ fn verify_index(
     offsets: List[u64],
     tail: u64,
 ) -> Bytes waits {
-    verify_files(repo, worktree, data, written_ns, offsets, tail, false)
+    let mut real = folders()
+    verify_files(repo, worktree, data, written_ns, offsets, tail, false, mut real)
 }
 
 fn verify_files(
@@ -1888,73 +1929,35 @@ fn verify_files(
     offsets: List[u64],
     tail: u64,
     mixed: bool,
+    mut real: Folders,
 ) -> Bytes waits {
     let count = list.len(offsets)
-    let Some((tasks, workers)) = precheck_workers(repo, count) else {
-        return []
-    }
-    if repo.file_times != Changed
+    if count == 0
+        || repo.file_times != Changed
         || result
             .is_err(host.restrict(worktree, [host.ReadPosixMetadata, host.ClassifyExecutable])) {
         return []
     }
-    let parts = order.min(workers, count / 1000)
-    // Stat alone cannot settle files as recent as the index.
-    let mut recent = 0u64
-    for part in 0u64 .. parts {
-        let row = offsets[part * count / parts]
-        let stamp: i64 = int.widen(list.word_be::[u32](data, row + 8))
-        if stamp >= written_ns / 1000000000 {
-            recent += 1
-        }
-    }
-    if recent * 2 > parts {
-        return []
-    }
-    let room = folder_room(repo, count) / parts
-    let mut work: List[wire.Work[IndexSlice]] = list.with_capacity(parts)
-    for part in 0u64 .. parts {
-        let (start, end) = task.part_range(count, parts, part)
-        let stop = if end == count {
-            tail
+    let mut spare: List[HostFile] = []
+    if count >= 1024 {
+        hold_files(repo, mut spare, SPARE_FILES / 2)
+        real.near_room = if list.len(spare) == SPARE_FILES / 2 {
+            SPARE_FILES
         } else {
-            offsets[end]
+            0
         }
-        let block = list.slice(data, offsets[start], stop)
-        list.push(
-            mut work,
-            wire.Work(
-                budget: 8388608,
-                input: IndexSlice(
-                    worktree,
-                    filemode: repo.trust_filemode,
-                    mixed,
-                    width: object.width(repo.format),
-                    written: written_ns / 1000000000,
-                    room,
-                    data: clone(block),
-                ),
-            ),
-        )
     }
-    list.reverse(mut work)
-    let mut out: Bytes = list.with_capacity(count)
-    let result = wire.each_ordered(
-        tasks,
-        parts,
-        scoped fn() -> Option[wire.Work[IndexSlice]] waits {
-            list.pop(mut work)
-        },
-        verify_slice,
-        scoped fn(take group: Bytes) -> Result[(), ()] waits {
-            if list.is_empty(group) {
-                return Error(())
-            }
-            list.append(mut out, group)
-            Ok(())
-        },
+    let out = verify_records(
+        repo,
+        worktree,
+        mixed,
+        written_ns / 1000000000,
+        list.slice(data, offsets[0], tail),
+        mut real,
+        mut spare,
     )
-    if let Ok(_) = result && list.len(out) == count {
+    real.near_room = 0
+    if list.len(out) == count {
         take out
     } else {
         []
@@ -2006,9 +2009,10 @@ fn precheck_data(
     roots: Pathspec,
     file_times: FileTimes,
     contents: bool,
+    mut real: Folders,
 ) -> IndexChecks waits {
     if live == count && selects_everything(roots) && file_times == Changed {
-        let flags = verify_index(repo, worktree, data, written_ns, offsets, tail)
+        let flags = verify_files(repo, worktree, data, written_ns, offsets, tail, true, mut real)
         if !list.is_empty(flags) {
             return IndexChecks(verified: take flags, details: [])
         }
