@@ -100,6 +100,8 @@ type PackReader {
     // The page used last, and a count that orders the uses.
     recent: u64,
     uses: u64,
+    misses: u64,
+    whole: bool,
     limit: u64,
     size: u64,
     // Unless 0, the first page has this size, for long records and for reads that go on after a page.
@@ -175,6 +177,8 @@ fn open_pack(repo: Repository, pack: u64, pages: u64) -> Result[PackReader, Load
         pages: [],
         recent: 0,
         uses: 0,
+        misses: 0,
+        whole: false,
         limit: pages,
         size: PACK_PAGE,
         long: 0,
@@ -211,6 +215,9 @@ const FEW_READS: u64 = 2
 const HELD_PAGE: u64 = 2048
 
 const LONG_PAGE: u64 = 8192
+
+// Try a single page once scattered short reads have paid for it.
+const PACK_MISSES: u64 = SHORT / HELD_PAGE
 
 // A held pack starts with a long page and a short one. After `FEW_READS` it has one more, and
 // another after each `PAGE_READS` objects up to this many.
@@ -320,10 +327,10 @@ fn find_base(reader: PackReader, recent: Recent, at: u64) -> Option[u64] noalloc
         return None
     }
     let slot = base_slot(list.len(reader.bases), at)
-    let kept = view reader.bases[slot]
-    if kept.pos != at {
+    if reader.bases[slot].pos != at {
         return None
     }
+    let kept = view reader.bases[slot]
     let there = if kept.lap == 0 {
         kept.part >= reader.first
     } else {
@@ -527,6 +534,9 @@ fn fill_page(mut file: HostFile, mut page: PackPage, start: u64) -> Result[(), S
 
 // The page that holds pos, read in place of the one unused for longest.
 fn page_at(mut reader: PackReader, pos: u64) -> Result[u64, String] waits {
+    if reader.whole {
+        return Ok(0)
+    }
     reader.uses += 1
     let count = list.len(reader.pages)
     if reader.recent < count && covers(reader.pages[reader.recent], pos) {
@@ -547,6 +557,9 @@ fn page_at(mut reader: PackReader, pos: u64) -> Result[u64, String] waits {
         if pos >= start && pos <= end + reader.size {
             long_page(mut reader, pos)?
             return Ok(0)
+        }
+        if reader.misses < PACK_MISSES {
+            reader.misses += 1
         }
     }
     let mut last = first
@@ -657,6 +670,9 @@ fn read_record(
             },
             NeedOutput => return Error("excess Git pack data"),
             NeedInput => {
+                if reader.whole {
+                    return Error("truncated Git pack stream")
+                }
                 let next = reader.pages[page].start + from + step.consumed
                 from = 0
                 fill_page(mut reader.file, mut reader.pages[page], next)?
@@ -1100,6 +1116,33 @@ fn update_cap(mut held: List[PackReader], at: u64) {
     }
 }
 
+fn hold_small_pack(mut held: List[PackReader], at: u64) waits {
+    let Ok(Stat(kind: File, size, ..)) = host.stat_file(mut held[at].file) else {
+        return
+    }
+    let mut room = SHORT
+    for reader in held {
+        if reader.whole {
+            room -= order.min(room, list.capacity(reader.pages[0].input))
+        }
+    }
+    let mut input: Bytes = []
+    if size == 0
+        || size >= room
+        || result.is_err(list.try_reserve(mut input, size + 1))
+        || list.capacity(input) > room {
+        return
+    }
+    let Ok(n) = host.read_at(mut held[at].file, 0, mut input) else {
+        return
+    }
+    if n == size {
+        held[at].pages = [PackPage(input: take input, start: 0, last: true, used: 0)]
+        held[at].recent = 0
+        held[at].whole = true
+    }
+}
+
 fn count_read_at(mut repo: Repository, at: u64) -> Result[(), LoadFault] {
     repo.held[at].reads += 1
     if repo.held[at].reads == FEW_READS + 1 {
@@ -1242,6 +1285,11 @@ fn load_position_into(
 ) -> Result[object.Kind, LoadFault] waits {
     let slot = ensure_held(mut repo, pack)?
     count_read_at(mut repo, slot)?
+    // At depth zero all readers count towards the shared budget, including REF_DELTA parents.
+    if depth == 0 && repo.held[slot].misses == PACK_MISSES {
+        repo.held[slot].misses += 1
+        hold_small_pack(mut repo.held, slot)
+    }
     let kind = if let Some(base) = find_base(repo.held[slot], repo.recent, pos) {
         if longest < NO_LIMIT
             && repo.held[slot].bases[base].kind == Blob
@@ -1263,11 +1311,11 @@ fn load_position_into(
             mut out,
         )? {
             ReadyKind(kind, height) => {
-                // The next tree a walk reads is usually a delta against this one.
+                // With the pack in memory, keep decoded trees only once used as delta bases.
                 if kind == Tree && list.len(out) <= repo.held[slot].most {
                     if repo.recent.placing {
                         repo.recent.placed = Some(PackedTree(held: slot, pos, height))
-                    } else {
+                    } else if !repo.held[slot].whole {
                         keep_base(mut repo.held[slot], repo.recent, pos, kind, out, height)
                     }
                 }
@@ -1287,7 +1335,7 @@ fn load_position_into(
                     },
                     Error(take fault) => return Error(take fault),
                 }
-                if obj.kind == Tree && list.len(obj.body) <= reader.most {
+                if !reader.whole && obj.kind == Tree && list.len(obj.body) <= reader.most {
                     keep_base(mut reader, repo.recent, pos, obj.kind, obj.body, height)
                 }
                 keep_reader(mut repo, take reader)
