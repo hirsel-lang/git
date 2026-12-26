@@ -43,37 +43,79 @@ pack and the references are packed.
 | `git/fetch/nothing-new` | The most common fetch finds nothing, with nearly a thousand references to compare. |
 | `git/fetch/library` | The library alone receives the reply of `upload-pack`, without the client around it. |
 
+## Real repository
+
+`--real REPO` adds 23 workloads from a pinned, shallow bare repository. Supply
+its local path. The source stays read-only. The runner verifies the snapshot
+before timing and prepares five packs totalling 70,795,039 bytes. It checks
+the packed object inventory, history, file lists and both endpoint trees.
+The [fixture constants](runner/real.hirsel) identify the exact input.
+
+| Input | Value |
+| --- | --- |
+| Tip | `71395d8cd76b20870fa096829e1499d841a4907d` |
+| Shallow boundary | `653d8b7db1ec808f74d09f78b33be74c9fe2e2f9` |
+| History | 64 commits and 12,534 objects |
+| Tracked paths | 10,856 at the tip and 10,769 at the boundary |
+
+| Rows under `git/real/` | Work and checks |
+| --- | --- |
+| `status/clean`, `status/dirty`, `status/untracked` | Read a clean checkout, then separate inputs with 64 tracked edits or 64 untracked paths. |
+| `diff/worktree`, `diff/staged` | Compare the same 64 edits before and after staging. |
+| `diff/commit`, `diff/rename` | Compare the two trees, checking the complete patch or 524 name-status changes including an exact rename. |
+| `add` | Stage both sets of 64 changes and compare status and the index tree. |
+| `checkout`, `switch` | Move to the old commit detached or on a branch. Check HEAD, branch, all paths, index tree and clean status. |
+| `log/oneline`, `log/name-only`, `log/patch`, `log/pickaxe` | Print history with twelve-digit IDs, changed paths, patches, or changes in the count of a fixed string. |
+| `blame`, `grep` | Attribute 2,339 lines of a repeatedly edited file or count fixed-string matches across source files. |
+| `repack`, `gc`, `fsck` | Verify refs, history, complete object inventory and full integrity. Repack and GC must consolidate the five packs. |
+| `merge-base` | Find the common ancestor at the shallow boundary. |
+| `clone/full`, `fetch/full`, `fetch/no-op` | Use file transport and compare resulting refs and objects. Check the clone worktree and index, or the fetched head and unchanged storage for the no-op. |
+
 ## Running
 
-Use stock Git 2.53.0. Build from the commit you will report. Set `HIRSEL_SHA`
-to the full revision of the compiler used to build the binaries.
+Build release binaries with stock Git 2.53.0 available. Set `HIRSEL_SHA` to
+the compiler revision. `--source` names the commit used for the **client**.
+`--runner-sha` names the commit used for the **runner and fixture**. Keep the
+latter fixed when comparing different clients. All revisions are full Git IDs.
 
 ```sh
 make install HIRSEL=/path/to/hirsel
 make benchmark HIRSEL=/path/to/hirsel
+rev=$(git rev-parse HEAD)
 target/git-bench target/git-fixture target/hirsel-git/hirsel-git git \
-    --source "$(git rev-parse HEAD)" --hirsel-sha "$HIRSEL_SHA" \
+    --source "$rev" --runner-sha "$rev" --hirsel-sha "$HIRSEL_SHA" \
     --rounds 2 start git/pack/make fetch/library > receipt.json
 ```
 
-The runner uses host commands, reads executable files to identify them and works
-in a new directory below the current directory. Use regular files for the binaries.
-On platforms without a built-in approval, inspect the build policy and pass the
-reported digest to make as `BENCH_APPROVE`. The client has its own approval.
-The fixture keeps its original grants.
+The runner launches host commands, reads executable files to identify them
+and works in a new directory below the current directory. Use regular files
+for binaries. On platforms without a built-in approval, inspect the build
+policy and pass the reported digest to make as `BENCH_APPROVE`. The client
+has its own approval. The fixture keeps its original grants.
 
-Omit the row names to run the full catalogue. The optional `git/` prefix has no
-effect. `--rounds` overrides `ROUNDS` and the default of seven pairs. Use a
-quiet host and pin the runner to free cores when comparing results.
+Omit row names to run the harbour catalogue or, with `--real`, both catalogues.
+Row names accept the optional `git/` prefix. `--rounds` overrides `ROUNDS` and
+the default of seven rounds. This Linux example adds a pinned gix v0.62.0
+binary and a separate profiling pass. Use an available CPU on a quiet host.
+On a hybrid Intel machine pick a P-core.
 
-Each row starts with one checked client warmup. Stock goes first in the first
-pair. The order reverses in each following pair. Each side gets the same
-untimed reset, including an initial fetch for the up-to-date case. The clock
-covers process launch, piped input and output, and exit. It excludes setup,
-answer checks and report construction. Output is bounded at 256 MiB for stdout
-and 4 MiB for stderr. Truncation fails the row.
+```sh
+taskset -c "$CPU" target/git-bench target/git-fixture target/hirsel-git/hirsel-git git \
+    --source "$CLIENT_SHA" --runner-sha "$rev" --hirsel-sha "$HIRSEL_SHA" \
+    --real "$SNAPSHOT" --gix "$GIX" --profile --rounds 2 \
+    pack/make real/status/dirty real/merge-base > profiled.json
+```
 
-Every exit and canonical answer must agree through the last pair. The runner
+## Comparisons
+
+Each row starts with one checked client warmup. The first round runs stock,
+then gix where applicable, then the client. The order reverses in each following
+round. Each peer receives a fresh equivalent input, including a prefilled
+destination for an up-to-date fetch. The clock covers process launch, piped
+input and output, and exit. It excludes preparation, answer checks and reporting.
+Capture limits are 256 MiB for stdout and 4 MiB for stderr. Truncation fails the row.
+
+Every exit and canonical answer must agree through the last round. The runner
 checks resulting refs after updates and fetches, verifies connectivity after
 fetches, and compares the full index after indexing. For `pack/make`, stock Git
 indexes each result and lists its objects. The sorted IDs must match the complete
@@ -83,22 +125,45 @@ walks the graph independently for the reachability rows. The library consumes
 the same protocol v2 reply each time. Its count and root must match Git and
 its pack checksum must match the independently decoded and hashed sideband.
 
+The [gix adapter](runner/gix.hirsel) has matching commands for `start`,
+`objects/unordered`, `pack/make`, `trees/compare`, `base/all`, both harbour CLI
+fetches, the three real status rows, `real/diff/rename`, `real/merge-base` and
+`real/clone/full`. It validates command-specific output and resulting state
+against the stock answer. For example, a successful fetch with an empty ref
+set fails. Unsupported comparisons include a reason in the receipt.
+
 ## JSON receipt
 
-Standard output is one `git-bench/v1` document. Diagnostics go to stderr.
-Setup failures exit nonzero. A failed measurement also exits nonzero and keeps
-the completed observations and an explanation in the receipt.
+Standard output is one `git-bench/v2` document for the Git coarse suite.
+Diagnostics go to stderr. A failed measurement exits nonzero and keeps the
+completed observations and an explanation in the receipt.
 
-* `rows` contains only complete, checked results. Times are milliseconds.
-  `hirsel_num` and `peer_num` are medians. `paired_ratio` gives the median,
-  minimum and maximum of the individual client/stock ratios in `ratios`.
-  Below one is faster for the client. A range crossing one is inconclusive.
-* `samples` records execution order, raw monotonic nanoseconds, wall start,
-  exit, stdout length, canonical answer digest, parity, host, versions,
-  source and compiler revisions, executable and fixture digests, and pair
-  ratio. Round zero is the warmup and never contributes to a score.
-  `pack/make` also records `pack_bytes` and `object_set_parity`.
-* `omissions` explains absent comparisons and rejected rows. `fetch/library`
-  reports only a library time, with null peer and ratio. A filtered run is
-  always unqualified. A full run also needs complete results and a measured
-  one-minute load below 0.25 to qualify. The runner writes no scoreboard files.
+* `rows` contains only complete, checked results keyed by `workload` and
+  `peer_name`. `hirsel_num` and `peer_num` are median milliseconds.
+  `paired_ratio` gives the median, minimum and maximum of the individual
+  client/peer ratios in `ratios`. Below one is faster for the client. A range
+  crossing one is inconclusive. A gix failure leaves valid stock pairs intact.
+* `samples` records order, raw monotonic nanoseconds, wall start, exit,
+  stdout length, canonical answer digest, parity, host, versions, source
+  revisions, executable and fixture digests, and pair ratios. Round zero
+  is the warmup and never contributes to a score. A client sample shares its
+  time between `pair_ratio` against Git and `gix_pair_ratio` where applicable.
+* `pack_bytes` records the generated stdout pack or gix output file for
+  `pack/make` and stored pack totals for fetch, clone, repack and GC.
+  `pack_basis` distinguishes those cases. A no-op reports the bytes already
+  stored in the destination. `object_set_parity` records full inventory checks.
+* `omissions` explains absent comparisons. `fetch/library` has null peer and
+  ratio. `errors` identifies failed workloads, peers, stages and reasons.
+  A filtered run is unqualified. An unfiltered run requires complete wall
+  results and a measured one-minute load below 0.25 to qualify.
+* With `--profile`, `profiles` holds a fresh invocation per selected row, peer
+  and mode after all timing. The runner repeats the same resets and compares
+  each canonical answer with its wall reference. Linux tools provide user cycles
+  and instructions via `perf stat`, hotspots via `perf record` and `perf report`,
+  peak RSS in KiB via GNU time, and syscall counts via `strace -f -c`. Keep the
+  directory named by `profile_dir` with the receipt. It contains raw results,
+  diagnostics, reports and partial files. A recording with no samples is labeled
+  explicitly. A profile error gives `profile_status=partial` and a nonzero exit.
+  Profiles never enter wall scores.
+
+The runner writes no scoreboard files.

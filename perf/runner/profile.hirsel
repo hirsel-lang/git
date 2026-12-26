@@ -1,0 +1,341 @@
+fn profile_modes() -> List[String] {
+    ["stat", "rss", "record", "strace"]
+}
+
+fn profile_count(s: String) -> Result[u64, String] {
+    Ok(std.int.parse_uint(string.trim_ascii(s), 10) ?=> |_| "invalid count \(s)")
+}
+
+fn profile_stat(text: String) -> Result[(u64, u64, String), String] {
+    let mut at = 0u64
+    let mut cycles = 0u64
+    let mut instructions = 0u64
+    let mut pmu = string.new()
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if string.is_empty(line) || string.starts_with(line, "#") {
+            continue
+        }
+        let fields = string.split(line, ";")
+        let (
+            Some(value),
+            Some(event),
+            Some(runtime),
+            Some(coverage),
+        ) = (
+            string.piece(fields, 0),
+            string.piece(fields, 2),
+            string.piece(fields, 3),
+            string.piece(fields, 4),
+        ) else {
+            return Error("malformed perf stat row \(line)")
+        }
+        if event == "cpu_atom/cycles/u" || event == "cpu_atom/instructions/u" {
+            if value == "<not counted>" && runtime == "0" {
+                continue
+            }
+            return Error("active or unavailable \(event) in \(line), pin runner to P-cores")
+        }
+        let (source, is_cycles) = match event {
+            "cpu_core/cycles/u" => ("cpu_core", true),
+            "cpu_core/instructions/u" => ("cpu_core", false),
+            "cycles:u" => ("cpu", true),
+            "instructions:u" => ("cpu", false),
+            _ => return Error("unexpected perf event \(event)"),
+        }
+        if !string.is_empty(pmu) && pmu != source {
+            return Error("mixed PMUs in perf stat")
+        }
+        pmu = clone(source)
+        if coverage != "100.00" || profile_count(runtime)? == 0 {
+            return Error("counter unavailable or multiplexed: \(line)")
+        }
+        let n = profile_count(value) ?=> |_| "counter unavailable: \(line)"
+        if n == 0 || (is_cycles && cycles != 0) || (!is_cycles && instructions != 0) {
+            return Error("zero or duplicate counter: \(line)")
+        }
+        if is_cycles {
+            cycles = n
+        } else {
+            instructions = n
+        }
+    }
+    if cycles == 0 || instructions == 0 {
+        return Error("perf stat missing cycles or instructions")
+    }
+    Ok((cycles, instructions, take pmu))
+}
+
+fn profile_trace(text: String, mut json: std.json.Builder) -> Result[(), String] {
+    let mut sum = 0u64
+    let mut errors = 0u64
+    let mut at = 0u64
+    std.json.builder_key(mut json, "syscalls")
+    std.json.begin_array(mut json)
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let trimmed = string.trim_ascii(line)
+        if string.is_empty(trimmed)
+            || string.starts_with(trimmed, "%")
+            || string.starts_with(trimmed, "---") {
+            continue
+        }
+        let fields = string.split_words(trimmed, std.char.is_ascii_whitespace)
+        let n = string.piece_count(fields)
+        if n != 5 && n != 6 {
+            return Error("unrecognized strace summary: \(line)")
+        }
+        let (
+            Some(count),
+            Some(name),
+        ) = (string.piece(fields, 3), string.piece(fields, n - 1)) else {
+            return Error("missing strace count: \(line)")
+        }
+        let calls = profile_count(count)?
+        let failed = if n == 6 {
+            let Some(f) = string.piece(fields, 4) else {
+                return Error("missing strace error count")
+            }
+            profile_count(f)?
+        } else {
+            0u64
+        }
+        if name == "total" {
+            if calls == 0
+                || calls != sum
+                || failed != errors
+                || !string
+                    .is_empty(string.trim_ascii(string.slice(text, at, string.byte_len(text)))) {
+                return Error("inconsistent strace total: \(line)")
+            }
+            std.json.end_array(mut json)
+            std.json.builder_field_u64(mut json, "syscall_count", calls)
+            std.json.builder_field_u64(mut json, "syscall_errors", failed)
+            return Ok(())
+        }
+        if failed > calls {
+            return Error("invalid strace error count: \(line)")
+        }
+        let (
+            Some(next_calls),
+            Some(next_errors),
+        ) = (std.int.checked_add(sum, calls), std.int.checked_add(errors, failed)) else {
+            return Error("strace count overflow")
+        }
+        sum = next_calls
+        errors = next_errors
+        std.json.begin_object(mut json)
+        std.json.builder_field_str(mut json, "name", name)
+        std.json.builder_field_u64(mut json, "calls", calls)
+        std.json.builder_field_u64(mut json, "errors", failed)
+        std.json.end_object(mut json)
+    }
+    Error("missing strace total")
+}
+
+fn profile_hotspots(
+    text: String,
+    diagnostic: String,
+    mut json: std.json.Builder,
+) -> Result[(), String] {
+    let mut at = 0u64
+    let mut samples = 0u64
+    let mut shown = 0u64
+    let mut event = string.new()
+    std.json.builder_key(mut json, "hotspots")
+    std.json.begin_array(mut json)
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let row = string.trim_ascii(line)
+        if string.starts_with(row, "# Samples:") {
+            if !string.is_empty(event) {
+                return Error("multiple sampled events, pin runner to one CPU class")
+            }
+            if string.contains(row, "'cpu_core/cycles/u'") {
+                event = "cpu_core/cycles/u"
+            } else if string.contains(row, "'cycles:u'") {
+                event = "cycles:u"
+            } else {
+                return Error("unexpected sampled event: \(row)")
+            }
+        }
+        if string.is_empty(row) || string.starts_with(row, "#") {
+            continue
+        }
+        let fields = string.split(row, "|")
+        let (
+            Some(share),
+            Some(count),
+            Some(dso),
+            Some(symbol),
+        ) = (
+            string.piece(fields, 0),
+            string.piece(fields, 1),
+            string.piece(fields, 2),
+            string.piece(fields, 3),
+        ) else {
+            return Error("unrecognized perf report row: \(row)")
+        }
+        let n = profile_count(count)?
+        if n == 0 || !string.ends_with(string.trim_ascii(share), "%") {
+            return Error("invalid perf report row: \(row)")
+        }
+        let Some(total) = std.int.checked_add(samples, n) else {
+            return Error("perf sample count overflow")
+        }
+        samples = total
+        if shown < 10 {
+            std.json.begin_object(mut json)
+            std.json.builder_field_u64(mut json, "samples", n)
+            std.json.builder_field_str(mut json, "overhead", string.trim_ascii(share))
+            std.json.builder_field_str(mut json, "dso", string.trim_ascii(dso))
+            std.json.builder_field_str(mut json, "symbol", string.trim_ascii(symbol))
+            std.json.end_object(mut json)
+            shown += 1
+        }
+    }
+    std.json.end_array(mut json)
+    if samples == 0 {
+        if !string.contains(diagnostic, "data has no samples!") {
+            return Error("no usable perf report or explicit no-samples diagnostic")
+        }
+        std.json.builder_field_str(mut json, "status", "no_samples")
+    } else {
+        if string.is_empty(event) {
+            return Error("missing perf report event")
+        }
+        std.json.builder_field_str(mut json, "event", event)
+        std.json.builder_field_str(mut json, "status", "ok")
+    }
+    std.json.builder_field_u64(mut json, "samples", samples)
+    Ok(())
+}
+
+fn profile_wrap(mode: String, path: String, cmd: Invocation) -> Result[Invocation, String] {
+    let (program, flags): (String, List[String]) = match mode {
+        "stat" => (
+            "/usr/bin/perf",
+            ["stat", "--no-big-num", "--no-scale", "-x", ";", "-e", "cycles:u,instructions:u"],
+        ),
+        "rss" => ("/usr/bin/time", ["-q", "-f", "%M"]),
+        "record" => (
+            "/usr/bin/perf",
+            ["record", "-q", "--no-buildid-cache", "-e", "cycles:u", "-c", "100003"],
+        ),
+        "strace" => ("/usr/bin/strace", ["-f", "-c"]),
+        _ => return Error("unknown profile mode \(mode)"),
+    }
+    let mut args = take flags
+    list.push(mut args, "-o")
+    list.push(mut args, clone(path))
+    list.push(mut args, "--")
+    list.push(mut args, clone(cmd.program))
+    for arg in cmd.args {
+        list.push(mut args, clone(arg))
+    }
+    Ok(Invocation(
+        program: take program,
+        args: take args,
+        cwd: clone(cmd.cwd),
+        env: clone(cmd.env),
+        input: clone(cmd.input),
+    ))
+}
+
+fn profile_execute(b: Bench, cmd: Invocation, stderr: String) -> Result[Reply, String] waits {
+    let reply = match execute(b, cmd) {
+        Ok(take r) => take r,
+        Error(e) => {
+            let why = "cannot execute \(cmd.program): \(e)"
+            std.file.write(b.dir, stderr, string.as_bytes(why))
+                ?=> |_| "\(why), cannot write \(stderr)"
+            return Error(why)
+        },
+    }
+    std.file.write(b.dir, stderr, reply.err) ?=> |_| "cannot write \(stderr)"
+    if reply.code != 0 {
+        let mut why = string.lossy_utf8(reply.err)
+        std.string.truncate_fit(mut why, 512)
+        return Error("\(cmd.program) or its child exited \(reply.code), see \(stderr): \(why)")
+    }
+    Ok(take reply)
+}
+
+fn profile_report(b: Bench, path: String, mut json: std.json.Builder) -> Result[(), String] waits {
+    let report = "\(path).report"
+    let stderr = "\(report).stderr"
+    let cmd = invoke(
+        "/usr/bin/perf",
+        b.top,
+        [
+            "report",
+            "--stdio",
+            "--no-children",
+            "--sort",
+            "dso,symbol",
+            "--show-nr-samples",
+            "--field-separator",
+            "|",
+            "--percent-limit",
+            "0",
+            "-i", "\(b.top)/\(path)",
+        ],
+        [],
+    )
+    let result = profile_execute(b, cmd, stderr)?
+    std.file.write(b.dir, report, result.out) ?=> |_| "cannot write \(report)"
+    std.json.builder_field_str(mut json, "report_path", report)
+    std.json.builder_field_str(mut json, "report_stderr_path", stderr)
+    std.json.builder_field_u64(mut json, "period_cycles", 100003)
+    profile_hotspots(string.lossy_utf8(result.out), string.lossy_utf8(result.err), mut json)
+}
+
+fn profile_name(row: String, peer: String, mode: String) -> String {
+    let mut name = string.new()
+    std.string.push_replaced(mut name, row, "/", "+")
+    "profile.\(name).\(peer).\(mode)"
+}
+
+fn profile_run(
+    b: Bench,
+    mode: String,
+    row: String,
+    peer: String,
+    cmd: Invocation,
+) -> Result[(Reply, String), String] waits {
+    if string.contains(row, "+") || string.contains(peer, "/") {
+        return Error("invalid profile row or peer")
+    }
+    let path = profile_name(row, peer, mode)
+    let stderr = "\(path).stderr"
+    let wrapped = profile_wrap(mode, "\(b.top)/\(path)", cmd)?
+    let reply = profile_execute(b, wrapped, stderr) ?=> |e| "\(path): \(e)"
+    let mut json = std.json.builder()
+    std.json.begin_object(mut json)
+    std.json.builder_field_str(mut json, "raw_path", path)
+    std.json.builder_field_str(mut json, "stderr_path", stderr)
+    if mode == "record" {
+        profile_report(b, path, mut json) ?=> |e| "\(path): \(e)"
+    } else {
+        let mut text = string.new()
+        std.file.read_string(b.dir, mut text, path) ?=> |_| "cannot read \(path), see \(stderr)"
+        if mode == "stat" {
+            let (cycles, instructions, pmu) = profile_stat(text) ?=> |e| "\(path): \(e)"
+            std.json.builder_field_str(mut json, "pmu", pmu)
+            std.json.builder_field_str(mut json, "scope", "user")
+            std.json.builder_field_u64(mut json, "cycles", cycles)
+            std.json.builder_field_u64(mut json, "instructions", instructions)
+        } else if mode == "rss" {
+            let rss = profile_count(text) ?=> |e| "\(path): \(e)"
+            if rss == 0 {
+                return Error("max RSS unavailable in \(path)")
+            }
+            std.json.builder_field_u64(mut json, "max_rss_kib", rss)
+        } else {
+            profile_trace(text, mut json) ?=> |e| "\(path): \(e)"
+        }
+        std.json.builder_field_str(mut json, "status", "ok")
+    }
+    std.json.end_object(mut json)
+    Ok((take reply, std.json.finish_builder(take json)))
+}
