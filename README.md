@@ -221,6 +221,7 @@ A few things differ from Git on purpose. The table names the smaller ones.
 - `cherry-pick` and `revert` without `-n` are refused while the message of an open merge holds more than Git's own one-line title. Git deletes that message.
 - `checkout-index -f` keeps the old file when the new one can't be produced, because its object is missing or a required filter fails. Git has removed it by then.
 - `log -L` with `-R` is refused by name.
+- The client measures display columns with Unicode 18.0.0 data from `hirsel.ai/term`. Characters whose width changed since Unicode 17 can shift padding, truncation or line breaks. As in Git, a soft hyphen takes one column, Hangul Jamo U+1160 through U+11FF take none, and only decimal, semicolon-separated SGR color sequences are skipped.
 - When a patch adds a file where a folder with files in it stands, `apply` and `am` write nothing. Git writes the other files.
 - The lines `rename old` and `rename new` in a patch are not read as a rename, because Git's manual doesn't name them.
 - `diff -M` computes exact byte similarity without hash-bucket false positives; sparse-index `diff --cached` and `diff-index` list changes inside folded directories when named by path or wildcard.
