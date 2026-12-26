@@ -232,31 +232,31 @@ fn prepare_rows(
     mut done: Added,
     head: scoped fn(folder: String) -> Result[Option[object.Id], String] waits,
 ) -> Result[Option[Option[Bytes]], String] waits {
+    let mut scan: Option[AddScan] = None
     if option.is_none(only)
         && list.is_empty(aside)
         && option.is_none(repo.sparse_root)
         && !repo.ignore_case
         && (request.scope == Everything || request.scope == Tracked) {
         if let Some((data, modified_ns)) = view input {
-            if selects_everything(roots)
+            if request.scope == Tracked
+                && selects_everything(roots)
                 && !request.renormalize
                 && request.executable == None
                 && option.is_none(repo.sparse) {
                 if let Some(
                     take fast,
-                ) = prepare_verified(
-                    mut repo,
-                    worktree,
-                    roots,
-                    request,
-                    data,
-                    modified_ns,
-                    mut done,
-                )? {
+                ) = prepare_verified(mut repo, worktree, request, data, modified_ns, mut done)? {
                     return Ok(Some(take fast))
                 }
             }
-            if let Some(
+            if request.scope == Everything
+                && !request.renormalize
+                && request.executable == None
+                && option.is_none(repo.sparse)
+                && covers_worktree(roots) {
+                scan = scan_add(mut repo, worktree, roots, request.force, data, modified_ns)?
+            } else if let Some(
                 take fast,
             ) = prepare_plain_files(
                 mut repo,
@@ -273,7 +273,11 @@ fn prepare_rows(
     }
     let restage = view request.scope
     let sparse_too = request.sparse_too
-    let mut entries = index.read_rows(repo.format, input)?
+    let mut entries = if option.is_some(scan) {
+        []
+    } else {
+        index.read_rows(repo.format, input)?
+    }
     reveal(repo, mut entries)?
     if follows_attributes(roots) {
         attributes_below(mut repo, worktree)
@@ -459,7 +463,10 @@ fn prepare_rows(
             list.push(mut names, clone(object.path_bytes(path)))
         }
     }
-    if finds_new(restage) {
+    if let Some(mut found) = scan {
+        names = replace(mut found.names, [])
+        rules.real = replace(mut found.real, folders())
+    } else if finds_new(restage) {
         let new = untracked_paths(
             mut rules,
             mut repo,
@@ -536,12 +543,30 @@ fn prepare_rows(
     // The folders already open serve the files too.
     work.dirs.real = replace(mut rules.real, folders())
     attributes_below(mut repo, worktree)
-    attributes_with(mut repo, entries, false)
     // A file that is as recorded is not converted again, even if the rules have changed.
     let mut racy_folders: Map[Bytes, ()] = map.new()
     let drop_racy = restage == Tracked && replaces_objects(mut repo)
     let mut fresh: List[(u64, index.Stat)] = []
-    let checked = looked_at(repo, mut work, entries, settled)
+    let checked = if let Some(mut found) = scan {
+        let Some((data, modified_ns)) = view input else {
+            return Error("missing Git index")
+        }
+        inspect_scanned(
+            mut repo,
+            mut work,
+            data,
+            modified_ns,
+            mut found,
+            mut entries,
+            mut todo,
+            mut gone,
+            mut fresh,
+        )?
+        []
+    } else {
+        attributes_with(mut repo, entries, false)
+        looked_at(repo, mut work, entries, settled)
+    }
     for at in settled {
         let row = view entries[at]
         let name = object.path_bytes(row.path)
@@ -577,6 +602,7 @@ fn prepare_rows(
         gone[at] = true
     }
     leave_near(mut work.dirs.real)
+    work.body = []
     // Git stages the tracked files first.
     let mut queue: List[Bytes] = []
     for (name, _) in todo {
@@ -879,14 +905,29 @@ fn prepare_rows(
         moded = set_modes(mut repo, roots, runs, sparse_too, mut rows, mut done.fixed)?
     }
     if !staged && !moded {
-        if let Some((data, _)) = view input {
+        if let Some((take data, modified_ns)) = take input {
             if !list.is_empty(fresh) && list.is_empty(aside) {
+                if let Some(found) = view scan {
+                    return Ok(Some(Some(
+                        index.refresh_subset(
+                            repo.format,
+                            take data,
+                            modified_ns,
+                            found.picked,
+                            fresh,
+                        )?,
+                    )))
+                }
                 return Ok(Some(Some(restamped(repo.format, data, rows, fresh))))
             }
         }
         return Ok(Some(None))
     }
-    let mut raw = rows_index(repo, input, rows, true)?
+    let mut raw = if let Some(found) = view scan {
+        index.write_subset(repo.format, input, found.picked, rows)?
+    } else {
+        rows_index(repo, input, rows, true)?
+    }
     if !map.is_empty(racy_folders) {
         raw = index.invalidate_trees(repo.format, raw, take racy_folders)
     }
@@ -1363,6 +1404,219 @@ fn content_in(
     Ok(Some((mode, take body)))
 }
 
+type AddScan {
+    needed: List[bool],
+    attributes: List[index.Entry],
+    verified: Bytes,
+    picked: List[u64],
+    names: List[Bytes],
+    real: Folders,
+}
+
+fn covers_worktree(roots: Pathspec) -> bool {
+    for item in spec_items(roots) {
+        if !is_plain(item) || !list.is_empty(item.path) || item.pathname {
+            return false
+        }
+    }
+    true
+}
+
+// Keep the rows a new file can displace, even when a precheck found them clean.
+fn mark_replaced(
+    format: object.Format,
+    data: Bytes,
+    offsets: List[u64],
+    name: Bytes,
+    mut needed: List[bool],
+) {
+    let mut start = 0u64
+    while let Some(end) = next_slash(name, start) {
+        let parent = list.slice(name, 0, end)
+        let at = first_offset(format, data, offsets, parent)
+        if at < list.len(offsets) && index.row_path_at(format, data, offsets[at]) == parent {
+            needed[at] = true
+        }
+        start = end + 1
+    }
+    let prefix = path_in(name, [])
+    let mut at = first_offset(format, data, offsets, prefix)
+    while at < list.len(offsets)
+        && list.starts_with(index.row_path_at(format, data, offsets[at]), prefix) {
+        needed[at] = true
+        at += 1
+    }
+}
+
+// Validate the full index before walking the worktree. Only keep decoded rows for
+// staging, attribute lookup, and stat updates. The others stay in the input buffer.
+fn scan_add(
+    mut repo: Repository,
+    worktree: Dir,
+    roots: Pathspec,
+    force: bool,
+    data: Bytes,
+    modified_ns: i64,
+) -> Result[Option[AddScan], String] waits {
+    let format = repo.format
+    let mut from = index.scan(format, data, modified_ns)?
+    let count: u64 = int.widen(list.word_be::[u32](data, 8))
+    if index.scan_version(from) == 4 || option.is_none(precheck_workers(repo, count)) {
+        return Ok(None)
+    }
+    let mut offsets: List[
+        u64,
+    ] = list.with_capacity(order.min(count, list.len(data) / (42 + object.width(format))))
+    let mut attributes: List[index.Entry] = []
+    let mut known = no_paths(repo)
+    let mut folder: Bytes = []
+    let mut names = NO_NAMES
+    let mut cursor = walk_index()
+    let mut last = index.nested()
+    let mut plain = true
+    while index.scan_step(mut from, data)? {
+        if index.scan_stage(from) != 0
+            || index.scan_mode(from) == Submodule
+            || index.scan_assume_valid(from)
+            || index.scan_intent_to_add(from)
+            || index.scan_skip_worktree(from) {
+            return Ok(None)
+        }
+        let name = index.scan_name(from, data)
+        if !object.is_index_path(name) {
+            return Error("invalid Git index path")
+        }
+        if index.under_file(mut last, name) {
+            return Ok(None)
+        }
+        plain = plain && index.scan_mode(from) != Link
+        if list.ends_with(name, b".gitattributes") {
+            list.push(mut attributes, index.scan_row_in(from, data)?)
+        }
+        if list.len(offsets) % 128 == 0 {
+            list.push(mut cursor.starts, index.scan_place(from))
+        }
+        list.push(mut offsets, index.scan_place(from))
+        track_row(mut known, mut folder, mut names, name, false)
+    }
+    cursor.end = index.scan_tail(from)
+    hold_names(mut known, parent_of(folder), names)
+    let mut rules = ignores(repo, [])
+    let held = replace(mut known.held, map.new())
+    let others = untracked_in(
+        mut rules,
+        mut repo,
+        worktree,
+        roots,
+        AllFiles,
+        known,
+        [],
+        data,
+        take cursor,
+        take held,
+        force,
+    )?
+    let mut own: Map[Bytes, bool] = map.new()
+    let mut needed = list.filled(count, false)
+    let mut files: List[Bytes] = []
+    for take shown in take others {
+        let name = unslashed(shown)
+        if !in_other_repository_in(
+            format,
+            data,
+            offsets,
+            worktree,
+            mut rules.real,
+            name,
+            mut own,
+        )? {
+            mark_replaced(format, data, offsets, name, mut needed)
+            list.push(mut files, take shown)
+        }
+    }
+    let verified = if plain && selects_everything(roots) {
+        verify_index(repo, worktree, data, modified_ns, offsets, index.scan_tail(from))
+    } else {
+        []
+    }
+    Ok(Some(AddScan(
+        needed: take needed,
+        attributes: take attributes,
+        verified: take verified,
+        picked: [],
+        names: take files,
+        real: replace(mut rules.real, folders()),
+    )))
+}
+
+fn inspect_scanned(
+    mut repo: Repository,
+    mut work: WorkFiles,
+    data: Bytes,
+    modified_ns: i64,
+    mut scan: AddScan,
+    mut rows: List[index.Entry],
+    mut todo: Map[Bytes, (tree.Mode, object.Id)],
+    mut gone: List[bool],
+    mut fresh: List[(u64, index.Stat)],
+) -> Result[(), String] waits {
+    attributes_with(mut repo, scan.attributes, false)
+    let count = list.len(scan.needed)
+    let checks = if list.is_empty(scan.verified) {
+        check_selected(
+            repo,
+            work.root,
+            data,
+            modified_ns,
+            count,
+            count,
+            whole_tree(),
+            repo.file_times,
+            true,
+        )
+    } else {
+        []
+    }
+    if list.is_empty(checks) {
+        work.dirs.real.near_room = folder_room(repo, count)
+    }
+    let mut from = index.scan(repo.format, data, modified_ns)?
+    for at in 0u64 .. count {
+        let _ = index.scan_step(mut from, data)?
+        if !list.is_empty(scan.verified) && scan.verified[at] != 0 && !scan.needed[at] {
+            continue
+        }
+        let name = index.scan_name(from, data)
+        let mut stat = index.scan_raw_stat(from, data)
+        if index.scan_racy(from, data) {
+            index.doubt(mut stat)
+        }
+        let check: Precheck = if list.is_empty(checks) {
+            Unchecked
+        } else {
+            checks[at]
+        }
+        let state = match check {
+            Clean(seen) => Ok(Same(seen)),
+            _ => inspect_entry(mut work, mut repo, index.scan_row_in(from, data)?, true),
+        }
+        if let Ok(Same(seen)) = state {
+            if let Some(now) = fresh_stat(mut work, name, stat, seen) {
+                list.push(mut fresh, (list.len(rows), take now))
+            } else if !scan.needed[at] {
+                continue
+            }
+            list.push(mut gone, false)
+        } else {
+            map.insert(mut todo, clone(name), (index.scan_mode(from), index.scan_id(from, data)))
+            list.push(mut gone, true)
+        }
+        list.push(mut scan.picked, index.scan_place(from))
+        list.push(mut rows, index.scan_row_in(from, data)?)
+    }
+    Ok(())
+}
+
 fn has_rows_below_offset(
     format: object.Format,
     data: Bytes,
@@ -1397,12 +1651,10 @@ fn in_other_repository_in(
     Ok(found)
 }
 
-// When every row is an ordinary file and no new paths appeared, stage just the
-// tracked files whose metadata did not settle them.
+// For tracked files only, stage just those whose metadata did not settle them.
 fn prepare_verified(
     mut repo: Repository,
     worktree: Dir,
-    roots: Pathspec,
     request: AddRequest,
     data: Bytes,
     modified_ns: i64,
@@ -1427,58 +1679,23 @@ fn prepare_verified(
     }
     check_plain_paths(mut from, data)?
     let mut paths: List[object.Path] = []
-    let mut known = no_paths(repo)
-    let mut folder: Bytes = []
-    let mut names = NO_NAMES
-    let mut cursor = walk_index()
-    cursor.end = tail
-    let discover = finds_new(request.scope)
     let mut real = folders()
     for i in 0u64 .. count {
-        if flags[i] != 0u8 && !discover {
+        if flags[i] != 0u8 {
             continue
         }
         let at = offsets[i]
         let name = index.row_path_at(repo.format, data, at)
-        if flags[i] == 0u8 {
-            if list.len(paths) >= count / 128 {
-                return Ok(None)
-            }
-            let Ok(Some(Stat(kind: File, ..))) = look_at(worktree, mut real, name) else {
-                return Ok(None)
-            }
-            let Some(take path) = object.index_path(name) else {
-                return Error("invalid Git index path")
-            }
-            list.push(mut paths, take path)
-        }
-        if discover {
-            if i % 128 == 0 {
-                list.push(mut cursor.starts, at)
-            }
-            track_row(mut known, mut folder, mut names, name, false)
-        }
-    }
-    if discover {
-        hold_names(mut known, parent_of(folder), names)
-        let mut rules = ignores(repo, [])
-        let held = replace(mut known.held, map.new())
-        let others = untracked_in(
-            mut rules,
-            mut repo,
-            worktree,
-            roots,
-            AllFiles,
-            known,
-            [],
-            data,
-            take cursor,
-            take held,
-            request.force,
-        )?
-        if !list.is_empty(others) {
+        if list.len(paths) >= count / 128 {
             return Ok(None)
         }
+        let Ok(Some(Stat(kind: File, ..))) = look_at(worktree, mut real, name) else {
+            return Ok(None)
+        }
+        let Some(take path) = object.index_path(name) else {
+            return Error("invalid Git index path")
+        }
+        list.push(mut paths, take path)
     }
     if list.is_empty(paths) {
         return Ok(Some(None))
@@ -1820,14 +2037,9 @@ fn prepare_plain_files(
         if list.is_empty(fresh) {
             return Ok(Some(None))
         }
-        let mut whole = index.read_rows(format, Some((clone(data), modified_ns)))?
-        let mut renewed: List[(u64, index.Stat)] = []
-        for (at, stat) in fresh {
-            if let Some(row) = find_row(whole, object.path_bytes(rows[at].path)) {
-                list.push(mut renewed, (row, clone(stat)))
-            }
-        }
-        return Ok(Some(Some(restamped(format, data, whole, renewed))))
+        return Ok(Some(Some(
+            index.refresh_subset(format, clone(data), modified_ns, picked, fresh)?,
+        )))
     }
     let mut raw = index_with_moved(repo, data, modified_ns, picked, rows)?
     if !map.is_empty(racy_folders) {
