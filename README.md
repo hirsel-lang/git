@@ -475,3 +475,5 @@ against stock Git. On Linux x86-64 with `strace`, `make receive-crash` injects
 `make verification` runs `tools/wording`, `proofs/git/replay` and `perf` against
 the same library sources and leaves the release fixture at `target/git-fixture`
 (the Lean and TLA+ proofs in [proofs/git/README.md](proofs/git/README.md) run separately).
+`make benchmark` builds the [Hirsel benchmark runner and fixture](perf/README.md)
+for checked comparisons against Git 2.53.0.
