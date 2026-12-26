@@ -70,10 +70,19 @@ type KeptBase {
     part: u64,
     start: u64,
     size: u64,
-    height: u64,
+    height: u32,
     kind: object.Kind,
+    // Whether the object itself was asked for since it was kept.
+    read: bool,
     // For a tree whose body is in the ring of recent trees, the lap that wrote it. Otherwise 0.
     lap: u64,
+}
+
+type BasePart {
+    // Empty once its memory went to a later part.
+    body: Bytes,
+    // How many of its objects were not asked for yet.
+    unread: u64,
 }
 
 // The commit stored right after the last one read, which is usually the next that a walk asks for.
@@ -110,9 +119,12 @@ type PackReader {
     bases: List[KeptBase],
     // Their bytes, in parts that are dropped oldest first. A list for each base would leave holes
     // that nothing else fits. The first part's number, and that of the part being filled.
-    parts: List[Bytes],
+    parts: List[BasePart],
     first: u64,
     filling: u64,
+    // Whether a part goes to new bases once all its objects were read. Walks that come back to such
+    // an object as a base keep the parts instead.
+    reuse: bool,
     held: u64,
     most: u64,
     // What `most` may grow to now, and what the readers share for growing.
@@ -153,7 +165,10 @@ const MORE_SLOTS: u64 = 16384
 
 const FEW_BASE_PART: u64 = 16384
 
-const BASE_PART: u64 = 262144
+const BASE_PART: u64 = 65536
+
+// How much more room one base that was read again adds at least.
+const MORE_ROOM: u64 = 262144
 
 // Parts of one size, once the cache has grown: a dropped one always fits the next.
 const GROWN_PART: u64 = 1048576
@@ -186,6 +201,7 @@ fn open_pack(repo: Repository, pack: u64, pages: u64) -> Result[PackReader, Load
         parts: [],
         first: 1,
         filling: 0,
+        reuse: true,
         held: 0,
         most: BASE_CACHE,
         cap: BASE_CACHE,
@@ -342,16 +358,18 @@ fn find_base(reader: PackReader, recent: Recent, at: u64) -> Option[u64] noalloc
     if reader.bases[slot].pos != at {
         return None
     }
-    if base_present(reader.bases[slot], reader.first, recent) {
+    if base_present(reader, slot, recent) {
         Some(slot)
     } else {
         None
     }
 }
 
-fn base_present(kept: KeptBase, first: u64, recent: Recent) -> bool noalloc {
+fn base_present(reader: PackReader, slot: u64, recent: Recent) -> bool noalloc {
+    let kept = view reader.bases[slot]
     if kept.lap == 0 {
-        kept.part >= first
+        kept.part >= reader.first
+            && kept.start + kept.size <= list.len(reader.parts[kept.part - reader.first].body)
     } else {
         ring_holds(recent, kept.lap, kept.start)
     }
@@ -378,11 +396,14 @@ fn ring_body(reader: PackReader, recent: Recent, slot: u64) -> View[Bytes] in re
 
 fn base_body(reader: PackReader, slot: u64) -> View[Bytes] in reader noalloc {
     let kept = view reader.bases[slot]
-    list.slice(reader.parts[kept.part - reader.first], kept.start, kept.start + kept.size)
+    list.slice(reader.parts[kept.part - reader.first].body, kept.start, kept.start + kept.size)
 }
 
 fn no_bases(slots: u64) -> List[KeptBase] {
-    list.filled(slots, KeptBase(pos: 0, part: 0, start: 0, size: 0, height: 0, kind: Blob, lap: 0))
+    list.filled(
+        slots,
+        KeptBase(pos: 0, part: 0, start: 0, size: 0, height: 0, kind: Blob, read: false, lap: 0),
+    )
 }
 
 // Growth splits each group into smaller sets of occupants, so all of them still fit.
@@ -399,7 +420,7 @@ fn spread_bases(mut reader: PackReader, slots: u64) {
 // Finds a part with room for this many bytes, dropping the oldest ones if needed.
 fn room_for(mut reader: PackReader, size: u64) -> u64 {
     if reader.filling >= reader.first {
-        let part = view reader.parts[reader.filling - reader.first]
+        let part = view reader.parts[reader.filling - reader.first].body
         if list.capacity(part) - list.len(part) >= size {
             return reader.filling
         }
@@ -411,9 +432,12 @@ fn room_for(mut reader: PackReader, size: u64) -> u64 {
             if grown {
                 GROWN_PART
             } else {
-                BASE_PART / 4
+                BASE_PART
             }
         )
+    if !long && reuse_part(mut reader, size) {
+        return reader.filling
+    }
     let room = if long {
         size
     } else if grown {
@@ -425,16 +449,19 @@ fn room_for(mut reader: PackReader, size: u64) -> u64 {
         )
         order.min(want, reader.most)
     }
+    let mut part: Bytes = []
     while reader.held + room > reader.most && !list.is_empty(reader.parts) {
-        let gone = std.list.remove(mut reader.parts, 0)
+        let BasePart(body: take gone, ..) = std.list.remove(mut reader.parts, 0)
         reader.first += 1
         reader.held -= list.capacity(gone)
-        keep_spare(mut reader, take gone)
+        if list.capacity(part) == 0 && list.capacity(gone) >= room {
+            part = take gone
+        } else {
+            keep_spare(mut reader, take gone)
+        }
     }
-    let mut part = if room > SPARE_SIZE {
-        option.unwrap_or(take_wide(mut reader, room), [])
-    } else {
-        []
+    if list.capacity(part) == 0 && room > SPARE_SIZE {
+        part = option.unwrap_or(take_wide(mut reader, room), [])
     }
     if reader.held + list.capacity(part) > reader.most {
         keep_spare(mut reader, replace(mut part, []))
@@ -442,12 +469,41 @@ fn room_for(mut reader: PackReader, size: u64) -> u64 {
     list.clear(mut part)
     list.reserve(mut part, room)
     reader.held += list.capacity(part)
-    list.push(mut reader.parts, take part)
+    list.push(mut reader.parts, BasePart(body: take part, unread: 0))
     let number = reader.first + list.len(reader.parts) - 1
     if !long {
         reader.filling = number
     }
     number
+}
+
+// Fills the memory of a part whose objects were all read, under a new number. False without one.
+fn reuse_part(mut reader: PackReader, size: u64) -> bool {
+    if !reader.reuse {
+        return false
+    }
+    for i in 0u64 .. list.len(reader.parts) {
+        if reader.parts[i].unread == 0
+            && list.capacity(reader.parts[i].body) >= order.max(size, 1) {
+            let mut body = replace(mut reader.parts[i].body, [])
+            list.clear(mut body)
+            list.push(mut reader.parts, BasePart(body: take body, unread: 0))
+            reader.filling = reader.first + list.len(reader.parts) - 1
+            while list.capacity(reader.parts[0].body) == 0 {
+                let _ = std.list.remove(mut reader.parts, 0)
+                reader.first += 1
+            }
+            return true
+        }
+    }
+    false
+}
+
+fn note_base_read(mut reader: PackReader, slot: u64) noalloc {
+    if reader.bases[slot].lap == 0 && !reader.bases[slot].read {
+        reader.bases[slot].read = true
+        reader.parts[reader.bases[slot].part - reader.first].unread -= 1
+    }
 }
 
 // Room grows only for bases that had to be read again, so a walk in pack order stays small.
@@ -466,24 +522,37 @@ fn keep_base(
     let size = list.len(body)
     let slot = base_slot(reader.bases, at)
     if reader.bases[slot].pos == at {
-        if base_present(reader.bases[slot], reader.first, recent) {
+        if base_present(reader, slot, recent) {
             return
+        }
+        if reader.bases[slot].read {
+            reader.reuse = false
         }
         if reader.most < reader.cap
             && (size > reader.most || reader.most < reader.held + BASE_CACHE) {
-            let more = order.max(4 * (size + 128), BASE_PART)
+            let more = order.max(4 * (size + 128), MORE_ROOM)
             reader.most += order.min(more, reader.cap - reader.most)
         }
     }
     if reader.bases[slot].pos == 0 {
         reader.base_count += 1
     }
-    let mut kept = KeptBase(pos: at, part: 0, start: 0, size, height, kind: clone(kind), lap: 0)
+    let mut kept = KeptBase(
+        pos: at,
+        part: 0,
+        start: 0,
+        size,
+        height: int.truncate(height),
+        kind: clone(kind),
+        read: false,
+        lap: 0,
+    )
     if size <= reader.most {
         kept.part = room_for(mut reader, size)
         let part = kept.part - reader.first
-        kept.start = list.len(reader.parts[part])
-        list.append(mut reader.parts[part], body)
+        kept.start = list.len(reader.parts[part].body)
+        list.append(mut reader.parts[part].body, body)
+        reader.parts[part].unread += 1
     }
     reader.bases[slot] = take kept
 }
@@ -513,7 +582,16 @@ fn keep_ring_base(mut reader: PackReader, tree: PackedTree, lap: u64, start: u64
     }
     reader.bases[
         slot
-    ] = KeptBase(pos: tree.pos, part: 0, start, size, height: tree.height, kind: Tree, lap)
+    ] = KeptBase(
+        pos: tree.pos,
+        part: 0,
+        start,
+        size,
+        height: int.truncate(tree.height),
+        kind: Tree,
+        read: false,
+        lap,
+    )
 }
 
 // A cleared ring slot keeps its lap so a probe continues past it to other bases in its group.
@@ -731,6 +809,9 @@ const WIDE_SIZE: u64 = 1048576
 
 fn keep_spare(mut reader: PackReader, take data: Bytes) {
     let size = list.capacity(data)
+    if size == 0 {
+        return
+    }
     if size <= SPARE_SIZE {
         if list.len(reader.spare) < SPARE_LISTS {
             list.push(mut reader.spare, take data)
@@ -893,7 +974,7 @@ fn unpack(
         }
         at = next
         if let Some(slot) = find_base(reader, repo.recent, at) {
-            let height = reader.bases[slot].height
+            let height: u64 = int.widen(reader.bases[slot].height)
             if list.len(chain) + height > CHAIN {
                 return Error(Invalid("Git delta chain too deep"))
             }
@@ -1080,7 +1161,7 @@ fn unpack_local_into(
         }
         at = next
         if let Some(slot) = find_base(reader, recent, at) {
-            let base_height = reader.bases[slot].height
+            let base_height: u64 = int.widen(reader.bases[slot].height)
             if list.len(chain) + base_height > CHAIN {
                 return Error(Invalid("Git delta chain too deep"))
             }
@@ -1143,7 +1224,7 @@ fn update_cap(mut held: List[PackReader], at: u64) {
     if held[at].most > free {
         held[at].most = free
         while held[at].held > free && !list.is_empty(held[at].parts) {
-            let gone = std.list.remove(mut held[at].parts, 0)
+            let BasePart(body: gone, ..) = std.list.remove(mut held[at].parts, 0)
             held[at].first += 1
             held[at].held -= list.capacity(gone)
         }
@@ -1333,6 +1414,7 @@ fn load_position_into(
         }
         list.clear(mut out)
         list.append(mut out, packed_view(repo, slot, base))
+        note_base_read(mut repo.held[slot], base)
         clone(repo.held[slot].bases[base].kind)
     } else {
         match unpack_local_into(
