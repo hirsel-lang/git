@@ -219,8 +219,7 @@ collision:
 	got=$$(if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi <"$$work/file" | cut -d' ' -f1); \
 	test "$$got" = "$$digest" || { echo "$$url has digest $$got, not $$digest" >&2; exit 1; }; \
 	bytes=$$(head -c 320 "$$work/file" | od -An -v -tx1 | tr -d ' \n'); \
-	cp -R source_tree "$$work/source_tree"; cp -R git "$$work/git"; mkdir -p "$$work/cli/vendor"; \
-	cp cli/vendor/regex.hpkg "$$work/cli/vendor/"; \
+	cp -R source_tree "$$work/source_tree"; cp -R git "$$work/git"; \
 	sed "s/@BYTES@/$$bytes/" tests/collision.hirsel >"$$work/git/collision_laws.hirsel"; \
 	awk '{ print } /"wire_laws.hirsel", "wire"/ { sub("wire_laws", "collision_laws"); print }' git/hirsel.hdata >"$$work/git/hirsel.hdata"; \
 	echo 'pkg_v1.Workspace(members: ["source_tree", "git"])' >"$$work/hirsel.hdata"; \
@@ -236,7 +235,6 @@ pack-reader native-tree:
 	trap 'exit 1' HUP INT TERM; \
 	trap 'rm -rf -- "$$work"' EXIT; \
 	cp -R source_tree "$$work/source_tree"; cp -R git "$$work/git"; cp -R $(PROGRAM) "$$work/program"; \
-	mkdir -p "$$work/cli/vendor"; cp cli/vendor/regex.hpkg "$$work/cli/vendor/"; \
 	echo 'pkg_v1.Workspace(members: ["source_tree", "git", "program"])' > "$$work/hirsel.hdata"; \
 	(cd "$$work" && "$$HIRSEL" lock . && "$$HIRSEL" build program --release --frozen $(if $(TRIPLE),--target $(TRIPLE)) -o "$$out")
 

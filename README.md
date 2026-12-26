@@ -35,9 +35,9 @@ From a Linux x86-64 checkout with an installed Hirsel kit, run
 make install
 ```
 
-The installer loads the digest-pinned SSH and regular expression archives from this checkout.
+The installer fetches missing dependencies at the Git revisions pinned in `hirsel.lock`.
 Before using `hirsel build cli --frozen --grant 'Exec=host'` directly on a fresh machine, run
-`hirsel lock . --locked` to populate the package store from those archives.
+`hirsel lock . --locked` to populate the package store and verify the pinned package digests.
 
 Set `HIRSEL=/absolute/path/to/hirsel` on that command if the kit isn't on PATH. Copy the resulting `target/hirsel-git` directory to a compatible glibc system. It contains this README, the license and notices, and a single native `hirsel-git` executable. No checkout, Hirsel launcher or stock Git is needed there. Set `DEST=path/to/new-directory` to choose another output directory. Installation refuses an existing destination and leaves PATH and Git configuration alone.
 
