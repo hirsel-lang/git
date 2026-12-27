@@ -4,6 +4,28 @@ The [runner](runner/main.hirsel) compares release executables on the same inputs
 The [fixture](main.hirsel) supplies the [catalogue](suites.hirsel), deterministic
 history, transactions and independent checks. Only the runner launches processes.
 
+## Line comparison
+
+Run `git-fixture lines-myers PASSES` or `git-fixture lines-histogram PASSES`.
+Standard input is a sequence of pairs. For each pair write the old and new
+byte lengths as two little-endian unsigned 64-bit integers, then the old bytes
+and the new bytes. For example, to replace the last line and remove its final
+newline, pipe this into either command with a pass count of 1.
+
+```sh
+printf '\004\0\0\0\0\0\0\0\003\0\0\0\0\0\0\0a\nb\na\nB'
+```
+
+The fixture uses the same zero-context suffix trimming and reusable comparison
+buffers as the patch writer, with exact whitespace and no indent heuristic.
+It prints the last pass only. Each change gives the zero-based old start, old
+count, zero-based new start and new count, separated by spaces. A line with
+just `-` ends each pair. Compare every row with the hunk headers from
+`git diff --no-index --text --no-indent-heuristic -U0 --diff-algorithm=ALGORITHM`.
+Subtract one from a header start only when that side has a nonzero count.
+For counters, take the difference between two pass counts on the same input
+to exclude startup, reading and formatting.
+
 ## The harbour
 
 `git-fixture graph` prints a history for `git fast-import`: 7200 trips of five
