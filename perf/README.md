@@ -16,13 +16,15 @@ newline, pipe this into either command with a pass count of 1.
 printf '\004\0\0\0\0\0\0\0\003\0\0\0\0\0\0\0a\nb\na\nB'
 ```
 
-The fixture uses the same zero-context suffix trimming and reusable comparison
-buffers as the patch writer, with exact whitespace and no indent heuristic.
+The fixture passes both complete buffers to the patch writer's reusable line
+comparison, with exact whitespace and no indent heuristic.
 It prints the last pass only. Each change gives the zero-based old start, old
 count, zero-based new start and new count, separated by spaces. A line with
 just `-` ends each pair. Compare every row with the hunk headers from
 `git diff --no-index --text --no-indent-heuristic -U0 --diff-algorithm=ALGORITHM`.
 Subtract one from a header start only when that side has a nonzero count.
+Record the Git revision. Older command-line versions can trim a common suffix
+at zero context and leave shared lines inside a moved Histogram replacement.
 For counters, take the difference between two pass counts on the same input
 to exclude startup, reading and formatting.
 
