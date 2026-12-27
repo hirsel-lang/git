@@ -19,14 +19,19 @@ fn empty_buckets() -> RuleBuckets {
     RuleBuckets(exact: map.new(), anchored: map.new(), suffix: map.new(), lengths: [], glob: [])
 }
 
-fn bucket(mut bins: Map[Bytes, List[u64]], name: Bytes, i: u64) {
-    let key = lowered(name)
+fn bucket(mut bins: Map[Bytes, List[u64]], name: Bytes, i: u64, fold: bool) {
+    let key = if fold {
+        lowered(name)
+    } else {
+        clone(name)
+    }
     let mut group = option.unwrap_or(map.remove(mut bins, key), [])
     list.push(mut group, i)
     map.insert(mut bins, take key, take group)
 }
 
-fn add_pattern(mut bins: RuleBuckets, p: rules.Pattern, i: u64) {
+// With `fold` the groups go by names in lower case.
+fn add_pattern(mut bins: RuleBuckets, p: rules.Pattern, i: u64, fold: bool) {
     let Some((suffix, text)) = rules.literal_part(p) else {
         list.push(mut bins.glob, i)
         return
@@ -35,18 +40,18 @@ fn add_pattern(mut bins: RuleBuckets, p: rules.Pattern, i: u64) {
         if !list.contains(bins.lengths, list.len(text)) {
             list.push(mut bins.lengths, list.len(text))
         }
-        bucket(mut bins.suffix, text, i)
+        bucket(mut bins.suffix, text, i, fold)
     } else if p.basename {
-        bucket(mut bins.exact, text, i)
+        bucket(mut bins.exact, text, i, fold)
     } else {
-        bucket(mut bins.anchored, text, i)
+        bucket(mut bins.anchored, text, i, fold)
     }
 }
 
-fn ignore_buckets(items: List[rules.Rule]) -> RuleBuckets {
+fn ignore_buckets(items: List[rules.Rule], fold: bool) -> RuleBuckets {
     let mut bins = empty_buckets()
     for i in 0u64 .. list.len(items) {
-        add_pattern(mut bins, items[i].pattern, i)
+        add_pattern(mut bins, items[i].pattern, i, fold)
     }
     take bins
 }
@@ -133,7 +138,10 @@ pub type IgnoreMatch {
 /// Ignore files, each read once.
 pub opaque type Ignores {
     files: List[IgnoreFile],
-    scopes: Map[Bytes, IgnoreScope],
+    scopes: List[IgnoreScope],
+    // The place in `scopes` of each directory that was asked about, and the last one of them.
+    directories: Map[Bytes, u64],
+    last: Option[(Bytes, u64)],
     // Rules from the command line, which come before every file.
     given: Option[u64],
     // The name of the ignore file in each directory, empty for none.
@@ -153,7 +161,9 @@ pub opaque type Ignores {
 fn no_ignores(outer: RuleFiles, fold: bool, take warn: Option[Sender[Warning]]) -> Ignores {
     Ignores(
         files: [],
-        scopes: map.new(),
+        scopes: [],
+        directories: map.new(),
+        last: None,
         given: None,
         own: ".gitignore",
         shared: None,
@@ -248,7 +258,13 @@ pub fn chosen_ignores(
         out.given = Some(0)
         list.push(
             mut out.files,
-            IgnoreFile(shown: [], data: [], base: 0, bins: ignore_buckets(lone), rules: take lone),
+            IgnoreFile(
+                shown: [],
+                data: [],
+                base: 0,
+                bins: ignore_buckets(lone, out.fold),
+                rules: take lone,
+            ),
         )
     }
     let mut shared: List[u64] = []
@@ -314,7 +330,7 @@ fn push_ignores(mut from: Ignores, shown: Bytes, take data: Bytes, base: u64) {
             shown: clone(shown),
             data: take data,
             base,
-            bins: ignore_buckets(rules),
+            bins: ignore_buckets(rules, from.fold),
             rules: take rules,
         ),
     )
@@ -434,9 +450,14 @@ fn ensure_scope(
     root: Dir,
     stored: scoped fn(id: object.Id) -> Result[Object, String] waits,
     dir: Bytes,
-) -> Result[(), String] waits {
-    if map.contains(from.scopes, dir) {
-        return Ok(())
+) -> Result[u64, String] waits {
+    if let Some((name, at)) = view from.last && name == dir {
+        return Ok(at)
+    }
+    if let Some(at) = map.get(from.directories, dir) {
+        let found = at
+        from.last = Some((clone(dir), found))
+        return Ok(found)
     }
     let mut files: List[u64] = []
     let mut excluded: Option[Verdict] = None
@@ -452,8 +473,8 @@ fn ensure_scope(
         }
     } else {
         let parent = parent_of(dir)
-        ensure_scope(mut from, root, stored, parent)?
-        let above = option.unwrap(map.get(from.scopes, parent))
+        let near = ensure_scope(mut from, root, stored, parent)?
+        let above = view from.scopes[near]
         excluded = above.excluded
         excluded_end = above.excluded_end
         outer = clone(above.files)
@@ -485,41 +506,95 @@ fn ensure_scope(
         }
     }
     list.append(mut files, outer)
-    map.insert(mut from.scopes, clone(dir), IgnoreScope(files: take files, excluded, excluded_end))
-    Ok(())
+    let at = list.len(from.scopes)
+    list.push(mut from.scopes, IgnoreScope(files: take files, excluded, excluded_end))
+    map.insert(mut from.directories, clone(dir), at)
+    from.last = Some((clone(dir), at))
+    Ok(at)
 }
 
+// Leaves in `best` the last rule of the group that matches, if no later one is there.
+fn last_of(
+    source: IgnoreFile,
+    group: List[u64],
+    path: Bytes,
+    name: u64,
+    directory: bool,
+    fold: bool,
+    mut best: Option[u64],
+) {
+    let mut left = list.len(group)
+    while left > 0 {
+        left -= 1
+        let i = group[left]
+        if let Some(found) = best && i < found {
+            return
+        }
+        if rules.matches(source.rules[i].pattern, path, source.base, name, directory, fold) {
+            best = Some(i)
+            return
+        }
+    }
+}
+
+// `key` is the path as the groups spell it.
 fn last_in(
     from: Ignores,
     file: u64,
     path: Bytes,
-    lowered_path: Bytes,
+    key: Bytes,
     name: u64,
     directory: bool,
 ) -> Option[Verdict] {
     let source = view from.files[file]
-    let found = candidates(source.bins, path, lowered_path, source.base, name)
-    let mut left = list.len(found)
-    while left > 0 {
-        left -= 1
-        let i = found[left]
-        if rules.matches(source.rules[i].pattern, path, source.base, name, directory, from.fold) {
-            return Some(Verdict(file, rule: i))
+    let bins = view source.bins
+    let end = list.len(path)
+    let mut best: Option[u64] = None
+    last_of(source, bins.glob, path, name, directory, from.fold, mut best)
+    if !map.is_empty(bins.anchored) && source.base <= end {
+        if let Some(group) = map.get(bins.anchored, list.slice(key, source.base, end)) {
+            last_of(source, group, path, name, directory, from.fold, mut best)
         }
     }
-    None
+    if !map.is_empty(bins.exact) {
+        if let Some(group) = map.get(bins.exact, list.slice(key, name, end)) {
+            last_of(source, group, path, name, directory, from.fold, mut best)
+        }
+    }
+    for size in bins.lengths {
+        if size <= end - name {
+            if let Some(group) = map.get(bins.suffix, list.slice(key, end - size, end)) {
+                last_of(source, group, path, name, directory, from.fold, mut best)
+            }
+        }
+    }
+    let rule = best?
+    Some(Verdict(file, rule))
 }
 
 fn last_match(from: Ignores, files: List[u64], path: Bytes, directory: bool) -> Option[Verdict] {
-    let lowered_path = lowered(path)
+    if from.fold {
+        last_keyed(from, files, path, lowered(path), directory)
+    } else {
+        last_keyed(from, files, path, path, directory)
+    }
+}
+
+fn last_keyed(
+    from: Ignores,
+    files: List[u64],
+    path: Bytes,
+    key: Bytes,
+    directory: bool,
+) -> Option[Verdict] {
     let start = rules.name_start(path)
     if let Some(given) = from.given {
-        if let Some(found) = last_in(from, given, path, lowered_path, start, directory) {
+        if let Some(found) = last_in(from, given, path, key, start, directory) {
             return Some(found)
         }
     }
     for file in files {
-        if let Some(found) = last_in(from, file, path, lowered_path, start, directory) {
+        if let Some(found) = last_in(from, file, path, key, start, directory) {
             return Some(found)
         }
     }
@@ -533,9 +608,8 @@ fn ignore_verdict(
     name: Bytes,
     directory: bool,
 ) -> Result[Option[Verdict], String] waits {
-    let parent = parent_of(name)
-    ensure_scope(mut from, root, stored, parent)?
-    let scope = option.unwrap(map.get(from.scopes, parent))
+    let at = ensure_scope(mut from, root, stored, parent_of(name))?
+    let scope = view from.scopes[at]
     if scope.excluded != None {
         return Ok(scope.excluded)
     }
@@ -629,7 +703,7 @@ fn ignored_path(
     directory: bool,
 ) -> Result[Option[Bytes], String] waits {
     if is_ignored(mut from, mut repo, root, name, directory)? {
-        let scope = option.unwrap(map.get(from.scopes, parent_of(name)))
+        let scope = view from.scopes[option.unwrap(map.get(from.directories, parent_of(name)))]
         if scope.excluded != None {
             return Ok(Some(clone(list.slice(name, 0, scope.excluded_end))))
         }
