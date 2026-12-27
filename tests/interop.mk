@@ -9,7 +9,8 @@ thin-fetch-interop: stock-git
 	@set -eu; \
 	client=$$(cd "$$(dirname "$$CLIENT")" && pwd)/$$(basename "$$CLIENT"); \
 	temp=$$(mktemp -d); trap 'rm -rf -- "$$temp"' EXIT; \
-	export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME="$$temp" LC_ALL=C; \
+	export GIT_CEILING_DIRECTORIES="$$temp" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME="$$temp" LC_ALL=C; \
+	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; \
 	export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; \
 	export GIT_AUTHOR_NAME=Example GIT_AUTHOR_EMAIL=author@example.org; \
 	export GIT_COMMITTER_NAME=Example GIT_COMMITTER_EMAIL=author@example.org; \
@@ -84,7 +85,7 @@ exchange-interop: stock-git
 	client=$$(cd "$$(dirname "$$CLIENT")" && pwd)/$$(basename "$$CLIENT"); \
 	temp=$$(mktemp -d); \
 	trap 'rm -rf -- "$$temp"' EXIT; \
-	export GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 HOME="$$temp" LC_ALL=C; \
+	export GIT_CEILING_DIRECTORIES="$$temp" GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 HOME="$$temp" LC_ALL=C; \
 	unset GIT_CONFIG_GLOBAL GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; \
 	export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="*"; \
 	export GIT_AUTHOR_NAME=Example GIT_AUTHOR_EMAIL=author@example.org GIT_AUTHOR_DATE='1700000000 +0000'; \
@@ -174,9 +175,10 @@ hooks-interop: stock-git $(if $(WORDING),,wording)
 narrow-refusal: stock-git
 	@set -eu; \
 	mkdir -p target; \
-	work=$$(cd "$$(mktemp -d target/narrow.XXXXXXXX)" && pwd -P); \
+	work=$$(mktemp -d target/narrow.XXXXXXXX); work=$$(cd "$$work" && pwd -P); \
 	trap 'rm -rf -- "$$work"' EXIT; \
-	export HOME="$$work" GIT_CONFIG_NOSYSTEM=1; \
+	export HOME="$$work" GIT_CEILING_DIRECTORIES="$$work" GIT_CONFIG_NOSYSTEM=1; \
+	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; \
 	export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="*"; \
 	if ! $(MAKE) --no-print-directory install WORKSPACE_ROOT="$$work/in" DEST="$$work/bin" </dev/null >"$$work/review" 2>&1; then \
 		grep -Fq "Dir  $$work/in, read and write" "$$work/review" || { cat "$$work/review" >&2; exit 1; }; \
@@ -248,7 +250,8 @@ pack-interop: stock-git
 	temp=$$(mktemp -d); \
 	trap 'rm -rf -- "$$temp"' EXIT; \
 	cd "$$temp"; \
-	export GIT_CONFIG_NOSYSTEM=1 HOME="$$temp"; \
+	export GIT_CEILING_DIRECTORIES="$$temp" GIT_CONFIG_NOSYSTEM=1 HOME="$$temp"; \
+	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; \
 	for format in sha1 sha256; do \
 		git init -q --bare --object-format="$$format" "$$format"; \
 		printf 'binary\000fixture\377\n' >expected; \
@@ -269,9 +272,9 @@ pack-interop: stock-git
 receive-crash: stock-git
 	@set -eu; \
 	client=$$(cd "$$(dirname "$$CLIENT")" && pwd)/$$(basename "$$CLIENT"); \
-	temp=$$(cd "$$(mktemp -d)" && pwd -P); \
+	temp=$$(mktemp -d); temp=$$(cd "$$temp" && pwd -P); \
 	trap 'code=$$?; if test "$$code" != 0; then echo "$${point-setup}" >&2; tail -n 5 err >&2 || :; fi; rm -rf -- "$$temp"' EXIT; \
-	export HOME="$$temp" LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$$temp/config"; \
+	export HOME="$$temp" LC_ALL=C GIT_CEILING_DIRECTORIES="$$temp" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$$temp/config"; \
 	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; \
 	export GIT_AUTHOR_NAME=Example GIT_AUTHOR_EMAIL=author@example.org GIT_COMMITTER_NAME=Example GIT_COMMITTER_EMAIL=author@example.org; \
 	cd "$$temp"; git config --file "$$GIT_CONFIG_GLOBAL" safe.directory '*'; \

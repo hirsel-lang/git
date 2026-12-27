@@ -44,9 +44,9 @@ $(CASES): case-%:
 	client=$$(cd "$$(dirname "$$CLIENT")" && pwd)/$$(basename "$$CLIENT"); \
 	tables=$$PWD/tests; \
 	wording=$$(cd "$$(dirname "$(or $(WORDING),target/wording)")" && pwd)/wording; \
-	temp=$$(cd "$$(mktemp -d)" && pwd -P); \
+	temp=$$(mktemp -d); temp=$$(cd "$$temp" && pwd -P); \
 	trap 'rm -rf -- "$$temp"' EXIT; \
-	export GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 HOME="$$temp" LC_ALL=C; \
+	export GIT_CEILING_DIRECTORIES="$$temp" GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 HOME="$$temp" LC_ALL=C; \
 	export GIT_DISCOVERY_ACROSS_FILESYSTEM=1; \
 	unset GIT_CONFIG_GLOBAL GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; \
 	export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="*"; \

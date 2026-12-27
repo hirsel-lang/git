@@ -6,7 +6,7 @@ verification:
 	"$$HIRSEL" test proofs/git/replay --all --frozen --grant Tasks -j 2 --test-timeout 300; \
 	"$$HIRSEL" test perf --all --frozen --grant Fs -j 2 --test-timeout 300; \
 	mkdir -p target; \
-	work=$$(cd "$$(mktemp -d target/git-check.XXXXXXXX)" && pwd); \
+	work=$$(mktemp -d target/git-check.XXXXXXXX); work=$$(cd "$$work" && pwd); \
 	trap 'rm -rf -- "$$work"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
 	"$$HIRSEL" build perf --frozen --release -o "$$work/git-fixture"; \

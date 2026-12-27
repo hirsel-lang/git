@@ -2,9 +2,10 @@
 set -eu
 client=$1
 peer=$PWD/tests/filter_process.py
-temp=$(cd "$(mktemp -d)" && pwd -P)
+temp=$(mktemp -d)
+temp=$(cd "$temp" && pwd -P)
 trap 'rm -rf -- "$temp"' EXIT
-export HOME=$temp GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
+export HOME=$temp GIT_CEILING_DIRECTORIES=$temp GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
 unset GIT_CONFIG_GLOBAL GIT_CONFIG_PARAMETERS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
 export GIT_AUTHOR_NAME=Example GIT_AUTHOR_EMAIL=a@example.org

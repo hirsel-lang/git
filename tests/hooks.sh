@@ -6,15 +6,17 @@
 set -eu
 client=$1 table=$2 format=$3
 names="applypatch-msg commit-msg post-applypatch post-checkout post-commit post-index-change post-merge post-receive post-rewrite post-update pre-applypatch pre-auto-gc pre-commit pre-merge-commit pre-push pre-rebase pre-receive prepare-commit-msg reference-transaction update"
-work=$(cd "$(mktemp -d)" && pwd -P)
+work=$(mktemp -d)
+work=$(cd "$work" && pwd -P)
 trap 'rm -rf -- "$work"' EXIT
-export GIT_CONFIG_NOSYSTEM=1 HOME="$work" LC_ALL=C GIT_EDITOR=: GIT_SEQUENCE_EDITOR=:
+export GIT_CEILING_DIRECTORIES="$work" GIT_CONFIG_NOSYSTEM=1 HOME="$work" LC_ALL=C GIT_EDITOR=: GIT_SEQUENCE_EDITOR=:
 export GIT_AUTHOR_NAME=Example GIT_AUTHOR_EMAIL=author@example.org GIT_AUTHOR_DATE='1700000000 +0000'
 export GIT_COMMITTER_NAME=Example GIT_COMMITTER_EMAIL=author@example.org GIT_COMMITTER_DATE='1700000000 +0000'
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
 unset GIT_CONFIG_GLOBAL GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_REFLOG_ACTION
 
-mkdir "$work/base" && cd "$work/base"
+mkdir "$work/base"
+cd "$work/base"
 git init -q --bare --object-format="$format" -b main o.git
 git init -q --object-format="$format" -b main r
 cd r

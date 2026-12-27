@@ -3,10 +3,11 @@
 # refuse repo-configured programs without launching them.
 set -eu
 client=$1
-temp=$(cd "$(mktemp -d)" && pwd -P)
+temp=$(mktemp -d)
+temp=$(cd "$temp" && pwd -P)
 trap 'rm -rf -- "$temp"' EXIT
 cd "$temp"
-export HOME=$temp GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=$temp/config GIT_CONFIG_COUNT=0
+export HOME=$temp GIT_CEILING_DIRECTORIES=$temp GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=$temp/config GIT_CONFIG_COUNT=0
 unset GIT_CONFIG_PARAMETERS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export GIT_AUTHOR_NAME=Example GIT_AUTHOR_EMAIL=a@example.org
 export GIT_COMMITTER_NAME=Example GIT_COMMITTER_EMAIL=a@example.org

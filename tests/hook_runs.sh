@@ -19,9 +19,10 @@ os.execvp(\"sh\", [\"sh\"] + sys.argv[1:])" "$@"' bash "$0" "$@"
 fi
 set -eu
 client=$1 table=$2 format=$3 wording=${4:-}
-work=$(cd "$(mktemp -d)" && pwd -P)
+work=$(mktemp -d)
+work=$(cd "$work" && pwd -P)
 trap 'rm -rf -- "$work"' EXIT
-export GIT_CONFIG_NOSYSTEM=1 HOME="$work" LC_ALL=C
+export GIT_CEILING_DIRECTORIES="$work" GIT_CONFIG_NOSYSTEM=1 HOME="$work" LC_ALL=C
 export GIT_AUTHOR_NAME=Example GIT_AUTHOR_EMAIL=author@example.org GIT_AUTHOR_DATE='1700000000 +0000'
 export GIT_COMMITTER_NAME=Example GIT_COMMITTER_EMAIL=author@example.org GIT_COMMITTER_DATE='1700000000 +0000'
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'

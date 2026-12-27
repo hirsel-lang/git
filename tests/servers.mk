@@ -23,7 +23,7 @@ git-https:
 transport-interop: stock-git $(if $(WORDING),,wording) $(if $(GIT_HTTPS)$(filter Darwin,$(shell uname -s)),,git-https)
 	@set -eu; mkdir -p target; \
 	serve=$(or $(GIT_HTTPS),target/git_https); serve=$$(cd "$$(dirname "$$serve")" && pwd)/$$(basename "$$serve"); \
-	root=$$(cd "$$(mktemp -d target/servers.XXXXXX)" && pwd -P); \
+	root=$$(mktemp -d target/servers.XXXXXX); root=$$(cd "$$root" && pwd -P); \
 	mkfifo "$$root/held"; : >"$$root/pids"; \
 	(cat "$$root/held"; for pid in $$(cat "$$root/pids"); do kill "$$pid"; done) >/dev/null 2>&1 & \
 	exec 8>"$$root/held"; \

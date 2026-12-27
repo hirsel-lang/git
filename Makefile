@@ -14,7 +14,7 @@ install:
 	test ! -e "$$DEST" && test ! -L "$$DEST" || { echo "Destination already exists: $$DEST" >&2; exit 1; }; \
 	"$$HIRSEL" lock . --locked; \
 	mkdir -p target; \
-	work=$$(cd "$$(mktemp -d target/build.XXXXXXXX)" && pwd); \
+	work=$$(mktemp -d target/build.XXXXXXXX); work=$$(cd "$$work" && pwd); \
 	trap 'rm -rf -- "$$work"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
 	src=$$PWD; \
