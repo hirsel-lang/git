@@ -1695,6 +1695,18 @@ fn precheck_workers(repo: Repository, count: u64) -> Option[(Tasks, u64)] {
     }
 }
 
+// How many folders each of `parts` threads may open. None where they would run out of descriptors.
+// Counting the free ones also makes room for them in the system's table: to do that once the threads
+// run would stop them all for many milliseconds.
+fn thread_room(repo: Repository, rows: u64, parts: u64) -> Option[u64] waits {
+    let room = folder_room(repo, rows) / parts
+    if room < 32 {
+        None
+    } else {
+        Some(room)
+    }
+}
+
 fn precheck_rows(
     repo: Repository,
     worktree: Dir,
@@ -1733,7 +1745,9 @@ fn precheck_rows(
     }
     let sha256 = repo.format == Sha256
     let times = times_code(repo.file_times)
-    let room = folder_room(repo, total) / parts
+    let Some(room) = thread_room(repo, total, parts) else {
+        return []
+    }
     let mut work: List[wire.Work[PrecheckSlice]] = list.with_capacity(parts)
     for part in 0u64 .. parts {
         let (start, end) = task.part_range(total, parts, part)
@@ -1783,21 +1797,35 @@ fn precheck_rows(
     run_prechecks(tasks, parts, take work, list.len(rows))
 }
 
+// How the records of an index are checked. `written` is the second it was written in, and `room` is
+// how many folders a thread of its own may open.
+type RecordCheck: cross {
+    width: u64,
+    filemode: bool,
+    mixed: bool,
+    written: i64,
+    room: u64,
+}
+
+type RecordSlice: cross {
+    worktree: Dir,
+    how: RecordCheck,
+    data: Bytes,
+}
+
 // For each record whether its file has the recorded metadata: 0 where that is not shown, and 2 where
 // it is but the record lacks a stat field. The folders opened for this stay in `real` for later steps.
 // `spare` keeps enough descriptors back for those, and more once a tree turns out to have many
 // folders.
 fn verify_records(
-    repo: Repository,
+    head: Dir,
     worktree: Dir,
-    mixed: bool,
-    written: i64,
+    how: RecordCheck,
     data: Bytes,
     mut real: Folders,
     mut spare: List[HostFile],
 ) -> Bytes waits {
-    let filemode = repo.trust_filemode
-    let width = object.width(repo.format)
+    let RecordCheck(width, filemode, mixed, written, ..) = how
     let keeps = !list.is_empty(spare)
     let mut out: Bytes = []
     let mut at = 0u64
@@ -1839,7 +1867,7 @@ fn verify_records(
             None
         }
         if real.near_room == 0 && !list.is_empty(spare) {
-            real.near_room = hold_more(repo, mut spare)
+            real.near_room = hold_more(head, mut spare)
         }
         if mtime >= written {
             list.push(mut out, 0u8)
@@ -1898,15 +1926,76 @@ fn verify_records(
 
 // How many more folders to open once the first ones are used up: many if the later steps can still
 // have their full share. Otherwise, or the second time, none, and `spare` is let go.
-fn hold_more(repo: Repository, mut spare: List[HostFile]) -> u64 waits {
+fn hold_more(head: Dir, mut spare: List[HostFile]) -> u64 waits {
     if list.len(spare) < 2 * SPARE_FILES {
-        hold_files(repo, mut spare, 2 * SPARE_FILES)
+        hold_files(head, mut spare, 2 * SPARE_FILES)
         if list.len(spare) == 2 * SPARE_FILES {
             return 2048
         }
     }
     list.clear(mut spare)
     0
+}
+
+fn verify_slice(take slice: RecordSlice) -> Bytes waits {
+    let mut real = folders()
+    real.near_room = slice.how.room
+    let mut spare: List[HostFile] = []
+    verify_records(slice.worktree, slice.worktree, slice.how, slice.data, mut real, mut spare)
+}
+
+// What `verify_records` finds, by several threads. None where one thread should do it.
+fn verify_apart(
+    repo: Repository,
+    worktree: Dir,
+    how: RecordCheck,
+    data: Bytes,
+    offsets: List[u64],
+    tail: u64,
+) -> Option[Bytes] waits {
+    let count = list.len(offsets)
+    if count < 8000 {
+        return None
+    }
+    let (tasks, workers) = precheck_workers(repo, count)?
+    let parts = order.min(workers, count / 1000)
+    let mut apart = clone(how)
+    apart.room = thread_room(repo, count, parts)?
+    let mut part = 0u64
+    let mut out: Bytes = list.with_capacity(count)
+    let done = wire.each_ordered(
+        tasks,
+        parts,
+        scoped fn() -> Option[wire.Work[RecordSlice]] waits {
+            if part == parts {
+                return None
+            }
+            let (from, to) = task.part_range(count, parts, part)
+            part += 1
+            let end = if to == count {
+                tail
+            } else {
+                offsets[to]
+            }
+            Some(wire.Work(
+                budget: 8388608,
+                input: RecordSlice(
+                    worktree,
+                    how: clone(apart),
+                    data: clone(list.slice(data, offsets[from], end)),
+                ),
+            ))
+        },
+        verify_slice,
+        scoped fn(take found: Bytes) -> Result[(), ()] waits {
+            list.append(mut out, found)
+            Ok(())
+        },
+    )
+    if result.is_err(done) || list.len(out) != count {
+        return None
+    }
+    Some(take out)
 }
 
 fn verify_index(
@@ -1938,9 +2027,19 @@ fn verify_files(
             .is_err(host.restrict(worktree, [host.ReadPosixMetadata, host.ClassifyExecutable])) {
         return []
     }
+    let how = RecordCheck(
+        width: object.width(repo.format),
+        filemode: repo.trust_filemode,
+        mixed,
+        written: written_ns / 1000000000,
+        room: 0,
+    )
+    if let Some(take found) = verify_apart(repo, worktree, how, data, offsets, tail) {
+        return take found
+    }
     let mut spare: List[HostFile] = []
     if count >= 1024 {
-        hold_files(repo, mut spare, SPARE_FILES / 2)
+        hold_files(repo.head, mut spare, SPARE_FILES / 2)
         real.near_room = if list.len(spare) == SPARE_FILES / 2 {
             SPARE_FILES
         } else {
@@ -1948,10 +2047,9 @@ fn verify_files(
         }
     }
     let out = verify_records(
-        repo,
+        repo.head,
         worktree,
-        mixed,
-        written_ns / 1000000000,
+        how,
         list.slice(data, offsets[0], tail),
         mut real,
         mut spare,
@@ -2122,7 +2220,9 @@ fn check_selected(
     }
     let sha256 = repo.format == Sha256
     let times = times_code(file_times)
-    let room = folder_room(repo, total) / parts
+    let Some(room) = thread_room(repo, total, parts) else {
+        return []
+    }
     let mut work: List[wire.Work[PrecheckSlice]] = list.with_capacity(parts)
     for take packed in take buffers {
         if list.is_empty(packed) {
