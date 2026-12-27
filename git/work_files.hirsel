@@ -1797,35 +1797,42 @@ fn precheck_rows(
     run_prechecks(tasks, parts, take work, list.len(rows))
 }
 
-// How the records of an index are checked. `written` is the second it was written in, and `room` is
-// how many folders a thread of its own may open.
+// How the records of an index are checked. `written` is the second it was written in.
 type RecordCheck: cross {
     width: u64,
     filemode: bool,
     mixed: bool,
     written: i64,
-    room: u64,
 }
 
 type RecordSlice: cross {
     worktree: Dir,
     how: RecordCheck,
+    folders: List[FolderRun],
     data: Bytes,
 }
 
 // For each record whether its file has the recorded metadata: 0 where that is not shown, and 2 where
 // it is but the record lacks a stat field. The folders opened for this stay in `real` for later steps.
-// `spare` keeps enough descriptors back for those, and more once a tree turns out to have many
+// Where `opened` tells the folder of
+// each file, that is used instead. `spare` keeps enough descriptors back for those, and more once a tree turns out to have many
 // folders.
 fn verify_records(
     head: Dir,
     worktree: Dir,
     how: RecordCheck,
     data: Bytes,
+    opened: List[FolderRun],
     mut real: Folders,
     mut spare: List[HostFile],
 ) -> Bytes waits {
-    let RecordCheck(width, filemode, mixed, written, ..) = how
+    let RecordCheck(width, filemode, mixed, written) = how
+    let mut run = 0u64
+    let mut left = if list.is_empty(opened) {
+        0
+    } else {
+        opened[0].files
+    }
     let keeps = !list.is_empty(spare)
     let mut out: Bytes = []
     let mut at = 0u64
@@ -1851,6 +1858,13 @@ fn verify_records(
             return []
         }
         at = start + (end - start) / 8 * 8 + 8
+        if !list.is_empty(opened) {
+            if left == 0 {
+                run += 1
+                left = opened[run].files
+            }
+            left -= 1
+        }
         let mode = list.word_be::[u32](data, start + 24)
         if marked || mode != 0x81a4 && mode != 0x81ed {
             if !mixed {
@@ -1861,7 +1875,13 @@ fn verify_records(
         }
         let path = list.slice(data, name, end)
         let mtime: i64 = int.widen(list.word_be::[u32](data, start + 8))
-        let near = if keeps || mtime < written {
+        let near = if !list.is_empty(opened) {
+            if let Some(dir) = opened[run].dir {
+                Some((dir, opened[run].skip))
+            } else {
+                None
+            }
+        } else if keeps || mtime < written {
             near_folder(worktree, mut real, path)
         } else {
             None
@@ -1939,9 +1959,64 @@ fn hold_more(head: Dir, mut spare: List[HostFile]) -> u64 waits {
 
 fn verify_slice(take slice: RecordSlice) -> Bytes waits {
     let mut real = folders()
-    real.near_room = slice.how.room
     let mut spare: List[HostFile] = []
-    verify_records(slice.worktree, slice.worktree, slice.how, slice.data, mut real, mut spare)
+    verify_records(
+        slice.worktree,
+        slice.worktree,
+        slice.how,
+        slice.data,
+        slice.folders,
+        mut real,
+        mut spare,
+    )
+}
+
+// Files that follow each other in one folder. Without `dir` the folder did not open.
+type FolderRun: cross {
+    files: u64,
+    dir: Option[Dir],
+    // Where the names of the files start.
+    skip: u64,
+}
+
+fn folder_runs(
+    worktree: Dir,
+    mut real: Folders,
+    width: u64,
+    data: Bytes,
+    offsets: List[u64],
+    from: u64,
+    to: u64,
+) -> List[FolderRun] waits {
+    let mut runs: List[FolderRun] = []
+    for i in from .. to {
+        let header = offsets[i] + 42 + width
+        let flags = list.word_be::[u16](data, header - 2)
+        let start = if flags & 0x4000u16 != 0u16 {
+            header + 2
+        } else {
+            header
+        }
+        let path = list.slice(data, start, start + int.widen(flags & 0xfffu16))
+        let last = list.len(runs)
+        let top = next_slash(path, 0) == None
+        if last > 0 && (directly_in(real.near_at, path) || top && runs[last - 1].skip == 0) {
+            runs[last - 1].files += 1
+            continue
+        }
+        list.push(
+            mut runs,
+            if let Some((dir, skip)) = near_folder(worktree, mut real, path) {
+                FolderRun(files: 1, dir: Some(dir), skip)
+            } else if top {
+                list.clear(mut real.near_at)
+                FolderRun(files: 1, dir: Some(worktree), skip: 0)
+            } else {
+                FolderRun(files: 1, dir: None, skip: list.len(real.near_at) + 1)
+            },
+        )
+    }
+    runs
 }
 
 // What `verify_records` finds, by several threads. None where one thread should do it.
@@ -1952,25 +2027,42 @@ fn verify_apart(
     data: Bytes,
     offsets: List[u64],
     tail: u64,
+    mut real: Folders,
 ) -> Option[Bytes] waits {
     let count = list.len(offsets)
-    if count < 8000 {
+    let (tasks, workers) = precheck_workers(repo, count)?
+    // More threads than that wait for each other more than they gain.
+    let width = order.min(order.min(workers, 8), count / 1000)
+    let parts = 2 * width
+    // All folders are opened before the first thread starts: the system's table of descriptors would
+    // stop them all for many milliseconds each time it grew.
+    let mut spare: List[HostFile] = []
+    hold_files(repo.head, mut spare, SPARE_FILES)
+    if list.len(spare) < SPARE_FILES {
         return None
     }
-    let (tasks, workers) = precheck_workers(repo, count)?
-    let parts = order.min(workers, count / 1000)
-    let mut apart = clone(how)
-    apart.room = thread_room(repo, count, parts)?
+    real.near_room = count
+    let mut runs: List[List[FolderRun]] = list.with_capacity(parts)
+    for part in 0u64 .. parts {
+        let (from, to) = task.part_range(count, parts, part)
+        list.push(mut runs, folder_runs(worktree, mut real, how.width, data, offsets, from, to))
+        if real.near_room == 0 {
+            return None
+        }
+    }
+    real.near_room = 0
+    list.clear(mut spare)
     let mut part = 0u64
     let mut out: Bytes = list.with_capacity(count)
     let done = wire.each_ordered(
         tasks,
-        parts,
+        width,
         scoped fn() -> Option[wire.Work[RecordSlice]] waits {
             if part == parts {
                 return None
             }
             let (from, to) = task.part_range(count, parts, part)
+            let folders = replace(mut runs[part], [])
             part += 1
             let end = if to == count {
                 tail
@@ -1981,7 +2073,8 @@ fn verify_apart(
                 budget: 8388608,
                 input: RecordSlice(
                     worktree,
-                    how: clone(apart),
+                    how: clone(how),
+                    folders: take folders,
                     data: clone(list.slice(data, offsets[from], end)),
                 ),
             ))
@@ -2032,9 +2125,8 @@ fn verify_files(
         filemode: repo.trust_filemode,
         mixed,
         written: written_ns / 1000000000,
-        room: 0,
     )
-    if let Some(take found) = verify_apart(repo, worktree, how, data, offsets, tail) {
+    if let Some(take found) = verify_apart(repo, worktree, how, data, offsets, tail, mut real) {
         return take found
     }
     let mut spare: List[HostFile] = []
@@ -2051,6 +2143,7 @@ fn verify_files(
         worktree,
         how,
         list.slice(data, offsets[0], tail),
+        [],
         mut real,
         mut spare,
     )
