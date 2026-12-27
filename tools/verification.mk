@@ -14,7 +14,7 @@ verification:
 	grep -Fxq 'git/fetch/library' "$$work/catalog"; \
 	mv "$$work/git-fixture" target/git-fixture
 
-BENCH_APPROVE ?= $(if $(filter Linux-x86_64,$(shell uname -s)-$(shell uname -m)),sha256:3e274b9af9f00eb0ac489672a1e799ea6ad732ca7731efe1e68b76a54049fdf1)
+BENCH_APPROVE ?= $(if $(filter Linux-x86_64,$(shell uname -s)-$(shell uname -m)),sha256:cb8a1f1eade257bac6127bacdb719848fd11089a4986177b7e3101155777c36c)
 
 .PHONY: benchmark
 benchmark:

@@ -263,7 +263,8 @@ pack-interop: stock-git
 # Linux x86-64. Trace the receiver alone. SIGKILL precedes the named syscall.
 # The client renames two files in quarantine, then three objects or pack files, then two refs.
 # Stock links the same three files (a .keep goes first for packs). A stale .keep costs one retry.
-# The last three exclusive opens on an uninterrupted push lock main, other and HEAD.
+# The last three exclusive opens on an uninterrupted push lock main, other and HEAD. The client opens with
+# openat2, whose flags strace cannot read there; the fcntl right after an exclusive open names them.
 .PHONY: receive-crash
 receive-crash: stock-git
 	@set -eu; \
@@ -325,15 +326,13 @@ receive-crash: stock-git
 			for atomic in --atomic --no-atomic; do \
 				for server in stock client; do \
 					if test "$$server" = stock; then receive='git receive-pack'; else export RECEIVER="$$client"; receive='"$$RECEIVER" receive-pack'; fi; \
-					trace='strace -qq -o "$$HOME/trace" -e trace=openat,rename,renameat2,link,unlink,unlinkat'; \
+					trace='strace -qq -o "$$HOME/trace" -e trace=openat,openat2,fcntl,rename,renameat2,link,unlink,unlinkat'; \
 					cp -a base dst; push "$$trace $$receive"; rm -rf dst; \
 					set -- $$(awk -v server="$$server" -v layout="$$layout" '\
-						/^openat\(/ { \
-							op++; \
-							if (/O_EXCL/) { \
-								l1=l2; l2=l3; l3=op; \
-								ln1=ln2; ln2=ln3; ln3=NR; \
-							} \
+						server == "stock" ? /^openat\(/ : /^openat2\(/ { op++ } \
+						server == "stock" ? /^openat\(.*O_EXCL/ : /^fcntl\([0-9]+, F_SETFL, .*O_EXCL/ { \
+							l1=l2; l2=l3; l3=op; \
+							ln1=ln2; ln2=ln3; ln3=NR; \
 						} \
 						/^link\(/ { lnk++; lnk_ln[lnk]=NR; lnk_keep[lnk]=(/\.keep"/ ? 1 : 0) } \
 						/^rename\(/ { rn++; rn_ln[rn]=NR } \
@@ -378,15 +377,15 @@ receive-crash: stock-git
 					test "$$#" -eq 11 || exit 1; \
 					keep=$$1; obj1=$$2; obj2=$$3; obj3=$$4; cleanup=$$5; lock1=$$6; lock2=$$7; head=$$8; ref1=$$9; shift 9; ref2=$$1; release=$$2; \
 					if test "$$server" = stock; then \
-						move=link; ref=rename; unlock=unlink; \
+						move=link; ref=rename; open=openat; unlock=unlink; \
 						if test "$$layout" = packed; then crash keep link "$$keep" 0 OO >keep; fi; \
 					else \
-						move=renameat2; ref=renameat2; unlock=unlinkat; \
+						move=renameat2; ref=renameat2; open=openat2; unlock=unlinkat; \
 					fi; \
 					{ \
 						crash object1 $$move "$$obj1" 0 OO; crash object2 $$move "$$obj2" 1 OO; \
 						crash object3 $$move "$$obj3" 2 OO; crash cleanup $$unlock "$$cleanup" 3 OO; \
-						crash lock1 openat "$$lock1" 3 OO; crash lock2 openat "$$lock2" 3 OO; crash head openat "$$head" 3 OO; \
+						crash lock1 $$open "$$lock1" 3 OO; crash lock2 $$open "$$lock2" 3 OO; crash head $$open "$$head" 3 OO; \
 						crash ref1 $$ref "$$ref1" 3 OO; crash ref2 $$ref "$$ref2" 3 NO; crash release $$unlock "$$release" 3 NN; \
 					} >"$$server"; \
 				done; \
