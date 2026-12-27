@@ -1039,6 +1039,9 @@ type Run {
     // The folder of the last file whose attributes were looked up.
     folder: Bytes,
     has_folder: bool,
+    // Where the system says how many processors there are, and that count once it is read.
+    grant: Option[Dir],
+    cpus: u64,
 }
 
 fn append_tinted(mut out: Bytes, code: Bytes, line: Bytes, start: u64, end: u64) {
@@ -2299,6 +2302,7 @@ fn start_run(
     from: git.settings.Settings,
     prefix: String,
     streams: Option[(Stdin, Stdout)],
+    grant: Dir,
     get: scoped fn(name: String) -> Result[String, String],
 ) -> Result[Run, String] {
     let mut base: Bytes = []
@@ -2332,6 +2336,8 @@ fn start_run(
         plain: false,
         folder: [],
         has_folder: false,
+        grant: Some(grant),
+        cpus: 0,
     ))
 }
 
@@ -2438,7 +2444,7 @@ fn search_folder(
             list.compare_bytes(a, b)
         },
     )
-    if option.is_some(worker_count(run, diagnostics, list.len(files), PARALLEL_MIN_FILES)) {
+    if option.is_some(worker_count(mut run, diagnostics, list.len(files), PARALLEL_MIN_FILES)) {
         let mut found = Rows(names: [], ids: [], rows: [])
         for raw in files {
             add_row(mut found, raw, None, NONE, false)
@@ -3272,7 +3278,7 @@ fn search_untracked(
             support_errors.show(mut diagnostics, support_select.note_line(note))
         }
     }
-    if option.is_some(worker_count(run, diagnostics, list.len(files), PARALLEL_MIN_FILES)) {
+    if option.is_some(worker_count(mut run, diagnostics, list.len(files), PARALLEL_MIN_FILES)) {
         let mut found = Rows(names: [], ids: [], rows: [])
         for path in files {
             if !list.ends_with(path, b"/") {
@@ -3590,12 +3596,13 @@ fn push_hit(
     )
 }
 
+// The threads that may search at once, where there are enough files for more than one batch.
 fn worker_count(
-    run: Run,
+    mut run: Run,
     diagnostics: support_errors.Diagnostics,
     items: u64,
     min_items: u64,
-) -> Option[(Tasks, u64)] {
+) -> Option[(Tasks, u64)] waits {
     let Some(tasks) = diagnostics.tasks else {
         return None
     }
@@ -3603,15 +3610,17 @@ fn worker_count(
         return None
     }
     let requested: u64 = if run.ask.threads == 0 {
-        4
+        if run.cpus == 0 {
+            run.cpus = 4
+            if let Some(grant) = run.grant {
+                run.cpus = option.unwrap_or(support_location.cpus(grant), 4)
+            }
+        }
+        order.min(run.cpus, 8)
     } else {
         int.narrow::[i64, u64](order.min(run.ask.threads, 32))
     }
-    let workers = order.min(requested, items / (min_items / 2))
-    if workers <= 1 {
-        return None
-    }
-    Some((tasks, workers))
+    Some((tasks, order.min(requested, items / (min_items / 2))))
 }
 
 // A position in the first selected line, NONE without one, or None where a required term is missing.
@@ -3711,6 +3720,8 @@ fn run_batch(take job: BatchJob) -> BatchResult waits {
         plain: cfg.plain,
         folder: [],
         has_folder: false,
+        grant: None,
+        cpus: 0,
     )
     let mut reader = match worktree {
         Some(d) => Some(git.repository.work_reader(d)),
@@ -3872,74 +3883,6 @@ fn run_batch(take job: BatchJob) -> BatchResult waits {
     BatchResult(offset, total, scanned, packed_hits: take packed_hits, out: take out, error: None)
 }
 
-type Work[X] {
-    budget: u64,
-    input: X,
-}
-
-type FanError[E] = Spawn(u64, Capacity) | Join(u64, JoinError) | Sink(u64, E)
-
-fn each_ordered[X: send, R: send, E](
-    tasks: Tasks,
-    width: u64,
-    next: scoped fn() -> Option[Work[X]] waits,
-    f: fn(take X) -> R waits,
-    sink: scoped fn(take R) -> Result[(), E] waits,
-) -> Result[u64, FanError[E]] waits {
-    assert(width >= 1)
-    let mut running: Deque[Task[R]] = deque.with_capacity(width)
-    let mut spawned: u64 = 0
-    let mut done: u64 = 0
-    let mut more = true
-    loop {
-        while more && deque.len(running) < width {
-            let Some(take w) = next() else {
-                more = false
-                break
-            }
-            let Work(budget: n, input: take x) = take w
-            match task.try_spawn(tasks, bytes n, take x, f) {
-                Ok(take h) => deque.push_back(mut running, take h),
-                Error((c, _)) => {
-                    stop_ordered(mut running)
-                    return Error(Spawn(spawned, c))
-                },
-            }
-            spawned += 1
-        }
-        let Some(take h) = deque.pop_front(mut running) else {
-            return Ok(done)
-        }
-        match task.join(take h) {
-            Ok(take r) => {
-                if let Error(take e) = sink(take r) {
-                    stop_ordered(mut running)
-                    return Error(Sink(done, take e))
-                }
-            },
-            Error(take j) => {
-                stop_ordered(mut running)
-                return Error(Join(done, take j))
-            },
-        }
-        done += 1
-    }
-}
-
-fn stop_ordered[R: send](mut running: Deque[Task[R]]) waits {
-    for _ in 0 .. deque.len(running) {
-        let Some(take h) = deque.pop_front(mut running) else {
-            return
-        }
-        let mut c = take h
-        task.cancel(mut c)
-        deque.push_back(mut running, take c)
-    }
-    while let Some(take h) = deque.pop_front(mut running) {
-        let _ = task.join(take h)
-    }
-}
-
 fn search_rows_parallel(
     mut run: Run,
     mut repo: Option[git.repository.Repository],
@@ -3951,15 +3894,21 @@ fn search_rows_parallel(
     mut diagnostics: support_errors.Diagnostics,
 ) -> Result[bool, String] waits {
     let total = list.len(found.rows)
-    let Some((tasks, workers)) = worker_count(run, diagnostics, total, PARALLEL_MIN_FILES) else {
+    let Some(
+        (tasks, workers),
+    ) = worker_count(mut run, diagnostics, total, PARALLEL_MIN_FILES) else {
         return Ok(false)
     }
     let needs_blobs = !list.is_empty(found.ids)
-    let workers = if needs_blobs && run.ask.threads == 0 {
-        order.min(2u64, workers)
-    } else {
-        workers
-    }
+    // Each batch opens the packs anew, so few of them serve one processor best.
+    let parts = order.max(
+        workers,
+        if needs_blobs {
+            2
+        } else {
+            order.min(4, total / (PARALLEL_MIN_FILES / 2))
+        },
+    )
     let mut source: Option[git.repository.BlobSource] = None
     if needs_blobs {
         if let Some(mut known) = repo {
@@ -3973,7 +3922,7 @@ fn search_rows_parallel(
         Some(p) => Some(p.d),
         None => None,
     }
-    let budget = if total / workers < 256 {
+    let budget = if total / parts < 256 {
         4194304u64
     } else if needs_blobs {
         33554432u64
@@ -3998,6 +3947,8 @@ fn search_rows_parallel(
         found: shared.share(found),
     ))
     let mut next_part = 0u64
+    // How many files the batches so far have answered for.
+    let mut answered = 0u64
     let mut reader = match place {
         Some(p) => Some(git.repository.work_reader(p.d)),
         None => None,
@@ -4036,16 +3987,16 @@ fn search_rows_parallel(
             Ok(())
         }
     }
-    let outcome = each_ordered(
+    let outcome = git.wire.each_ordered(
         tasks,
         workers,
-        scoped fn() -> Option[Work[BatchJob]] waits {
-            if next_part >= workers {
+        scoped fn() -> Option[git.wire.Work[BatchJob]] waits {
+            if next_part >= parts {
                 return None
             }
-            let (start, end) = std.task.part_range(total, workers, next_part)
+            let (start, end) = std.task.part_range(total, parts, next_part)
             next_part += 1
-            Some(Work(
+            Some(git.wire.Work(
                 budget,
                 input: BatchJob(
                     shared: shared.share(batch_shared),
@@ -4216,40 +4167,38 @@ fn search_rows_parallel(
                     }
                 }
             }
+            answered = offset + batch_len
             Ok(())
         },
     )
     match outcome {
         Ok(_) | Error(Sink(_, Stopped)) => Ok(true),
         Error(Sink(_, Failed(take why))) => Error(take why),
-        // With one range per worker, all spawns precede the first output.
-        Error(Spawn(_, _)) => Ok(false),
-        Error(Join(part, Failed(cs))) => {
-            for cause in cs {
-                if let Capacity(_) = cause.kind {
-                    let (start, _) = std.task.part_range(total, workers, part)
-                    for idx in start .. total {
-                        run_one(
-                            mut run,
-                            mut repo,
-                            mut holder,
-                            mut reader,
-                            mut data,
-                            mut diagnostics,
-                            idx,
-                        )?
-                        if run.done {
-                            break
-                        }
-                    }
-                    return Ok(true)
-                }
-                break
-            }
+        Error(Join(_, Cancelled(cs))) => Error("worker cancelled: \(std.task.causes_text(cs))"),
+        Error(Join(_, Failed(cs))) if !ran_out(cs) => {
             Error("worker failed: \(std.task.causes_text(cs))")
         },
-        Error(Join(_, Cancelled(cs))) => Error("worker cancelled: \(std.task.causes_text(cs))"),
+        // No memory for a thread, so the files that are left are searched here.
+        Error(Spawn(_, _)) | Error(Join(_, Failed(_))) => {
+            for idx in answered .. total {
+                run_one(mut run, mut repo, mut holder, mut reader, mut data, mut diagnostics, idx)?
+                if run.done {
+                    break
+                }
+            }
+            Ok(true)
+        },
     }
+}
+
+fn ran_out(causes: core.Causes) -> bool {
+    for cause in causes {
+        if let Capacity(_) = cause.kind {
+            return true
+        }
+        break
+    }
+    false
 }
 
 // Searches the files of the index, or their copies in the worktree.
@@ -4748,6 +4697,7 @@ fn run_grep(
         from,
         site.prefix,
         streams,
+        place.grant,
         get,
     )?
     if option.is_some(diagnostics.page) || option.is_some(opened) {
