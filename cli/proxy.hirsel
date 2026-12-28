@@ -259,7 +259,7 @@ pkg fn check(s: Settings, url: String, remote: String) -> Result[Option[Bypass],
     )))
 }
 
-type Protocol: key = Connect | Secure | Four | FourA | Five
+type Protocol: key = Connect | Secure | Four | FourA | Five | FiveH
 
 fn protocol(scheme: Bytes) -> Option[Protocol] noalloc {
     if std.http1.equal_ascii(scheme, b"https") {
@@ -274,13 +274,20 @@ fn protocol(scheme: Bytes) -> Option[Protocol] noalloc {
     if std.http1.equal_ascii(scheme, b"socks4a") {
         return Some(FourA)
     }
-    if std.http1.equal_ascii(scheme, b"socks5") || std.http1.equal_ascii(scheme, b"socks5h") {
+    if std.http1.equal_ascii(scheme, b"socks5") {
         return Some(Five)
+    }
+    if std.http1.equal_ascii(scheme, b"socks5h") {
+        return Some(FiveH)
     }
     None
 }
 
 fn parse(choice: Choice) -> Result[std.http_client.Proxy, String] {
+    parse_for(choice, None)
+}
+
+fn parse_for(choice: Choice, four: Option[bool]) -> Result[std.http_client.Proxy, String] {
     let bad = "unsupported proxy setting '\(choice.name)'"
     let raw = string.trim_ascii(choice.value)
     let url = if string.contains(raw, "://") {
@@ -292,7 +299,7 @@ fn parse(choice: Choice) -> Result[std.http_client.Proxy, String] {
     let Some(scheme) = uri.scheme else {
         return Error(clone(bad))
     }
-    if protocol(string.as_bytes(string.slice(url, scheme.start, scheme.end))) == None {
+    let Some(kind) = protocol(string.as_bytes(string.slice(url, scheme.start, scheme.end))) else {
         return Error(clone(bad))
     }
     // A user alone would require asking for a password or running a helper.
@@ -301,11 +308,26 @@ fn parse(choice: Choice) -> Result[std.http_client.Proxy, String] {
     ) = uri.userinfo && !string.contains(string.slice(url, info.start, info.end), ":") {
         return Error("proxy password prompt is unsupported for '\(choice.name)'")
     }
-    let full = if uri.port == None && !encrypted(choice) {
+    let mut full = if uri.port == None && kind != Secure {
         let end = uri.path.start
         "\(string.slice(url, 0, end)):1080\(string.slice(url, end, string.byte_len(url)))"
     } else {
         clone(url)
+    }
+    if let (
+        Some(v4),
+        Some(Name(span)),
+    ) = (
+        four,
+        uri.host,
+    ) && kind != Secure
+        && std.string.eq_ignore_ascii_case(string.slice(url, span.start, span.end), "localhost") {
+        let ip = if v4 {
+            "127.0.0.1"
+        } else {
+            "[::1]"
+        }
+        full = "\(string.slice(full, 0, span.start))\(ip)\(string.slice(full, span.end, string.byte_len(full)))"
     }
     Ok(std.http_client.proxy(full, "") ?=> |_| clone(bad))
 }
@@ -360,8 +382,9 @@ pkg fn pool(
     take trust: Trust,
     take origins: List[std.http_client.Identity],
     take policy: std.http_client.ProxyPolicy,
+    four: Option[bool],
 ) -> Result[std.http_client.Pool, String] {
-    let mut cfg = limits()
+    let mut cfg = limits(four)
     if let NoProxy = policy {
         cfg.connect_ns = Some(client.DEFAULT_CONNECT_NS)
     }
@@ -380,12 +403,17 @@ pkg fn pool(
     )
 }
 
-fn limits() -> std.http_client.Limits {
+fn limits(four: Option[bool]) -> std.http_client.Limits {
     let mut cfg = std.http_client.limits(0xffffffffffffffff)
     cfg.conns_max = 1
     cfg.decode = false
     cfg.redirects = Return
     cfg.silence_ns = Some(client.DEFAULT_SILENCE_NS)
+    cfg.family = match four {
+        Some(true) => Some(IPv4),
+        Some(false) => Some(IPv6),
+        None => None,
+    }
     cfg
 }
 
@@ -459,10 +487,7 @@ fn handle(
         if let Some((active, tunnel)) = pools.tunnel && active == rule {
             return Ok(std.http_client.handle(tunnel))
         }
-        let parsed = match pools.four {
-            Some(four) => parse(by_address(pools, rule.choice, four, url)?)?,
-            None => parse(rule.choice)?,
-        }
+        let parsed = parse_for(rule.choice, pools.four)?
         let p = credentials(keys, rule.choice, rule.options, take parsed)?
         let ids = origins(pools, keys) ?=> |why| "unable to access '\(url)/': \(why)"
         let tunnel = if encrypted(rule.choice) {
@@ -476,6 +501,7 @@ fn handle(
                 clone(pools.trust),
                 take ids,
                 Route(take p),
+                pools.four,
             )?
         }
         let handle = std.http_client.handle(tunnel)
@@ -493,6 +519,7 @@ fn handle(
         clone(pools.trust),
         take ids,
         NoProxy,
+        pools.four,
     )?
     let handle = std.http_client.handle(direct)
     pools.direct = Some(take direct)
@@ -511,20 +538,45 @@ pkg fn failure(
     if !applies(pools.bypass, url) {
         return None
     }
+    tunnel_failure(rule, pools.four, host, why)
+}
+
+fn tunnel_failure(
+    rule: Route,
+    four: Option[bool],
+    host: String,
+    why: std.http_client.FetchError,
+) -> Option[String] {
     let raw = string.trim_ascii(rule.choice.value)
-    let Some((scheme, _)) = string.next_split(raw, 0, "://") else {
-        return None
-    }
-    let Some(kind) = protocol(string.as_bytes(scheme)) else {
-        return None
-    }
-    if kind == Connect {
-        return None
+    let kind = match string.split_once(raw, "://") {
+        Some((scheme, _)) => protocol(string.as_bytes(scheme))?,
+        None => Connect,
     }
     let Ok(p) = parse(rule.choice) else {
         return None
     }
     let name = std.http_client.proxy_host(p)
+    if let (
+        NoAddress,
+        Ok(ip),
+        Some(v4),
+    ) = (why, std.net.parse_ip(name), four) && (std.net.v4_bits(ip) != None) != v4 {
+        return Some("Could not connect to server")
+    }
+    if let Resolve(..)
+        | NoAddress = why && result.is_err(std.net.parse_ip(name))
+        && (
+            kind == Connect
+                || kind == Secure
+                || kind == FourA
+                || kind == FiveH
+                || result.is_ok(std.net.parse_ip(host))
+        ) {
+        return Some("Could not resolve proxy: \(name)")
+    }
+    if kind == Connect {
+        return None
+    }
     let port = std.http_client.proxy_port(p)
     let endpoint = if string.contains(name, ":") {
         "[\(name)]:\(port)"
@@ -546,7 +598,7 @@ fn socks_failure(
     let protocol_name = match kind {
         Four => "SOCKS4",
         FourA => "SOCKS4a",
-        Five => "SOCKS5",
+        Five | FiveH => "SOCKS5",
         Connect | Secure => return None,
     }
     let proxy = "\(protocol_name) proxy \(endpoint)"
@@ -563,7 +615,7 @@ fn socks_failure(
         return Some("\(proxy) did not accept the authentication offered for \(host)")
     }
     if let Refused(status) = fault {
-        let reason = if kind == Five {
+        let reason = if kind == Five || kind == FiveH {
             match status {
                 1 => "the proxy encountered an internal error",
                 2 => "the proxy's rules block this connection",
