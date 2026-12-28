@@ -342,20 +342,15 @@ fn search_deltas(
     mut coder: Coder,
     tick: scoped fn() -> Result[(), String] waits,
 ) -> Result[(), String] waits {
+    if rules.window == 0 {
+        return Ok(())
+    }
     let mut counts: List[u64] = []
     let mut main = NO_ROW
     let mut most = 0u64
-    let mut loose = false
-    let mut broken = false
-    let mut outside = false
     for row in 0u64 .. list.len(set.entries) {
         let e = entry(set, row)
-        if e.outside {
-            outside = true
-            continue
-        }
-        if e.pack == NO_ROW {
-            loose = true
+        if e.outside || e.pack == NO_ROW {
             continue
         }
         while list.len(counts) <= int.widen::[u32, u64](e.pack) {
@@ -366,22 +361,16 @@ fn search_deltas(
             most = counts[e.pack]
             main = e.pack
         }
-        broken = broken || e.code > 4 && e.base == NO_ROW
-    }
-    // Whole objects of one pack were compared when that pack was made.
-    let reused = rules.deltas && !outside && !loose && !broken && most == list.len(set.entries)
-    if reused && option.is_none(set.progress) || rules.window == 0 {
-        return Ok(())
     }
     let mut ways: List[u32] = []
     if rules.alike != ByName {
         ways = list.filled(list.len(set.entries), 0u32)
     }
-    if !reused && (!set.named || rules.alike != ByName) {
+    if !set.named || rules.alike != ByName {
         clear_places(mut set)
         name_objects(mut repo, mut set, main, rules, mut ways)?
     }
-    let first = if !reused && rules.alike == ByPath {
+    let first = if rules.alike == ByPath {
         search_paths(mut repo, mut set, rules, ways, mut kept, mut coder, tick)?
     } else {
         []
@@ -395,9 +384,6 @@ fn search_deltas(
         }
         if !e.outside {
             fresh += 1
-        }
-        if reused {
-            continue
         }
         let after = if e.outside {
             0
@@ -424,9 +410,6 @@ fn search_deltas(
     // not in the number.
     if fresh > 1 || list.len(order) > 1 {
         set.compared = fresh
-    }
-    if reused {
-        return Ok(())
     }
     list.sort_ordered(mut order)
     widest_first(set.islands, mut order)
@@ -538,6 +521,19 @@ fn remember_base(
     q.count += 1
 }
 
+// A new base changes the chain but never the record in the source pack.
+fn stored_whole_in(e: PackEntry) -> u32 noalloc {
+    if e.code >= 1 && e.code <= 4 {
+        e.pack
+    } else {
+        NO_ROW
+    }
+}
+
+fn compared_before(pack: u32, other: PackEntry) -> bool noalloc {
+    pack != NO_ROW && stored_whole_in(other) == pack
+}
+
 fn pair_allowed(set: PackSet, target: u64, base: u64) -> bool noalloc {
     if kind_of(set, target) != kind_of(set, base) || !islands_allow(set.islands, target, base) {
         return false
@@ -552,6 +548,49 @@ fn pair_allowed(set: PackSet, target: u64, base: u64) -> bool noalloc {
             return true
         }
         at = int.widen(parent)
+    }
+    false
+}
+
+// A row that had nothing to try can still be a base. Look ahead in the sorted
+// candidates, skipping a run from one pack once, even with a very wide window.
+fn needed_as_base(
+    set: PackSet,
+    sequence: List[Candidate],
+    i: u64,
+    mut same_until: u64,
+    bases: u64,
+    rules: PackRules,
+    largest_blob: u64,
+) -> bool noalloc {
+    let row = sequence[i].rank & 0xffffffff
+    let e = entry(set, row)
+    let pack = stored_whole_in(e)
+    if same_until <= i {
+        same_until = i + 1
+        while same_until < list.len(sequence) {
+            let other = entry(set, sequence[same_until].rank & 0xffffffff)
+            if other.kind != e.kind || !compared_before(pack, other) {
+                break
+            }
+            same_until += 1
+        }
+    }
+    let end = order.min(list.len(sequence), i + 1 + rules.window)
+    for j in order.max(bases, same_until) .. end {
+        let target = sequence[j].rank & 0xffffffff
+        let other = entry(set, target)
+        if other.kind != e.kind {
+            break
+        }
+        if !other.outside
+            && other.base == NO_ROW
+            && other.below < rules.depth - e.depth
+            && (other.kind != 3 || other.size <= largest_blob)
+            && !compared_before(pack, other)
+            && pair_allowed(set, target, row) {
+            return true
+        }
     }
     false
 }
@@ -605,7 +644,8 @@ fn choose_base(
     mut repo: Repository,
     set: PackSet,
     row: u64,
-    body: Bytes,
+    pack: u32,
+    mut body: Bytes,
     max_depth: u16,
     mut q: BaseQueue,
     budget: u64,
@@ -613,21 +653,35 @@ fn choose_base(
 ) -> Result[u32, String] waits {
     let mut winner = q.capacity
     let mut best_room = int.widen::[u16, u64](max_depth)
-    let ceiling = int.saturating_sub(list.len(body) / 2, set.width)
+    let size = set.entries[row].size
+    let ceiling = int.saturating_sub(size / 2, set.width)
     if ceiling == 0 {
         return Ok(NO_ROW)
     }
     let mut best_size = ceiling
     if kind_of(set, row) != 3 {
-        best_size = list.len(body)
+        best_size = size
         best_room += 1
     }
-    start_hashes(mut work.hashes, body)
     for distance in 0u64 .. q.count {
         let i = (q.next + q.capacity - 1 - distance) % q.capacity
-        // With a base in hand, unpacking one more object of the receiver costs more than it saves.
-        if winner != q.capacity && q.rows[i].charge > 0 && list.is_empty(q.rows[i].body) {
+        let base = q.rows[i].row
+        let steps = depth_of(set, base) + 1
+        if steps > max_depth
+            || compared_before(pack, entry(set, base))
+            || !pair_allowed(set, row, base) {
             continue
+        }
+        // With a base in hand, unpacking one more object of the receiver costs more than it saves.
+        if winner != q.capacity
+            && q.rows[i].charge > 0
+            && list.is_empty(q.rows[i].body)
+            && outside_of(set, base) {
+            continue
+        }
+        if list.is_empty(body) {
+            body = search_body(mut repo, set, row)?
+            start_hashes(mut work.hashes, body)
         }
         // Two size bytes leave at most four bytes for instructions. With no room
         // for an offset on either of two copies, the first match has to start
@@ -641,11 +695,6 @@ fn choose_base(
             if start != list.word_le::[u64](body, 8) && start != list.word_le::[u64](body, 9) {
                 continue
             }
-        }
-        let base = q.rows[i].row
-        let steps = depth_of(set, base) + 1
-        if steps > max_depth || !pair_allowed(set, row, base) {
-            continue
         }
         // Minimize bytes per remaining link, breaking ties in favor of shallower bases.
         let room = int.widen::[u16, u64](max_depth - steps) + 1
@@ -744,6 +793,7 @@ fn search_window_reporting(
     let capacity = order.min(rules.window, list.len(sequence))
     let largest_blob = big_file_threshold(repo)?
     let mut large_pair = false
+    let mut same_until = 0u64
     let mut q = BaseQueue(rows: [], capacity, next: 0, count: 0, bytes: 0)
     let mut work = Trials(hashes: no_hashes(), scratch: [], best: [], encoded: [])
     let mut usage = RecordBudget(used: 0, whole: 0)
@@ -779,26 +829,27 @@ fn search_window_reporting(
                 continue
             }
         }
-        // Many of the receiver's objects are never compared with, as most rows keep a stored delta.
-        if e.outside {
-            remember_base(mut repo, mut q, row, e.size, [], bounds.window_bytes)
-            continue
+        let pack = if rules.deltas {
+            stored_whole_in(e)
+        } else {
+            NO_ROW
         }
-        let body = search_body(mut repo, set, row)?
+        let mut body: Bytes = []
         let mut refresh = false
-        if i >= bounds.bases && e.base == NO_ROW {
+        if !e.outside && i >= bounds.bases && e.base == NO_ROW {
             if e.below < rules.depth && q.count > 0 {
                 let base = choose_base(
                     mut repo,
                     set,
                     row,
-                    body,
+                    pack,
+                    mut body,
                     rules.depth - e.below,
                     mut q,
                     bounds.window_bytes,
                     mut work,
                 )?
-                if e.kind == 1 {
+                if e.kind == 1 && (!rules.deltas || !list.is_empty(body)) {
                     tried += 1
                     based += bit(base != NO_ROW, 0)
                 }
@@ -811,7 +862,8 @@ fn search_window_reporting(
                     put_entry(mut set, row, e)
                 }
             }
-            if !e.ready
+            if !list.is_empty(body)
+                && !e.ready
                 && !e.reuse
                 && usage.used < bounds.kept_bytes
                 && (e.base != NO_ROW || usage.whole < bounds.kept_whole) {
@@ -827,7 +879,20 @@ fn search_window_reporting(
             }
         }
         if e.depth < rules.depth {
-            remember_base(mut repo, mut q, row, list.len(body), take body, bounds.window_bytes)
+            if rules.deltas
+                && list.is_empty(body)
+                && !needed_as_base(
+                    set,
+                    sequence,
+                    i,
+                    mut same_until,
+                    bounds.bases,
+                    rules,
+                    largest_blob,
+                ) {
+                continue
+            }
+            remember_base(mut repo, mut q, row, e.size, take body, bounds.window_bytes)
             if refresh && q.count > 1 {
                 let newest = (q.next + q.capacity - 1) % q.capacity
                 list.swap(mut q.rows, newest, (newest + q.capacity - 1) % q.capacity)
