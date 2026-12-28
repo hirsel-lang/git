@@ -113,9 +113,7 @@ target/git-bench target/git-fixture target/hirsel-git/hirsel-git git \
 
 The runner launches host commands, reads executable files to identify them
 and works in a new directory below the current directory. Use regular files
-for binaries. On platforms without a built-in approval, inspect the build
-policy and pass the reported digest to make as `BENCH_APPROVE`. The client
-has its own approval. The fixture keeps its original grants.
+for binaries.
 
 Omit row names to run the harbour catalogue or, with `--real`, both catalogues.
 Row names accept the optional `git/` prefix. `--rounds` overrides `ROUNDS` and
