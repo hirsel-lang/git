@@ -1,0 +1,310 @@
+// The same deterministic CA as the pinned loopback root in the std HTTP laws.
+fn loopback_server() -> (List[Bytes], Secret[Bytes], Bytes) {
+    let v = provide.random(6455)
+    let start = option.unwrap(std.time.from_unix_ms(0))
+    let end = option.unwrap(std.time.from_unix_ms(4102444800000))
+    let mut ca_public: Bytes = list.with_capacity(65)
+    let ca_key = result.unwrap(secret.sign_key(P256, v, "sign(p256)", mut ca_public))
+    let issuer = std.x509_build.Issuer(
+        key: take ca_key,
+        public: take ca_public,
+        common_name: "wss law CA",
+    )
+    let mut ca: Bytes = []
+    result.unwrap(std.x509_build.ca_p256(mut ca, issuer, v, 1, start, end))
+    let mut roots: Bytes = []
+    result.unwrap(std.pem.write(mut roots, Certificate, ca, 65536))
+    let mut public: Bytes = list.with_capacity(65)
+    let key = result.unwrap(secret.sign_key(P256, v, "tls_serve sign(p256)", mut public))
+    let mut leaf: Bytes = []
+    result
+        .unwrap(std.x509_build.leaf_p256(
+        mut leaf,
+        issuer,
+        v,
+        public,
+        2,
+        "loopback",
+        [Address(V4(127, 0, 0, 1))],
+        start,
+        end,
+    ))
+    ([take leaf], take key, take roots)
+}
+
+type Site: key + send = A | B
+
+type Request: key + send = Get | Post
+
+type Answer: key + send = Challenge | MoveTo(Site) | Accept | NoRetry
+
+type Servers: send {
+    a: Listener,
+    b: Listener,
+    first: String,
+    second: String,
+    clock: Clock,
+    chain: List[Bytes],
+    key: Secret[Bytes],
+    visits: List[(Site, Request, Option[Bytes], Answer)],
+}
+
+fn check_header(wire: Bytes, head: std.http1.Head, name: Bytes, want: Option[Bytes]) {
+    let mut found = false
+    for i in 0 .. head.count {
+        let field = head.fields[i]
+        if std.http1.equal_ascii(list.slice(wire, field.name.start, field.name.end), name) {
+            assert(!found)
+            let Some(value) = want else {
+                fail("unexpected \(string.lossy_utf8(name))")
+            }
+            assert(list.slice(wire, field.value.start, field.value.end) == value)
+            found = true
+        }
+    }
+    assert(found == option.is_some(want))
+}
+
+fn serve_redirects(take job: Servers) waits {
+    let mut s = take job
+    let until = At(s.clock, host.mono_ns(s.clock) + 10000000000)
+    for (site, request, login, answer) in s.visits {
+        let wait = if answer == NoRetry {
+            At(s.clock, host.mono_ns(s.clock) + 100000000)
+        } else {
+            until
+        }
+        let accepted = match site {
+            A => host.accept(mut s.a, wait),
+            B => host.accept(mut s.b, wait),
+        }
+        if let Error(TimedOut) = accepted && answer == NoRetry {
+            return
+        }
+        let (take socket, _) = result.unwrap(take accepted)
+        let hello = result.unwrap(tls.hello(take socket, until))
+        let (
+            mut input,
+            mut output,
+            _,
+        ) = result.unwrap(tls.accept(take hello, s.chain, s.key, ["http/1.1"], until))
+        let mut wire: Bytes = list.with_capacity(4096)
+        let mut head = std.http1.head()
+        loop {
+            match std.http1.request(wire, mut head) {
+                Complete => break,
+                Partial => (),
+                Bad | TooLarge => fail("invalid request"),
+            }
+            let room = 4096 - list.len(wire)
+            assert(
+                room > 0 && result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) > 0,
+            )
+        }
+        let (method, path, kind) = match request {
+            Get => (b"GET", "/r/info/refs?service=git-upload-pack", "advertisement"),
+            Post => (b"POST", "/r/git-upload-pack", "result"),
+        }
+        assert(list.slice(wire, head.method.start, head.method.end) == method)
+        assert(list.slice(wire, head.target.start, head.target.end) == string.as_bytes(path))
+        check_header(wire, head, b"Authorization", login)
+        let cookie = if site == A {
+            Some(b"id=first")
+        } else {
+            None
+        }
+        check_header(wire, head, b"Cookie", cookie)
+        if request == Post {
+            assert(
+                result.unwrap(std.net.read_exact_to(mut input, mut wire, head.end + 4, until))
+                    == Complete,
+            )
+            assert(list.slice(wire, head.end, list.len(wire)) == b"0000")
+        }
+        let response = match answer {
+            NoRetry => fail("retried a refused request"),
+            Challenge => "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"",
+            MoveTo(other) => {
+                let base = if other == A {
+                    clone(s.first)
+                } else {
+                    clone(s.second)
+                }
+                "307 Temporary Redirect\r\nLocation: \(base)\(path)"
+            },
+            Accept => "200 OK\r\nContent-Type: application/x-git-upload-pack-\(kind)",
+        }
+        let reply = "HTTP/1.1 \(response)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        result.unwrap(std.net.send_all(mut output, string.as_bytes(reply), b"", until))
+    }
+}
+
+fn login_source() -> support_credentials.Source {
+    support_credentials.Source(
+        input: None,
+        vars: None,
+        terminal: fn(_) {
+            true
+        },
+        read: fn(_, mut into) waits {
+            list.append(mut into, b"bob\n")
+            Ok(4)
+        },
+        password: fn(_, policy) waits {
+            Ok(result.unwrap(secret.seal(b"p", policy)))
+        },
+        get: fn(_, _) {
+            Error("unset")
+        },
+    )
+}
+
+fn exchange(take link: Link, posts: u64) -> Result[(), String] waits {
+    let Web(mut web) = take link else {
+        fail("expected HTTPS")
+    }
+    let mut body: Bytes = list.with_capacity(1)
+    greet(mut web, UploadPack)?
+    assert(collect(mut web, UploadPack, mut body)? == 0)
+    for _ in 0 .. posts {
+        post(mut web, UploadPack, b"0000")?
+        assert(collect(mut web, UploadPack, mut body)? == 0)
+    }
+    Ok(())
+}
+
+type LoginCase: key = Typed | FromUrl | LaterChallenge | RedirectPost | Incomplete
+
+@test
+fn a_login_stays_with_its_server_across_redirects(
+    root: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    network: Net,
+) waits {
+    let (chain, key, roots) = loopback_server()
+    let local = std.net.localhost(0)
+    let (err, _) = provide.stderr(bytes 0, None)
+    for (
+        example,
+        name,
+    ) in [
+        (Typed, "typed login returning to A via B"),
+        (FromUrl, "URL login challenged at B"),
+        (LaterChallenge, "B challenging a later POST"),
+        (RedirectPost, "POST redirected to B"),
+        (Incomplete, "B asking for its own login"),
+    ] {
+        let (take a, first) = result.unwrap(host.listen(network, local, 4))
+        let (take b, second) = result.unwrap(host.listen(network, local, 4))
+        let host_a = "127.0.0.1:\(first.port)"
+        let from = "https://\(host_a)"
+        let mut headers: List[String] = ["Cookie: id=first"]
+        let mut user = "alice:a@"
+        let mut posts = 0u64
+        let mut want: Result[(), String] = Ok(())
+        let visits: List[(Site, Request, Option[Bytes], Answer)] = match example {
+            Typed => {
+                user = ""
+                // Returning to A on the same chain must not restore the typed login.
+                [
+                    (A, Get, None, Challenge),
+                    (A, Get, Some(b"Basic Ym9iOnA="), MoveTo(B)),
+                    (B, Get, None, MoveTo(A)),
+                    (A, Get, None, Accept),
+                ]
+            },
+            FromUrl => {
+                want = Error("Authentication failed for '\(from)/r/'")
+                [
+                    (A, Get, None, Challenge),
+                    (A, Get, Some(b"Basic YWxpY2U6YQ=="), MoveTo(B)),
+                    (B, Get, None, Challenge),
+                    (B, Get, None, NoRetry),
+                ]
+            },
+            LaterChallenge => {
+                list.push(mut headers, "Authorization: Bearer first")
+                posts = 1
+                want = Error("RPC failed; HTTP 401 curl 22 The requested URL returned error: 401")
+                [
+                    (A, Get, Some(b"Bearer first"), MoveTo(B)),
+                    (B, Get, None, Accept),
+                    (B, Post, None, Challenge),
+                    (B, Post, None, NoRetry),
+                ]
+            },
+            RedirectPost => {
+                posts = 2
+                [
+                    (A, Get, None, Challenge),
+                    (A, Get, Some(b"Basic YWxpY2U6YQ=="), Accept),
+                    (A, Post, Some(b"Basic YWxpY2U6YQ=="), MoveTo(B)),
+                    (B, Post, None, Accept),
+                    (A, Post, Some(b"Basic YWxpY2U6YQ=="), Accept),
+                ]
+            },
+            Incomplete => {
+                user = "alice@"
+                [
+                    (A, Get, None, MoveTo(B)),
+                    (B, Get, None, Challenge),
+                    (B, Get, Some(b"Basic Ym9iOnA="), Accept),
+                ]
+            },
+        }
+        let mut found = git.settings.new()
+        let source = git.settings.source(mut found, "command line:")
+        for value in headers {
+            list.push(
+                mut found.rows,
+                git.settings.Row(
+                    key: "http.extraheader",
+                    value: Some(clone(value)),
+                    raw: None,
+                    source,
+                    scope: Command,
+                    line: 0,
+                ),
+            )
+        }
+        let keys = support_credentials.keys(root, ".", found, clock, err, login_source())
+        let link = result
+            .unwrap(https(
+            network,
+            clock,
+            tasks,
+            Roots(clone(roots)), "https://\(user)\(host_a)/r",
+            Anonymous,
+            take keys,
+            None,
+            false,
+            None,
+            Always,
+            true,
+            false,
+            None,
+        ))
+        let pair = Servers(
+            a: take a,
+            b: take b,
+            first: take from,
+            second: "https://127.0.0.1:\(second.port)",
+            clock,
+            chain: clone(chain),
+            key: secret.share(key),
+            visits: take visits,
+        )
+        let peer = task.spawn(tasks, bytes 524288, take pair, serve_redirects)
+        let got = exchange(take link, posts)
+        if let Error(Failed(causes) | Cancelled(causes)) = task.join(take peer) {
+            fail("\(name): \(std.task.causes_text(causes))")
+        }
+        if got != want {
+            match got {
+                Error(why) => fail("\(name): \(why)"),
+                Ok(()) => fail("\(name): expected a refusal"),
+            }
+        }
+    }
+}
