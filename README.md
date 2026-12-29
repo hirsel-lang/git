@@ -439,7 +439,7 @@ Where the file system lacks exclusive rename, the client links a finished file i
 
 Commands that change the worktree reserve room for the next index in `.git/index.room` before they change the first file. A full disk then stops the command with the files as they were, and `--continue` skips no step. This needs about 76 KiB free, where Git may manage with less.
 
-The client budgets 4 GiB for a command, including worker tasks and a small reserve for cleanup. Set `GIT_HIRSEL_MEMORY` to a positive number of bytes to lower the command limit. A refusal reports an error. If the operating system stops the process, check for other writers before removing a leftover lock and retrying.
+The client limits a command and its worker tasks to the machine’s memory reported by `/proc/meminfo`. Where that information is unavailable, there is no default command limit. Set `GIT_HIRSEL_MEMORY` to a positive number of bytes to override the limit in either direction. A refusal reports an error. If the operating system stops the process, check for other writers before removing a leftover lock and retrying.
 
 A command that breaks down unexpectedly prints its cause and source position on standard error and exits with status 101.
 
