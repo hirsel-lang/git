@@ -133,7 +133,10 @@ type PackReader {
     // Emptied lists for the next deltas, and larger ones for long records and bodies.
     spare: List[Bytes],
     wide: List[Bytes],
-    chain: List[(u64, Bytes)],
+    // The deltas between an object and the first base found: where each record is, and where its
+    // program ends in `programs`, which holds them one after another.
+    chain: List[(u64, u64)],
+    programs: Bytes,
     // How many objects a held reader has given.
     reads: u64,
     // Where the records end, once the pack is known to match its index.
@@ -209,6 +212,7 @@ fn open_pack(repo: Repository, pack: u64, pages: u64) -> Result[PackReader, Load
         spare: [],
         wide: [],
         chain: [],
+        programs: [],
         reads: 0,
         end: 0,
         head: PackPage(input: [], start: 0, last: false, used: 0),
@@ -740,8 +744,7 @@ fn record_start(mut reader: PackReader, pos: u64, width: u64) -> Result[RecordSt
     Ok(RecordStart(page, at, start, base: take base, size))
 }
 
-// Whether the first block of a record uses the fixed code. Its type follows two bytes of header.
-// Inflates the record at pos into a list, in place of what that held.
+// Inflates the record at pos to the end of a list.
 fn read_record(
     mut reader: PackReader,
     pos: u64,
@@ -767,7 +770,7 @@ fn read_record(
     }
     let mut from = at + head.start
     // The decoder copies in wide steps only while the output has this much spare room.
-    list.clear(mut out)
+    let begin = list.len(out)
     list.try_reserve(mut out, size + RECORD_SPARE) ?=> |_| "not enough memory for a Git object"
     loop {
         let step = std.flate.decode_step(mut decoder, mut out, reader.pages[page].input, from, have)
@@ -792,7 +795,7 @@ fn read_record(
             }
         }
     }
-    if list.len(out) != size {
+    if list.len(out) - begin != size {
         return Error("wrong Git pack record size")
     }
     Ok(())
@@ -878,35 +881,7 @@ fn recycle_pack_buffer(mut repo: Repository, take data: Bytes) {
     }
 }
 
-fn record_at_local(
-    width: u64,
-    mut decoder: Option[std.flate.Decoder],
-    mut reader: PackReader,
-    at: u64,
-    longest: u64,
-) -> Result[(Base, Bytes), LoadFault] waits {
-    let head = record_start(mut reader, at, width) ?=> |why| Invalid(clone(why))
-    if longest < NO_LIMIT {
-        if let Full(Blob) = head.base && head.size > longest {
-            return Error(TooLong)
-        }
-    }
-    let mut out = take_spare(mut reader)
-    record_with(mut decoder, mut reader, at, head, mut out)?
-    let RecordStart(base: take base, ..) = take head
-    Ok((take base, take out))
-}
-
-fn record_at(
-    mut repo: Repository,
-    mut reader: PackReader,
-    at: u64,
-    longest: u64,
-) -> Result[(Base, Bytes), LoadFault] waits {
-    record_at_local(repo.width, mut repo.decoder, mut reader, at, longest)
-}
-
-// The decoder stays in place, because it is large to move.
+// Puts the record at the end of `out`. The decoder stays in place, because it is large to move.
 fn record_with(
     mut cached: Option[std.flate.Decoder],
     mut reader: PackReader,
@@ -948,27 +923,37 @@ fn unpack(
     if depth > 128 {
         return Error(Invalid("Git delta chain too deep"))
     }
-    let (first, take body) = record_at(mut repo, mut reader, pos, longest)?
-    if let Full(kind) = first {
-        return Ok((Object(kind: clone(kind), body: take body), 0))
+    let mut head = record_start(mut reader, pos, repo.width) ?=> |why| Invalid(clone(why))
+    if longest < NO_LIMIT {
+        if let Full(Blob) = head.base && head.size > longest {
+            return Error(TooLong)
+        }
     }
-    let mut base = take first
-    let mut data = take body
     let mut chain = replace(mut reader.chain, [])
+    let mut programs = replace(mut reader.programs, [])
     let mut at = pos
     let (mut obj, mut height, mut own) = loop {
-        let next = match base {
-            Full(kind) => break (Object(kind: clone(kind), body: take data), 0u64, true),
-            Back(offset) => offset,
-            ById(id) => match locate(mut repo, id) {
-                Ok((pack, offset)) if pack == reader.pack => offset,
-                Ok(..) | Error(..) => {
-                    list.push(mut chain, (at, take data))
-                    break (load_once(mut repo, id, depth + 1, NO_LIMIT, check)?, 0u64, false)
-                },
+        let next = match view head.base {
+            Full(kind) => {
+                let mut body = spare_for(mut reader, head.size)
+                list.clear(mut body)
+                record_with(mut repo.decoder, mut reader, at, head, mut body)?
+                break (Object(kind: clone(kind), body: take body), 0u64, true)
             },
+            Back(offset) => {
+                read_program(mut repo.decoder, mut reader, at, head, mut chain, mut programs)?
+                offset
+            },
+            ById(id) => {
+                read_program(mut repo.decoder, mut reader, at, head, mut chain, mut programs)?
+                match locate(mut repo, id) {
+                    Ok((pack, offset)) if pack == reader.pack => offset,
+                    Ok(..) | Error(..) => {
+                        break (load_once(mut repo, id, depth + 1, NO_LIMIT, check)?, 0u64, false)
+                    },
+                }
+            }
         }
-        list.push(mut chain, (at, take data))
         if list.len(chain) > CHAIN {
             return Error(Invalid("Git delta chain too deep"))
         }
@@ -978,24 +963,23 @@ fn unpack(
             if list.len(chain) + height > CHAIN {
                 return Error(Invalid("Git delta chain too deep"))
             }
-            let (place, take data) = option.unwrap(list.pop(mut chain))
             let kind = clone(reader.bases[slot].kind)
-            let mut body: Bytes = []
-            apply_to_base(reader, repo.recent, slot, data, mut body)?
-            keep_spare(mut reader, take data)
+            let (place, start, end) = option.unwrap(last_program(mut chain))
+            let program = list.slice(programs, start, end)
+            let mut body = spare_for(mut reader, result_size(program))
+            apply_to_base(reader, repo.recent, slot, program, mut body)?
             at = place
             break (Object(kind: take kind, body: take body), height + 1, true)
         }
-        let (take parent, take read) = record_at(mut repo, mut reader, at, NO_LIMIT)?
-        base = take parent
-        data = take read
+        head = record_start(mut reader, at, repo.width) ?=> |why| Invalid(clone(why))
     }
     if list.len(chain) + height > CHAIN {
         return Error(Invalid("Git delta chain too deep"))
     }
-    while let Some((place, take data)) = list.pop(mut chain) {
-        let next = apply_delta(obj.body, data)?
-        keep_spare(mut reader, take data)
+    while let Some((place, start, end)) = last_program(mut chain) {
+        let program = list.slice(programs, start, end)
+        let mut next = spare_for(mut reader, result_size(program))
+        apply_delta_into(obj.body, program, mut next)?
         let source = replace(mut obj.body, take next)
         if own {
             keep_base(mut reader, repo.recent, at, obj.kind, source, height)
@@ -1005,7 +989,7 @@ fn unpack(
         at = place
         height += 1
     }
-    reader.chain = take chain
+    put_programs(mut reader, take chain, take programs)
     Ok((take obj, height))
 }
 
@@ -1036,6 +1020,7 @@ fn read_next_commit(
         return Ok(())
     }
     let mut body = replace(mut reader.next.body, [])
+    list.clear(mut body)
     record_with(mut decoder, mut reader, at, head, mut body)?
     reader.next.name = Some(object.identify(format, Commit, body))
     reader.next.body = take body
@@ -1088,20 +1073,6 @@ fn take_spare(mut reader: PackReader) -> Bytes {
     []
 }
 
-fn record_at_into(
-    width: u64,
-    mut decoder: Option[std.flate.Decoder],
-    mut reader: PackReader,
-    at: u64,
-    mut out: Bytes,
-) -> Result[Base, LoadFault] waits {
-    let head = record_start(mut reader, at, width) ?=> |why| Invalid(clone(why))
-    widen(mut reader, head.size, mut out)
-    record_with(mut decoder, mut reader, at, head, mut out)?
-    let RecordStart(base: take base, ..) = take head
-    Ok(take base)
-}
-
 // Unpacks an object whose delta chain stays within this pack into `out`, borrowing the reader in place.
 fn unpack_local_into(
     width: u64,
@@ -1123,6 +1094,7 @@ fn unpack_local_into(
         }
         let kind = clone(kind)
         widen(mut reader, head.size, mut out)
+        list.clear(mut out)
         record_with(mut decoder, mut reader, pos, head, mut out)?
         if kind == Commit {
             note_commit(mut reader, pos)
@@ -1132,30 +1104,28 @@ fn unpack_local_into(
     if let ById(_) = view head.base {
         return Ok(NeedRef)
     }
-    let mut data = take_spare(mut reader)
-    record_with(mut decoder, mut reader, pos, head, mut data)?
-    let RecordStart(base: take first, ..) = take head
-    let mut base = take first
+    let mut head = head
     let mut chain = replace(mut reader.chain, [])
+    let mut programs = replace(mut reader.programs, [])
     let mut at = pos
     let mut cur: Bytes = []
     let (kind, mut height) = loop {
-        let next = match base {
+        let next = match view head.base {
             Full(kind) => {
-                cur = take data
+                cur = spare_for(mut reader, head.size)
+                list.clear(mut cur)
+                record_with(mut decoder, mut reader, at, head, mut cur)?
                 break (clone(kind), 0u64)
             },
-            Back(offset) => offset,
-            ById(_) => {
-                keep_spare(mut reader, take data)
-                while let Some((_, take item)) = list.pop(mut chain) {
-                    keep_spare(mut reader, take item)
-                }
-                reader.chain = take chain
-                return Ok(NeedRef)
+            Back(offset) => {
+                read_program(mut decoder, mut reader, at, head, mut chain, mut programs)?
+                offset
             },
+            ById(_) => {
+                put_programs(mut reader, take chain, take programs)
+                return Ok(NeedRef)
+            }
         }
-        list.push(mut chain, (at, take data))
         if list.len(chain) > CHAIN {
             return Error(Invalid("Git delta chain too deep"))
         }
@@ -1165,52 +1135,81 @@ fn unpack_local_into(
             if list.len(chain) + base_height > CHAIN {
                 return Error(Invalid("Git delta chain too deep"))
             }
-            let (place, take delta_data) = option.unwrap(list.pop(mut chain))
-            let k = clone(reader.bases[slot].kind)
-            let size = result_size(delta_data)
+            let kind = clone(reader.bases[slot].kind)
+            let (place, start, end) = option.unwrap(last_program(mut chain))
+            let program = list.slice(programs, start, end)
+            let size = result_size(program)
             if list.is_empty(chain) {
                 widen(mut reader, size, mut out)
-                apply_to_base(reader, recent, slot, delta_data, mut out)?
-                keep_spare(mut reader, take delta_data)
-                reader.chain = take chain
-                return Ok(ReadyKind(take k, base_height + 1))
+                apply_to_base(reader, recent, slot, program, mut out)?
+                put_programs(mut reader, take chain, take programs)
+                return Ok(ReadyKind(take kind, base_height + 1))
             }
             cur = spare_for(mut reader, size)
-            apply_to_base(reader, recent, slot, delta_data, mut cur)?
-            keep_spare(mut reader, take delta_data)
+            apply_to_base(reader, recent, slot, program, mut cur)?
             at = place
-            break (take k, base_height + 1)
+            break (take kind, base_height + 1)
         }
-        let mut read = take_spare(mut reader)
-        let parent = record_at_into(width, mut decoder, mut reader, at, mut read)?
-        base = take parent
-        data = take read
+        head = record_start(mut reader, at, width) ?=> |why| Invalid(clone(why))
     }
     if list.len(chain) + height > CHAIN {
         return Error(Invalid("Git delta chain too deep"))
     }
-    while let Some((place, take delta_data)) = list.pop(mut chain) {
-        let size = result_size(delta_data)
+    while let Some((place, start, end)) = last_program(mut chain) {
+        let program = list.slice(programs, start, end)
+        let size = result_size(program)
         if list.is_empty(chain) {
             widen(mut reader, size, mut out)
-            apply_delta_into(cur, delta_data, mut out)?
-            keep_spare(mut reader, take delta_data)
+            apply_delta_into(cur, program, mut out)?
             keep_base(mut reader, recent, at, kind, cur, height)
-            keep_spare(mut reader, take cur)
             height += 1
             break
         }
         let mut next_body = spare_for(mut reader, size)
-        apply_delta_into(cur, delta_data, mut next_body)?
-        keep_spare(mut reader, take delta_data)
+        apply_delta_into(cur, program, mut next_body)?
         keep_base(mut reader, recent, at, kind, cur, height)
-        keep_spare(mut reader, take cur)
-        cur = take next_body
+        keep_spare(mut reader, replace(mut cur, take next_body))
         at = place
         height += 1
     }
-    reader.chain = take chain
+    keep_spare(mut reader, take cur)
+    put_programs(mut reader, take chain, take programs)
     Ok(ReadyKind(take kind, height))
+}
+
+// Reads a delta record and puts it on the chain.
+fn read_program(
+    mut decoder: Option[std.flate.Decoder],
+    mut reader: PackReader,
+    at: u64,
+    head: RecordStart,
+    mut chain: List[(u64, u64)],
+    mut programs: Bytes,
+) -> Result[(), LoadFault] waits {
+    record_with(mut decoder, mut reader, at, head, mut programs)?
+    list.push(mut chain, (at, list.len(programs)))
+    Ok(())
+}
+
+// Takes the delta that was read last off the chain: its record's place, and its program's range.
+fn last_program(mut chain: List[(u64, u64)]) -> Option[(u64, u64, u64)] noalloc {
+    let (place, end) = list.pop(mut chain)?
+    let left = list.len(chain)
+    let start = if left == 0 {
+        0u64
+    } else {
+        chain[left - 1].1
+    }
+    Some((place, start, end))
+}
+
+fn put_programs(mut reader: PackReader, take chain: List[(u64, u64)], take programs: Bytes) {
+    list.clear(mut chain)
+    reader.chain = take chain
+    if list.capacity(programs) <= WIDE_SIZE {
+        list.clear(mut programs)
+        reader.programs = take programs
+    }
 }
 
 fn update_cap(mut held: List[PackReader], at: u64) {
