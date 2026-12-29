@@ -443,7 +443,7 @@ The client budgets 4 GiB for a command, including worker tasks and a small reser
 
 A command that breaks down unexpectedly prints its cause and source position on standard error and exits with status 101.
 
-New repository folders use the umask by default. With `--shared=group` or `--shared=all` they get `02775`. Git can give the group setting fewer permissions for others under a restrictive umask. An explicit shared mode adds search permission for readers and setgid for group access. Credential store files are always `0600`. The config file of a clone, or of a repository made from a template, stays at `0600` when it holds a login, where Git gives it the umask's permissions. Two more things differ: Git makes objects, packs and commit graphs read-only, and keeps the mode of a config file it changes. This client leaves objects, packs and commit graphs writable by their owner and makes a changed config file `0600`, except `.gitmodules`.
+New repository folders use the umask by default. With `--shared=group` they grant the group full access and keep the umask’s permissions for others. With `--shared=all` they also grant others read and search permission. An explicit shared mode adds search permission for readers and setgid for group access. Credential store files are always `0600`. The config file of a clone, or of a repository made from a template, stays at `0600` when it holds a login, where Git gives it the umask's permissions. Two more things differ: Git makes objects, packs and commit graphs read-only, and keeps the mode of a config file it changes. This client leaves objects, packs and commit graphs writable by their owner and makes a changed config file `0600`, except `.gitmodules`.
 
 ## Development
 
