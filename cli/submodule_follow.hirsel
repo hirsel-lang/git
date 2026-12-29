@@ -13,6 +13,11 @@ pkg type Before {
     leaves: Option[String],
 }
 
+/// Which submodules are brought along when a command has moved the worktree: those whose recorded
+/// commit is another one now, all that are checked out, or all of them over their changes, with
+/// those that were in the index but not checked out.
+pkg type Following: key = Moved | All | Forced
+
 fn worktree_site(
     repo: git.repository.Repository,
     modules: support_modules.Modules,
@@ -79,10 +84,14 @@ pkg fn follow_before(
             None => true,
         }
         let mut moves = force && chosen
+        let mut goes_to: Option[git.object.Id] = None
         if let Some(tree) = next && chosen {
             match git.repository.resolve_object(mut repo, "\(git.object.hex(tree)):\(path)") {
                 Ok(there) => {
-                    moves = moves || there != id
+                    if there != id {
+                        moves = true
+                        goes_to = Some(take there)
+                    }
                 }
                 Error(_) => {
                     moves = true
@@ -107,11 +116,27 @@ pkg fn follow_before(
                     return support_errors.stop(mut diagnostics, status, "")
                 }
             }
-            if !force {
-                if let Some(why) = changed(modules, path, id, get, mut diagnostics)? {
-                    support_errors.show(mut diagnostics, "error: \(why)\n")
+        }
+        if let Some(to) = goes_to {
+            let mut aside = support_errors.new_diagnostics()
+            if let Ok(
+                Some(take inner),
+            ) = support_modules.opened_below(modules, path, get, mut aside) {
+                let support_modules.Inner(repo: take held, d: _, found: _, from: _) = take inner
+                let mut held = take held
+                if !git.repository.has(mut held, to)? {
+                    support_errors.show(
+                        mut diagnostics, "fatal: failed to unpack tree object \(git.object.hex(to))\nerror: Submodule '\(path)' could not be updated.\n",
+                    )
                     list.push(mut refused, clone(path))
+                    continue
                 }
+            }
+        }
+        if !force && (leaves != None || goes_to != None) {
+            if let Some(why) = changed(modules, path, id, goes_to, get, mut diagnostics)? {
+                support_errors.show(mut diagnostics, "error: \(why)\n")
+                list.push(mut refused, clone(path))
             }
         }
         list.push(mut out, Before(path: clone(path), id: clone(id), leaves: take leaves))
@@ -192,11 +217,33 @@ fn leaving(
     Ok(Some(clone(row.name)))
 }
 
-// Why the files of the submodule at `path`, which should have `recorded` checked out, may not go.
+// The files that differ between two commits, and whether the first one holds them.
+fn moving(
+    mut repo: git.repository.Repository,
+    from: git.object.Id,
+    to: git.object.Id,
+) -> Result[Map[git.object.Path, bool], String] waits {
+    let mut out: Map[git.object.Path, bool] = map.new()
+    let before = git.repository.tree_of(mut repo, from)?
+    let after = git.repository.tree_of(mut repo, to)?
+    for change in git.repository.tree_changes(
+        mut repo,
+        before,
+        after,
+        git.repository.whole_tree(),
+    )? {
+        map.insert(mut out, clone(change.path), change.before != None)
+    }
+    Ok(take out)
+}
+
+// Why the files of the submodule at `path`, which should have `recorded` checked out, may not go,
+// or may not become those of the commit `next`.
 fn changed(
     modules: support_modules.Modules,
     path: String,
     recorded: git.object.Id,
+    next: Option[git.object.Id],
     get: scoped fn(name: String) -> Result[String, String],
     mut diagnostics: support_errors.Diagnostics,
 ) -> Result[Option[String], String] waits {
@@ -213,7 +260,11 @@ fn changed(
         mut repo,
         d,
         whole,
-        NoFiles,
+        if next == None {
+            NoFiles
+        } else {
+            AllFiles
+        },
         0,
         git.repository.pass_modules,
     )?
@@ -222,12 +273,36 @@ fn changed(
     }
     let head = git.repository.head_id(mut repo)?
     let known = git.repository.has(mut repo, recorded)?
+    // Only the files that change on the way to another commit are in the way.
+    let mut touched: Option[Map[git.object.Path, bool]] = None
+    if let Some(to) = next {
+        let Some(head) = head else {
+            return Ok(None)
+        }
+        if !known || !git.repository.has(mut repo, to)? {
+            return Ok(None)
+        }
+        let planned = moving(mut repo, recorded, to)?
+        let mut left: Map[git.object.Path, bool] = map.new()
+        for (name, held) in moving(mut repo, head, to)? {
+            if map.contains(planned, name) {
+                map.insert(mut left, clone(name), held)
+            }
+        }
+        for name in rows.untracked {
+            if git.object.path(name) != None
+                && map.get(left, option.unwrap(git.object.path(name))) == Some(false) {
+                return Ok(Some(
+                    "Untracked working tree file '\(path)/\(git.repository.raw_text(name))' would be overwritten by merge.\nerror: Submodule '\(path)' could not be updated.",
+                ))
+            }
+        }
+        touched = Some(take left)
+    }
     if let Some(head) = head && known && head != recorded {
-        let ours = git.repository.tree_of(mut repo, head)?
-        let theirs = git.repository.tree_of(mut repo, recorded)?
-        for change in git.repository.tree_changes(mut repo, ours, theirs, whole)? {
-            if change.before != None {
-                let name = git.repository.raw_text(git.object.path_bytes(change.path))
+        for (changed_path, held) in moving(mut repo, head, recorded)? {
+            if held && within(touched, changed_path) {
+                let name = git.repository.raw_text(git.object.path_bytes(changed_path))
                 return Ok(Some(
                     "Entry '\(path)/\(name)' would be overwritten by merge. Cannot merge.\nerror: Submodule '\(path)' could not be updated.",
                 ))
@@ -235,37 +310,50 @@ fn changed(
         }
     }
     for row in rows.tracked {
-        if let Some(status) = row.unstaged && status != Deleted {
+        if let Some(status) = row.unstaged && within(touched, row.path) {
             let name = git.repository.raw_text(git.object.path_bytes(row.path))
+            // A folder in the place of a file isn't a file that is gone.
+            let spot = support_config.beside(place, name)
+            if status == Deleted && option.is_none(support_modules.folder(modules.grant, spot)?) {
+                continue
+            }
             return Ok(Some(
                 "Entry '\(path)/\(name)' not uptodate. Cannot merge.\nerror: Submodule '\(path)' could not be updated.",
             ))
         }
+    }
+    if next != None {
+        return Ok(None)
     }
     let below = support_modules.start(modules.grant, place, modules.overrides, found, Nothing)
     for (name, id) in gitlinks(mut repo)? {
         if git.repository.linked_below(modules.grant, place, name)? != None {
             continue
         }
-        if let Some(why) = changed(below, name, id, get, mut diagnostics)? {
+        if let Some(why) = changed(below, name, id, None, get, mut diagnostics)? {
             return Ok(Some(why))
         }
     }
     Ok(None)
 }
 
+fn within(touched: Option[Map[git.object.Path, bool]], name: git.object.Path) -> bool {
+    match touched {
+        Some(names) => map.contains(names, name),
+        None => true,
+    }
+}
+
 /// Brings the submodules along after a command has moved the worktree: clears those that left the
-/// index, checks out those that came to it, and moves the others to their commits. `every` also
-/// brings back the ones that were in the index but not checked out. With `from`, the worktree was
-/// taken from that tree, which stands in for the index.
+/// index, checks out those that came to it, and moves the others to their commits as `how` says.
+/// With `from`, the worktree was taken from that tree, which stands in for the index.
 pkg fn follow_after(
     mut repo: git.repository.Repository,
     mut modules: support_modules.Modules,
     before: List[Before],
     from: Option[git.object.Id],
     filter: Option[git.repository.Pathspec],
-    force: bool,
-    every: bool,
+    how: Following,
     get: scoped fn(name: String) -> Result[String, String],
     inside: Inside,
     mut diagnostics: support_errors.Diagnostics,
@@ -273,6 +361,7 @@ pkg fn follow_after(
     if git.repository.config_switch(repo, "core.bare")? == Some(true) {
         return Ok(())
     }
+    let force = how == Forced
     let links = support_submodule_recurse.links_in(mut repo, modules.grant, modules.root, from)?
     let mut now: Map[String, git.object.Id] = map.new()
     for (path, id) in links {
@@ -287,8 +376,14 @@ pkg fn follow_after(
             }
         }
     }
+    let mut due: List[(String, git.object.Id)] = []
+    for (path, id) in links {
+        if how != Moved || map.get(known, path) != Some(id) {
+            list.push(mut due, (clone(path), clone(id)))
+        }
+    }
     sync_worktree_submodules(
-        links,
+        due,
         modules.grant,
         modules.root,
         modules.overrides,
@@ -304,7 +399,7 @@ pkg fn follow_after(
                 continue
             }
         }
-        if every || map.get(known, path) != Some(id) {
+        if force || map.get(known, path) != Some(id) {
             attach(repo, mut modules, path, id, force, get, inside, mut diagnostics)?
         }
     }
