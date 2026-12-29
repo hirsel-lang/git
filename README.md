@@ -437,6 +437,8 @@ A tree-changing checkout saves original files below a fresh `.git/checkout-*` di
 
 Commands that change the worktree reserve room for the next index in `.git/index.room` before they change the first file. A full disk then stops the command with the files as they were, and `--continue` skips no step. This needs about 76 KiB free, where Git may manage with less.
 
+The client budgets 4 GiB for a command, including worker tasks and a small reserve for cleanup. Set `GIT_HIRSEL_MEMORY` to a positive number of bytes to lower the command limit. A refusal reports an error. If the operating system stops the process, check for other writers before removing a leftover lock and retrying.
+
 A command that breaks down unexpectedly prints its cause and source position on standard error and exits with status 101.
 
 New repository folders use the umask by default. With `--shared=group` or `--shared=all` they get `02775`. Git can give the group setting fewer permissions for others under a restrictive umask. An explicit shared mode adds search permission for readers and setgid for group access. Credential store files are always `0600`. The config file of a clone, or of a repository made from a template, stays at `0600` when it holds a login, where Git gives it the umask's permissions. Two more things differ: Git makes objects, packs and commit graphs read-only, and keeps the mode of a config file it changes. This client leaves objects, packs and commit graphs writable by their owner and makes a changed config file `0600`, except `.gitmodules`.
