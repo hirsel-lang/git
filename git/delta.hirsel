@@ -27,7 +27,7 @@ pub fn sizes(program: Bytes, mut pos: u64) -> Result[(u64, u64), Fault] noalloc 
 // Past this size, a result is reserved only when the instructions make all of it.
 const ROOMY: u64 = 1048576
 
-fn made(program: Bytes, start: u64) -> u64 noalloc {
+fn promised(program: Bytes, start: u64) -> u64 noalloc {
     let mut pos = start
     let mut total = 0u64
     while pos < list.len(program) {
@@ -65,6 +65,41 @@ pub fn apply(base: Bytes, program: Bytes, limit: u64) -> Result[Bytes, Fault] {
     Ok(take out)
 }
 
+// By the low seven bits of a copy opcode: how many bits of offset follow, how many bits of size
+// (from bit 8) and how many bytes in all (from bit 16). 0 when a present byte follows an absent one,
+// or none is present.
+fn field_widths() -> Inline[u32, 128] noalloc {
+    let mut widths: Inline[u32, 128] = [0; 128]
+    for offset in 0u32 .. 5 {
+        for size in 0u32 .. 4 {
+            if offset + size > 0 {
+                let present: u32 = ((1 << offset) - 1) | (((1 << size) - 1) << 4)
+                widths[
+                    int.widen(present)
+                ] = (8 * offset) | ((8 * size) << 8) | ((offset + size) << 16)
+            }
+        }
+    }
+    widths
+}
+
+const FIELDS: Inline[u32, 128] = field_widths()
+
+fn fields(program: Bytes, mut pos: u64, op: u8) -> Result[(u64, u64), Fault] noalloc {
+    let mut all = 0u64
+    let mut kept: u64 = int.widen(op & 127)
+    while kept != 0 {
+        if pos == list.len(program) {
+            return Error(Truncated)
+        }
+        let part: u64 = int.widen(program[pos])
+        all |= part << (8 * int.widen(int.trailing_zeros(kept)))
+        pos += 1
+        kept &= kept - 1
+    }
+    Ok((all & 0xffffffff, all >> 32))
+}
+
 pub fn apply_into(base: Bytes, program: Bytes, limit: u64, mut out: Bytes) -> Result[(), Fault] {
     let mut pos = 0u64
     // Two two-byte sizes have alternating continuation bits.
@@ -84,67 +119,91 @@ pub fn apply_into(base: Bytes, program: Bytes, limit: u64, mut out: Bytes) -> Re
     if source != list.len(base) {
         return Error(Base)
     }
-    if length > ROOMY && made(program, pos) != length {
+    if length > ROOMY && promised(program, pos) != length {
         return Error(Short)
     }
-    list.clear(mut out)
-    if length > list.capacity(out) {
-        list.try_reserve(mut out, length) ?=> |_| Memory
+    // The result keeps its full length from here on, so whole lanes can be stored inside it.
+    let used = list.len(out)
+    if length > used {
+        if length > list.capacity(out) {
+            list.try_reserve(mut out, length - used) ?=> |_| Memory
+        }
+        list.fill(mut out, length - used, 0u8)
+    } else if length < used {
+        list.truncate(mut out, length)
     }
+    let mut made = 0u64
+    let mut left = length
     while pos < list.len(program) {
         let op = program[pos]
         pos += 1
-        let left = length - list.len(out)
+        let rest = list.len(program) - pos
         if op < 128 {
             let n: u64 = int.widen(op)
-            if n == 0 || n > list.len(program) - pos || n > left {
+            if n == 0 || n > rest || n > left {
                 return Error(Insertion)
             }
-            list.append(mut out, list.slice(program, pos, pos + n))
-            pos += n
-        } else {
-            let offset = op & 15
-            let size = (op >> 4) & 7
-            // With no holes in either field, the packed bytes already have little-endian order.
-            let (
-                at,
-                count,
-            ) = if list.len(program) - pos >= 8
-                && (offset & (offset + 1)) == 0
-                && (size & (size + 1)) == 0 {
-                let word = list.word_le::[u64](program, pos)
-                let low: u64 = int.widen(int.count_ones(offset))
-                let high: u64 = int.widen(int.count_ones(size))
-                pos += low + high
-                (word & ((1u64 << (8 * low)) - 1), (word >> (8 * low)) & ((1u64 << (8 * high)) - 1))
-            } else {
-                let mut fields = 0u64
-                let mut kept: u64 = int.widen(op & 127)
-                while kept != 0 {
-                    if pos == list.len(program) {
-                        return Error(Truncated)
-                    }
-                    let part: u64 = int.widen(program[pos])
-                    fields |= part << (8 * int.widen(int.trailing_zeros(kept)))
-                    pos += 1
-                    kept &= kept - 1
+            let room = order.min(left, rest)
+            if n <= 16 && room >= 16 {
+                let a: Simd[u8, 16] = list.lanes(program, pos)
+                list.set_lanes(mut out, made, a)
+            } else if room >= 128 {
+                let a: Simd[u8, 32] = list.lanes(program, pos)
+                list.set_lanes(mut out, made, a)
+                if n > 32 {
+                    let b: Simd[u8, 32] = list.lanes(program, pos + 32)
+                    let c: Simd[u8, 32] = list.lanes(program, pos + 64)
+                    let d: Simd[u8, 32] = list.lanes(program, pos + 96)
+                    list.set_lanes(mut out, made + 32, b)
+                    list.set_lanes(mut out, made + 64, c)
+                    list.set_lanes(mut out, made + 96, d)
                 }
-                let at = fields & 0xffffffff
-                let count = fields >> 32
-                (at, count)
+            } else if n <= 16 && made + n >= 16 && pos + n >= 16 {
+                let old: Simd[u8, 16] = list.lanes(out, made + n - 16)
+                let fresh: Simd[u8, 16] = list.lanes(program, pos + n - 16)
+                let ordinals: Simd[
+                    u8,
+                    16,
+                ] = simd.from([0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+                let keep = simd.lt(ordinals, simd.splat(int.narrow(16 - n)))
+                list.set_lanes(mut out, made + n - 16, (old & keep) | (fresh & ~keep))
+            } else {
+                list.copy_from_slice(mut out, made, list.slice(program, pos, pos + n))
+            }
+            pos += n
+            made += n
+            left -= n
+        } else {
+            let widths: u64 = int.widen(FIELDS[int.widen(op & 127)])
+            let (at, count) = if widths != 0 && rest >= 8 {
+                let word = list.word_le::[u64](program, pos)
+                let low = widths & 63
+                let high = (widths >> 8) & 63
+                pos += widths >> 16
+                (word & ((1u64 << low) - 1), (word >> low) & ((1u64 << high) - 1))
+            } else {
+                fields(program, mut pos, op)?
             }
             let n = if count == 0 {
                 65536u64
             } else {
                 count
             }
-            if n > left || at > source || n > source - at {
+            let end = at + n
+            if n > left || end > source {
                 return Error(Copy)
             }
-            list.append(mut out, list.slice(base, at, at + n))
+            if n <= 16 && left >= 16 && source - at >= 16 {
+                let a: Simd[u8, 16] = list.lanes(base, at)
+                list.set_lanes(mut out, made, a)
+            } else {
+                list.copy_from_slice(mut out, made, list.slice(base, at, end))
+            }
+            made += n
+            left -= n
         }
     }
-    if list.len(out) != length {
+    if left != 0 {
         return Error(Short)
     }
     Ok(())
