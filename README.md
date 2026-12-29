@@ -215,6 +215,7 @@ A few things differ from Git on purpose. The table names the smaller ones.
 - Commands that store or transfer objects (`fetch`, `push`, `pack-objects`, `repack`, `gc`, `maintenance run`, `bundle create`, `archive` and checkout) check object content against its ID.
 - Where Git would delete or overwrite an untracked, ignored or edited file without asking, this client usually refuses first. The sections below name the cases.
 - A command that would put a file in the place of the folder it runs in is refused, as in Git. This client also refuses when it runs in a folder further below, and under `merge -s resolve`.
+- `switch`, `checkout`, `merge`, `reset --keep`, `read-tree -m` and `switch --orphan` refuse when a file would replace the folder of a newly added file, or when that folder has replaced a file they delete. Git drops the added file.
 - No pack bitmap is written for a shallow repository. Stock `repack -b` writes one there, which would be wrong once more history is fetched.
 - When a `reference-transaction` hook refuses a `rebase`, the worktree is unchanged and no `.git/rebase-merge` is left behind.
 - `gc`, `prune` and `repack` delete nothing when a `gc.recentObjectsHook` command fails or prints anything but full object names. `gc --prune=now` asks the hook too.
