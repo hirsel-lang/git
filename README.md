@@ -218,6 +218,8 @@ A few things differ from Git on purpose. The table names the smaller ones.
 - `switch`, `checkout`, `merge`, `reset --keep`, `read-tree -m` and `switch --orphan` refuse when a file would replace the folder of a newly added file, or when that folder has replaced a file they delete. Git drops the added file.
 - No pack bitmap is written for a shallow repository. Stock `repack -b` writes one there, which would be wrong once more history is fetched.
 - When a `reference-transaction` hook refuses a `rebase`, the worktree is unchanged and no `.git/rebase-merge` is left behind.
+- `rebase --continue` and `--skip` refuse while a merge that staged nothing waits, such as one from `merge -s ours --no-commit`. Git drops that merge without a word.
+- Switching to another branch while a rebase waits and then running `rebase --continue` leaves that branch where it is. Git moves it along with the steps.
 - `gc`, `prune` and `repack` delete nothing when a `gc.recentObjectsHook` command fails or prints anything but full object names. `gc --prune=now` asks the hook too.
 - A `trailer` setting without a value is refused by name, where Git aborts.
 - `cherry-pick` and `revert` without `-n` are refused while the message of an open merge holds more than Git's own one-line title. Git deletes that message.
