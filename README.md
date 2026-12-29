@@ -479,8 +479,10 @@ and compare commit IDs, packed reads, clone results, patches and index rows.
 loopback `sshd` and a TLS-wrapped stock `git http-backend` (needs `sshd`, and on
 Linux `openssl`; keys and logs go under `target/servers.*`; SSH only on macOS).
 `make native-tree` and `make native-interop` build and compare `tools/native_tree`
-against stock Git. On Linux x86-64 with `strace`, `make receive-crash` injects
-`SIGKILL` at each publication step of `receive-pack` (also run in Linux x86-64 CI).
+against stock Git. On Linux x86-64 with `strace`, `make crash` injects `SIGKILL`
+at each publication step of `receive-pack` and at each rename and removal of
+commands that need several, and prunes in the middle of a commit (also run in
+Linux x86-64 CI).
 `make verification` runs `tools/wording`, `proofs/git/replay` and `perf` against
 the same library sources and leaves the release fixture at `target/git-fixture`
 (the Lean and TLA+ proofs in [proofs/git/README.md](proofs/git/README.md) run separately).

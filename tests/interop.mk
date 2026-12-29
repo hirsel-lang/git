@@ -262,8 +262,13 @@ pack-interop: stock-git
 # Stock links the same three files (a .keep goes first for packs). A stale .keep costs one retry.
 # The last three exclusive opens on an uninterrupted push lock main, other and HEAD. The client opens with
 # openat2, whose flags strace cannot read there; the fcntl right after an exclusive open names them.
-.PHONY: receive-crash
-receive-crash: stock-git
+#
+# The rest is about the client's own commands. SIGKILL precedes each rename and each removal in turn,
+# until a run ends without one. The locks left behind are taken away, as a user of Git has to do. Then
+# the same command, its --abort or `reset --hard` must finish, with nothing lost. At the end, objects that only an old
+# commit holds are pruned from a hook, just when a new commit has taken them up.
+.PHONY: crash
+crash: stock-git
 	@set -eu; \
 	client=$$(cd "$$(dirname "$$CLIENT")" && pwd)/$$(basename "$$CLIENT"); \
 	temp=$$(mktemp -d); temp=$$(cd "$$temp" && pwd -P); \
@@ -391,4 +396,60 @@ receive-crash: stock-git
 			done; \
 		done; \
 		rm -rf src base; \
+	done; \
+	export client; mkdir own; cd own; mkdir locks; at=0; \
+	remote_law() { \
+		if git -C "$$work" config remote.origin.url >out; then "$$client" -C "$$work" remote remove origin; fi; \
+		test -z "$$(git -C "$$work" for-each-ref refs/remotes)"; \
+	}; \
+	merge_law() { \
+		if test -f "$$work/.git/MERGE_HEAD"; then "$$client" -C "$$work" merge --abort >out 2>&1; \
+		elif test "$$(git -C "$$work" log -1 --format=%s)" = three && git -C "$$work" rev-parse -q --verify MERGE_AUTOSTASH >out; then \
+			"$$client" -C "$$work" reset -q --hard 2>out; \
+		fi; \
+		if ! grep -q edited "$$work/file"; then git -C "$$work" stash show -p | grep -q edited; fi; \
+	}; \
+	revert_law() { \
+		if test -d "$$work/.git/sequencer"; then "$$client" -C "$$work" revert --abort; git -C "$$work" diff --exit-code HEAD; fi; \
+	}; \
+	halt() { \
+		base=$$1; law=$$2; first=$$at; shift 2; \
+		for call in renameat2 unlinkat; do \
+			n=0; \
+			while \
+				n=$$((n + 1)); at=$$((at + 1)); work=work.$$at; point="$$refs $$* $$call $$n"; cp -a "$$base" "$$work"; \
+				strace -f -qq -o trace -e trace="$$call" -e inject="$$call:signal=SIGKILL:when=$$n" "$$client" -C "$$work" "$$@" >out 2>&1 || :; \
+				grep -q 'killed by SIGKILL' trace; \
+			do \
+				find "$$work/.git" -name '*.lock' -exec mv --backup=numbered -t locks {} +; \
+				"$$law"; git -C "$$work" fsck --no-dangling 2>err; \
+			done; \
+			printf '%s %s killed before %s calls of %s\n' "$$refs" "$$1" "$$((n - 1))" "$$call"; \
+		done; \
+		test "$$((at - first))" -gt 2; \
+	}; \
+	for refs in files reftable; do \
+		src=src.$$refs; git init -q --ref-format="$$refs" -b main "$$src"; \
+		for text in one two three; do echo "$$text" >"$$src/file"; git -C "$$src" add file; git -C "$$src" commit -qm "$$text"; done; \
+		git -C "$$src" checkout -q -b side HEAD~2; echo side >"$$src/other"; git -C "$$src" add other; git -C "$$src" commit -qm side; \
+		git -C "$$src" checkout -q main; git clone -q --ref-format="$$refs" "$$src" "clone.$$refs"; \
+		halt "clone.$$refs" remote_law remote remove origin; \
+		cp -a "$$src" "stopped.$$refs"; git -C "stopped.$$refs" revert --no-edit HEAD~1 HEAD >out 2>&1 || :; \
+		halt "stopped.$$refs" revert_law revert --quit; \
+		echo edited >>"$$src/file"; halt "$$src" merge_law merge -q --autostash side; \
+	done; \
+	for where in loose packed; do \
+		for when in now 2.weeks.ago; do \
+			point="prune $$where $$when"; work=prune.$$where.$$when; git init -q -b main "$$work"; \
+			mkdir "$$work/folder"; echo one >"$$work/folder/file"; git -C "$$work" add .; git -C "$$work" commit -qm one; \
+			echo two >"$$work/folder/file"; git -C "$$work" commit -qam two; \
+			if test "$$where" = packed; then git -C "$$work" repack -adq; fi; \
+			git -C "$$work" reset -q --hard HEAD~1; git -C "$$work" reflog expire --expire=now --all; git -C "$$work" update-ref -d ORIG_HEAD; \
+			find "$$work/.git/objects" -type f -exec touch -t 202001010000 {} +; \
+			if test "$$where" = packed; then set -- repack -d -q --cruft --cruft-expiration="$$when"; else set -- prune --expire="$$when"; fi; \
+			printf '#!/bin/sh\n"$$client" %s\necho "[GNUPG:] SIG_CREATED " >&2\necho "-----BEGIN PGP SIGNATURE-----"\necho "-----END PGP SIGNATURE-----"\n' "$$*" >"$$work/.git/sign"; \
+			chmod +x "$$work/.git/sign"; git -C "$$work" config gpg.program "$$PWD/$$work/.git/sign"; \
+			echo two >"$$work/folder/file"; "$$client" -C "$$work" commit -S -qam again; \
+			git -C "$$work" fsck --no-dangling; printf '%s passed\n' "$$point"; \
+		done; \
 	done
