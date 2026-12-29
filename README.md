@@ -435,7 +435,7 @@ Only the configuration and operations described here are supported. The client c
 
 A tree-changing checkout saves original files below a fresh `.git/checkout-*` directory before creating their replacements. An interruption can leave both that directory and Git lock files. Keep the saved files until you have compared them with HEAD, the index and your working files. The client never removes another checkout’s locks. Library callers with a plain directory grant cannot inspect or create executables or links. Checkout refuses mode changes that require missing rights before replacing any file.
 
-Where the file system lacks exclusive rename, the client links a finished file into place before removing its old name. Without hard links it claims the new name with an empty file first. Folder moves on these systems move entries one by one. An interruption can leave both names, an empty claim or a partly moved folder.
+Where the file system lacks exclusive rename, the client links a finished file into place before removing its old name. Without hard links it claims the new name with an empty file first. Objects and packs need no claim, since their names identify their content: there it renames once the name is free. Folder moves on these systems move entries one by one. An interruption can leave both names, an empty claim or a partly moved folder.
 
 Commands that change the worktree reserve room for the next index in `.git/index.room` before they change the first file. A full disk then stops the command with the files as they were, and `--continue` skips no step. This needs about 76 KiB free, where Git may manage with less.
 
