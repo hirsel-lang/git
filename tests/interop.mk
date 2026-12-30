@@ -158,7 +158,7 @@ exchange-interop: stock-git
 hooks-interop: stock-git $(if $(WORDING),,wording)
 	@set -eu; \
 	wording=$$(cd "$$(dirname "$(or $(WORDING),target/wording)")" && pwd)/wording; \
-	test -x "$$CLIENT" || { echo "No client at $$CLIENT: run make install or set CLIENT" >&2; exit 1; }; \
+	test -f "$$CLIENT" -a -x "$$CLIENT" || { echo "No client at $$CLIENT: run make install or set CLIENT" >&2; exit 1; }; \
 	client=$$(cd "$$(dirname "$$CLIENT")" && pwd)/$$(basename "$$CLIENT"); \
 	export JOBS=2; \
 	sh tests/hooks.sh "$$client" "$$PWD/tests/hooks.txt" sha1 & first=$$!; \

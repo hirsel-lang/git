@@ -40,7 +40,7 @@ $(CASES): case-%:
 			"$(MAKE)" -f "$(firstword $(MAKEFILE_LIST))" --no-print-directory "$@"; \
 	fi; \
 	case=$*; \
-	test -x "$$CLIENT" || { echo "No client at $$CLIENT: run make install or set CLIENT" >&2; exit 1; }; \
+	test -f "$$CLIENT" -a -x "$$CLIENT" || { echo "No client at $$CLIENT: run make install or set CLIENT" >&2; exit 1; }; \
 	client=$$(cd "$$(dirname "$$CLIENT")" && pwd)/$$(basename "$$CLIENT"); \
 	tables=$$PWD/tests; \
 	wording=$$(cd "$$(dirname "$(or $(WORDING),target/wording)")" && pwd)/wording; \
