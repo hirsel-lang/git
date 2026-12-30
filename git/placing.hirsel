@@ -375,8 +375,39 @@ fn context_sizes(edit: Fragment) -> (u64, u64) {
 
 fn corrected_line(rules: WhitespaceRules, line: Bytes) -> Bytes {
     let mut out: Bytes = []
+    if list.is_empty(line) {
+        return out
+    }
     let _ = fix_whitespace(rules, line, mut out)
     take out
+}
+
+// Whether the lines looked for stand at `pos` as the patch gives them. A last one without a line
+// end also fits a line with only whitespace after it.
+fn fits_exactly(file: PatchText, pos: u64, old: OldLines, window: SearchWindow) -> bool {
+    let size = old.count - window.skip - window.omit
+    if size > list.len(file.rows) - pos {
+        return false
+    }
+    for i in 0 .. size {
+        let (a, b, busy) = file.rows[pos + i]
+        if busy {
+            return false
+        }
+        let line = list.slice(file.body, a, b)
+        let text = old_line(old, window.skip + i)
+        if line == text {
+            continue
+        }
+        if i + 1 < size
+            || window.ending
+            || list.ends_with(text, b"\n")
+            || !list.starts_with(line, text)
+            || !only_space(list.slice(line, list.len(text), list.len(line))) {
+            return false
+        }
+    }
+    true
 }
 
 fn fits_window(
@@ -404,6 +435,17 @@ fn fits_window(
                 return false
             }
         }
+        // Blank lines alone don't show where the file ends.
+        let mut found = false
+        for i in 0 .. used {
+            found = found || !only_space(old_line(old, window.skip + i))
+        }
+        if !found {
+            return false
+        }
+    }
+    if fits_exactly(file, pos, old, window) {
+        return true
     }
     for i in 0 .. used {
         let (a, b, busy) = file.rows[pos + i]
@@ -413,12 +455,6 @@ fn fits_window(
         let line = list.slice(file.body, a, b)
         let text = old_line(old, window.skip + i)
         if line == text {
-            continue
-        }
-        if i + 1 == size
-            && !window.ending
-            && list.ends_with(line, b"\n")
-            && list.slice(file.body, a, b - 1) == text {
             continue
         }
         if fit.loose {
@@ -474,7 +510,11 @@ fn nearest_window(
     None
 }
 
-// Where each line of one side of a hunk starts and ends in the text of that side.
+// With `--inaccurate-eof` both sides lose their last line end, if both have one once corrected.
+fn trims_end(edit: Fragment) -> bool noalloc {
+    edit.trim_lf && list.ends_with(edit.old, b"\n") && list.ends_with(edit.replacement, b"\n")
+}
+
 // Where the lines of one side of a hunk start in the text of that side, and where the last ends.
 fn hunk_rows(edit: Fragment, side: u8) -> List[u64] {
     let text = if side == b'+' {
@@ -486,21 +526,21 @@ fn hunk_rows(edit: Fragment, side: u8) -> List[u64] {
     list.reserve(mut ends, list.len(edit.rows) + 1)
     list.push(mut ends, 0)
     lines_after(mut ends, text, 0, list.len(text))
-    if list.ends_with(edit.rows, b"\\") {
-        let mut count = 1u64
-        for code in edit.rows {
-            if code == side || code == b' ' {
-                count += 1
-            }
-        }
-        let last = ends[list.len(ends) - 1]
-        while list.len(ends) < count {
-            list.push(mut ends, last)
+    // Correction can leave nothing of a last line without a line end. It is a line all the same.
+    let mut total = 1u64
+    for code in edit.rows {
+        if code == side || code == b' ' {
+            total += 1
         }
     }
+    let last = ends[list.len(ends) - 1]
+    while list.len(ends) < total {
+        list.push(mut ends, last)
+    }
     let count = list.len(ends) - 1
-    if edit.trim_lf && count > 0 && ends[count] > ends[count - 1] {
+    if trims_end(edit) {
         ends[count] -= 1
+        ends[count - 1] = order.min(ends[count - 1], ends[count])
     }
     take ends
 }
@@ -530,7 +570,7 @@ fn locate_edit(
         }
         if height <= option.unwrap_or(fit.context, height) {
             let mut wanted = clone(edit.old)
-            if edit.trim_lf {
+            if trims_end(edit) {
                 let _ = list.pop(mut wanted)
             }
             list.push(mut said.notes, HunkMissed(HunkSearch(number, wanted: take wanted)))
@@ -552,28 +592,58 @@ fn locate_edit(
     }
 }
 
-// Whether the lines of a window are the hunk's own, byte for byte. If not, all of them are corrected.
-fn fits_exactly(file: PatchText, pos: u64, old: OldLines, window: SearchWindow) -> bool {
-    let size = old.count - window.skip - window.omit
-    if size > list.len(file.rows) - pos {
-        return false
-    }
-    for i in 0 .. size {
-        let (a, b, _) = file.rows[pos + i]
-        let text = old_line(old, window.skip + i)
-        let unended = i + 1 == size && b > a && list.slice(file.body, a, b - 1) == text
-        if list.slice(file.body, a, b) != text && !unended {
-            return false
-        }
-    }
-    true
+// What stands in the result for the old lines of a hunk that does not fit exactly.
+type KeptLines {
+    text: Bytes,
+    // Where each starts, and where the last ends.
+    ends: List[u64],
 }
 
-// The lines that take the place of a window, as their ends in the text of the file, to which this
-// adds what the hunk brings.
+// The lines of the file where a hunk goes, then those that the hunk has past the end of the file,
+// all corrected where they are to be. They count as they read one after the other: one without a
+// line end takes in the next, and one of which nothing is left is none. None for an exact fit.
+fn kept_lines(
+    file: PatchText,
+    pos: u64,
+    old: OldLines,
+    window: SearchWindow,
+    fit: Fit,
+    rules: Option[WhitespaceRules],
+) -> Option[KeptLines] {
+    if fits_exactly(file, pos, old, window) {
+        return None
+    }
+    let mut text: Bytes = []
+    for i in window.skip .. (old.count - window.omit) {
+        let at = pos + i - window.skip
+        let line = if at < list.len(file.rows) {
+            let (a, b, _) = file.rows[at]
+            list.slice(file.body, a, b)
+        } else {
+            old_line(old, i)
+        }
+        if let Some(style) = rules && fit.whitespace == Fix && !fit.loose {
+            list.append(mut text, corrected_line(style, line))
+        } else {
+            list.append(mut text, line)
+        }
+    }
+    let mut ends: List[u64] = [0]
+    lines_after(mut ends, text, 0, list.len(text))
+    Some(KeptLines(text: take text, ends: take ends))
+}
+
+fn append_patch_line(mut file: PatchText, line: Bytes, mut rows: List[(u64, u64)]) {
+    let start = list.len(file.body)
+    list.append(mut file.body, line)
+    list.push(mut rows, (start, list.len(file.body)))
+}
+
 fn render_edit(
     mut file: PatchText,
     pos: u64,
+    covered: u64,
+    kept: Option[KeptLines],
     old: OldLines,
     edit: Fragment,
     window: SearchWindow,
@@ -581,115 +651,107 @@ fn render_edit(
     rules: Option[WhitespaceRules],
     mut said: PatchNotes,
 ) -> List[(u64, u64)] {
-    let base = list.len(file.body)
-    list.append(mut file.body, edit.replacement)
-    let ends = hunk_rows(edit, b'+')
-    let mut result: List[(u64, u64)] = []
-    list.reserve(mut result, list.len(ends))
-    for i in 1u64 .. list.len(ends) {
-        list.push(mut result, (base + ends[i - 1], base + ends[i]))
-    }
-    if list.is_empty(edit.rows) {
-        return take result
-    }
-    let reached = pos + old.count - window.skip - window.omit
-    let last = reached >= list.len(file.rows)
-    // The line of the patch for each added row, and zero for the others. Only the end of the file needs it.
-    let mut added: List[u64] = []
-    if last {
-        list.reserve(mut added, list.len(edit.rows))
-    }
-    let exact = fits_exactly(file, pos, old, window)
-    let corrected = fit.whitespace == Fix && !fit.loose && !exact
-    // Where the rows after the last removed line begin.
-    let mut fresh = 0u64
-    let mut input = 0u64
-    let mut output = 0u64
-    let mut source = edit.at
-    for code in edit.rows {
-        source += 1
-        if code == b'+' {
-            if last {
-                list.push(mut added, source)
+    let first = window.skip
+    let last = old.count - window.omit
+    let mut old_at = 0u64
+    let mut new_at = 0u64
+    let mut rows: List[(u64, u64)] = []
+    let new_ends = hunk_rows(edit, b'+')
+    let mut blank_added = 0u64
+    // Context past the lines that are kept. It is written as the patch has it.
+    let mut unkept = 0u64
+    let reaches_end = pos + covered == list.len(file.rows)
+    if let Some(style) = rules && style.file_end && reaches_end && fit.whitespace != Ignore {
+        let mut new_scan = list.len(new_ends) - 1
+        let mut first_drop = list.len(edit.rows)
+        let mut tail = true
+        let mut i = list.len(edit.rows)
+        while i > 0 {
+            i -= 1
+            let code = edit.rows[i]
+            if code == b'\\' {
+                continue
             }
-            output += 1
-        } else if code == b'-' {
-            input += 1
-            fresh = output
-        } else if code == b' ' {
-            if input >= window.skip && input < old.count - window.omit {
-                let index = pos + input - window.skip
-                if index < list.len(file.rows) {
-                    let (a, b, _) = file.rows[index]
-                    let line = list.slice(file.body, a, b)
-                    let text = old_line(old, input)
-                    // Only the last line of an exact match does without its line end.
-                    if exact
-                        && output + 1 == list.len(result)
-                        && !list.ends_with(text, b"\n")
-                        && list.ends_with(line, b"\n") {
-                        result[output] = (a, b - 1)
-                    } else if fit.loose {
-                        result[output] = (a, b)
-                    } else if corrected {
-                        if let Some(style) = rules {
-                            let better = corrected_line(style, line)
-                            let start = list.len(file.body)
-                            list.append(mut file.body, better)
-                            result[output] = (start, list.len(file.body))
-                        }
-                    }
-                }
+            let mut blank = false
+            if code == b' ' || code == b'+' {
+                new_scan -= 1
+                let line = list.slice(edit.replacement, new_ends[new_scan], new_ends[new_scan + 1])
+                // One that came without a line end isn't blank, also when it has been given one.
+                let ended = i + 1 == list.len(edit.rows) || edit.rows[i + 1] != b'\\'
+                blank = ended && only_space(line)
             }
-            if last {
-                list.push(mut added, 0)
+            if code == b' ' && tail && blank {
+                continue
             }
-            input += 1
-            output += 1
+            if code == b'+' && tail && blank {
+                blank_added += 1
+                first_drop = i
+                continue
+            }
+            tail = false
+        }
+        if first_drop < list.len(edit.rows) {
+            note_space(mut said, fit, edit.at + first_drop + 1, "new blank line at EOF", b"+")
         }
     }
-    let mut limit = list.len(result) - window.omit
-    if reached > list.len(file.rows)
-        && edit.trim_lf
-        && window.omit == 0
-        && limit > window.skip
-        && added[limit - 1] == 0
-        && result[limit - 1].0 == result[limit - 1].1 {
-        limit -= 1
-    }
-    let mut removed = 0u64
-    let mut blanks = limit
-    if let Some(style) = rules {
-        if style.file_end && !list.ends_with(edit.rows, b"\\") && reached >= list.len(file.rows) {
-            // An added blank line that a removed one follows is not at the end.
-            while blanks > order.max(window.skip, fresh)
-                && only_space(list.slice(file.body, result[blanks - 1].0, result[blanks - 1].1)) {
-                blanks -= 1
+    for i in 0u64 .. list.len(edit.rows) {
+        let code = edit.rows[i]
+        if code == b'\\' {
+            continue
+        }
+        let old_index = old_at
+        let new_index = new_at
+        if code == b' ' || code == b'-' {
+            old_at += 1
+        }
+        if code == b' ' || code == b'+' {
+            new_at += 1
+        }
+        if code == b' ' {
+            if old_index < first || old_index >= last {
+                continue
             }
-            for i in blanks .. limit {
-                if added[i] > 0 {
-                    if removed == 0 {
-                        note_space(mut said, fit, added[i], "new blank line at EOF", b"+")
-                    }
-                    removed += 1
+            if let Some(lines) = kept {
+                let at = old_index - first
+                if at + 1 < list.len(lines.ends) {
+                    let line = list.slice(lines.text, lines.ends[at], lines.ends[at + 1])
+                    append_patch_line(mut file, line, mut rows)
+                    continue
                 }
+                unkept += 1
             }
+            let line = list.slice(edit.replacement, new_ends[new_index], new_ends[new_index + 1])
+            append_patch_line(mut file, line, mut rows)
+        } else if code == b'+' {
+            let start = new_ends[new_index]
+            let stop = new_ends[new_index + 1]
+            append_patch_line(mut file, list.slice(edit.replacement, start, stop), mut rows)
         }
     }
-    let end = if fit.whitespace == Fix {
-        limit - removed
-    } else {
-        limit
+    if fit.whitespace == Fix {
+        drop_blanks(mut rows, blank_added, unkept)
     }
-    list.truncate(mut result, end)
-    if window.skip == 0 {
-        return take result
+    take rows
+}
+
+// Takes the blank lines that a hunk adds at the end of the file out of its result. Git does not
+// count the context it has no old lines for, so it takes the sizes of lines that much further up,
+// but still cuts at the end.
+fn drop_blanks(mut rows: List[(u64, u64)], blank_added: u64, unkept: u64) {
+    let count = int.saturating_sub(list.len(rows), unkept)
+    let mut size = 0u64
+    for (start, end) in list.slice(rows, int.saturating_sub(count, blank_added), count) {
+        size += end - start
     }
-    let mut out: List[(u64, u64)] = []
-    for i in window.skip .. end {
-        list.push(mut out, result[i])
+    let mut empty = blank_added
+    while let Some((start, end)) = list.pop(mut rows) {
+        if size < end - start || size == 0 && empty == 0 {
+            list.push(mut rows, (start, end - size))
+            break
+        }
+        size -= end - start
+        empty = int.saturating_sub(empty, 1)
     }
-    take out
 }
 
 fn write_window(mut file: PatchText, pos: u64, width: u64, rows: List[(u64, u64)]) {
@@ -761,7 +823,25 @@ fn place_hunks(
         if option.is_some(reject) {
             list.push(mut fits, true)
         }
-        let rows = render_edit(mut file, pos, old, edit, window, fit, spaces, mut said)
+        let kept = kept_lines(file, pos, old, window, fit, spaces)
+        let count = if let Some(lines) = kept {
+            list.len(lines.ends) - 1
+        } else {
+            old.count - window.skip - window.omit
+        }
+        let covered = order.min(count, list.len(file.rows) - pos)
+        let rows = render_edit(
+            mut file,
+            pos,
+            covered,
+            kept,
+            old,
+            edit,
+            window,
+            fit,
+            spaces,
+            mut said,
+        )
         let here: i64 = int.narrow(pos)
         list.push(
             mut said.notes,
@@ -779,7 +859,7 @@ fn place_hunks(
             let (left, right) = context_sizes(edit)
             list.push(mut said.notes, LessContext(left - window.skip, right - window.omit, pos + 1))
         }
-        write_window(mut file, pos, old.count - window.skip - window.omit, rows)
+        write_window(mut file, pos, covered, rows)
     }
     let mut out: Bytes = []
     list.reserve(mut out, list.len(data))

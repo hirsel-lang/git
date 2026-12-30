@@ -55,17 +55,16 @@ pkg fn cut_names(mut names: Names, count: u64) {
     }
 }
 
-// An object that doesn't fit its name, and the tag that leads to it.
-type Late {
-    id: git.object.Id,
-    from: git.object.Id,
-    claim: String,
-    // What the command or a reference called the first tag.
-    word: String,
+// A tag that leads to something that doesn't fit, by its place among `others`, and what its commit
+// is to be named by.
+type Doubt {
+    at: u64,
     name: String,
-    exclude: bool,
     left: bool,
 }
+
+// Where a tag leads: to a commit, to a tree or blob, or to something that doesn't fit.
+type Way = ToCommit(git.object.Id) | Aside | Doubtful
 
 /// The commits a command asked for, as options and revision arguments describe them.
 pkg type Query {
@@ -154,11 +153,14 @@ pkg type Query {
     /// The starting points that aren't stored here, if that is allowed. Then parents may be missing
     /// too.
     lost: Option[List[git.object.Id]],
-    /// What tags that are left out lead to, but which can't be read. It isn't left out then.
-    unfit: List[git.object.Id],
-    /// What tags lead to that doesn't fit its name, if `follow_late` is called once all is named. It
-    /// is taken as it is stored if something else names it.
-    late: Option[List[Late]],
+    /// What tags lead to, but which can't be used. It is neither listed nor left out.
+    unfit: Map[git.object.Id, ()],
+    /// The tags that `settle_tags` has to go on with, and whether the command calls it itself, once
+    /// everything is named.
+    doubts: List[Doubt],
+    settles: bool,
+    // The way of each tag that was followed, so that tags of tags are read once.
+    ways: Map[git.object.Id, Way],
     /// Whether those that are missing are told of.
     tells_lost: bool,
     // Whether a missing commit ends the listing unless a remote promised it.
@@ -270,8 +272,10 @@ pkg fn query_at(prefix: String, take now: git.dates.Here) -> Query {
         ignore_missing: false,
         path_grant: None,
         lost: None,
-        unfit: [],
-        late: None,
+        unfit: map.new(),
+        doubts: [],
+        settles: false,
+        ways: map.new(),
         tells_lost: false,
         needs_promise: false,
         now,
@@ -872,10 +876,10 @@ fn add_lent(mut repo: git.repository.Repository, mut q: Query) -> Result[(), Str
             add_tip(mut q, clone(id), name, false, false)
         } else if q.others[list.len(q.others) - 1].kind == Tag {
             let body = clone(git.repository.read_walked(mut repo, id)?.body)
-            follow_tag(mut repo, mut q, mut met, id, body, name, "", name, false, false)?
+            follow_tag(mut repo, mut q, mut met, id, body, name, name, false, false)?
         }
     }
-    Ok(())
+    settle_early(mut repo, mut q)
 }
 
 fn add_logged(mut repo: git.repository.Repository, mut q: Query) -> Result[(), String] waits {
@@ -993,7 +997,8 @@ fn add_refs(
     git.repository.with_commit_cache(
         mut repo,
         scoped fn(mut repo: git.repository.Repository) -> Result[(), String] waits {
-            expand_refs(mut repo, mut q, pattern, base, whole)
+            expand_refs(mut repo, mut q, pattern, base, whole)?
+            settle_early(mut repo, mut q)
         },
     )
 }
@@ -1065,7 +1070,7 @@ fn expand_refs(
             if let To(_) = git.repository.ref_peels(found.entries, at) {
                 if let Ok(Tag) = git.repository.read_walked_into(mut repo, id, mut text) {
                     push_other(repo, mut q, id, "", false, Tag)?
-                    follow_tag(mut repo, mut q, mut met, id, text, full, base, name, false, false)?
+                    follow_tag(mut repo, mut q, mut met, id, text, told(full), name, false, false)?
                     continue
                 }
             }
@@ -1080,8 +1085,7 @@ fn expand_refs(
                             mut met,
                             id,
                             tag.body,
-                            full,
-                            base,
+                            told(full),
                             name,
                             false,
                             false,
@@ -1276,10 +1280,48 @@ pkg fn commit_under(
     }
 }
 
-// Adds the commit that a named tag with this body leads to, if it leads to one. What something
-// named by itself is taken as it is stored, and the rest has to fit its name. If the tag is left out,
-// something that can't be read ends the way with a note. `met` has the commits of references. Errors
-// call the tag `word` without `base` before it.
+/// What an annotated tag says it names, or the line Git has for a tag that it can't make out. Most
+/// damage has none.
+pkg fn tag_claim(
+    format: git.object.Format,
+    id: git.object.Id,
+    body: Bytes,
+) -> Result[(git.object.Id, git.object.Kind), String] {
+    let end = support_pretty.line_end(body, 0)
+    let first = string.lossy_utf8(list.slice(body, 0, end))
+    let Some(word) = string.strip_prefix(first, "object ") else {
+        return Error("")
+    }
+    let Some(take target) = git.object.parse(format, word) else {
+        return Error("")
+    }
+    let from = std.order.min(end + 1, list.len(body))
+    let stop = support_pretty.line_end(body, from)
+    let row = list.slice(body, from, stop)
+    let rest = list.slice(body, std.order.min(stop + 1, list.len(body)), list.len(body))
+    if !list.starts_with(row, b"type ") || !list.starts_with(rest, b"tag ") {
+        return Error("")
+    }
+    let said = list.slice(row, 5, list.len(row))
+    for kind in [git.object.Commit, git.object.Tag, git.object.Tree, git.object.Blob] {
+        if said == string.as_bytes(git.object.name(kind)) {
+            return Ok((take target, kind))
+        }
+    }
+    Error("error: unknown tag type '\(git.repository.raw_text(said))' in \(git.object.hex(id))\n")
+}
+
+// Ends a command at an object it can't use. `why` has the lines before the last one.
+fn bad_object(why: String, word: String) -> String {
+    if why == "" {
+        "bad object \(word)"
+    } else {
+        "\(why)fatal: bad object \(word)"
+    }
+}
+
+// Follows the tag that was noted last to the commit it leads to, which `name` then stands for. Git
+// calls the tag `word`. Something on the way that doesn't fit is left to `settle_tags`.
 fn follow_tag(
     mut repo: git.repository.Repository,
     mut q: Query,
@@ -1287,187 +1329,339 @@ fn follow_tag(
     id: git.object.Id,
     body: Bytes,
     word: String,
-    base: String,
     name: String,
     exclude: bool,
     left: bool,
-) -> Result[(), String] waits {
-    let next = target_in(git.repository.format(repo), id, body)?
-    if calls_commit(body) {
-        list.push(mut q.told_tags, (clone(id), clone(next)))
-    }
-    let last = list.len(q.others)
-    if last > 0 && q.others[last - 1].id == id {
-        q.others[last - 1].tag = Some((tag_name(body), clone(next)))
-    }
-    let first = take_end(mut repo, mut q, mut met, next, name, exclude, left)
-    if let Ok(true) = first {
-        return Ok(())
-    }
-    let shown = if let Some(rest) = string.strip_prefix(word, base) {
-        clone(rest)
-    } else {
-        clone(word)
-    }
-    let start = Late(
-        id: take next,
-        from: clone(id),
-        claim: claimed(body),
-        word: take shown,
-        name: clone(name),
-        exclude,
-        left,
-    )
-    let waiting = option.is_some(q.late)
-    follow(mut repo, mut q, mut met, take start, take first, waiting)
-}
-
-// Whether a tag leads straight to a commit, tree or file, and not to another tag. A commit is added.
-fn take_end(
-    mut repo: git.repository.Repository,
-    mut q: Query,
-    mut met: git.repository.NameSet,
-    id: git.object.Id,
-    name: String,
-    exclude: bool,
-    left: bool,
-) -> Result[bool, String] waits {
-    match git.repository.tagged_kind(mut repo, id)? {
-        Commit => (),
-        Tag => return Ok(false),
-        git.object.Blob | git.object.Tree => return Ok(true),
-    }
-    // One that no tag leads to counts for more, so it isn't kept from being added later.
-    if q.once && has_id(met, id) {
-        return Ok(true)
-    }
-    add_tagged(mut q, clone(id), name, exclude, left)
-    Ok(true)
-}
-
-fn follow(
-    mut repo: git.repository.Repository,
-    mut q: Query,
-    mut met: git.repository.NameSet,
-    take way: Late,
-    take ended: Result[bool, String],
-    waiting: bool,
 ) -> Result[(), String] waits {
     let format = git.repository.format(repo)
-    let mut past: List[git.object.Id] = [clone(way.from)]
-    loop {
-        let hex = git.object.hex(way.id)
-        if list.contains(past, way.id) {
-            return Error("invalid Git tag \(hex)")
-        }
-        let found = match ended {
-            Ok(true) => return Ok(()),
-            Ok(false) => git.repository.read_walked(mut repo, way.id)?,
-            Error(why) => {
-                let misfit = why == git.repository.MISNAMED || is_file(mut repo, way.id)
-                if !misfit && !is_unread(way.id, why) {
-                    return Error(clone(why))
-                }
-                let named = if misfit {
-                    named_kind(q, way.id)
-                } else {
-                    None
-                }
-                if let Some(kind) = named {
-                    if git.object.name(kind) != way.claim {
-                        let mut lie = string.new()
-                        note_lie(mut lie, way.from, way.id, kind, way.claim)
-                        return Error("\(lie)fatal: bad object \(way.word)")
-                    }
-                    if kind == Blob || kind == Tree {
-                        return Ok(())
-                    }
-                    if kind == Commit {
-                        add_tagged(mut q, clone(way.id), way.name, way.exclude, way.left)
-                        return Ok(())
-                    }
-                    git.repository.read_walked(mut repo, way.id)?
-                } else {
-                    if misfit && waiting {
-                        if let Some(mut late) = q.late {
-                            list.push(mut late, take way)
-                        }
-                        return Ok(())
-                    }
-                    if way.exclude == q.excluding {
-                        return Error(
-                            if misfit {
-                                "error: hash mismatch \(hex)\nfatal: bad object \(hex)"
-                            } else {
-                                "bad object \(hex)"
-                            },
-                        )
-                    }
-                    if misfit {
-                        git.repository.return_notes(mut repo, ["error: hash mismatch \(hex)"])
-                    }
-                    list.push(mut q.unfit, clone(way.id))
-                    return Ok(())
-                }
-            },
-        }
-        let further = target_in(git.repository.format(repo), way.id, found.body)?
-        way.claim = claimed(found.body)
-        way.from = clone(way.id)
-        list.push(mut past, clone(way.id))
-        way.id = take further
-        ended = take_end(mut repo, mut q, mut met, way.id, way.name, way.exclude, way.left)
+    let at = list.len(q.others) - 1
+    q.others[at].word = clone(word)
+    let claim = match tag_claim(format, id, body) {
+        Ok(take claim) => take claim,
+        Error(why) => {
+            if !q.ignore_missing {
+                let _ = list.pop(mut q.others)
+                return Error(earlier_error(mut repo, q, bad_object(why, word)))
+            }
+            let _ = list.pop(mut q.others)
+            note_lines(mut repo, why)
+            return Ok(())
+        },
     }
-}
-
-/// Follows the tags that `q.late` holds, once everything is named.
-pkg fn follow_late(mut repo: git.repository.Repository, mut q: Query) -> Result[(), String] waits {
-    let mut met = no_ids(repo)
-    for take way in option.unwrap_or(replace(mut q.late, None), []) {
-        let ended = take_end(mut repo, mut q, mut met, way.id, way.name, way.exclude, way.left)
-        follow(mut repo, mut q, mut met, take way, take ended, false)?
+    q.others[at].tag = Some((tag_name(body), clone(claim.0)))
+    if claim.1 == Commit {
+        list.push(mut q.told_tags, (clone(id), clone(claim.0)))
+    }
+    match way_of(mut repo, mut q, id, take claim)? {
+        ToCommit(take commit) => if !q.once || add_id(mut met, commit) {
+            add_tagged(mut q, take commit, name, exclude, left)
+        },
+        Aside => (),
+        Doubtful => list.push(mut q.doubts, Doubt(at, name: clone(name), left)),
     }
     Ok(())
 }
 
-// The kind of an object that was named by itself.
-fn named_kind(q: Query, id: git.object.Id) -> Option[git.object.Kind] {
-    for tip in q.tips {
-        if tip.id == id && !tip.tagged {
-            return Some(Commit)
+// The way of the tag `id`, which says `claim` of what it names.
+fn way_of(
+    mut repo: git.repository.Repository,
+    mut q: Query,
+    id: git.object.Id,
+    take claim: (git.object.Id, git.object.Kind),
+) -> Result[Way, String] waits {
+    let mut claim = take claim
+    let mut passed: List[git.object.Id] = [clone(id)]
+    let mut text: Bytes = []
+    let mut way = Doubtful
+    loop {
+        let (take target, kind) = take claim
+        if kind == Tag {
+            if let Some(known) = map.get(q.ways, target) {
+                way = clone(known)
+                break
+            }
         }
-    }
-    for other in q.others {
-        if other.id == id {
-            return Some(clone(other.kind))
+        if git.repository.tagged_kind(mut repo, target) != Ok(kind) {
+            break
         }
+        if kind == Commit {
+            way = ToCommit(take target)
+            break
+        }
+        if kind != Tag {
+            way = Aside
+            break
+        }
+        let _ = git.repository.read_walked_into(mut repo, target, mut text)?
+        let Ok(take next) = tag_claim(git.repository.format(repo), target, text) else {
+            break
+        }
+        list.push(mut passed, take target)
+        claim = take next
     }
-    None
+    for tag in passed {
+        map.insert(mut q.ways, clone(tag), clone(way))
+    }
+    Ok(take way)
 }
 
-fn is_file(mut repo: git.repository.Repository, id: git.object.Id) -> bool waits {
-    if let Ok((Blob, _)) = git.repository.unverified_header(mut repo, id) {
-        return true
+fn note_lines(mut repo: git.repository.Repository, lines: String) {
+    let mut notes: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(lines, at) {
+        list.push(mut notes, clone(line))
+        at = next
     }
-    false
+    git.repository.return_notes(mut repo, take notes)
 }
 
-// Whether a tag says that it names a commit.
-fn calls_commit(body: Bytes) -> bool {
-    let start = std.order.min(support_pretty.line_end(body, 0) + 1, list.len(body))
-    list.starts_with(list.slice(body, start, list.len(body)), b"type commit\n")
+/// What is known of objects while Git's way through the starting points is gone again. What is said
+/// of an object first counts, by a tag, by a commit or by its own content.
+type Learned {
+    kinds: Map[git.object.Id, git.object.Kind],
+    // Those that are taken as they are stored from now on.
+    read: Map[git.object.Id, ()],
 }
 
-// The type that a tag says it names.
-fn claimed(body: Bytes) -> String {
-    let start = std.order.min(support_pretty.line_end(body, 0) + 1, list.len(body))
-    let row = list.slice(body, start, support_pretty.line_end(body, start))
-    if let Some(text) = string.view_utf8(row) {
-        if let Some(kind) = string.strip_prefix(text, "type ") {
-            return clone(kind)
+fn settle_early(mut repo: git.repository.Repository, mut q: Query) -> Result[(), String] waits {
+    if q.settles {
+        return Ok(())
+    }
+    settle_tags(mut repo, mut q)
+}
+
+/// Goes on with the tags that lead to something missing, misnamed or of another kind than they say.
+/// As in Git, everything named is read before any tag is followed, and an object that is named by
+/// itself needs no fitting name. A tag that is left out may lead nowhere.
+pkg fn settle_tags(mut repo: git.repository.Repository, mut q: Query) -> Result[(), String] waits {
+    if list.is_empty(q.doubts) {
+        return Ok(())
+    }
+    let doubts = replace(mut q.doubts, [])
+    let mut known = read_all_named(mut repo, q)?
+    let mut said = ""
+    let mut result: Result[(), String] = Ok(())
+    let mut next = 0u64
+    for at in 0u64 .. list.len(q.others) {
+        if q.others[at].kind != Tag {
+            continue
+        }
+        let end = follow_learned(mut repo, mut q, mut known, at, mut said)
+        if next < list.len(doubts) && doubts[next].at == at {
+            if let Ok(Some(commit)) = view end {
+                let exclude = q.others[at].exclude != q.excluding
+                add_tagged(mut q, clone(commit), doubts[next].name, exclude, doubts[next].left)
+            }
+            next += 1
+        }
+        if let Error(take why) = end {
+            result = Error(take why)
+            break
         }
     }
+    note_lines(mut repo, said)
+    take result
+}
+
+/// The first error of the starting points: that of a tag before the one that failed with `why`, if
+/// there is one.
+pkg fn earlier_error(mut repo: git.repository.Repository, q: Query, why: String) -> String waits {
+    if list.is_empty(q.doubts) {
+        return clone(why)
+    }
+    match read_all_named(mut repo, q) {
+        Ok(_) => clone(why),
+        Error(take first) => first,
+    }
+}
+
+fn read_all_named(mut repo: git.repository.Repository, q: Query) -> Result[Learned, String] waits {
+    let mut known = Learned(kinds: map.new(), read: map.new())
+    let mut tip = 0u64
+    for given in q.others {
+        read_doubtful(mut repo, q, mut known, mut tip, given.tips)?
+        read_named(mut repo, mut known, given.id, given.kind, given.word)?
+    }
+    read_doubtful(mut repo, q, mut known, mut tip, list.len(q.tips))?
+    Ok(take known)
+}
+
+// Reads the commits that were named before the one at `end`.
+fn read_doubtful(
+    mut repo: git.repository.Repository,
+    q: Query,
+    mut known: Learned,
+    mut at: u64,
+    end: u64,
+) -> Result[(), String] waits {
+    while at < end {
+        let tip = view q.tips[at]
+        if !tip.tagged {
+            read_named(mut repo, mut known, tip.id, Commit, name_at(q.names, tip.source))?
+        }
+        at += 1
+    }
+    Ok(())
+}
+
+fn read_named(
+    mut repo: git.repository.Repository,
+    mut known: Learned,
+    id: git.object.Id,
+    kind: git.object.Kind,
+    word: String,
+) -> Result[(), String] waits {
+    let mut body: Bytes = []
+    if kind == Commit || kind == Tag {
+        // The commit graph can have a commit that isn't stored.
+        let _ = git.repository.read_walked_into(mut repo, id, mut body)
+    }
+    let why = learn(git.repository.format(repo), mut known, id, kind, body)
+    if why != "" {
+        return Error(bad_object(why, word))
+    }
+    // The content of a tree is only read when the tree is listed.
+    if kind != Tree {
+        map.insert(mut known.read, clone(id), ())
+    }
+    Ok(())
+}
+
+// Adds what an object is and what it says of others. Returns Git's lines if that is at odds with
+// what is known.
+fn learn(
+    format: git.object.Format,
+    mut known: Learned,
+    id: git.object.Id,
+    kind: git.object.Kind,
+    body: Bytes,
+) -> String {
+    let odd = claim_kind(mut known, id, kind)
+    if odd != "" {
+        return take odd
+    }
+    if kind == Tag {
+        if let Ok((target, said)) = tag_claim(format, id, body) {
+            let odd = claim_kind(mut known, target, said)
+            if odd != "" {
+                let hex = git.object.hex(target)
+                return "\(odd)error: bad tag pointer to \(hex) in \(git.object.hex(id))\n"
+            }
+        }
+    }
+    if kind != Commit {
+        return ""
+    }
+    let mut at = 0u64
+    loop {
+        let end = support_pretty.line_end(body, at)
+        let row = string.lossy_utf8(list.slice(body, at, end))
+        let (hex, said, what) = if let Some(hex) = string.strip_prefix(row, "tree ") {
+            (hex, git.object.Tree, "tree pointer")
+        } else if let Some(hex) = string.strip_prefix(row, "parent ") {
+            (hex, git.object.Commit, "parent")
+        } else {
+            return ""
+        }
+        let Some(link) = git.object.parse(format, hex) else {
+            return ""
+        }
+        let odd = claim_kind(mut known, link, said)
+        if odd != "" {
+            return "\(odd)error: bad \(what) \(hex) in commit \(git.object.hex(id))\n"
+        }
+        at = std.order.min(end + 1, list.len(body))
+    }
+}
+
+fn claim_kind(mut known: Learned, id: git.object.Id, kind: git.object.Kind) -> String {
+    if let Some(was) = map.get(known.kinds, id) {
+        if was != kind {
+            let (first, second) = (git.object.name(was), git.object.name(kind))
+            return "error: object \(git.object.hex(id)) is a \(first), not a \(second)\n"
+        }
+        return ""
+    }
+    map.insert(mut known.kinds, clone(id), kind)
     ""
+}
+
+// The commit that the tag at `at` leads to. What stops the way is unfit, and told in `said`.
+fn follow_learned(
+    mut repo: git.repository.Repository,
+    mut q: Query,
+    mut known: Learned,
+    at: u64,
+    mut said: String,
+) -> Result[Option[git.object.Id], String] waits {
+    let format = git.repository.format(repo)
+    let mut tag = clone(q.others[at].id)
+    let mut passed: Map[git.object.Id, ()] = map.new()
+    let mut body: Bytes = []
+    loop {
+        map.insert(mut passed, clone(tag), ())
+        let _ = git.repository.read_walked_into(mut repo, tag, mut body)?
+        let Ok((take target, kind)) = tag_claim(format, tag, body) else {
+            fail("a tag was followed that can't be made out")
+        }
+        if map.contains(passed, target) {
+            return Error("invalid Git tag \(git.object.hex(tag))")
+        }
+        if let Some(why) = read_target(mut repo, mut known, target)? {
+            map.insert(mut q.unfit, clone(target), ())
+            if !q.others[at].exclude {
+                if let Some(mut lost) = q.lost {
+                    list.push(mut lost, clone(target))
+                } else {
+                    return Error(bad_object(why, git.object.hex(target)))
+                }
+            }
+            string.push(mut said, why)
+            return Ok(None)
+        }
+        match kind {
+            Commit => return Ok(Some(take target)),
+            git.object.Tree | git.object.Blob => return Ok(None),
+            Tag => {
+                tag = take target
+            },
+        }
+    }
+}
+
+// Reads what a tag names, unless that has been done. Returns Git's lines if it can't be used.
+fn read_target(
+    mut repo: git.repository.Repository,
+    mut known: Learned,
+    id: git.object.Id,
+) -> Result[Option[String], String] waits {
+    if map.contains(known.read, id) {
+        return Ok(None)
+    }
+    let kind = match git.repository.tagged_kind(mut repo, id) {
+        Ok(kind) => kind,
+        Error(why) if why == git.repository.MISNAMED => {
+            return Ok(Some("error: hash mismatch \(git.object.hex(id))\n"))
+        },
+        Error(why) if is_unread(id, why) => return Ok(Some("")),
+        Error(take why) => return Error(take why),
+    }
+    let format = git.repository.format(repo)
+    let mut body: Bytes = []
+    if kind == Commit || kind == Tag {
+        let _ = git.repository.read_walked_into(mut repo, id, mut body)?
+    }
+    if kind == Tag {
+        if let Error(take why) = tag_claim(format, id, body) {
+            return Ok(Some(take why))
+        }
+    }
+    let why = learn(format, mut known, id, kind, body)
+    if why != "" {
+        return Ok(Some(take why))
+    }
+    map.insert(mut known.read, clone(id), ())
+    Ok(None)
 }
 
 // Whether a file's content starts as a tree's does. Few files do, and only those need a search.
@@ -1716,7 +1910,8 @@ fn add_object(
     }
     let tag = git.repository.read_walked(mut repo, id)?
     let mut met = no_ids(repo)
-    follow_tag(mut repo, mut q, mut met, id, tag.body, word, "", word, exclude, left)
+    follow_tag(mut repo, mut q, mut met, id, tag.body, word, word, exclude, left)?
+    settle_early(mut repo, mut q)
 }
 
 /// Adds the commit that an object stands for as a starting point, if it stands for one, and not the

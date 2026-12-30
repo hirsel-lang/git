@@ -201,7 +201,7 @@ These commands don't exist here:
 - Other version control systems: `svn`, `archimport`, `cvsimport`, `cvsexportcommit`, `cvsserver`
 - History: `filter-branch`
 
-`git help COMMAND` and `COMMAND --help` have no manual pages to show (an alias still prints its definition); `COMMAND -h` prints the usage. `--exec-path` and `--list-cmds` work (`--list-cmds=parseopt` is empty); `--html-path`, `--man-path` and `--info-path` exit with 128. Usage and advice are in the client's own words. `--no-advice` and `GIT_ADVICE=0` turn the advice off, in hooks and aliases too. A `GIT_ADVICE` that is not a Boolean stops commands that would print advice with exit status 128.
+`git help COMMAND` and `COMMAND --help` open the installed manual page in `man` or, with `-i` or `help.format=info`, in `info`; the client has no pages of its own, and `-w` is refused. `help ALIAS` prints what the alias stands for. `COMMAND -h` prints the usage. `--exec-path` and `--list-cmds` work (`--list-cmds=parseopt` is empty); `--html-path`, `--man-path` and `--info-path` exit with 128. Usage and advice are in the client's own words. `--no-advice` and `GIT_ADVICE=0` turn the advice off, in hooks and aliases too. A `GIT_ADVICE` that is not a Boolean stops commands that would print advice with exit status 128.
 
 `http://` addresses and HTTP servers that only offer plain files are unsupported.
 
@@ -352,7 +352,7 @@ A few things differ from Git on purpose. The table names the smaller ones.
 | `for-each-repo` | `--config=KEY [--keep-going] [--] ARGUMENTS` | Runs this program again in each repository that the setting lists, and stops at the first that fails unless `--keep-going` is given. |
 | `stage`, `init-db`, `fsck-objects`, `pickaxe` | As `add`, `init`, `fsck` and `blame` | Other names for those commands, with the same limits. |
 | `whatchanged` | `--i-still-use-this` and the options of `log` | Prints Git's notice that it will be removed and exits with 128 without that option. |
-| `version`, `help` | `version [--build-options]`, `help [-a] [-g]` and `COMMAND -h` | `version` prints `git version 2.53.0 (hirsel-git 1.0.0)`. The lists of `help -a` and of some `-h` texts differ from Git's. `ALIAS --help` prints the alias definition; there are no manual pages, and `help -c` is refused. |
+| `version`, `help` | `version [--build-options]`, `help [-a] [-g] [-m or -i] [NAME]` and `COMMAND -h` | `version` prints `git version 2.53.0 (hirsel-git 1.0.0)`. The lists of `help -a` and of some `-h` texts differ from Git's. `ALIAS --help` prints the alias definition and opens the page of its command. The viewer is always `man` or `info`: `man.viewer` and the settings for one viewer have no effect. `help -w` and `help -c` are refused. |
 
 Paths marked skip-worktree or assume-unchanged count as unchanged in every command, even when the file is missing. A command whose tree changes such a path writes a missing file and refuses when anything else is there, including with `switch -f` and `reset --hard`. `restore` passes over skip-worktree paths unless given `--ignore-skip-worktree-bits`. A refused merge leaves the text of an assume-unchanged file alone.
 
