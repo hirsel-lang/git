@@ -1,3 +1,10 @@
+// One exec channel per connection. Exit status can arrive before the last data.
+type RemoteCommand {
+    mux: ssh.mux.Mux,
+    channel: ssh.mux.ChannelId,
+    success: bool,
+}
+
 pkg opaque type Connection {
     config: ssh_config.Config,
     access: signing.Keys,
@@ -7,7 +14,7 @@ pkg opaque type Connection {
     version: Option[String],
     program: Option[String],
     four: Option[bool],
-    cmd: Option[ssh.client.Command],
+    cmd: Option[RemoteCommand],
     pending: Bytes,
     // Whether the server has said anything, or was told more than the command.
     heard: bool,
@@ -260,11 +267,10 @@ fn ssh_open(mut l: Connection, service: Service) -> Result[(), String] {
     if let Some(version) = l.version {
         list.push(mut variables, ("GIT_PROTOCOL", clone(version)))
     }
-    l
-        .cmd = Some(
-        ssh.client.execute_with_env(session(l)?, command, variables, l.deadline)
-            ?=> |_| "SSH exec failed",
-    )
+    let mut mux = ssh.mux.from_session(session(l)?)
+    let channel = ssh.mux.open_exec(mut mux, command, variables, l.deadline)
+        ?=> |_| "SSH exec failed"
+    l.cmd = Some(RemoteCommand(mux: take mux, channel, success: false))
     l.deadline = Never
     Ok(())
 }
@@ -276,28 +282,35 @@ fn ssh_write(mut l: Connection, data: Bytes) -> Result[(), String] {
     if let Some(mut cmd) = l.cmd {
         let mut at = 0u64
         while at < list.len(data) {
-            let n = ssh.client.write(mut cmd, list.slice(data, at, list.len(data)), l.deadline)
+            let n = ssh.mux.write(
+                mut cmd.mux,
+                cmd.channel,
+                list.slice(data, at, list.len(data)),
+                l.deadline,
+            )
                 ?=> |_| "SSH write failed"
             if n == 0 {
-                let event = ssh.client.receive(mut cmd, l.deadline)
-                    ?=> |_| "SSH window update failed"
+                let event = ssh.mux.poll(mut cmd.mux, l.deadline) ?=> |_| "SSH window update failed"
                 match view event {
-                    Stdout(chunk) => {
+                    Data(_, chunk) => {
                         if list.len(chunk) + list.len(l.pending) > 16777216 {
                             return Error("oversized early SSH response")
                         }
                         list.append(mut l.pending, chunk)
                     },
-                    Stderr(text) => {
+                    ExtendedStderr(_, text) => {
                         let _ = stderr.write_bytes(l.err, text)
                     },
                     // What came before this can still be read, and says why.
-                    Finished(_) | Eof => {
+                    Closed(_) | Eof(_) => {
                         l.ended = true
-                        l.over = event == Finished(Status(0))
+                        l.over = cmd.success
                         return Error("the remote end hung up unexpectedly")
                     },
-                    ssh.client.Writable => (),
+                    ssh.mux.Writable(_) => (),
+                    ssh.mux.Exit(_, status) => {
+                        cmd.success = status == Status(0)
+                    },
                 }
             }
             at += n
@@ -321,7 +334,7 @@ fn ssh_read(mut l: Connection, mut into: Bytes) -> Result[u64, String] {
     let mut unreachable: Option[String] = None
     if let Some(mut cmd) = l.cmd {
         loop {
-            let Ok(event) = ssh.client.receive(mut cmd, l.deadline) else {
+            let Ok(event) = ssh.mux.poll(mut cmd.mux, l.deadline) else {
                 let cause = "Connection to \(l.config.host) closed by remote host."
                 if !l.heard {
                     unreachable = Some(take cause)
@@ -331,7 +344,7 @@ fn ssh_read(mut l: Connection, mut into: Bytes) -> Result[u64, String] {
                 return Error("the remote end hung up unexpectedly")
             }
             match view event {
-                Stdout(chunk) => {
+                Data(_, chunk) => {
                     if !list.is_empty(chunk) {
                         l.heard = true
                         list.append(mut into, chunk)
@@ -339,12 +352,12 @@ fn ssh_read(mut l: Connection, mut into: Bytes) -> Result[u64, String] {
                     }
                 },
                 // A server may keep the connection after this, so its exit is no reason to wait.
-                Eof => {
+                Eof(_) => {
                     l.ended = true
                     return Ok(0)
                 },
-                Finished(end) => {
-                    if let Status(0) = end {
+                Closed(_) => {
+                    if cmd.success {
                         l.ended = true
                         l.over = true
                         return Ok(0)
@@ -355,10 +368,13 @@ fn ssh_read(mut l: Connection, mut into: Bytes) -> Result[u64, String] {
                     unreachable = Some("")
                     break
                 },
-                Stderr(text) => {
+                ExtendedStderr(_, text) => {
                     let _ = stderr.write_bytes(l.err, text)
                 },
-                ssh.client.Writable => (),
+                ssh.mux.Writable(_) => (),
+                ssh.mux.Exit(_, status) => {
+                    cmd.success = status == Status(0)
+                },
             }
         }
     } else {
@@ -375,7 +391,7 @@ fn ssh_end_input(mut l: Connection) {
     if let Some(mut cmd) = l.cmd {
         let clock = l.access.clock
         let until = At(clock, host.mono_ns(clock) + FINISH_NS)
-        let _ = ssh.client.finish_input(mut cmd, until)
+        let _ = ssh.mux.send_eof(mut cmd.mux, cmd.channel, until)
     }
 }
 
@@ -388,14 +404,17 @@ fn ssh_finish(mut l: Connection) -> Result[(), String] {
         let clock = l.access.clock
         let until = At(clock, host.mono_ns(clock) + FINISH_NS)
         // A version 2 server would wait for another request.
-        let _ = ssh.client.finish_input(mut cmd, until)
+        let _ = ssh.mux.send_eof(mut cmd.mux, cmd.channel, until)
         loop {
-            match ssh.client.receive(mut cmd, until) {
-                Ok(Finished(Status(0))) => return Ok(()),
-                Ok(Stderr(text)) => {
+            match ssh.mux.poll(mut cmd.mux, until) {
+                Ok(ssh.mux.Exit(_, status)) => {
+                    cmd.success = status == Status(0)
+                },
+                Ok(Closed(_)) if cmd.success => return Ok(()),
+                Ok(ExtendedStderr(_, text)) => {
                     let _ = stderr.write_bytes(l.err, text)
                 },
-                Ok(Finished(..)) => return Error("the remote end hung up unexpectedly"),
+                Ok(Closed(_)) => return Error("the remote end hung up unexpectedly"),
                 Ok(..) => (),
                 Error(_) => return Error("the remote end hung up unexpectedly"),
             }
@@ -413,17 +432,17 @@ fn ssh_abandon(mut l: Connection) {
     if let Some(mut cmd) = l.cmd {
         let clock = l.access.clock
         let until = At(clock, host.mono_ns(clock) + ABANDON_NS)
-        let _ = ssh.client.finish_input(mut cmd, until)
+        let _ = ssh.mux.send_eof(mut cmd.mux, cmd.channel, until)
         let mut passed = 0u64
         while passed <= LEFTOVER {
-            match ssh.client.receive(mut cmd, until) {
-                Ok(Stderr(text)) => {
+            match ssh.mux.poll(mut cmd.mux, until) {
+                Ok(ExtendedStderr(_, text)) => {
                     let _ = stderr.write_bytes(l.err, text)
                 },
-                Ok(Stdout(chunk)) => {
+                Ok(Data(_, chunk)) => {
                     passed += list.len(chunk)
                 },
-                Ok(Finished(_)) | Error(_) => return,
+                Ok(Closed(_)) | Error(_) => return,
                 Ok(..) => (),
             }
         }
